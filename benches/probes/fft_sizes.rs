@@ -9,6 +9,13 @@
 //!   a few million limbs a process holds gigabytes of plans, twiddles and pooled scratch, so with
 //!   `both` the second side can run under memory pressure the first caused. To compare sizes near
 //!   the limit, run `fft` and `ntt` separately and read each one's peak with `/usr/bin/time -l`.
+//! - `batch <form> <limbs> [rounds]`: one batch (fft_batch_mul) of inputs of `limbs` limbs: the raw
+//!   shared-transform FFT, the checked entry, and the same forms term by term (batch_mul_terms_dyn:
+//!   mul_dyn and sqr_dyn, each product once), which is what a caller without the batch would run.
+//!   `transforms` is rustfft's time for the batch's transforms alone (one an input, one an output),
+//!   so the rest of `fft` is the batch's own passes. Forms: sqr (a^2), mul (a b), triple
+//!   (a^2, a b, b^2), csqr ((a + i b)^2), complex ((a + i b)(c + i d)), norm (a^2 + b^2 + c^2 + d^2),
+//!   cross (every square and cross product of four inputs, ten terms over three outputs).
 //!
 //! Build after `cargo build --release` (substitute the rlibs' actual hashes):
 //! rustc --edition=2021 -O -C lto=thin -C panic=abort -C codegen-units=1 \
@@ -17,8 +24,10 @@
 //!   --extern rustfft=target/release/deps/librustfft-HASH.rlib \
 //!   -L dependency=target/release/deps -o target/fft_sizes
 use big_bits::utils::mul::{
-    find_fft_size, fft_entry_raw, fft_mid_mul_raw, fft_sqr_entry_raw, fft_sqr_mod_bnm1_raw,
-    ntt_entry_dyn, ntt_mid_mul_dyn, ntt_sqr_entry_dyn, FftRounding,
+    batch_mul_terms_dyn, batch_out_lens, fft_batch_mul, fft_batch_mul_raw, fft_batch_shape,
+    fft_batch_sound, find_fft_size, fft_entry_raw, fft_mid_mul_raw, fft_sqr_entry_raw,
+    fft_sqr_mod_bnm1_raw,
+    ntt_entry_dyn, ntt_mid_mul_dyn, ntt_sqr_entry_dyn, Coef, FftRounding, Form,
 };
 use big_bits::utils::utils::{fold_mod_bnm1, sub_buf};
 use rustfft::{num_complex::Complex, FftPlanner};
@@ -167,16 +176,108 @@ fn entry(op: &str, limbs: usize, side: &str, rounds: usize) {
     );
 }
 
+fn batch_forms(name: &str) -> [Form<4>; 3] {
+    let p = |sh: u64| Coef { sh, neg: false };
+    let m = |sh: u64| Coef { sh, neg: true };
+    let z = Form::<4>::zero;
+    match name {
+        "sqr" => [z().with::<0, 0>(p(0)), z(), z()],
+        "mul" => [z().with::<0, 1>(p(0)), z(), z()],
+        "triple" => [
+            z().with::<0, 0>(p(0)),
+            z().with::<0, 1>(p(0)),
+            z().with::<1, 1>(p(0)),
+        ],
+        "csqr" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(m(0)),
+            z().with::<0, 1>(p(1)),
+            z(),
+        ],
+        "complex" => [
+            z().with::<0, 2>(p(0)).with::<1, 3>(m(0)),
+            z().with::<0, 3>(p(0)).with::<1, 2>(p(0)),
+            z(),
+        ],
+        "norm" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(p(0)).with::<2, 2>(p(0)).with::<3, 3>(p(0)),
+            z(),
+            z(),
+        ],
+        "cross" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(m(0)).with::<2, 2>(p(0)).with::<3, 3>(m(0)),
+            z().with::<0, 1>(p(0)).with::<2, 3>(m(0)).with::<0, 2>(p(0)),
+            z().with::<0, 3>(p(0)).with::<1, 2>(m(0)).with::<1, 3>(p(0)),
+        ],
+        _ => panic!("form is sqr, mul, triple, csqr, complex, norm or cross"),
+    }
+}
+
+fn batch(name: &str, limbs: usize, rounds: usize) {
+    let mut seed = 1;
+    let ins: [Vec<u64>; 4] = std::array::from_fn(|_| operand(limbs, &mut seed));
+    let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
+    let forms = batch_forms(name);
+    let lens = batch_out_lens(&inputs, &forms);
+    let time = |entry: &mut dyn FnMut([&[u64]; 4], &[Form<4>; 3], [&mut [u64]; 3])| {
+        let mut bufs: [Vec<u64>; 3] = std::array::from_fn(|k| vec![0; lens[k]]);
+        let seconds = fastest(rounds, || {
+            let mut left = bufs.iter_mut();
+            entry(inputs, &forms, std::array::from_fn(|_| left.next().unwrap().as_mut_slice()));
+        });
+        (seconds, bufs)
+    };
+    let mut rounding = [FftRounding::default(); 3];
+    let (fft, fft_out) = time(&mut |i, f, o| rounding = fft_batch_mul_raw(i, f, o).1);
+    let (checked, checked_out) = time(&mut |i, f, o| {
+        fft_batch_mul(i, f, o);
+    });
+    let (terms, terms_out) = time(&mut |i, f, o| {
+        batch_mul_terms_dyn(i, f, o);
+    });
+    // The transforms the batch runs: one for each input a term reads, one for each form with a term.
+    let n = find_fft_size(fft_batch_shape(&inputs, &forms).digits as usize);
+    let mut read = [false; 4];
+    let mut count = 0;
+    for form in &forms {
+        count += form.terms().next().is_some() as usize;
+        form.terms().for_each(|(a, b, _)| (read[a], read[b]) = (true, true));
+    }
+    count += read.iter().filter(|&&r| r).count();
+    let mut planner = FftPlanner::new();
+    let transforms = count as f64 * point_cost(&mut planner, n / 2, 0.05) * (n / 2) as f64 * 1e-9;
+    let err = rounding.iter().fold(0f64, |m, r| m.max(r.err));
+    println!(
+        "batch form={name} limbs={limbs} n={n} sound={} fft={:.5}ms checked={:.5}ms terms={:.5}ms \
+         fft/terms={:.3} transforms={count}x={:.5}ms ({:.0}% of fft) err={err:.4}{}",
+        fft_batch_sound(&inputs, &forms),
+        fft * 1e3,
+        checked * 1e3,
+        terms * 1e3,
+        fft / terms,
+        transforms * 1e3,
+        100.0 * transforms / fft,
+        if fft_out != terms_out || checked_out != terms_out { " WRONG" } else { "" }
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("sizes") => sizes(args.get(2).map_or(0.04, |s| s.parse().unwrap())),
+        Some("batch") => batch(
+            &args[2],
+            args[3].parse().unwrap(),
+            args.get(4).map_or(5, |s| s.parse().unwrap()),
+        ),
         Some("entry") => entry(
             &args[2],
             args[3].parse().unwrap(),
             &args[4],
             args.get(5).map_or(3, |s| s.parse().unwrap()),
         ),
-        _ => panic!("fft_sizes sizes [seconds] | entry <op> <limbs> <fft|ntt|both> [rounds]"),
+        _ => panic!(
+            "fft_sizes sizes [seconds] | entry <op> <limbs> <fft|ntt|both> [rounds] | \
+             batch <form> <limbs> [rounds]"
+        ),
     }
 }

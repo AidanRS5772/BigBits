@@ -127,13 +127,21 @@ pub const FFT_BNM1_16BIT_CUTOFF: usize = 57344;
 // coefficient's error is a multiple of at most 1/16, so readings stay fine enough for the fold
 // check's trigger to mean something. Raising a limit past this needs a new answer to that, not only
 // a new measurement.
+// The digit products a coefficient has room for under 2^48: each fixed limit is asserted against it
+// here, and a batch, whose terms add up in one coefficient, is held to it per call
+// (mul.rs's fft_batch_shape).
+pub const FFT_COEF_ROOM: u64 = 1 << 18;
 const _: () = {
-    let room = 1u64 << 18;
-    assert!(4 * ((FFT_16BIT_CUTOFF as u64 + 1) / 2) + 8 < room);
-    assert!(4 * FFT_SQR_16BIT_CUTOFF as u64 + 8 < room);
-    assert!(4 * FFT_MID_16BIT_CUTOFF as u64 + 8 < room);
-    assert!(4 * FFT_BNM1_16BIT_CUTOFF as u64 + 8 < room);
+    assert!(4 * ((FFT_16BIT_CUTOFF as u64 + 1) / 2) + 8 < FFT_COEF_ROOM);
+    assert!(4 * FFT_SQR_16BIT_CUTOFF as u64 + 8 < FFT_COEF_ROOM);
+    assert!(4 * FFT_MID_16BIT_CUTOFF as u64 + 8 < FFT_COEF_ROOM);
+    assert!(4 * FFT_BNM1_16BIT_CUTOFF as u64 + 8 < FFT_COEF_ROOM);
 };
+// The limb products one coefficient of a batch on the NTT has room for (mul.rs's ntt_batch_shape),
+// a term scaled by 2^rho counting 2^rho times. A limb product is under 2^128, so a coefficient
+// stays under 2^186 either side of zero, and with 2^186 added it is under 2^187, which the three
+// primes' product is past (asserted beside the batch's NTT). A soundness limit, never a knob.
+pub const NTT_COEF_ROOM: u64 = 1 << 58;
 
 // The division and reciprocal cutoffs and cost models are knobs (section `div` in
 // src/tuning/schema.rs) since 2026-11-08.

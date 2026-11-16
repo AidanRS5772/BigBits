@@ -57,6 +57,19 @@ None of it blocking.
     that split across the pool (one fitted gain a thread).
 15. **Deferred by the user:** the `cargo-bigbits` driver (Phase 3), `runtime-tuning` (Phase 4).
     Cosmetic and left: clippy's style notes in `src/tuning`, the preset's repeated evidence comments.
+16. **`batch_mul`'s dispatch** (`mul.md`, "Batched products"; added 2026-11-15). `batch_mul` is
+    `unimplemented!()`: since 2026-11-16 the batch is three engines that stand alone
+    (`fft_batch_mul`, `ntt_batch_mul_dyn`, `ntt_batch_mul_static<N>`), each taking its shared
+    transform whenever its soundness predicate holds (`fft_batch_sound`, `ntt_batch_sound`) and
+    going term by term otherwise. There is no knob, table or equation: nothing of it is timed or
+    tuned, by the user's decision of 2026-11-15 to leave that for later. Choosing an engine is a
+    decision over several inputs (the inputs' lengths, the forms' terms and shifts), so by rule 1
+    the dynamic side wants fitted equations, one an engine, against the term-by-term path; the
+    static engine gets approximate values only (rule 8). Nothing is proposed yet. The NTT engines
+    read `mul.ntt_par_conv` as it is, a knob swept through the NTT products and not through a
+    batch (rule 7 would add batch shapes to its sweep). `benches/probes/fft_sizes.rs` has a `batch`
+    mode that times one batch on the FFT and term by term, for when it is taken up; it does not
+    time the NTT engines yet.
 
 ## The x86 handoff
 

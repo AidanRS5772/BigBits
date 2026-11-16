@@ -1,9 +1,9 @@
 # 16-bit FFT precision: balanced digits, the fold check, the residue check, the limits
 
-The dynamic layer computes products, squares, middle products and squares mod B^m − 1 on a
-floating-point FFT of 16-bit digits (`fft_entry`, `fft_sqr_entry`, `fft_mid_mul`,
-`fft_sqr_mod_bnm1`). Each is exact only while every output coefficient's rounding error stays below
-0.5. Operands go in as balanced digits, so errors stay small; a call that reads above 0.25 runs the
+The dynamic layer computes products, squares, middle products, squares mod B^m − 1 and batches of
+quadratic forms on a floating-point FFT of 16-bit digits (`fft_entry`, `fft_sqr_entry`,
+`fft_mid_mul`, `fft_sqr_mod_bnm1`, `fft_batch_mul`). Each is exact only while every output coefficient's
+rounding error stays below 0.5. Operands go in as balanced digits, so errors stay small; a call that reads above 0.25 runs the
 fold check and is redone on the NTT if that fails; products and squares can also check residues.
 The four limits in `src/utils/mod.rs` bound soundness as well as speed. Measured on the M1
 (rustfft's NEON paths) unless noted. The code's layout is in `mul.md`.
@@ -16,7 +16,8 @@ an exact oracle, and count misses (wrong and untripped), not only totals.
 2026-11-06 under that day's limits (products 105839 output limbs, squares 55296, middle products
 n = 64826). On 2026-11-07 those three rose to the most the 2^48 bound allows, so products and
 squares now reach transform 524288, where no worst-case sweep has run them. The cyclic limit was
-measured on unsigned digits at the old sizes and hasn't been remeasured.
+measured on unsigned digits at the old sizes and hasn't been remeasured. Batches were measured
+2026-11-15 ([Batched products](#batched-products)).
 
 ## Transform sizes
 
@@ -48,9 +49,12 @@ mode) measures per-point cost by class on any machine, and its medians are what
 Share of a call at n = 2^19 (products / squares): transforms 84% / 74%, recombine 6.6% / 13%,
 accumulate 5.1% / 7.7%, rounding 2.4% / 3.8%, decomposing 1.5% / 0.9%.
 
-- `recombine`/`sqr_recombine` take two conjugate pairs per NEON step with fused products (x86 keeps
-  the scalar loops), reading e^(2πik/n) from `fft_twidles`, one exact `cis` table per transform size
-  per thread. A first call's setup is about 85% rustfft's plans.
+- `recombine`/`sqr_recombine` take two conjugate pairs per NEON step with fused products, reading
+  e^(2πik/n) from `fft_twidles`, one exact `cis` table per transform size per thread. On x86 with
+  AVX2 they take four pairs a step, unfused and exact against the scalar loops they replaced there
+  (2026-11-15), so x86's rounding is what it was: the x86 build's 227 `tuning_bias` output hashes
+  are the same before and after, under Rosetta's AVX2. A first call's setup is about 85% rustfft's
+  plans.
 - `scale_and_round` multiplies by 1/n at power-of-two lengths (exact, so bit-identical). Other
   lengths divide: an inexact reciprocal would move the distance the trigger reads.
 - `fft_accumulate` adds each limb's four digits in two halves and reads one limb past `out`.
@@ -60,7 +64,7 @@ before them, outputs identical.
 
 ## Balanced digits
 
-`decompose`/`sqr_decompose` write each operand as digits in [−2^15, 2^15) (`balance_limb`: a digit
+`decompose`/`decompose_packed` write each operand as digits in [−2^15, 2^15) (`balance_limb`: a digit
 of 2^15 or more has 2^16 subtracted and carries 1 up). A coefficient's digit products then mostly
 cancel, which removes the huge zero-frequency term every rounding error scaled with. An operand's
 top digit stays unsigned, at most 2^16 (`fft_absorb_top_carry`), so no transform grows.
@@ -170,7 +174,15 @@ most 0.0026 over 51978 calls).
 
 **x86 under Rosetta (SSE, not AVX2)** reads higher: 2 wrong middle products inside the limits in
 2352 calls (period-12 digits, reading 0.47 and 0.5), both caught. So "no wrong results inside the
-limits" is a NEON result, and AVX2 is unmeasured.
+limits" is a NEON result, and AVX2 is unmeasured on a real CPU.
+
+Rosetta runs AVX2 too once `ROSETTA_ADVERTISE_AVX=1` is set (found 2026-11-15: it then reports avx,
+avx2, fma and bmi2), which sends rustfft down its AVX path and the library down its `*_x86`
+kernels. That makes a sweep of the x86 code possible on the M1: build the library and the probe
+with `--target x86_64-apple-darwin` and run the probe with the variable set. What it measures is
+Rosetta's arithmetic, which hasn't been shown to match a real CPU's bit for bit, so such a figure
+is evidence and not the i7's result. Only the batch has been swept this way (below); the four older
+entries have not.
 
 **How to run a soundness check** (lessons, each from a run that missed something):
 
@@ -214,6 +226,108 @@ Raw FFT against the NTT, random operands, widest shape (`fft_sizes.rs`, `entry` 
 At the limits the FFT is about 4× faster on one thread and 1.3–2× against the 8-thread NTT. Past
 2^19 the pool's NTT ties or wins at some sizes, so a further raise needs thread-aware dispatch too.
 
+## Batched products
+
+`fft_batch_mul` (`mul.md`, "Batched products") puts several products' sum in one output's
+coefficients, so no fixed limit can stand for it: its limit is a predicate held per call,
+`fft_batch_sound`. The NTT batch engines are exact and have no part here: their limit,
+`ntt_batch_sound`, is one of range, not precision.
+
+**The bound.** The transform is at most the square's largest (524288 digits), and for each output
+the sum over its terms of (4·min(l_a, l_b) + 8)·2^ρ is under `FFT_COEF_ROOM` = 2^18, where ρ is the
+bits of the term's shift left to scale in the spectrum. That is the count `mod.rs` asserts for the
+four fixed limits (digit products of at most 2^30 in one coefficient), added up over the terms, with
+a term scaled by 2^ρ counted 2^ρ times. So a coefficient stays under 2^48, and a reading means what
+it means for a product. A digit shift costs nothing: it is a twiddle. Whatever cancels between terms
+of opposite sign is not counted.
+
+**Shifts are kept out of it** (2026-11-15/16; `mul.md` has the mechanism). ρ is what is left after
+each input is shifted up by under 16 bits before its transform and each output is shifted as it is
+written. For shifts that come from one exponent an input and one an output, ρ is 0 for every term;
+squares an odd number of bits apart keep one bit. Before this every leftover bit was scale (four of
+them capped a batch near 3850 limbs), and `BatchSplit::Scaled` still splits a batch that way, which
+the table below and the probe's `bits` forms use to walk past the bound. A pre-shifted operand is
+an operand like any other to the transform: balanced digits of x·2^s. The limb its shift carries
+into, where it is left out of the transform, comes back by exact linear passes.
+
+**Why it is a limit and not a speed choice.** Terms scaled by 2^r on 256-limb one-sign operands
+(kinds 10, 11 and 16), r walking the coefficients past the bound (2026-11-15, the M1; `BITS=r
+FORM=bits LIMBS=256 KIND=k target/fft_precision worst batch 2048 2048 8`, 72 outputs a row):
+
+| Coefficients up to | Reading | Outputs |
+|---|---|---|
+| 2^46 and under | 0.04 and under | right |
+| 2^47 | 0.06–0.07 | right |
+| 2^48 (the bound) | 0.09–0.13 | right |
+| 2^49 | 0.25 | right |
+| 2^50 | 0.38–0.5 | 16 wrong, all failing the fold check; the right ones pass it |
+| 2^51–2^53 | 0.5 | all wrong, all failing the fold check |
+| 2^54 | 0.5, or **0.0000** | all wrong; one kind in three reads clean |
+| 2^55 | 0.5, or **0.0000** | all wrong; two kinds in three read clean |
+
+Past 2^53 a coefficient no longer fits a double's integers, so a wrong output can read as exact and
+the fold check never runs: nothing at run time sees it. The bound sits 2^5 under that, and 2^2
+under the first wrong output.
+
+**The fold check** runs per output on Σ ±2^δ·x_a·x_b mod `FFT_FOLD_PLAIN` (δ the term's shift past
+its form's base; nothing wraps in a batch), with each input's remainder taken once a call. The
+residue check compares the written output, signed, against the same sum mod the NTT primes. An
+output that fails either is redone alone, term by term.
+
+**The sweep** (2026-11-16, the M1, the NEON kernels, with pre-shifts): eleven sets of forms over
+four inputs of one length and kind (a square; a product; a², ab, b²; a complex product; every
+square in one output and every cross product in another, all of one sign; the same with signs
+opposed; odd and even digit shifts over a base with a bit part; terms set half a transform apart;
+shifts from an exponent an input and one an output, so every input is pre-shifted; squares an odd
+number of bits apart, so one keeps a bit of scale; terms scaled by 2^4 with pre-shifts off), the 19
+operand kinds, fills 1, 0.5 and 0.01, every transform size from 8 to 524288, 8 batches each, only
+batches inside the bound. A pre-shifted input is built so that the kind's digits are the ones its
+transform sees, and carries into a limb that is stripped at the lengths that just fill a transform.
+Where a form's widest shape on a size is past the bound, the longest inputs inside it ran instead,
+so each form's edge is in: 65533 limbs on 524288 for a square, a product and the triple, 32765 on
+262144 for the complex product, 10920 on 98304 where six terms share an output, 21842 on 196608
+for the exponent-aligned set, 13104 on 114688 for the parity set, 3853 on 32768 with 4 bits of
+scale.
+
+| | Outputs | Wrong | Fold checks | Failed | Missed | Largest reading |
+|---|---:|---:|---:|---:|---:|---:|
+| Sizes 8–65536 | 682176 | 0 | 0 | 0 | 0 | 0.25 |
+| Sizes 73728–229376 | 76304 | 0 | 112 | 0 | 0 | 0.41 |
+| Sizes 262144–524288 | 22800 | 0 | 496 | 0 | 0 | 0.38 |
+
+All 608 fold checks were on right outputs of one-sign balanced kinds (10, 11, 15–18), as the 412 of
+the entries' own sweep were. The highest readings are where six one-sign terms share an output at a
+3·2^k size (0.41); the set with its terms' signs opposed stays under 0.09. The two sets that
+exercise the shift handling read no higher than the plain ones: 0.27 for the exponent-aligned set
+(84360 outputs, 8 fold checks) and 0.22 for the parity set (80256 outputs, none).
+
+Earlier runs, all with 0 wrong and every fold check on a right output: before pre-shifts
+(2026-11-15, nine sets, 616664 outputs, 611 fold checks), and with scalar kernels before the NEON
+ones (161272 outputs, without the edges, 206 fold checks).
+
+The batch's kernels add no noise of their own: on one-sign kinds at 49152 limbs on 393216 digits
+and 65533 on 524288, a square through the batch read 0.19–0.34, `fft_sqr_entry_raw` 0.20–0.33 and
+`fft_entry_raw` on l × l 0.22–0.34, none wrong (6 calls a kind).
+
+**x86.** The batch's AVX2 kernels take the scalar loops' own operations, unfused, and agree with
+them exactly (tested), so on x86 the kernels round the same whether AVX2 is there or not; what
+differs from the M1 is rustfft's transform. The same sweep on the x86 build under Rosetta with AVX2
+advertised (2026-11-16, with pre-shifts, 2 batches a shape):
+
+| | Outputs | Wrong | Fold checks | Failed | Missed | Largest reading |
+|---|---:|---:|---:|---:|---:|---:|
+| Sizes 8–65536 | 170544 | 0 | 0 | 0 | 0 | 0.25 |
+| Sizes 73728–229376 | 19076 | 0 | 7 | 0 | 0 | 0.30 |
+| Sizes 262144–524288 | 5700 | 0 | 29 | 0 | 0 | 0.31 |
+
+All 36 fold checks were on right outputs of one-sign kinds. It reads a little under NEON here
+(0.31 against 0.41); the exponent-aligned set reads 0.28 and the parity set 0.16. The run before
+pre-shifts (2026-11-15, 154166 outputs) had 0 wrong and 37 fold checks.
+
+Not measured: a real x86 CPU; x86 without AVX2 (rustfft's SSE path, which the entries' own sweep
+found to read higher than NEON); shapes of unequal inputs at the largest sizes; bits of scale other
+than the parity set's one and the `bits` set's four at their edges.
+
 ## Why the FFT fails: precision, not arithmetic
 
 A coefficient of an l × s product sums up to 4·min(l, s) products of 16-bit digits, about
@@ -256,6 +370,15 @@ last two together, must stay 0. Modes: `rate` (uniformly random limbs), `worst` 
 cases; `KIND=k` forces a kind), `sweep` (the soundness run, over `FILLS`, `RATIOS`, `KINDS`;
 `REACHABLE=1` leaves out shapes past the limits). `STOP=k` ends a size after k + 1 trips. Products
 and squares are judged by the residue verifier, the other two by the NTT.
+
+The `batch` kind runs `fft_batch_mul_raw_at` on four inputs through a named set of forms (`FORMS`
+in a sweep, `FORM` otherwise), counting each output as a call and judging it by its form's
+residues. An input the batch pre-shifts is built so that the kind's digits are what its transform
+sees. The `bits` set alone leaves its shifts as scale (`BITS=r`, `BatchSplit::Scaled`), to walk
+past the bound. With `REACHABLE=1` it keeps to `fft_batch_sound` and runs each form's edge where
+the widest shape is past it. The batch sweep above:
+`REACHABLE=1 target/fft_precision sweep batch 4 524288 8`; for x86 under Rosetta, build the library
+and the probe with `--target x86_64-apple-darwin` and run it with `ROSETTA_ADVERTISE_AVX=1`.
 
 A transform size's limbs follow from its entry: a square of n limbs takes `find_fft_size(8n − 1)`,
 a product of O output limbs `find_fft_size(4O + 3)`, a middle product `find_fft_size(8n + 4)`, a

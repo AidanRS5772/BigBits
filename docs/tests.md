@@ -12,6 +12,7 @@ cargo test --lib --features tune                   # adds the tuner's tests and 
 cargo test test_mul                                # one module
 cargo test test_utils::test_trim_lz_empty          # one test
 cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults (Rosetta)
+ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2
 ```
 
 - **Verify in debug, never `--release`**: 7 `should_panic` tests in `test_mul` expect
@@ -23,6 +24,11 @@ cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults
 - The M1 preset is in force for every native run, so a test that depends on tuned values passes
   here and fails on a machine with no preset. Run the Rosetta line after adding a test that reads
   live knobs, and before a handoff.
+- Rosetta hides AVX unless `ROSETTA_ADVERTISE_AVX=1` is set; with it, `is_x86_feature_detected!`
+  reports avx, avx2, fma and bmi2 (never adx), so the second Rosetta line runs the `*_x86` AVX2
+  kernels and rustfft's AVX path, which the first never reaches. To know a path ran, break it and
+  see the test fail with the variable and pass without. Its rounding is Rosetta's, not shown to be
+  a real CPU's, and its timings mean nothing.
 - `--features _fft_cutoffs` adds the long FFT soundness test (128 worst-case operands per shape).
 
 ## Oracles
@@ -44,13 +50,82 @@ the residues mod B^m − 1 against division by the all-ones divisor.
 around the four-lane path's 128-limb threshold with every leftover count); that
 `verify_mul`/`verify_sqr` accept correct products and reject every single-bit flip of a small
 product, ±2^(16k) coefficient errors alone, in pairs (including pairs one limb apart, which cancel
-mod B − 1) and in clusters.
+mod B − 1) and in clusters; `shl_limbs` and `shl_bits` against the shifted limbs.
+
+**`test_batch.rs`** — the three batch engines against a schoolbook oracle kept in the test
+(`mul_ref`, with shifts and separate positive and negative sums on plain vectors). `check` runs
+`fft_batch_mul`, the term-by-term entry and, where the batch is sound, the raw FFT on poisoned
+outputs; `check_at` does the same under a forced `BatchSplit`, since every split of the shifts must
+give the same outputs. Both end in `check_ntt`, so **every case in the file also runs on both NTT
+engines**: `ntt_batch_mul_dyn_at`, with its route held to its shape, and `ntt_batch_mul_static_at`
+at the least of nine Ns that holds the outputs (2, 5, 7, 23, 70, 127, 520, 1100, 4200; four of them
+sit just above a transform size), which must match the dynamic engine limb for limb. The static
+engine runs on a thread with a 64 MB stack (`run_static_at`), which also checks that an error
+leaves every output untouched.
+- *Kernels (FFT):* unpack then repack is the identity times 2; unpack, a product a slot, repack is
+  the square's own `sqr_recombine`; a digit shift's twiddle against the transform of the shifted
+  digits; `fft_batch_twiddle` against `cis` and bit for bit across quarter turns; the SIMD kernels
+  against their scalar loops at every tail length, shifted and scaled: NEON within a few ulps, AVX2
+  exactly.
+- *Arithmetic:* the raw batch exact and reading under the trigger at every odd part of the size set,
+  on random, all-ones, structured and every worst-case kind; shifts by limbs, by odd and even digit
+  counts, by leftover bits, over a base with a bit part, and outputs longer than the transform;
+  negative results, an exact zero, near-total cancellation; zero, empty and untrimmed inputs, forms
+  with no live term, one digit against many limbs.
+- *Shifts:* the pre-shift solver on forms whose answer is known: 200 random forms with shifts from
+  an exponent an input and one an output leave nothing to scale, including the pair of outputs
+  that passing shifts from term to term gets wrong; squares an odd distance apart keep exactly one
+  bit, on the lighter term; a² + 2⁹·b² takes the rounding that moves nothing down; forms at odds
+  across outputs are exact whatever is left. Outputs moved down, at exactly `batch_out_lens` limbs.
+  The limb a pre-shift carries into, kept at lengths where it changes nothing and stripped where
+  8l digits is a transform, with each part put back exercised alone and together: one input's, the
+  other's, both, a square's, a lone top bit (shifted low limbs all zero), a top limb too small to
+  carry, terms that subtract, and a multiplier past one limb. The fold check on a pre-shifted,
+  stripped operand large enough to read past the trigger. A 4096-limb batch with unaligned shifts
+  that is past the bound with its bits as scale and inside it under the solver, by residues.
+- *The bound:* its edge found with the predicate and both sides exact, with the bits left as scale
+  (`BatchSplit::Scaled`); under the solver the same form's edge is two unscaled terms'; a² + 2b²
+  at 21843; the transform's limit by shifting two digits 2^19 apart.
+- *Checks:* a² − 2^r·b² on 256-limb worst cases, its bits left as scale, walks past the bound as r
+  grows. While coefficients fit a double, every wrong raw output fails the fold check and each
+  guard redoes it alone; past that a wrong output reads clean, which only the bound keeps out.
+- *Routes:* a wrong output redone is still a right answer, so `check` asserts each output's
+  `BatchRoute` from `fft_batch_mul_at`: `Fft` while sound (a right output is never redone), `Terms`
+  otherwise, `FoldRedo`/`ResidueRedo` exactly where the raw output is wrong. The process-wide
+  reroute counters can't pin this: other tests move them.
+- *NTT shifts:* limb shifts as twiddles at transform sizes of every radix and at spans where the
+  three primes' sizes differ (81, 125), with 0 to 63 bits as scale (`Scaled`) and under the solver,
+  on all-ones operands; exponent-aligned forms leave nothing to scale mod 64 and are exact under
+  any forced pre-shifts under a limb; squares an odd distance apart keep one bit; an output moved
+  down 126 bits, and 158, which is past what two spare limbs hold (a wrong working-sum length
+  passes every other case); the carried limb, nearly a whole one, kept and stripped by the primes'
+  sizes, with each part put back under a limb of twiddle and bits of scale.
+- *The NTT's bound:* a² − 2^ρ·b² on 511 limbs of all ones is inside `NTT_COEF_ROOM` at ρ = 49 and
+  outside at 50, exact both sides and both signs, with coefficients within a part in 500 of 2^186:
+  the one case a bias of the wrong size fails. A term weighs its shorter operand's limbs, and an
+  output's terms add up.
+- *Wrap and unwrap (static):* N = 23, 70, 127 and 4200 with spans from one past the largest size to
+  N, on `NttWrapped` (at 127 with a span up to 125, two primes wrap and the third doesn't): a term
+  shifted wholly past the wrap, one wholly below it, an input longer than the transform, an input
+  whose top is needed at two lengths, bits of scale. At N = 22 the carried limbs are stripped
+  because keeping them would pass N, with the output moved down 126 bits. The unwrapping batch's
+  size fits N at every N to 40,000 (`ntt_batch_unwrap_fits`).
+- *The NTT's largest batch:* `NTT_BATCH_MAX_SIZE` is the least of the primes' largest transforms
+  (the third's, 2^46·3^4·5^2): a span of exactly that is sound, one limb more is not, and past it
+  the size search has no answer for that prime.
+- *Static capacity:* an output a limb past N is `CapacityError { min_n }` with nothing written; one
+  of exactly N limbs is computed; a batch whose coefficients span past N while its outputs fit goes
+  term by term, as does N = 1.
+- *Deliberate bugs (2026-11-16):* 29 planted in a scratch copy, in the twiddle, the scale, the
+  signs, the bias, the unwrap (sign, cut, scale, slices), the capacity checks, the weights, the
+  working sum, the stripped limbs and the solver's inverse: every one fails a test here.
 
 **`test_mul.rs`** — products, squares, high and middle products, dyn and static, against schoolbook;
 boundary finders for algorithm transitions.
 - *FFT machinery:* `find_fft_size` against a direct search; `fft_twidles` exact; `scale_and_round`
-  bit for bit against its scalar path; `recombine`/`sqr_recombine` within a few ulps of their scalar
-  loops; `decompose`/`sqr_decompose` against their operands' values and digit ranges.
+  bit for bit against its scalar path; `recombine`/`sqr_recombine` against their scalar loops
+  (NEON within a few ulps, AVX2 exactly); `decompose`/`decompose_packed` against their operands'
+  values and digit ranges.
 - *FFT soundness:* the raw entries exact at every odd part of the size set (a wrong FFT in a checked
   entry just gets redone, so only raw entries test the arithmetic). The fold check on shapes whose
   raw transform is wrong for worst-case kinds, which on the M1 exist only past the limits (the

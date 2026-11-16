@@ -12,6 +12,7 @@ cargo test --lib                              # debug; never judge by --release 
 cargo test --lib --features tune              # adds the tuner's tests and the random-knob test
 cargo test test_mul                           # one module; test_mul::<name> for one test
 cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
+ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
 cargo tune check | dispatch | equations | division | series | list | status
@@ -41,7 +42,7 @@ docs/            the reference for each area
 
 | Doc | Read it for |
 |---|---|
-| `docs/mul.md` | products, squares, high/middle products, Karatsuba, FFT, NTT, the residue verifier |
+| `docs/mul.md` | products, squares, high/middle products, batched products, Karatsuba, FFT, NTT, the residue verifier |
 | `docs/fft_precision.md` | the 16-bit FFT's soundness: balanced digits, fold check, limits, how to remeasure |
 | `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch |
 | `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
@@ -84,7 +85,11 @@ harnesses still run in a worktree at `faa9971`.
   a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
   checked (fold check, residues in debug) and redone on the NTT when a check fails. The four
   `FFT_*16BIT_CUTOFF` limits in `utils/mod.rs` are soundness limits under a compile-time assert,
-  never knobs.
+  never knobs. The batch engines compute several quadratic forms of several inputs (signed sums
+  of shifted products) on shared transforms, one an input and one an output: `fft_batch_mul`,
+  `ntt_batch_mul_dyn` and `ntt_batch_mul_static<N>`, each standing alone (`batch_mul`, their
+  dispatcher, is `unimplemented!()`). Each one's limit is a per-call predicate (`fft_batch_sound`,
+  `ntt_batch_sound`), a soundness limit like the four, past which it goes term by term.
 - **`verify.rs`** — linear-time product checks by residues mod the NTT primes.
 - **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth,
   Burnikel–Ziegler and Newton–Raphson. A call is preflight, dispatch, then a prepared driver; NR
@@ -190,7 +195,12 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 - `ln_dyn_at` (the series path) trips `ratio_to_fraction_dyn`'s "finalize expects S < 1" debug
   assertion for X = 1 + δ with a multi-bit δ far below 1, from about 150 output limbs.
 - Products and squares haven't been swept with worst-case operands on the 2^19-digit FFT transform;
-  AVX2 is unmeasured for FFT soundness.
+  AVX2 is unmeasured for FFT soundness on a real CPU (the batch alone has been swept under
+  Rosetta's AVX2: `docs/fft_precision.md`).
+- `batch_mul` is `unimplemented!()`: the batch engines have no dispatcher, and each takes its
+  transform at any size inside its soundness predicate, where small batches would be faster term
+  by term. Their timing and tuning are left for later, the user's decision of 2026-11-15
+  (`docs/tuning_implementation.md`, "What is left").
 - No x86 preset yet: x86 builds run on the schema's defaults until the i7 is tuned.
 
 ## Features and build

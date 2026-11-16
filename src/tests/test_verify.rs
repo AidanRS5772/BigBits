@@ -93,6 +93,17 @@ fn test_residue_arithmetic() {
         let mut shifted = vec![0u64; k];
         shifted.extend_from_slice(&a);
         assert_eq!(ra.shl_limbs(k), Residues::of(&shifted));
+        // shl_bits against the shifted limbs themselves, at every bit count of a limb's range.
+        let bit = rng.gen_range(0..64u32);
+        let mut bits = shifted.clone();
+        bits.push(0);
+        if bit != 0 {
+            for i in (1..bits.len()).rev() {
+                bits[i] = (bits[i] << bit) | (bits[i - 1] >> (64 - bit));
+            }
+            bits[0] <<= bit;
+        }
+        assert_eq!(ra.shl_bits(64 * k as u64 + bit as u64), Residues::of(&bits));
         let mut with_top = a.clone();
         with_top.push(top);
         assert_eq!(Residues::of_with_top(&a, top), Residues::of(&with_top));

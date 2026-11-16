@@ -411,13 +411,21 @@ fn test_scale_and_round_matches_standard() {
 }
 
 // recombine and sqr_recombine against their scalar loops, on spectra with the magnitudes of real
-// ones, at every m that leaves a different count of pairs for the scalar tail. Fused products make
-// the rounding differ, so the two must agree to a few ulps of the largest term, not bit for bit.
+// ones, at every m that leaves a different count of pairs for the scalar tail (NEON takes two pairs
+// a step, AVX2 four). NEON's fused products make the rounding differ, so there the two must agree to
+// a few ulps of the largest term, not bit for bit. AVX2 takes the scalar loop's own operations,
+// unfused, so there they must agree exactly: an x86 result can't depend on which of the two ran.
 #[test]
 fn test_recombine_matches_standard() {
     use rand::{Rng, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x2ec0);
     let close = |a: &[Complex<f64>], b: &[Complex<f64>], what: &str| {
+        if cfg!(target_arch = "x86_64") {
+            if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+                panic!("{what}: element {i}: {} vs {}", a[i], b[i]);
+            }
+            return;
+        }
         let largest = b
             .iter()
             .fold(0f64, |m, c| m.max(c.re.abs()).max(c.im.abs()));
@@ -498,7 +506,7 @@ fn test_fft_accumulate_matches_digit_sum() {
     }
 }
 
-// decompose and sqr_decompose write digits in [-2^15, 2^15) that sum to the operand, except an
+// decompose and decompose_packed write digits in [-2^15, 2^15) that sum to the operand, except an
 // unsigned top digit of at most 2^16, and nothing past that top digit, so no transform grows. Edge
 // operands: digits that carry all the way up, top limbs of every digit count, a zero top limb (the
 // middle product's), and a top digit that only fits with the carry folded back in.
@@ -563,9 +571,9 @@ fn test_balanced_digits_sum_to_the_operand() {
         assert_eq!(x[0].im, 3.0);
         assert!(x[1..].iter().all(|c| c.im == 0.0));
         let mut y = vec![Complex::new(7.0, 7.0); n / 2];
-        sqr_decompose(a, &mut y);
+        decompose_packed(a, &mut y);
         let flat: Vec<f64> = y.iter().flat_map(|c| [c.re, c.im]).collect();
-        check(&flat, "sqr_decompose");
+        check(&flat, "decompose_packed");
     }
 }
 
@@ -680,7 +688,7 @@ fn test_fft_decompose_standard_helpers() {
 
     let poison = Complex::new(-1.0, -2.0);
     let mut sqr = vec![poison; 8];
-    sqr_decompose_16_standard(&[0x4444_3333_2222_1111], &mut sqr);
+    decompose_packed_16_standard(&[0x4444_3333_2222_1111], &mut sqr);
     assert_eq!(sqr[0], Complex::new(0x1111 as f64, 0x2222 as f64));
     assert_eq!(sqr[1], Complex::new(0x3333 as f64, 0x4444 as f64));
     assert!(
@@ -4208,7 +4216,7 @@ fn test_fft_fold_agrees_on_right_and_wrong_coefficients() {
     let coefficients = |a: &[u64], b: &[u64], n: usize| -> Vec<f64> {
         let digits = |x: &[u64]| -> Vec<(usize, f64)> {
             let mut y = vec![Complex::zero(); n / 2];
-            sqr_decompose(x, &mut y);
+            decompose_packed(x, &mut y);
             y.iter()
                 .flat_map(|c| [c.re, c.im])
                 .enumerate()

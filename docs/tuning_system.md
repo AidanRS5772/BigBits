@@ -426,6 +426,8 @@ Never knobs (invariant 3). A tuning file can't reach them.
 | Constant | Why it is fixed |
 |---|---|
 | `FFT_16BIT_CUTOFF`, `FFT_SQR_16BIT_CUTOFF`, `FFT_MID_16BIT_CUTOFF`, `FFT_BNM1_16BIT_CUTOFF` | Soundness: balanced coefficients stay under 2^48 (a compile-time assert). Past them dispatch takes the NTT |
+| `FFT_COEF_ROOM`, `FFT_BATCH_MAX_SIZE` (`fft_batch_sound`) | Soundness of a batch on shared FFT transforms: the same 2^48 bound, held per call because a batch's terms add up in one coefficient (`mul.md`, "Batched products") |
+| `NTT_COEF_ROOM` (`ntt_batch_sound`) | Soundness of a batch on shared NTTs: a signed coefficient stays under 2^186 either side of zero, inside what the three primes' product tells apart (a compile-time assert on the primes) |
 | `FFT_FOLD_TRIGGER`, `FFT_FOLD_PLAIN`, `FFT_FOLD_WRAPPED` | Soundness of the fold check (`fft_precision.md`) |
 | `FFT_RESIDUE_CHECK` | A policy of safety against speed |
 | `THETA_STATIC_SLOTS`, `RECT_MAX_M`, `GROUP_MAX`, `THETA_MAX_TERMS`, `MAX_VALUES` | Capacities: array lengths and compile-time asserts |

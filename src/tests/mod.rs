@@ -8,6 +8,7 @@ macro_rules! no_tail {
     };
 }
 
+mod test_batch;
 mod test_bin_split;
 mod test_series;
 pub(crate) mod test_div;
