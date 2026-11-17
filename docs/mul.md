@@ -350,7 +350,8 @@ and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static
 | `batch_mul_dyn`, `batch_mul_static<N>` | the dispatchers |
 | `batch_mul_dyn_at(.., forced, kn)` (crate) | explicit knobs, each output's `BatchRoute`, and for the tests the FFT forced under a split |
 | `batch_mul_static_at<N>(.., static_ntt)` (crate) | an explicit cutoff, and each output's route |
-| `batch_pick_at`, `batch_static_ntt_at` | the predicates |
+| `batch_pick_at`, `batch_static_ntt_at`, `batch_terms_at` | the predicates |
+| `batch_products(inputs, pairs) -> Option<BatchProducts>`, `.run(inputs, outputs)` | for a caller with plain products that share operands and its own way to multiply them: a plan only where some group of them is priced lower on shared transforms, made before the caller sets up any output (binary splitting's merges: `series.md`) |
 
 **The dispatcher's own cost** (M1, 2026-11-17; five form sets of four inputs; the dispatcher's
 time less its path's, called directly). Under the floor it trims the inputs, reads the forms
@@ -712,6 +713,25 @@ residue mod B^m − 1; tests compare those with the NTT.
   many-term output on the shared FFT up to a single product's limit. The inputs' forward
   transforms on the pool, and the pre-shift solver at compile time. Components of one call run
   one after another, not on the pool.
+- **Transform sharing elsewhere (surveyed 2026-11-17, nothing built).** The batch engine takes
+  exact, full products that one call holds together. Its one caller is binary splitting's dynamic
+  merges (`series.md`). What else in the crate multiplies one operand more than once, and what
+  each would need:
+  - *Fits as it is, once written:* a rational type's a/b ± c/d (ad ± cb and bd: the BBP merge's
+    shape, with the sum inside the batch); a complex product; the matrix merges of a holonomic
+    layer (`holonomic_series.md`: r³ products on 3r² transforms).
+  - *High products of one step.* theta's plan reads a value in several ops (`trans.md`, "Plans").
+    `hi_mul_dyn` past the schoolbook range is already a full `mul_dyn` of its operands' guarded
+    top limbs, so this needs no new transform: an entry that fixes one truncation an operand and
+    takes each product's window, and theta's dataflow run a level at a time.
+  - *A kept transform*, for an operand multiplied again once a result is known, which no single
+    call can hold: Newton's reciprocal and quotient steps (d·x, then x·e), Burnikel-Ziegler's
+    quotient pieces by the divisor's low half (exact and full: `div_3_2`), Horner's steps by x
+    and rect's by x and its powers, ln's a² and then a·s (`ln_chunk_sum`), `powi`.
+  - *Wrapped and middle products* (`mid_mul_dyn` in Newton division, `sqr_mod_bnm1_dyn` in the
+    square root): a shared transform would have to be of their length and wrap as they do.
+  - *Static nodes' merges*: the dynamic merges' pairs, each product cut at an exponent, on the
+    stack (`product_at`, `hi_mul_norm`); `batch_mul_static` has full products only.
 - **Thread-aware FFT/NTT dispatch.** The FFT runs on one thread and the NTT's primes on the pool.
   Past 2^19 digits the 8-thread NTT ties or wins at some sizes, so raising a limit needs this as
   well as a new answer to the 2^48 bound.

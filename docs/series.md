@@ -71,6 +71,28 @@ needs `bin_split.dyn_par_work` of limbs × terms (`SplitCutoffs::splits`): a 2-t
 limbs took 15.8 µs split against 2.1 serial. On a pool worker the limb gate alone decides. A
 merge's two products run in parallel from `bin_split.dyn_merge_par` limbs.
 
+**Shared transforms in a dynamic merge** (2026-11-17, the batch engine: `mul.md`, "The
+dispatchers"). A merge's exact products read some parts twice: BBP's lp·rq, lq·rp and lq·rq read
+lq and rq twice each; Engel's lp·rq and lq·rq read rq; Hyper's are two such pairs, lp·rq with
+lq·rq on rq and rp·lr with lr·rr on lr, that share nothing between them. Each group is put to
+`batch_products`, which answers with a plan only where the batch dispatcher prices the group
+lower on shared transforms (a part two products read is then transformed once, and their
+transforms run on the pool past the engine's gate). With no plan the merge multiplies exactly as
+it did, its two products side by side from `bin_split.dyn_merge_par` (`dyn_merge_own`), and
+under the dispatcher's floor (parts of at most `batch.terms_to` limbs) nothing but the parts'
+lengths is read. The sums and shifts stay where they were (`dyn_p`): only the plain products go
+to the batch, so a node's bits are what they were. Static merges are as before: their products
+are truncated, which the batch engine doesn't do.
+
+On the M1 (one call a fresh process, the machine in use): ln 2 through `ln2_dyn` takes 0.75-0.88
+of its time from 1,500 to 100,000 limbs, and π through `pi_dyn` 0.82-0.91 from 6,000 to 100,000
+and 0.96-1.04 under that. The series the gate times, which mostly merge little, read 1.005 on
+the geometric mean: four with a handful of merges the dispatcher declines are 2% slower, each
+decline costing its decision (0.3-0.5 µs) on a series of some 100 µs. **The series dispatcher
+still prices a merge as its products one by one** (`Family::products`, `bin_split_parts`), and
+sections `bin_split`, `series`, `exp` and `ln` of the preset were tuned before this: the build
+says so until they are tuned again.
+
 **Merges and finalize.** `Family::products` lists a merge's products (Hyper: P = lp·rq·2^(…) +
 rp·lr, with Q and R). The Hyper x-leaf multiplies by x before each term, so a node sums
 x^(n−a+1); a node built with `last = true` drops the R a later merge needs, so `bin_split_extend`

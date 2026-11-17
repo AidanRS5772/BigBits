@@ -102,7 +102,8 @@ harnesses still run in a worktree at `faa9971`.
   root and remainder, exact root only, and approximate. Large dynamic stages form their remainder
   from one square mod B^m − 1 and carry a reciprocal up the recursion.
 - **`series.rs`** — general evaluators for BBP, Engel and Hyper series: reverse Horner, rectangular
-  splitting, binary splitting. Public entries `series_eval_dyn`/`series_eval_static` take a typed
+  splitting, binary splitting (its dynamic merges put their products to the batch dispatcher,
+  which shares a transform of a part two of them read where that is cheaper). Public entries `series_eval_dyn`/`series_eval_static` take a typed
   context (`Bbp`, `Engel`, `Hyper`); `bin_split*` builds exact (dynamic) or truncated (static) nodes.
 - **`trans.rs`**, **`theta_plan.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
   `ln` (square roots, atanh chunks; or theta and the AGM), `theta_*`, `agm_*`, compile-time plans
@@ -217,6 +218,11 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   timed from 18,000 to 60,000 limbs is wrong, by 9%). How to tune around the heat is the
   user's open decision (`docs/tuning_implementation.md`, "What is left", 16, and "Marked
   problems").
+- Sections `bin_split`, `series`, `exp` and `ln` of the M1 preset were tuned before binary
+  splitting's merges shared transforms (2026-11-17): the build warns that their upstream
+  changed, and the series dispatcher still prices a merge as its products one by one. Retuning
+  them, and that equation's parts, are the user's open decisions (`docs/series.md`, "Shared
+  transforms in a dynamic merge").
 - No x86 preset yet: x86 builds run on the schema's defaults until the i7 is tuned.
 
 ## Features and build

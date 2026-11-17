@@ -67,6 +67,23 @@ None of it blocking.
     version 6's forms, to four figures, and the floor's from version 7's runs. Every target
     runs on them, the M1 too: the preset has no `batch` section.
 
+    *Its first caller: binary splitting's dynamic merges (2026-11-17, the user's say:
+    "integrate the engine into the binary splitting algorithms").* `batch_products` plans a
+    merge's plain products on shared transforms where the dispatcher prices that lower, before
+    the merge sets up an output (`series.md`, "Shared transforms in a dynamic merge"); the
+    sums and shifts stay in the merge. All 237 `tuning_bias` hashes are unchanged and the
+    suites pass. Timed against the commit before it, the machine in use: `ln2_dyn` 0.75-0.88
+    of its time from 1,500 to 100,000 limbs, `pi_dyn` 0.82-0.91 from 6,000 and 0.96-1.04
+    under; the gate's 26 series 1.005 on the geometric mean, four of them 2% slower (a first
+    version, which set its outputs up before asking, was 3-6% slower on those: the buffers
+    of a declined merge were allocated, zeroed and dropped). **Left by it, each the user's
+    call:** `batch` is now upstream of `bin_split`, `series`, `consts`, `exp` and `ln`, whose
+    preset sections the build reports as tuned before it; the series dispatcher's equation
+    for binary splitting still prices a merge as its products one by one, so it now
+    over-prices the trees whose merges share (a change of that equation's parts); and a
+    declined merge pays the dispatcher's decision, which a lower bound from the batch's own
+    equation would spare (a guard computed from an equation: proposed, not built).
+
     *The floor (version 7, 2026-11-17; the user's say: "a simple if statment of the size where
     it is always faster to send the multiplies to individual algorithms", in place of a
     table).* `batch.terms_to`: a component whose longest input in use has at most that many
@@ -716,6 +733,9 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   criteria"; to the two forms proposed, "build both"; then "Add those two prices and if the only
   thing holding the fit back is other work on the computer then that is fine", and, asked, the
   one-thread fit made and judged from transforms of more than 128 points.
+- The batch engine's first callers (2026-11-17): "commit the code and time values as is right
+  now. Then integrate the engine into the binary splitting algorithms. I'm not super worried
+  about the tune being noisy for now."
 - The batch dispatcher's small sizes (2026-11-17), shown that its decision is over 5% of a call
   under 64 to 96 limbs and that a table would leave the entry's fixed work: "it seems that
   adding a simple if statment of the size where it is always faster to send the multiplies to

@@ -423,10 +423,12 @@ base ─► mul ─► div ─► sqrt ─────────────�
 ```
 
 The tuner runs base (x86 only), mul, batch, div, sqrt, bin_split, series, theta, agm, exp, ln.
-`batch` reads mul's equations and nothing reads its own. `consts`
+`batch` reads mul's equations, and binary splitting's dynamic merges read its dispatcher. `consts`
 has no tuner (its gates stay at their defaults). A section's fits read the equations of the
 sections above it (division's on mul's, the series' on both), so tune upstream first and retune
 downstream after an upstream change; the upstream hash records which values a section saw.
+`batch` is upstream of `bin_split`, `series`, `consts`, `exp` and `ln` since 2026-11-17, when
+those merges began to ask it for shared transforms.
 
 ### Validation
 

@@ -2365,6 +2365,45 @@ fn test_batch_dispatch_components() {
     assert!(4 * lone.digits < whole.digits, "{lone:?} {whole:?}");
 }
 
+// Plain products that share operands (`batch_products`), as a merge of binary splitting asks for
+// them: lp rq, lq rp and lq rq of four parts. A plan is made only where a shared transform is
+// the pick: none under the floor, none with transforms past any price, one with them free; and
+// a plan's run gives each product, zero above it in a longer buffer, by the schoolbook oracle.
+// Two products that share nothing are two single products: nothing to plan.
+#[test]
+fn test_batch_products_plans_only_a_shared_transform() {
+    let lens = [300usize, 120, 310, 140];
+    let x: [Vec<u64>; 4] = std::array::from_fn(|i| rand_nonzero_vec(lens[i], 0xba80 + i as u64));
+    let inputs = [&x[0][..], &x[1], &x[2], &x[3]];
+    let pairs = [(0, 3), (1, 2), (1, 3)];
+    let at = |transform: f64, terms_to: usize| BatchKnobs { terms_to, ..knobs(transform) };
+    assert!(batch_products_at(&inputs, pairs, at(0.0, 310)).is_none(), "under the floor");
+    assert!(batch_products_at(&inputs, pairs, at(f64::MAX, 0)).is_none(), "transforms dear");
+    assert!(batch_products_at(&inputs, [(0, 1), (2, 3)], at(0.0, 0)).is_none(), "nothing shared");
+    for terms_to in [0, 309] {
+        let plan = batch_products_at(&inputs, pairs, at(0.0, terms_to)).expect("a plan");
+        // One output exactly its operands' limbs, the others with room above.
+        let mut outs = [vec![POISON; 440], vec![POISON; 433], vec![POISON; 300]];
+        let [a, b, c] = &mut outs;
+        plan.run(inputs, [a, b, c]);
+        for (k, &(i, j)) in pairs.iter().enumerate() {
+            let want = mul_ref(&x[i], &x[j]);
+            assert_eq!(trimmed(&outs[k]), trimmed(&want), "product {k}, floor {terms_to}");
+        }
+    }
+    // An empty operand's product is zero, and the others are still shared.
+    let none: Vec<u64> = vec![];
+    let with_zero = [&x[0][..], &none, &x[2], &x[3]];
+    let pair = [(0, 3), (1, 3), (2, 3)];
+    let plan = batch_products_at(&with_zero, pair, at(0.0, 0)).expect("a plan");
+    let mut outs = [vec![POISON; 440], vec![POISON; 140], vec![POISON; 450]];
+    let [a, b, c] = &mut outs;
+    plan.run(with_zero, [a, b, c]);
+    assert_eq!(trimmed(&outs[0]), trimmed(&mul_ref(&x[0], &x[3])));
+    assert!(outs[1].iter().all(|&l| l == 0));
+    assert_eq!(trimmed(&outs[2]), trimmed(&mul_ref(&x[2], &x[3])));
+}
+
 // The floor (`batch.terms_to`): a component whose longest input is within it, and that has no
 // more terms than transforms, goes term by term with no shape worked out and no price read. The
 // predicate; the pick at floors on either side of a batch's own length, transforms being free;

@@ -563,7 +563,7 @@ pub const SCHEMA: &[Section] = &[
         name: "bin_split",
         version: 3,
         derive: 1,
-        after: &["base", "mul", "div"],
+        after: &["base", "mul", "batch", "div"],
         doc: "Binary splitting: where a tree stops splitting into leaves (per node kind, dyn and \
               static), and when a dynamic tree builds its halves and a merge its products in \
               parallel.",
@@ -615,7 +615,7 @@ pub const SCHEMA: &[Section] = &[
         derive: 5,
         // The dynamic equations are built on mul's and division's; the static model's mul_work
         // follows mul's dispatch.
-        after: &["base", "mul", "div", "bin_split"],
+        after: &["base", "mul", "batch", "div", "bin_split"],
         doc: "series_eval's dispatch among reverse Horner, rectangular splitting and binary \
               splitting. Dynamic nodes compare fitted runtime equations, one an algorithm: its \
               own parts (SeriesEq over Parts), with products priced by mul's equations and \
@@ -768,7 +768,7 @@ pub const SCHEMA: &[Section] = &[
         name: "consts",
         version: 1,
         derive: 1,
-        after: &["base", "mul", "div", "sqrt", "bin_split", "series"],
+        after: &["base", "mul", "batch", "div", "sqrt", "bin_split", "series"],
         doc: "The ln 2 and pi caches past their 1024-limb tables: when an extension builds in \
               parallel (dyn: rayon, from new * (cached^2 + half^2) >= cutoff * half^2 output \
               limbs; static: scoped threads, from a size).",
@@ -822,7 +822,7 @@ pub const SCHEMA: &[Section] = &[
         name: "exp",
         version: 3,
         derive: 1,
-        after: &["base", "mul", "div", "series", "consts"],
+        after: &["base", "mul", "batch", "div", "series", "consts"],
         doc: "exp: its bit-burst chunks (the first's width, when they run in parallel) and the \
               squares that shorten the series.",
         knobs: &[
@@ -846,7 +846,7 @@ pub const SCHEMA: &[Section] = &[
         name: "ln",
         version: 5,
         derive: 1,
-        after: &["base", "mul", "div", "sqrt", "series", "consts", "theta", "agm"],
+        after: &["base", "mul", "batch", "div", "sqrt", "series", "consts", "theta", "agm"],
         doc: "ln: the square roots before the series, its chunks, and the series-vs-AGM choice \
               (agm_wins' one-thread cutoff and its bound on a pool, theta's term count).",
         knobs: &[

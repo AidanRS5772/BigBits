@@ -8366,9 +8366,35 @@ pub fn batch_mul_dyn<const I: usize, const O: usize>(
 pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+    forced: Option<BatchSplit<I>>,
+    kn: &BatchKnobs,
+) -> [(bool, BatchRoute); O] {
+    batch_dyn(inputs, forms, outputs, forced, kn, [None; I])
+}
+
+// A batch's components: for each c, its outputs, the first of them and whether it is one product.
+type BatchGroup<const O: usize> = ([bool; O], usize, bool);
+
+fn batch_group<const I: usize, const O: usize>(
+    live: &BatchLive<I, O>,
+    group: &[Option<usize>; O],
+    c: usize,
+) -> Option<BatchGroup<O>> {
+    let member = group.map(|g| g == Some(c));
+    let first = member.iter().position(|&m| m)?;
+    let single = member.iter().filter(|&&m| m).count() == 1 && live.of(first).len() == 1;
+    Some((member, first, single))
+}
+
+// batch_mul_dyn_at, with the picks a plan already made for some components (`batch_products`).
+fn batch_dyn<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
     mut outputs: [&mut [u64]; O],
     forced: Option<BatchSplit<I>>,
     kn: &BatchKnobs,
+    picks: [Option<BatchPick<I, O>>; I],
 ) -> [(bool, BatchRoute); O] {
     let inputs = batch_trimmed(inputs, forms, &outputs);
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
@@ -8378,20 +8404,20 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
         outputs[k].fill(0);
     }
     for c in 0..I {
-        let member = group.map(|g| g == Some(c));
-        let Some(first) = member.iter().position(|&m| m) else {
+        let Some((member, first, single)) = batch_group(&live, &group, c) else {
             continue;
         };
-        let alone = member.iter().filter(|&&m| m).count() == 1;
-        if let (true, &[term]) = (alone, live.of(first)) {
+        if single {
+            let term = live.of(first)[0];
             let neg = batch_single(&inputs, term, outputs[first], mul_dyn, sqr_dyn);
             done[first] = (neg, BatchRoute::Single);
             continue;
         }
         let part = live.only(&member);
-        let pick = match forced {
-            Some(split) => BatchPick::Fft(fft_shape(&inputs, &part, split)),
-            None => batch_pick(&inputs, forms, &member, &part, kn),
+        let pick = match (picks[c], forced) {
+            (Some(pick), _) => pick,
+            (None, Some(split)) => BatchPick::Fft(fft_shape(&inputs, &part, split)),
+            (None, None) => batch_pick(&inputs, forms, &member, &part, kn),
         };
         let ran = batch_component_dyn(&inputs, forms, &member, &part, &mut outputs, pick, kn.par);
         for k in (0..O).filter(|&k| member[k]) {
@@ -8399,6 +8425,75 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
         }
     }
     done
+}
+
+/// Plain products that share operands, planned for shared transforms: what `batch_products`
+/// found worth doing, to `run` on the operands it was made for.
+pub struct BatchProducts<const I: usize, const O: usize> {
+    forms: [Form<I>; O],
+    picks: [Option<BatchPick<I, O>>; I],
+    kn: BatchKnobs<'static>,
+}
+
+/// For a caller with plain products that share operands and its own way to multiply them:
+/// product k is `inputs[pairs[k].0]` x `inputs[pairs[k].1]`. Some when a group of them that
+/// shares an operand is cheaper on shared transforms, by `batch_mul_dyn`'s pick: that operand is
+/// then transformed once. None otherwise, and the caller multiplies as it would have, with
+/// whatever it knows about its products (their order, which to run side by side). Nothing is
+/// multiplied here, so a caller sets up its outputs only for a plan it will run; under the
+/// dispatcher's floor only the inputs' lengths are read. Inputs must be trimmed.
+pub fn batch_products<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    pairs: [(usize, usize); O],
+) -> Option<BatchProducts<I, O>> {
+    if batch_products_floored(inputs, &pairs, k::batch::terms_to()) {
+        return None;
+    }
+    batch_products_at(inputs, pairs, BatchKnobs::read())
+}
+
+// Whether every one of `pairs` is under the floor, by the lengths as given: O products on O
+// outputs and their operands never have more terms than transforms.
+fn batch_products_floored<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    pairs: &[(usize, usize); O],
+    terms_to: usize,
+) -> bool {
+    let longest = pairs.iter().map(|&(a, b)| inputs[a].len().max(inputs[b].len())).max();
+    batch_terms_at(longest.unwrap_or(0), O, O + 1, terms_to)
+}
+
+/// `batch_products` at explicit knobs.
+pub(crate) fn batch_products_at<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    pairs: [(usize, usize); O],
+    kn: BatchKnobs<'static>,
+) -> Option<BatchProducts<I, O>> {
+    if batch_products_floored(inputs, &pairs, kn.terms_to) {
+        return None;
+    }
+    let mut forms = [Form::<I>::zero(); O];
+    for (form, (a, b)) in forms.iter_mut().zip(pairs) {
+        form.0[a.min(b)][a.max(b)] = Some(Coef::ONE);
+    }
+    let live = BatchLive::new(&forms, &inputs.map(|x| x.len()));
+    let group = batch_components(&live);
+    let mut picks = [None; I];
+    for (c, pick) in picks.iter_mut().enumerate() {
+        if let Some((member, _, false)) = batch_group(&live, &group, c) {
+            *pick = Some(batch_pick(inputs, &forms, &member, &live.only(&member), &kn));
+        }
+    }
+    let shares = |p: &Option<BatchPick<I, O>>| matches!(p, Some(BatchPick::Fft(_) | BatchPick::Ntt(_)));
+    picks.iter().any(shares).then_some(BatchProducts { forms, picks, kn })
+}
+
+impl<const I: usize, const O: usize> BatchProducts<I, O> {
+    /// The products, on the plan's transforms: output k zero above its product, in a buffer of
+    /// its two operands' limbs together or more. `inputs` are the ones the plan was made for.
+    pub fn run(&self, inputs: [&[u64]; I], outputs: [&mut [u64]; O]) {
+        batch_dyn(inputs, &self.forms, outputs, None, &self.kn, self.picks);
+    }
 }
 
 // A component that is one product: ±2^sh x_a x_b from the product or square entry, straight into

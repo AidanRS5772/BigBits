@@ -138,7 +138,10 @@ leaves every output untouched.
   of outputs tied through inputs is one group; a zero input makes no term; a small group beside a
   large one keeps its own transform size. The pick at explicit equations (`batch_pick_at`), at
   sizes nothing is multiplied at: the FFT while sound, the NTT where only that is, term by term
-  when transforms are dear; and what the term-by-term equation counts. The floor
+  when transforms are dear; and what the term-by-term equation counts. `batch_products`
+  (`test_batch_products_plans_only_a_shared_transform`): no plan under the floor, with transforms
+  dear, or for products that share nothing; a plan's products by the schoolbook oracle, zero
+  above them, an empty operand's product zero. The floor
   (`test_batch_floor_is_its_predicate`): `batch_terms_at`, the pick at floors on either side of
   a batch's own length, the longest input a term reads and not an idle one, a batch of more
   terms than transforms priced under any floor, and the oracle's outputs under the floor and

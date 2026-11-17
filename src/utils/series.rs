@@ -4,8 +4,8 @@ use crate::tuning::k;
 use crate::utils::{
     div::{div_dyn, div_prim, div_prim2, dyn_div_best, rcp_static, DivEq},
     mul::{
-        hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn, mul_prim, mul_prim2, mul_static, mul_work,
-        school_at, HiEq, MulEq,
+        batch_products, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn, mul_prim, mul_prim2,
+        mul_static, mul_work, school_at, HiEq, MulEq,
     },
     utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
     CapacityError, ScratchGuard,
@@ -859,14 +859,31 @@ fn dyn_leaf(a: u64, b: u64, shift: u64, narrow: bool, k: LeafKernel) -> (Vec<u64
     (p, q, neg)
 }
 
-// A dynamic merge's exact P = lp rq 2^sh + u and Q = lq rq, and P's sign.
+// A dynamic merge's exact P = lp rq 2^sh + u and Q = lq rq, and P's sign. Its two products both
+// read rq: on one transform of it where the batch dispatcher finds that pays, else each its own.
 fn dyn_merge(
     (lp, lq, ln): (&[u64], &[u64], bool),
     (u, rq, un): (&[u64], &[u64], bool),
     sh: u64,
     signed: bool,
 ) -> (Vec<u64>, Vec<u64>, bool) {
-    let (sl, sb) = split_sh(sh);
+    match shared_products([lp, lq, rq], [(0, 2), (1, 2)], sh, u.len()) {
+        Some([p, q]) => {
+            let (p, neg) = dyn_p(p, lp.len() + rq.len(), u, (ln, un), sh, signed);
+            (p, q, neg)
+        }
+        None => dyn_merge_own((lp, lq, ln), (u, rq, un), sh, signed),
+    }
+}
+
+// dyn_merge with each product its own, the two side by side from `bin_split.dyn_merge_par`.
+fn dyn_merge_own(
+    (lp, lq, ln): (&[u64], &[u64], bool),
+    (u, rq, un): (&[u64], &[u64], bool),
+    sh: u64,
+    signed: bool,
+) -> (Vec<u64>, Vec<u64>, bool) {
+    let (sl, _) = split_sh(sh);
     let pl = lp.len() + rq.len();
     let mut p = vec![0; (sl + pl + 1).max(u.len()) + 1];
     let par = lq.len() + rq.len() >= k::bin_split::dyn_merge_par()
@@ -876,11 +893,67 @@ fn dyn_merge(
         || mul_dyn(lp, rq, &mut p[sl..sl + pl]),
         || product(lq, rq),
     );
-    p[sl + pl] = shl_buf(&mut p[sl..sl + pl], sb);
-    let n = p.len();
-    let (len, neg) = p_sum(&mut p, n, (0, u), (ln, un), false, signed);
-    p.truncate(len);
+    let (p, neg) = dyn_p(p, pl, u, (ln, un), sh, signed);
     (p, q, neg)
+}
+
+// A merge's P = t 2^sh + u, from the `tl` limbs of t in `p` at the shift's limbs, and its sign.
+fn dyn_p(
+    mut p: Vec<u64>,
+    tl: usize,
+    u: &[u64],
+    signs: (bool, bool),
+    sh: u64,
+    signed: bool,
+) -> (Vec<u64>, bool) {
+    let (sl, sb) = split_sh(sh);
+    p[sl + tl] = shl_buf(&mut p[sl..sl + tl], sb);
+    let n = p.len();
+    let (len, neg) = p_sum(&mut p, n, (0, u), signs, false, signed);
+    p.truncate(len);
+    (p, neg)
+}
+
+// A dynamic merge's products on shared transforms, where the batch dispatcher finds that pays: a
+// part two of them read is then transformed once (`batch_products`). `pairs` index `parts`;
+// the first is t, the product a merge's P = t 2^sh + u shifts, and comes back in P's buffer, at
+// the shift's limbs, with room for a u of `u_len` limbs. The others come back trimmed, in order.
+// None when sharing doesn't pay: the merge then multiplies as it always did (`dyn_merge_own`).
+fn shared_products<const I: usize, const O: usize>(
+    parts: [&[u64]; I],
+    pairs: [(usize, usize); O],
+    sh: u64,
+    u_len: usize,
+) -> Option<[Vec<u64>; O]> {
+    // The plan first: a merge whose products stay its own allocates nothing here.
+    let plan = batch_products(&parts, pairs)?;
+    let lens = pairs.map(|(a, b)| parts[a].len() + parts[b].len());
+    let (sl, _) = split_sh(sh);
+    let mut k = 0;
+    let mut bufs = lens.map(|n| {
+        k += 1;
+        vec![0; if k == 1 { (sl + n + 1).max(u_len) + 1 } else { n }]
+    });
+    let mut k = 0;
+    let outs = bufs.each_mut().map(|v| {
+        k += 1;
+        if k == 1 { &mut v[sl..sl + lens[0]] } else { &mut v[..] }
+    });
+    plan.run(parts, outs);
+    for v in &mut bufs[1..] {
+        v.truncate(buf_len(v));
+    }
+    Some(bufs)
+}
+
+// x a and x b on one transform of x, trimmed, where the batch dispatcher finds that pays.
+fn shared_pair(x: &[u64], a: &[u64], b: &[u64]) -> Option<(Vec<u64>, Vec<u64>)> {
+    let plan = batch_products(&[x, a, b], [(0, 1), (0, 2)])?;
+    let (mut xa, mut xb) = (vec![0; x.len() + a.len()], vec![0; x.len() + b.len()]);
+    plan.run([x, a, b], [&mut xa, &mut xb]);
+    xa.truncate(buf_len(&xa));
+    xb.truncate(buf_len(&xb));
+    Some((xa, xb))
 }
 
 // A dynamic node's S = P / (Q 2^bits) into out, and whether it's negative.
@@ -1101,11 +1174,22 @@ impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
         }
     }
 
-    // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq.
+    // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq. Its three products read lq and rq twice.
     fn merge(ctx: &Shift, l: Self, r: Self) -> Self {
-        let u = product(&l.q, &r.p);
         let sh = ctx.0 * (r.b - r.a);
-        let (p, q, neg) = dyn_merge((&l.p, &l.q, l.neg), (&u, &r.q, r.neg), sh, S::SIGNED);
+        let parts = [&l.p[..], &l.q, &r.p, &r.q];
+        let pairs = [(0, 3), (1, 2), (1, 3)];
+        let (p, q, neg) = match shared_products(parts, pairs, sh, l.q.len() + r.p.len()) {
+            Some([p, u, q]) => {
+                let tl = l.p.len() + r.q.len();
+                let (p, neg) = dyn_p(p, tl, &u, (l.neg, r.neg), sh, S::SIGNED);
+                (p, q, neg)
+            }
+            None => {
+                let u = product(&l.q, &r.p);
+                dyn_merge_own((&l.p, &l.q, l.neg), (&u, &r.q, r.neg), sh, S::SIGNED)
+            }
+        };
         DynNodeBBP {
             a: l.a,
             b: r.b,
@@ -1566,15 +1650,20 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
         }
     }
 
-    // P = lp rq 2^(shift (b - m)) + rp lr, Q = lq rq, R = lr rr.
+    // P = lp rq 2^(shift (b - m)) + rp lr, Q = lq rq, R = lr rr. Two pairs of products, one on lr
+    // and one on rq (`dyn_merge`'s), that share nothing between them.
     fn merge(ctx: &DynHyperCtx, left: Self, right: Self) -> Self {
         let lr = left
             .r
             .expect("a node that ends the sum can't merge as a left child");
-        let (u, r) = (
-            product(&right.p, &lr),
-            right.r.as_deref().map(|rr| product(&lr, rr)),
-        );
+        // A right node that ends the sum has no R, and rp lr is then a product alone.
+        let (u, r) = match right.r.as_deref() {
+            Some(rr) => match shared_pair(&lr, &right.p, rr) {
+                Some((u, r)) => (u, Some(r)),
+                None => (product(&right.p, &lr), Some(product(&lr, rr))),
+            },
+            None => (product(&right.p, &lr), None),
+        };
         let (l, rt) = (
             (&left.p[..], &left.q[..], left.neg),
             (&u[..], &right.q[..], right.neg),
