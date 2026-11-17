@@ -4,8 +4,8 @@ use crate::tuning::k;
 use crate::utils::{
     div::{div_dyn, div_prim, div_prim2, dyn_div_best, rcp_static, DivEq},
     mul::{
-        batch_products, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn, mul_prim, mul_prim2,
-        mul_static, mul_work, school_at, HiEq, MulEq,
+        batch_products, batch_products_ns, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn,
+        mul_prim, mul_prim2, mul_static, mul_work, school_at, BatchKnobs, HiEq, MulEq,
     },
     utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
     CapacityError, ScratchGuard,
@@ -3736,13 +3736,15 @@ impl SeriesEq {
 }
 
 /// What the equations read besides the shape, once per decision: mul's equations (the full
-/// product's and the high product's), division's, and the tree's parallel gates. (The pool
-/// itself is only looked at by a tree wide enough to split.)
+/// product's and the high product's), the batch dispatcher's (a merge's products on shared
+/// transforms), division's, and the tree's parallel gates. (The pool itself is only looked at by
+/// a tree wide enough to split.)
 #[doc(hidden)]
 pub struct SeriesEnv {
     mul: MulEq,
     hi: HiEq,
     div: DivEq,
+    batch: BatchKnobs<'static>,
     kara: &'static crate::tuning::table::Table2,
     par_limbs: u64,
     par_work: u64,
@@ -3757,6 +3759,7 @@ impl SeriesEnv {
             mul: MulEq::read(),
             hi: HiEq::read(),
             div: DivEq::read(),
+            batch: BatchKnobs::read(),
             kara: k::mul::kara(),
             par_limbs: k::bin_split::dyn_par(),
             par_work: k::bin_split::dyn_par_work(),
@@ -3775,6 +3778,26 @@ impl SeriesEnv {
             w.pass(s, l as f64, c);
         } else {
             w.product += c * self.mul.mul_ns(l, s, self.kara);
+        }
+    }
+
+    // c merges' group of plain products of parts of about `lens` limbs, `pairs` naming each
+    // product's two: the batch dispatcher's price where it would plan them on shared transforms,
+    // as the merge asks it to (`shared_products`), else each product's own (`mul`).
+    fn shared<const I: usize, const O: usize>(
+        &self,
+        lens: [f64; I],
+        pairs: [(usize, usize); O],
+        c: f64,
+        w: &mut Parts,
+    ) {
+        if c <= 0.0 {
+            return;
+        }
+        let limbs = lens.map(|l| l.ceil().max(1.0) as usize);
+        match batch_products_ns(&limbs, pairs, &self.batch) {
+            Some(ns) => w.product += c * ns,
+            None => pairs.iter().for_each(|&(a, b)| self.mul(lens[a], lens[b], c, w)),
         }
     }
 
@@ -4522,13 +4545,16 @@ impl Shape {
         use Part::{P, Q, R};
         let (lf, rf) = (l as f64, r as f64);
         let (lp, lq, rp, rq) = (self.part(P, lf), self.part(Q, lf), self.part(P, rf), self.part(Q, rf));
-        env.mul(lp, rq, c, w);
-        env.mul(lq, rq, c, w);
+        // The products in the groups the merge puts to the batch dispatcher (`DynNode*::merge`):
+        // BBP's three together, the others' lp rq with lq rq.
+        match self.family {
+            Family::BBP => env.shared([lp, lq, rp, rq], [(0, 3), (1, 2), (1, 3)], c, w),
+            _ => env.shared([lp, lq, rq], [(0, 2), (1, 2)], c, w),
+        }
         w.light += c * (self.part(P, lf + rf) + 2.0 + lq + rq);
         w.alloc += 2.0 * c;
         let u = match self.family {
             Family::BBP => {
-                env.mul(lq, rp, c, w);
                 w.light += c * (lq + rp);
                 w.alloc += c;
                 lq + rp
@@ -4536,8 +4562,9 @@ impl Shape {
             Family::Engel => rp,
             Family::Hyper => {
                 let (lr, rr) = (self.part(R, lf), self.part(R, rf));
-                env.mul(rp, lr, c, w);
-                env.mul(lr, rr, c_r, w);
+                // rp lr with lr rr in the c_r merges that have an R, and alone in the others.
+                env.shared([lr, rp, rr], [(0, 1), (0, 2)], c_r, w);
+                env.mul(rp, lr, c - c_r, w);
                 w.light += c * (rp + lr) + c_r * (lr + rr);
                 w.alloc += c + c_r;
                 rp + lr

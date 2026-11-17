@@ -218,11 +218,10 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   timed from 18,000 to 60,000 limbs is wrong, by 9%). How to tune around the heat is the
   user's open decision (`docs/tuning_implementation.md`, "What is left", 16, and "Marked
   problems").
-- Sections `bin_split`, `series`, `exp` and `ln` of the M1 preset were tuned before binary
-  splitting's merges shared transforms (2026-11-17): the build warns that their upstream
-  changed, and the series dispatcher still prices a merge as its products one by one. Retuning
-  them, and that equation's parts, are the user's open decisions (`docs/series.md`, "Shared
-  transforms in a dynamic merge").
+- The series dispatcher prices binary splitting's merges through the batch dispatcher's pick
+  (`series` version 9, retuned 2026-11-17 with `bin_split`, `exp` and `ln`), which makes its own
+  decision dearer: 3.6% of a call on average, past 5% at 13 indices the small-series table
+  hands to the equations (`docs/series.md`, "Shared transforms in a dynamic merge").
 - No x86 preset yet: x86 builds run on the schema's defaults until the i7 is tuned.
 
 ## Features and build

@@ -7245,6 +7245,26 @@ fn batch_shape_for<const I: usize, const O: usize>(
     split: BatchSplit<I>,
     max: u64,
 ) -> BatchShape<I, O> {
+    batch_shape_tops(e, &batch_tops(inputs, &live.lens), live, split, max)
+}
+
+// Each trimmed input's top limb (0 for an empty one): with its length, all a shape reads of it.
+fn batch_tops<const I: usize>(inputs: &[&[u64]; I], lens: &[usize; I]) -> [u64; I] {
+    std::array::from_fn(|i| match lens[i] {
+        0 => 0,
+        n => inputs[i][n - 1],
+    })
+}
+
+// batch_shape_for from the inputs' lengths (in `live`) and top limbs: a caller with no operands
+// yet prices a batch at top limbs of its own choosing (`batch_products_ns`).
+fn batch_shape_tops<const I: usize, const O: usize>(
+    e: &BatchDigits,
+    tops: &[u64; I],
+    live: &BatchLive<I, O>,
+    split: BatchSplit<I>,
+    max: u64,
+) -> BatchShape<I, O> {
     let (w, lens) = (e.width as u64, &live.lens);
     let (pre, scaled) = match split {
         BatchSplit::Solved => (batch_pre_shifts(e, live), false),
@@ -7258,11 +7278,12 @@ fn batch_shape_for<const I: usize, const O: usize>(
     // Each input as transformed, x << pre: whether the shift carries into a new limb, and its
     // digits with that limb and without it (an input that leaves it out is transformed at its own
     // length).
-    let carries: [bool; I] = std::array::from_fn(|i| batch_carries(&inputs[i][..lens[i]], pre[i]));
+    let carries: [bool; I] =
+        std::array::from_fn(|i| lens[i] != 0 && pre[i] != 0 && tops[i] >> (64 - pre[i]) != 0);
     let kept_len: [u64; I] = std::array::from_fn(|i| match lens[i] {
         0 => 0,
         n => {
-            let bits = 64 * n as u64 - inputs[i][n - 1].leading_zeros() as u64 + pre[i] as u64;
+            let bits = 64 * n as u64 - tops[i].leading_zeros() as u64 + pre[i] as u64;
             bits.div_ceil(w)
         }
     });
@@ -8494,6 +8515,48 @@ impl<const I: usize, const O: usize> BatchProducts<I, O> {
     pub fn run(&self, inputs: [&[u64]; I], outputs: [&mut [u64]; O]) {
         batch_dyn(inputs, &self.forms, outputs, None, &self.kn, self.picks);
     }
+}
+
+/// The predicted ns of the plan `batch_products` would make for operands of these lengths, each
+/// full to its top limb: a group on shared transforms at the batch's equation, the rest at their
+/// products' own prices. None where it would make no plan. For a cost model that prices a
+/// caller's products before there are operands (binary splitting's merges in the series'
+/// equations); the pick is `batch_products`'s, from the same code, up to the top limbs' bits.
+pub fn batch_products_ns<const I: usize, const O: usize>(
+    lens: &[usize; I],
+    pairs: [(usize, usize); O],
+    kn: &BatchKnobs,
+) -> Option<f64> {
+    let longest = pairs.iter().map(|&(a, b)| lens[a].max(lens[b])).max();
+    if batch_terms_at(longest.unwrap_or(0), O, O + 1, kn.terms_to) {
+        return None;
+    }
+    let mut forms = [Form::<I>::zero(); O];
+    for (form, (a, b)) in forms.iter_mut().zip(pairs) {
+        form.0[a.min(b)][a.max(b)] = Some(Coef::ONE);
+    }
+    let live = BatchLive::new(&forms, lens);
+    let group = batch_components(&live);
+    let (mut ns, mut shares) = (0.0, false);
+    for c in 0..I {
+        match batch_group(&live, &group, c) {
+            None => {}
+            Some((_, first, true)) => {
+                let (a, b, _) = live.of(first)[0];
+                ns += match a == b {
+                    true => kn.sqr_ns(lens[a]),
+                    false => kn.mul_ns(lens[a], lens[b]),
+                };
+            }
+            Some((member, _, false)) => {
+                let part = live.only(&member);
+                let (pick, price) = batch_decide(&[u64::MAX; I], &forms, &member, &part, kn, true);
+                shares |= pick != BatchPick::Terms;
+                ns += price;
+            }
+        }
+    }
+    shares.then_some(ns)
 }
 
 // A component that is one product: ±2^sh x_a x_b from the product or square entry, straight into
@@ -9804,13 +9867,29 @@ fn batch_pick<const I: usize, const O: usize>(
     live: &BatchLive<I, O>,
     kn: &BatchKnobs,
 ) -> BatchPick<I, O> {
+    batch_decide(&batch_tops(inputs, &live.lens), forms, which, live, kn, false).0
+}
+
+// batch_pick from the inputs' lengths and top limbs, with the predicted ns of what it picks.
+// Under the floor nothing is priced unless `priced` asks: the floor is there to spare that.
+fn batch_decide<const I: usize, const O: usize>(
+    tops: &[u64; I],
+    forms: &[Form<I>; O],
+    which: &[bool; O],
+    live: &BatchLive<I, O>,
+    kn: &BatchKnobs,
+    priced: bool,
+) -> (BatchPick<I, O>, f64) {
+    let terms = || {
+        let (products, passes) = kn.terms_parts_of(forms, &live.lens, which);
+        products + dot(&kn.eq.terms, passes)
+    };
     let (longest, count, transforms) = batch_floor_counts(live);
     if batch_terms_at(longest, count, transforms, kn.terms_to) {
-        return BatchPick::Terms;
+        return (BatchPick::Terms, if priced { terms() } else { 0.0 });
     }
-    let (products, passes) = kn.terms_parts_of(forms, &live.lens, which);
-    let terms = products + dot(&kn.eq.terms, passes);
-    let fft = fft_shape(inputs, live, BatchSplit::Solved);
+    let terms = terms();
+    let fft = batch_shape_tops(&FFT_DIGITS, tops, live, BatchSplit::Solved, FFT_BATCH_MAX_SIZE as u64);
     if fft.sound {
         // The equation of the way the engine will run it: on one thread, or side by side.
         let m = find_fft_size(fft.digits as usize) / 2;
@@ -9820,17 +9899,20 @@ fn batch_pick<const I: usize, const O: usize>(
             false => dot(&kn.eq.fft, batch_fft_parts(m, &counts)),
         };
         return match ns < terms {
-            true => BatchPick::Fft(fft),
-            false => BatchPick::Terms,
+            true => (BatchPick::Fft(fft), ns),
+            false => (BatchPick::Terms, terms),
         };
     }
-    let ntt = ntt_shape(inputs, live, BatchSplit::Solved);
-    let ns = || {
-        let counts = BatchCounts::of(&ntt, live, 64);
-        dot(&kn.eq.ntt_batch, batch_ntt_parts(ntt.digits as usize, &counts, kn.par.1))
+    let ntt = batch_shape_tops(&NTT_DIGITS, tops, live, BatchSplit::Solved, NTT_BATCH_MAX_SIZE);
+    let ns = match ntt.sound {
+        true => {
+            let counts = BatchCounts::of(&ntt, live, 64);
+            dot(&kn.eq.ntt_batch, batch_ntt_parts(ntt.digits as usize, &counts, kn.par.1))
+        }
+        false => f64::INFINITY,
     };
-    match ntt.sound && ns() < terms {
-        true => BatchPick::Ntt(ntt),
-        false => BatchPick::Terms,
+    match ns < terms {
+        true => (BatchPick::Ntt(ntt), ns),
+        false => (BatchPick::Terms, terms),
     }
 }

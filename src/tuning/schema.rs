@@ -609,7 +609,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "series",
-        version: 8,
+        version: 9,
         // 5: the small-series table's layout (octave frames, eight kinds, rows of 16 to a kind). A
         // table of another layout would be misread, so it falls through.
         derive: 5,

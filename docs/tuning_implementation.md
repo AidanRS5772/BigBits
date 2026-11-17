@@ -76,13 +76,19 @@ None of it blocking.
     of its time from 1,500 to 100,000 limbs, `pi_dyn` 0.82-0.91 from 6,000 and 0.96-1.04
     under; the gate's 26 series 1.005 on the geometric mean, four of them 2% slower (a first
     version, which set its outputs up before asking, was 3-6% slower on those: the buffers
-    of a declined merge were allocated, zeroed and dropped). **Left by it, each the user's
-    call:** `batch` is now upstream of `bin_split`, `series`, `consts`, `exp` and `ln`, whose
-    preset sections the build reports as tuned before it; the series dispatcher's equation
-    for binary splitting still prices a merge as its products one by one, so it now
-    over-prices the trees whose merges share (a change of that equation's parts); and a
-    declined merge pays the dispatcher's decision, which a lower bound from the batch's own
-    equation would spare (a guard computed from an equation: proposed, not built).
+    of a declined merge were allocated, zeroed and dropped). `batch` is upstream of
+    `bin_split`, `series`, `consts`, `exp` and `ln` since. On the user's say ("Go ahead"), the
+    series' equation for binary splitting then priced a merge's products as the merge makes
+    them (`SeriesEnv::shared` over `batch_products_ns`: the batch dispatcher's pick and price
+    from the parts' lengths, each operand taken as full to its top limb; `series` version 9),
+    and the four sections were tuned again into the preset (thorough, 2026-11-17: no fit
+    rejected or noisy, no sweep unstable, every swept value the same, binary splitting's fit
+    4.1% held out against 3.6%; no `tuning_bias` output changed and their times read 1.001,
+    1.001 and 0.997 against the commit before; `series.md`, "Shared transforms in a dynamic
+    merge"). Left: the series' decision is dearer, 3.6% of a call on average against 2.4%,
+    since a merge past the batch's floor is priced through the batch's pick; and a declined
+    merge pays that decision too. A lower bound from the batch's own equation would spare
+    both (a guard computed from an equation: proposed, not built).
 
     *The floor (version 7, 2026-11-17; the user's say: "a simple if statment of the size where
     it is always faster to send the multiplies to individual algorithms", in place of a
