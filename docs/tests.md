@@ -56,8 +56,12 @@ mod B − 1) and in clusters; `shl_limbs` and `shl_bits` against the shifted lim
 (`mul_ref`, with shifts and separate positive and negative sums on plain vectors). `check` runs
 `fft_batch_mul`, the term-by-term entry and, where the batch is sound, the raw FFT on poisoned
 outputs; `check_at` does the same under a forced `BatchSplit`, since every split of the shifts must
-give the same outputs. Both end in `check_ntt`, so **every case in the file also runs on both NTT
-engines**: `ntt_batch_mul_dyn_at`, with its route held to its shape, and `ntt_batch_mul_static_at`
+give the same outputs. **Every case runs each dynamic engine twice, with none of its transforms
+on the pool and with every one there** (`batch.fft_par` and `mul.ntt_par` at their two ends,
+through `fft_batch_mul_at`, `fft_batch_mul_raw_par_at`, `ntt_batch_mul_dyn_at` and the
+dispatcher's `BatchKnobs::par`): the outputs and routes must be the same, and the raw FFT's
+roundings the same to the bit. Both end in `check_ntt`, so **every case in the file also runs on
+both NTT engines**: `ntt_batch_mul_dyn_at`, with its route held to its shape, and `ntt_batch_mul_static_at`
 at the least of nine Ns that holds the outputs (2, 5, 7, 23, 70, 127, 520, 1100, 4200; four of them
 sit just above a transform size), which must match the dynamic engine limb for limb. The static
 engine runs on a thread with a 64 MB stack (`run_static_at`), which also checks that an error
@@ -77,6 +81,17 @@ leaves every output untouched.
   that passing shifts from term to term gets wrong; squares an odd distance apart keep exactly one
   bit, on the lighter term; a² + 2⁹·b² takes the rounding that moves nothing down; forms at odds
   across outputs are exact whatever is left. Outputs moved down, at exactly `batch_out_lens` limbs.
+  `test_batch_engines_on_the_pool_are_reentrant` starts 24 batches of about 600 limbs together
+  from pool tasks, every transform a task, beside FFT products, ten times over: a thread waiting
+  on its batch then runs another batch or another FFT, which panics if the batch still held the
+  FFT's per-thread cache (checked by holding it on purpose: a round fails about one time in
+  two). What each call must give is worked out first, one call at a time, against the oracle.
+  An output's shift (`base`, `down`) on both engines' digits, under forced pre-shifts and under
+  `Scaled`, against the rule written out with whole-number remainders
+  (`test_batch_out_shift_is_the_cheapest_residue`: 3000 random forms with shifts either side of a
+  digit, of a limb and of the most a move down takes, and at the top of a u64); the shape computes
+  it by masks and costs a residue once. Debug builds also assert, inside the solver, each
+  candidate's short score against its full one.
   The limb a pre-shift carries into, kept at lengths where it changes nothing and stripped where
   8l digits is a transform, with each part put back exercised alone and together: one input's, the
   other's, both, a square's, a lone top bit (shifted low limbs all zero), a top limb too small to
@@ -116,6 +131,28 @@ leaves every output untouched.
 - *Static capacity:* an output a limb past N is `CapacityError { min_n }` with nothing written; one
   of exactly N limbs is computed; a batch whose coefficients span past N while its outputs fit goes
   term by term, as does N = 1.
+- *The dispatchers:* every case in the file also runs through `batch_mul_dyn` (under the build's
+  knobs, with its transforms free and with them past any price) and `batch_mul_static` (its NTT
+  batch from any span and from none), all against the oracle and each other (`check_dispatch`).
+  Components: two unrelated products are two singles; a single beside a shared group; a chain
+  of outputs tied through inputs is one group; a zero input makes no term; a small group beside a
+  large one keeps its own transform size. The pick at explicit equations (`batch_pick_at`), at
+  sizes nothing is multiplied at: the FFT while sound, the NTT where only that is, term by term
+  when transforms are dear; and what the term-by-term equation counts. The floor
+  (`test_batch_floor_is_its_predicate`): `batch_terms_at`, the pick at floors on either side of
+  a batch's own length, the longest input a term reads and not an idle one, a batch of more
+  terms than transforms priced under any floor, and the oracle's outputs under the floor and
+  past it. The FFT batch's pool gate
+  counts the points handed over (`batch_handed`, `fft_batch_par_at`); each transform equation's
+  counts at a complex product (`BatchCounts`, `batch_fft_parts` with its transforms' work under
+  the price of the size's odd part, one price for each of the five, and the inputs' points apart
+  from the outputs', `batch_fft_pool_parts`,
+  `batch_ntt_parts` under and past `mul.ntt_par`); a batch past the gate is priced at the lesser
+  of its one-thread price and the wait, and its side-by-side price (`batch_fft_pool_ns`); and
+  the pick reads the price of the way the engine will run: with the side-by-side equation and
+  the wait past any price it takes the transform at a gate that keeps the batch on one thread
+  and refuses it at a gate one point lower, and with the wait free takes it there too. A refused FFT output is
+  redone on the NTT (`NttRedo`). Route assertions pin the equations, never read the preset's.
 - *Deliberate bugs (2026-11-16):* 29 planted in a scratch copy, in the twiddle, the scale, the
   signs, the bias, the unwrap (sign, cut, scale, slices), the capacity checks, the weights, the
   working sum, the stripped limbs and the solver's inverse: every one fails a test here.
@@ -138,6 +175,11 @@ boundary finders for algorithm transitions.
   build without `FFT_RESIDUE_CHECK`).
 - *Dispatch limits:* each dynamic entry runs a worst-case and a random operand at each limit and
   one past it.
+- *The NTT's CRT:* `test_ntt_crt_returns_the_coefficient` picks a coefficient by its Garner digits
+  (each at 0, 1, its prime's two largest and at random, so from 0 to the primes' product less
+  one), hands its remainders in as convolutions of several sizes leave them (`crt_limbs`), and
+  wants its three limbs back, worked out here in u128. The digits' six constants fold the sizes'
+  and the primes' inverses together: a wrong one fails every case.
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
   folded NTT square at and past its limit.
 - *Equations:* `test_hi_window_products_counts_the_kernels` counts the limb products directly;

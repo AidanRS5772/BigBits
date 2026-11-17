@@ -4,6 +4,7 @@
 pub mod agm;
 #[cfg(target_arch = "x86_64")]
 pub mod base;
+pub mod batch;
 pub mod bin_split;
 pub mod div;
 pub mod mul;
@@ -45,6 +46,8 @@ pub fn sections() -> Vec<&'static SectionTuner> {
 pub const SECTIONS: &[SectionTuner] = &[
     // mul's second phase fits recursive Karatsuba's and the FFT's equations, under its table.
     SectionTuner { name: "mul", tune: mul::tune, tables: &[("kara", mul::kara_table)], late: Some(mul::tune_late) },
+    // The batch dispatcher's equations read mul's.
+    plain("batch", batch::tune),
     // div's and the series' fit their equations again on the shapes their tables leave them.
     SectionTuner { name: "div", tune: div::tune, tables: &[("dyn_small", |l| div::small_table(l, false)), ("dyn_rem_small", |l| div::small_table(l, true))], late: Some(div::tune_late) },
     plain("sqrt", sqrt::tune),

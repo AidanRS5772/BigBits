@@ -40,8 +40,8 @@ approximate contracts (different tunings pick different algorithms, which agree 
 - **Knob.** A value that affects only speed: a cutoff, an equation's constant, a parallel gate, an
   algorithm parameter, a dispatcher's table. Written `section.name`.
 - **Section.** Knobs tuned together that go stale together. The unit of the tuner, the file and
-  versioning: `base` (x86 only), `mul`, `div`, `sqrt`, `bin_split`, `series`, `consts`, `theta`,
-  `agm`, `exp`, `ln`.
+  versioning: `base` (x86 only), `mul`, `batch`, `div`, `sqrt`, `bin_split`, `series`, `consts`,
+  `theta`, `agm`, `exp`, `ln`.
 - **Fixed constant.** A soundness limit, guard, capacity or policy: a plain `const`, never tuned.
 - **Kind.** How a knob's value is decided: `Sweep` (a one-input decision timed directly), `Model`
   (a constant of a fitted runtime equation), `Table` (a dispatcher's measured table), `Interim` (an
@@ -145,7 +145,13 @@ Plain `const` data, so people and agents can read, grep and edit it without a ma
 
 The defaults are the values a target with no preset runs on: mostly the i7's hand-tuned values of
 2026-10, and the M1's fit for the equations (with `mul.fft_scale` set so Karatsuba meets the FFT
-where the old x86 ratio put it).
+where the old x86 ratio put it). Section `batch`'s are all the M1's (thorough, 2026-11-16), its
+swept `static_ntt` included, and the M1 runs on them as well: its preset has no `batch` section.
+`batch.fft_par`, the FFT batch's pool gate, and the equations of the engines on the pool
+(`fft_pool_*`, `ntt_side_*`) came later the same day (version 4), from the M1's thorough tune of
+the section with them; the FFT batch's five prices by odd part (`fft_transform_o*`), its two
+prices a point (`fft_point_in`, `fft_point_out`) and its price past the gate as the lesser of
+two (`fft_pool_wait`) are versions 5 and 6, from the M1's thorough tune of 2026-11-17.
 
 ### Accessors and their two backings
 
@@ -256,7 +262,12 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
 **What kind of measurement a decision gets.**
 
 - *One input: a sweep.* A cutoff, a gate or a balance point is measured directly: both sides timed
-  over sizes, the value with the least measured time lost.
+  over sizes, the value with the least measured time lost. One knob is a floor and not a
+  crossing, `batch.terms_to`, under which the batch dispatcher decides without looking:
+  `floor_sweep_whole` gives it the largest size up to which that side never loses by more than
+  the tie band, on the least of two measurements (the user's say, 2026-11-17: "the size where
+  it is always faster"). That is 90 limbs on the M1; the least-loss cut read 110 on the same
+  timings, with one batch of 132 under it 8% slower.
 - *Several inputs: fitted runtime equations.* Each algorithm gets an equation in its theoretical
   form, with constants fitted to that algorithm's own timings; dispatch compares them per call. An
   equation may include another's fitted time (a Karatsuba level includes schoolbook's). **Never
@@ -272,6 +283,9 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   the pick that costs them least together, and reading the equations is one of the picks.
   `dispatch::TABLES` lists every dispatcher with its table (`mul_dyn` and `mul.kara`, `div_dyn` and
   `div.dyn_small`, `div_rem_dyn` and `div.dyn_rem_small`, the series' entry and `series.small`).
+  `batch_mul_dyn` has none (the user's say, 2026-11-17): where its decision is dear its answer is
+  always the same, so one swept floor, `batch.terms_to`, sends a batch term by term unpriced
+  under it (`mul.md`, "The dispatchers"). `cargo tune dispatch` does not check it.
 - *Only what a decision reads is measured.* A fit or benchmark no dispatcher's decision depends on
   is purged from the tuner, the schema and the docs. A procedure used in tuning one algorithm is
   fitted as part of that algorithm.
@@ -291,18 +305,30 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
    needed: back-to-back batches lost whole probes to one disturbance of a few milliseconds.
 3. *Solve*: `nalgebra`'s SVD on relative error (`fit::solve`, through `fit::fit_named`). Every
    equation is linear in its constants. `fit_split` solves without the held-out shapes for the rms
-   that is judged, then on all of them for the constants written.
+   that is judged, then on all of them for the constants written. One price is the lesser of two
+   such equations, the FFT batch's past its pool gate (`mul.md`, "The pool in the equations"):
+   `sections/batch.rs`'s `fit_lesser` fits each to the shapes it is the lesser for, in turn,
+   until no shape changes sides, and judges the lesser on the held-out shapes under constants
+   found without them.
 4. *A term that solves negative isn't needed*: it is left out at 0 and the rest solved again
    (`solve_nonneg`). It rejects nothing.
 5. *A fit takes the shapes its equation is read for.* A dispatcher's equations aren't read where
    its table names an algorithm, so a tune fits twice from one set of timings: once to measure the
    tables under, then on what the tables leave (a section's `late` phase). An equation that is also
-   a price inside other equations (schoolbook's, `hi_mul_buf`'s, Knuth's) keeps every shape.
+   a price inside other equations (schoolbook's, `hi_mul_buf`'s, Knuth's) keeps every shape. The
+   FFT batch's equations take the two sides of its pool gate, which the section sweeps first; the
+   one-thread one starts at transforms of more than 128 points (the user's say, 2026-11-17): the
+   pick reads it under that too, where the batch takes 3 to 10 times term by term's time and no
+   smooth form follows its own.
 6. *Which terms a form needs is the developer's question, never a tune's.* `--analyze` prints every
    constant against its standard error and its share of the time, and how each form short of some
    terms holds out. A tune only ever fits the form the equation has.
 
-**Acceptance.** A fit is accepted at a held-out relative rms ≤ 5% (`fit::ACCEPT_RMS`). The worst
+**Acceptance.** A fit is accepted at a held-out relative rms ≤ 5% (`fit::ACCEPT_RMS`) **at the
+thorough level**, and a form that meets it there is final (the user, 2026-11-16). Quick and normal
+print against the same line and are not the standard: with a quarter or half of the shapes, one
+form on one set of timings reads a point or more apart by which half is held out (the FFT batch:
+4.5% and 4.6% at thorough, 4.0% and 5.4% at normal, 4.4% and 5.6% at quick). The worst
 single residual is reported, never judged. **When a fit is rejected, stop and ask, once**: report
 the fit, its equation and its rms, propose a new form or a few, and wait for approval. A model
 already revised once that still misses is accepted noisy, marked NOISY (`Fit::evidence_revised`),
@@ -311,8 +337,10 @@ written, marked; the gate decides whether its section stays.
 
 **When a count-based fit won't conform**, fit the times to the kernel's own counts first (counters
 in a scratch copy). That floor says whether the counts are wrong (floor under the line, model above
-it) or the form is (floor itself above the line). Then tune a new form at all three levels before
-calling it sound: a price that a handful of series exercise passes or fails by the held-out split.
+it) or the form is (floor itself above the line). Then judge the new form at the thorough level.
+A price that a handful of shapes exercise passes or fails by the held-out split at any level, and
+so does a design whose halves sit at different sizes: check both before reading a miss as the
+form's.
 
 **Sweeps.**
 
@@ -387,13 +415,15 @@ A full thorough tune of the M1 takes about 36 minutes.
 
 ```
 base ─► mul ─► div ─► sqrt ─────────────┐
+         ├─► batch                       │
          │      │                        ▼
          │      └──► bin_split ─► series ─► consts ─► exp, ln
          └──────────────────────────────► theta ─► ln
                             sqrt, div, mul ─► agm ─► ln
 ```
 
-The tuner runs base (x86 only), mul, div, sqrt, bin_split, series, theta, agm, exp, ln. `consts`
+The tuner runs base (x86 only), mul, batch, div, sqrt, bin_split, series, theta, agm, exp, ln.
+`batch` reads mul's equations and nothing reads its own. `consts`
 has no tuner (its gates stay at their defaults). A section's fits read the equations of the
 sections above it (division's on mul's, the series' on both), so tune upstream first and retune
 downstream after an upstream change; the upstream hash records which values a section saw.

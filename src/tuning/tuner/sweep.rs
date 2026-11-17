@@ -2,7 +2,8 @@
 //! least measured time lost. `cutoff_sweep` is a two-sided crossover; `param_sweep` an algorithm
 //! parameter with no sides (the candidate that loses least against the best at each size).
 //! Sweeps of whole algorithms take a fixed number of samples twice and are judged by whether
-//! both measurements support the choice, not by their samples' spread.
+//! both measurements support the choice, not by their samples' spread. `floor_sweep_whole` is the
+//! one sweep that doesn't take the least loss: the largest size up to which one side never loses.
 //! The tie band: a sweep keeps the knob's previous value unless another loses less by more than
 //! the level's eps (`keep_or_take`): where a knob hardly matters, its best value follows noise.
 
@@ -278,6 +279,29 @@ pub fn param_sweep_lowest(
         );
         (chosen, evidence)
     })
+}
+
+/// A floor between two whole-algorithm code paths over ascending `sizes`: the largest size up to
+/// which the lower side is never slower than the upper by more than the tie band, on the least
+/// of two measurements (one alone drops the floor to wherever a single sample ran long: 46 and
+/// 70 limbs for `batch.terms_to` where the least read 90 four times). `cutoff_sweep_whole` takes
+/// the cut that loses least over the sizes and may lose at one of them to gain at others; under
+/// a floor nothing is lost. For a knob whose lower side is taken with no decision made.
+pub fn floor_sweep_whole(level: Level, path: &'static str, sizes: &[usize], probes: &dyn Fn(usize, usize) -> [Probe<'static>; 2]) -> Tuned {
+    let (runs, least) = measure_twice(level, &|pass| sizes.iter().flat_map(|&n| probes(n, pass)).collect());
+    // The size before the first at which the lower side is slower by more than the band.
+    let under = |t: &[f64]| match pairs(t).iter().position(|&(lower, upper)| lower > (1.0 + level.eps()) * upper) {
+        Some(0) => sizes[0].saturating_sub(1),
+        Some(first) => sizes[first - 1],
+        None => sizes[sizes.len() - 1],
+    };
+    let value = under(&least);
+    let (mean, worst) = lost(&pairs(&least), |i| sizes[i] <= value);
+    let evidence = format!(
+        "floor sweep {}-{}, {} sizes: the largest size up to which the lower side is never more than {:.1}% slower, on the least of two measurements ({} and {} on each alone); measured time lost mean {:.2}%, worst {:.1}%",
+        sizes[0], sizes[sizes.len() - 1], sizes.len(), 100.0 * level.eps(), under(&runs[0]), under(&runs[1]), 100.0 * mean, 100.0 * worst
+    );
+    Tuned { key: key_of(path), value: Value::Int(value as u64), evidence }
 }
 
 /// A cutoff between two whole-algorithm code paths over `sizes` (no dense pass), judged by stability.

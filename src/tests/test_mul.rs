@@ -784,6 +784,53 @@ fn test_montgomery_public_arithmetic_paths() {
     assert_eq!(find_ntt_size_for_split::<25, P2>(), 25);
 }
 
+// The CRT's three limbs against the number they stand for. A coefficient is chosen by its Garner
+// digits, c = x1 + x2 P1 + x3 P1 P2, each at 0, 1, its prime's two largest and at random, so c
+// runs from 0 to the primes' product less one. Its remainders mod the primes, worked out here in
+// u128, go in as convolutions of several sizes leave them, and c's limbs must come back. The
+// digits' constants hold the sizes' and the primes' inverses folded together, so one wrong
+// constant fails every case, and the ends are where a reduction's last subtraction is wrong first.
+#[test]
+fn test_ntt_crt_returns_the_coefficient() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    let (p1, p2, p3) = (P1::P as u128, P2::P as u128, P3::P as u128);
+    let p1p2 = p1 * p2;
+    let mut rng = StdRng::seed_from_u64(0xc27);
+    let digit = |rng: &mut StdRng, p: u64| match rng.gen_range(0..6) {
+        0 => 0,
+        1 => 1,
+        2 => p - 1,
+        3 => p - 2,
+        _ => rng.gen_range(0..p),
+    };
+    let sizes = [
+        [1, 1, 1],
+        [8, 9, 10],
+        [1 << 20, 3 << 19, 5 << 18],
+        [81 * 25 * 64, 1 << 30, 243 * 128],
+    ];
+    for round in 0..20_000 {
+        let (x1, x2, x3) = (digit(&mut rng, P1::P), digit(&mut rng, P2::P), digit(&mut rng, P3::P));
+        let (x1, x2, x3) = (x1 as u128, x2 as u128, x3 as u128);
+        // c in 192 bits: x1 + x2 P1 is under P1 P2, and x3 P1 P2 goes on in two halves.
+        let low = x1 + x2 * p1;
+        let (m0, m1) = (x3 * (p1p2 as u64) as u128, x3 * (p1p2 >> 64));
+        let l0 = (low as u64) as u128 + (m0 as u64) as u128;
+        let l1 = (low >> 64) + (m0 >> 64) + (m1 as u64) as u128 + (l0 >> 64);
+        let l2 = (m1 >> 64) + (l1 >> 64);
+        assert_eq!(l2 >> 64, 0);
+        let want = [l0 as u64, l1 as u64, l2 as u64];
+        let rem = [
+            x1 as u64,
+            ((x1 + x2 * (p1 % p2)) % p2) as u64,
+            ((x1 + x2 % p3 * (p1 % p3) + x3 * (p1p2 % p3)) % p3) as u64,
+        ];
+        let n = sizes[round % sizes.len()];
+        assert_eq!(crt_limbs(rem, n), want, "digits ({x1}, {x2}, {x3}), sizes {n:?}");
+    }
+}
+
 #[test]
 fn test_empty_input_public_paths() {
     let mut empty_out = [];
