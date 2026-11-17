@@ -12,6 +12,7 @@ cargo test --lib                              # debug; never judge by --release 
 cargo test --lib --features tune              # adds the tuner's tests and the random-knob test
 cargo test test_mul                           # one module; test_mul::<name> for one test
 cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
+cargo test --test threads --test one_thread   # set_threads, a process for each mode
 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
 cargo tune check | dispatch | equations | division | series | list | status
@@ -20,6 +21,7 @@ cargo tune check | dispatch | equations | division | series | list | status
 cargo bench-utils                             # Criterion (needs _bench_internals)
 cargo bench --bench tuning_bias --no-run [--features tune]
 #   <exe> --hash [--section S] | --compare A B [--procs 6]   end-to-end A/B and output hashes
+#   --b-set-threads N runs B as a member of the pool; RAYON_NUM_THREADS=1 runs both on one thread
 
 cargo build --profile prof                    # symbols for samply (release and bench are stripped)
 cargo run --release --example gen_ln2 [-- <limbs>]   # regenerate consts/ln2.bin; gen_pi likewise
@@ -35,6 +37,7 @@ build.rs         generates knob accessors from the schema, the target's preset a
 presets/         aarch64.toml (the M1's tune, for every aarch64 target); local.toml (gitignored)
 src/bit_nums/    number types over utils
 src/tests/       the suite (cfg(test))
+tests/           set_threads, which fixes the process's pool: one test a file
 benches/         utils_bench (Criterion), tuning_bias, profiles, probes/
 docs/            the reference for each area
 ```
@@ -51,6 +54,7 @@ docs/            the reference for each area
 | `docs/tuning_system.md` | knobs, accessors, `build.rs`, the tuner, the method, invariants, validation |
 | `docs/tuning_implementation.md` | status, what is left, the x86 handoff, everything already tried |
 | `docs/scratch.md` | `DynScratch` and `StaticScratch`: contracts, guard sizes, zero-reliant code, the debug fill |
+| `docs/parallel.md` | the pool (rayon): `set_threads`, `join` and its one-thread rule, `in_section`, why not chili |
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
@@ -69,6 +73,11 @@ harnesses still run in a worktree at `faa9971`.
 - **Neither scratch is zeroed.** A kernel writes a scratch limb before reading it; a static function
   fills wherever its dynamic twin does. Debug builds fill static scratch with a pattern, and
   `test_static_scratch.rs` requires every static entry's output to ignore it (`docs/scratch.md`).
+- **Dynamic parallel sections run on rayon's global pool**, and a two-way split is `utils::join`,
+  never `rayon::join`: it runs in turn on one thread and marks its branches. Any other construct
+  (`par_iter`, a scope's spawn) wraps each task in `utils::section` and checks the thread count
+  itself. A gate asks `utils::in_section()`, never `rayon::current_thread_index()`
+  (`docs/parallel.md`).
 - A product or quotient into an exactly sized output returns its overflow limb; a wider output
   stores it and returns 0.
 - Exact operations give the same bits under every tuning. Approximate ones (series, exp, ln, AGM,
@@ -177,6 +186,8 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   (they expect `debug_assert!` messages).
 - `test_ntt_sqr_entry_dyn_parallel_branch` is a known flake in full-suite runs: rerun it alone
   before suspecting a diff.
+- `set_threads` fixes rayon's global pool for the process, so no test in `src/tests/` may call
+  it: its tests are `tests/threads.rs` and `tests/one_thread.rs`, one test each.
 - Oracles for big-number tests are schoolbook `mul_buf` and forced Knuth, never `mul_dyn`.
 - **Random operands hide the worst bugs here.** Every wrong-result bug in `docs/fixed_bugs.md`
   passed the random suite. Near Karatsuba's buffer arithmetic, NR's corrections, high-product

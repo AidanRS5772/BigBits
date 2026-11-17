@@ -209,8 +209,9 @@ poisoned lock is used as is.
   also merges into the cached nodes and finalizes at the full length, so a few new limbs on a large
   cache still pay. Past the tables every ln 2 build is parallel, and π's from about 7 new limbs.
   ln 2 runs its four shares with nested `join2`. π spawns its series into the pool with
-  `rayon::in_place_scope` while **the caller builds the root, so the root's FFT plans stay in the
-  caller's thread-local cache** (on a worker they cost small warm extensions 4–20%). Static:
+  `rayon::in_place_scope` (on two or more threads) while **the caller builds the root, so the
+  root's FFT plans stay in the caller's thread-local cache** (on a worker they cost small warm
+  extensions 4–20%). Static:
   `static_jobs` on scoped threads from `consts.static_ln2_par`/`consts.static_pi_par` limbs.
 - Regenerate the tables with `cargo run --release --example gen_ln2 [-- <limbs>]` and `gen_pi`.
   They write the dynamic series' output one limb past the table, less that limb.

@@ -16,7 +16,7 @@ use crate::utils::utils::{
     add_buf, add_prim, buf_len, cmp_buf, inc_buf, shl_buf, shr_buf, split_sh, sub_buf, twos_comp,
 };
 use crate::tuning::k;
-use crate::utils::{CapacityError, DynScratch, StaticScratch, THETA_STATIC_SLOTS};
+use crate::utils::{section, CapacityError, DynScratch, StaticScratch, THETA_STATIC_SLOTS};
 
 // `$f` called with `$T`, a const generic, set to a usize knob's value `$v`: a const argument in a
 // normal build (where accessors are `const fn`), and in a tune build a match over the knob's valid
@@ -322,7 +322,7 @@ fn for_each_slot<T: Sync>(
     f: impl Fn(&T, &mut [u64]) + Sync + Send,
 ) {
     if par {
-        items.par_iter().zip(slots).for_each(|(t, s)| f(t, s));
+        items.par_iter().zip(slots).for_each(|(t, s)| section(|| f(t, s)));
     } else {
         items.iter().zip(slots).for_each(|(t, s)| f(t, s));
     }
@@ -1630,7 +1630,7 @@ fn theta_flow_dyn(t: &Theta, pool: &SlotPool, flow: &Mutex<Flow>) {
         let mut f = lock(flow);
         while let Some(j) = f.pop(t) {
             sc.spawn(move |sc| {
-                let e = j.run(t, pool);
+                let e = section(|| j.run(t, pool));
                 lock(flow).complete(t, pool, j, e);
                 spawn(sc, t, pool, flow);
             });

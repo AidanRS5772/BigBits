@@ -62,6 +62,13 @@ None of it blocking.
     that split across the pool (one fitted gain a thread).
 15. **Deferred by the user:** the `cargo-bigbits` driver (Phase 3), `runtime-tuning` (Phase 4).
     Cosmetic and left: clippy's style notes in `src/tuning`, the preset's repeated evidence comments.
+16. **The pool gates for a member caller.** `set_threads` (2026-11-17, `parallel.md`) makes the
+    caller a pool thread, which starts a section in 0.5 µs where a caller outside pays 12.9. Every
+    pool value was tuned from outside, and a member is held to the same gates on purpose
+    (`utils::in_section`), so `bin_split.dyn_par_work`, the chunk gates of exp and ln and the
+    series equation's wake (`bin_split.dyn_wake_ns`, 14 µs) are conservative for it. Whether to
+    tune values for a member, how a build would hold both, and whether the tuner should measure
+    as one, is the user's call. The tuner doesn't call `set_threads`.
 
 ## The x86 handoff
 
@@ -284,6 +291,33 @@ against the old code:
 - **What it leaves open** is item 9 of "What is left": the static cutoffs sat where zeroing N limbs
   a buffer was part of every static call, and the static series model still prices fills that are
   gone.
+
+### The caller in the pool, and chili tried (2026-11-17)
+
+Not a tune: no knob value, equation, table or dispatch rule changed. Three changes to the pool's
+interface (`parallel.md`), after the user asked whether chili's heartbeat scheduling could
+amortise rayon's wake:
+
+- **`utils::set_threads`**, the user's choice between one thread and several, which also makes
+  the caller a member of rayon's pool. The 14 µs wake the series' equation prices is the
+  hand-off of a section started outside the pool: 12.9 µs for a 2-term tree's split from outside
+  and 0.5 as a member, against 0.3 serial.
+- **`utils::join`**, which runs in turn on one thread: the NTT's and the constants' joins read
+  no thread count and crossed to rayon's lone worker (6% of a 300-limb NTT product).
+- **`utils::in_section`** where gates asked `rayon::current_thread_index().is_some()`, so that a
+  member's top level takes the gates an outside caller's does. Without it a member would have
+  taken the nested rules everywhere and changed the series' picks untuned.
+
+Outputs: 227 of 227 `tuning_bias` hashes as before, in every mode. Times (`tuning_bias
+--compare`, the machine in interactive use): outside 1.000 of the tree before; a member 0.998 of
+outside with nothing more than 1% slower and `exp_dyn` at 500 limbs 0.90; one thread 0.999 of
+before with the static NTT entries 0.94 to 0.96.
+
+chili itself was ported whole and dropped the same day (`parallel.md`, "Tried and dropped"): its
+gain was the hand-off, and it spreads wide work one branch a thread a heartbeat, which cost
+`exp_dyn` and `ln_dyn` 4 to 12% from 2000 limbs.
+
+What it leaves open is item 16 of "What is left".
 
 ## Lessons
 

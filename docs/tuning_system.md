@@ -334,7 +334,8 @@ calling it sound: a price that a handful of series exercise passes or fails by t
 thread-dependent value is a serial/parallel pair: a second plain knob read by the call site for its
 thread count (`ln.dyn_agm_limbs` and `ln.dyn_agm_par_until`). On a pool a decision may not be
 one-directional, so shape the parallel knob as a bound. Measure from the main thread on rayon's
-global pool, not from a private pool's worker.
+global pool, not from a private pool's worker. The tuner's main thread is a caller outside the
+pool: it doesn't call `set_threads` (`parallel.md`).
 
 **The gate.** Each section ends with the end-to-end check: `tuner/check.rs` times the workloads of
 that section and of every section built on it (`check_items.rs`, shared with

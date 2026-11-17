@@ -12,6 +12,7 @@ cargo test --lib --features tune                   # adds the tuner's tests and 
 cargo test test_mul                                # one module
 cargo test test_utils::test_trim_lz_empty          # one test
 cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults (Rosetta)
+cargo test --test threads --test one_thread        # set_threads: tests/, a process for each mode
 ```
 
 - **Verify in debug, never `--release`**: 7 `should_panic` tests in `test_mul` expect
@@ -40,6 +41,20 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 
 **`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts), and
 the residues mod B^m − 1 against division by the all-ones divisor.
+
+**`test_threads.rs`** — the pool's interface (`parallel.md`): `join` on one thread stays on its
+caller, in order (a test thread is outside the pool, where rayon's own join would run both
+branches on workers); `nested`'s truth table; `section` and `join` mark their branches and
+restore the mark; a tree's parallel gate reads the mark (a node type that records where its
+leaves ran).
+
+**`tests/threads.rs`, `tests/one_thread.rs`** (outside `src/tests/`: `set_threads` fixes rayon's
+global pool for a process, so each mode has a process and one test) — with three threads the
+caller is the pool's thread 0, a second call reports the count in force, the member's top level
+is a caller's (`in_section` false; a tree splits only with `par_work`), and the NTT against
+schoolbook and exp's chunks against a one-thread pool give the same bits. With one thread a tree
+free to split runs every leaf on the caller, and the sections whose gates don't read the thread
+count (the NTT, the constants past their tables) are right in turn.
 
 **`test_static_scratch.rs`** — `StaticScratch` and what rests on it (`scratch.md`).
 - *The guard:* its size and alignment, disjoint buffers in order, the panic past capacity, the debug

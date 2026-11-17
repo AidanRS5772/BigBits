@@ -17,6 +17,7 @@ mod test_sqrt;
 mod test_static_scratch;
 mod test_theta;
 mod test_theta_plan;
+mod test_threads;
 mod test_trans;
 mod test_tuning;
 mod test_utils;

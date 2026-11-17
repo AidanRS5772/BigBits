@@ -8,7 +8,7 @@ use crate::utils::{
         school_at, HiEq, MulEq,
     },
     utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
-    CapacityError, DynScratch, StaticScratch,
+    in_section, join, CapacityError, DynScratch, StaticScratch,
 };
 
 pub(crate) fn join2<A: Send, B: Send>(
@@ -17,7 +17,7 @@ pub(crate) fn join2<A: Send, B: Send>(
     b: impl FnOnce() -> B + Send,
 ) -> (A, B) {
     if par {
-        rayon::join(a, b)
+        join(a, b)
     } else {
         (a(), b())
     }
@@ -872,7 +872,7 @@ fn dyn_merge(
     let pl = lp.len() + rq.len();
     let mut p = vec![0; (sl + pl + 1).max(u.len()) + 1];
     let par = lq.len() + rq.len() >= k::bin_split::dyn_merge_par()
-        && rayon::current_thread_index().is_some();
+        && in_section();
     let (_, q) = join2(
         par,
         || mul_dyn(lp, rq, &mut p[sl..sl + pl]),
@@ -913,10 +913,11 @@ pub trait Node: Sized {
 
 // Where a tree stops splitting, and from what size a PARALLEL tree builds a split's halves in
 // parallel (on a pool of two or more threads): a tree's knobs, read once and passed down it.
-// A split started off the pool (the caller's own thread) has to wake it, about 14 us on the M1,
-// so there it also needs `par_work` of limbs times terms: a 2-term tree at 1024 limbs took
-// 15.8 us split against 2.1 us serial. On a pool worker the limb gate alone decides, as it was
-// tuned through exp and ln, whose chunks build their trees on workers.
+// A split started at a caller's top level, from outside the pool, has to wake it, about 14 us on
+// the M1, so there it also needs `par_work` of limbs times terms: a 2-term tree at 1024 limbs
+// took 15.8 us split against 2.1 us serial. Nested in a section the limb gate alone decides, as
+// it was tuned through exp and ln, whose chunks build their trees there. A member of the pool
+// (set_threads) pays no wake at its top level, and is held to the same gate (in_section).
 #[derive(Debug, Clone, Copy)]
 pub struct SplitCutoffs {
     pub leaf_limbs: u64,
@@ -939,7 +940,7 @@ impl SplitCutoffs {
     fn splits(&self, limbs: u64, terms: u64) -> bool {
         limbs >= self.par_limbs
             && rayon::current_num_threads() > 1
-            && (limbs.saturating_mul(terms) >= self.par_work || rayon::current_thread_index().is_some())
+            && (limbs.saturating_mul(terms) >= self.par_work || in_section())
     }
 }
 
@@ -4284,7 +4285,7 @@ impl Shape {
         // The pool matters only to a tree whose root is wide enough to split.
         let wide = self.par && self.est(self.t) >= env.par_limbs;
         let threads = if wide { rayon::current_num_threads() as f64 } else { 1.0 };
-        let off_pool = wide && rayon::current_thread_index().is_none();
+        let off_pool = wide && !in_section();
         // A tree that is one leaf needs no levels.
         let mut level = [(self.t, 1.0f64), (0, 0.0)];
         if is_leaf(self.t) {

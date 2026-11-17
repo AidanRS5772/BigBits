@@ -6,10 +6,14 @@
 //!
 //!   tuning_bias --worker --section S [--rounds R]   time S's items: `name<TAB>median ns<TAB>hash`
 //!   tuning_bias --hash [--section S]                 outputs only: `name<TAB>hash`
-//!   tuning_bias --compare A B [--procs P] [--section S] [--rounds R]
+//!   tuning_bias --compare A B [--procs P] [--section S] [--rounds R] [--b-set-threads N]
 //!       runs executables A and B as workers, alternating over P processes each, and prints per
 //!       item the geometric mean of B/A over the paired processes with a 95% interval, and
 //!       whether their output hashes agree.
+//!   --set-threads N (with --worker or --hash) first makes the process's thread a member of the
+//!       pool (`utils::set_threads`, 0 = every CPU); --b-set-threads N passes it to B's workers
+//!       only, so one executable can be compared with itself as a member. A tree from before
+//!       2026-11-17 has no `set_threads`: delete that line from `main` in the copy.
 //!
 //! Sections: mul, div, sqrt, series (the series evaluators on synthetic series: `synth.rs`),
 //! consts, trans (theta, agm, exp, ln; exp's and ln's items that were "series" until 2026-11-11
@@ -74,11 +78,13 @@ fn worker(section: &str, rounds: usize) {
     }
 }
 
-fn run_worker(exe: &str, section: &str, rounds: usize) -> Vec<(String, f64, String)> {
-    let out = Command::new(exe)
-        .args(["--worker", "--section", section, "--rounds", &rounds.to_string()])
-        .output()
-        .expect("run worker");
+fn run_worker(exe: &str, section: &str, rounds: usize, threads: Option<usize>) -> Vec<(String, f64, String)> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--worker", "--section", section, "--rounds", &rounds.to_string()]);
+    if let Some(n) = threads {
+        cmd.args(["--set-threads", &n.to_string()]);
+    }
+    let out = cmd.output().expect("run worker");
     assert!(out.status.success(), "{exe} failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -89,17 +95,17 @@ fn run_worker(exe: &str, section: &str, rounds: usize) -> Vec<(String, f64, Stri
         .collect()
 }
 
-fn compare(a: &str, b: &str, procs: usize, section: &str, rounds: usize) {
+fn compare(a: &str, b: &str, procs: usize, section: &str, rounds: usize, b_threads: Option<usize>) {
     let mut ra = Vec::new();
     let mut rb = Vec::new();
     for p in 0..procs {
         // Alternate which runs first, so a trend in machine load cancels too.
         if p % 2 == 0 {
-            ra.push(run_worker(a, section, rounds));
-            rb.push(run_worker(b, section, rounds));
+            ra.push(run_worker(a, section, rounds, None));
+            rb.push(run_worker(b, section, rounds, b_threads));
         } else {
-            rb.push(run_worker(b, section, rounds));
-            ra.push(run_worker(a, section, rounds));
+            rb.push(run_worker(b, section, rounds, b_threads));
+            ra.push(run_worker(a, section, rounds, None));
         }
     }
     println!("{:<34} {:>9} {:>16}  hashes", "item (B/A)", "ratio", "95% interval");
@@ -130,6 +136,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let section: String = arg(&args, "--section", "all".to_string());
     let rounds: usize = arg(&args, "--rounds", 11);
+    let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<usize>().ok());
+    if let Some(n) = opt("--set-threads") {
+        big_bits::utils::set_threads(n).expect("--set-threads comes before anything starts the pool");
+        // The pool's threads are starting. A worker sizes its first item's batch from one call,
+        // which read beside them gave batches of a call or two and that item twice its time.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     if args.iter().any(|a| a == "--worker") {
         worker(&section, rounds);
     } else if args.iter().any(|a| a == "--hash") {
@@ -139,13 +152,13 @@ fn main() {
     } else if let Some(i) = args.iter().position(|a| a == "--compare") {
         let procs: usize = arg(&args, "--procs", 6);
         assert!(procs >= 2, "--procs needs at least 2");
-        compare(&args[i + 1], &args[i + 2], procs, &section, rounds);
+        compare(&args[i + 1], &args[i + 2], procs, &section, rounds, opt("--b-set-threads"));
     } else if args.iter().any(|a| a == "--bench") {
         // `cargo bench` passes --bench: print the hashes, the cheapest useful default.
         for mut it in selected(&section) {
             println!("{}\t{:016x}", it.name, (it.run)(true));
         }
     } else {
-        eprintln!("usage: tuning_bias --worker|--hash|--compare A B [--section S] [--procs P] [--rounds R]");
+        eprintln!("usage: tuning_bias --worker|--hash|--compare A B [--section S] [--procs P] [--rounds R] [--set-threads N] [--b-set-threads N]");
     }
 }

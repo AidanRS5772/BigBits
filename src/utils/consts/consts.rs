@@ -14,7 +14,7 @@ use crate::utils::{
     mul::{hi_mul_static, mul_dyn, mul_prim},
     sqrt::{sqrt_approx_dyn, sqrt_approx_static},
     utils::{add_buf, add_mul, buf_len, shl_buf, shr_buf, sub_buf},
-    CapacityError, DynScratch, StaticScratch,
+    section, CapacityError, DynScratch, StaticScratch,
 };
 use crate::tuning::k;
 
@@ -428,8 +428,10 @@ pub(crate) fn pi_build(node: &mut Option<DynNodeHyper<Pi>>, buf: &mut Vec<u64>, 
                 t,
             ));
         };
-        if par {
-            sc.spawn(|_| series());
+        // On one thread the series stays here too: a spawn would start it on the pool's lone
+        // worker beside the root.
+        if par && rayon::current_num_threads() > 1 {
+            sc.spawn(|_| section(series));
         } else {
             series();
         }

@@ -66,9 +66,11 @@ reads them once per tree. Any cutoff is correct.
   are cheap unbalanced products. Static leaves don't grow with N.
 
 **Parallel splits.** The same estimate against `bin_split.dyn_par`, on a pool of two or more
-threads. A split started off the pool (the caller's own thread, which has to wake the pool) also
-needs `bin_split.dyn_par_work` of limbs × terms (`SplitCutoffs::splits`): a 2-term tree at 1024
-limbs took 15.8 µs split against 2.1 serial. On a pool worker the limb gate alone decides. A
+threads. A split started at a caller's top level (`utils::in_section` false; from outside the
+pool it has to wake it) also needs `bin_split.dyn_par_work` of limbs × terms
+(`SplitCutoffs::splits`): a 2-term tree at 1024 limbs took 15.8 µs split against 2.1 serial.
+Nested in a section the limb gate alone decides. A `set_threads` member pays no wake at its top
+level and is held to the same rule (`parallel.md`). A
 merge's two products run in parallel from `bin_split.dyn_merge_par` limbs.
 
 **Merges and finalize.** `Family::products` lists a merge's products (Hyper: P = lp·rq·2^(…) +
@@ -193,7 +195,7 @@ plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`
   finalize (division's equations, or `div1`/`div2` a quotient limb by a Q of one or two limbs:
   Knuth's equation reads 27% high at two). An x-leaf's terms are `step`s. A tree wide enough to
   split has each level's work divided by 1 + gain·(threads − 1) and pays one wake
-  (`bin_split.dyn_wake_ns`) off the pool.
+  (`bin_split.dyn_wake_ns`) at a caller's top level.
 - **One model of a group's size** for Horner and rect: `Shape::group_room`, `whole_group`,
   `group_count`.
 

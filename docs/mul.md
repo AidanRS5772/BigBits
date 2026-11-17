@@ -152,8 +152,9 @@ transform size is at most 15/13 of its target, so the three residue buffers of a
 N limbs, and each convolution's twiddles, second operand and transform scratch, fit 4N + 8 limbs
 (`static_ntt_fits`; schoolbook if they ever don't). Until 2026-11-17 static buffers stopped at N
 and a larger transform (N not 5-smooth) was emulated in chunks. The three primes' convolutions and the
-transforms' internal splits run on rayon behind `mul.ntt_par_conv`, `mul.ntt_par`,
-`mul.ntt_par_radix3` and `mul.ntt_par_radix5`, swept through the NTT entries. In debug builds
+transforms' internal splits are `utils::join`s on rayon (in turn on one thread) behind
+`mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par_radix3` and `mul.ntt_par_radix5`, swept through
+the NTT entries. In debug builds
 `mul_dyn` and `sqr_dyn` assert every NTT result against the residue verifier.
 
 ## The residue verifier (`verify.rs`)

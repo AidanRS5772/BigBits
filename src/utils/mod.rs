@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::MaybeUninit;
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,6 +155,105 @@ const _: () = {
 // [u64; N] slots theta_static keeps for its powers. Its least-work plan must fit (to T = 9) and
 // its parallel plan runs only if it fits too (to T = 6).
 pub const THETA_STATIC_SLOTS: usize = 8;
+
+// The dynamic entries' parallel sections run on rayon's global pool (docs/parallel.md). Every
+// two-way split goes through `join`, and every branch of a section through `section`.
+
+thread_local! {
+    // Whether set_threads made this thread one of the pool's.
+    static MEMBER: Cell<bool> = const { Cell::new(false) };
+    // Whether the running code is a branch of a parallel section.
+    static SECTION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`set_threads`] came after the pool had started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadsError {
+    /// The threads the pool is running with.
+    pub threads: usize,
+}
+
+impl std::fmt::Display for ThreadsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the pool is already running with {} thread(s)", self.threads)
+    }
+}
+
+impl std::error::Error for ThreadsError {}
+
+/// Starts the pool the parallel sections run on with `threads` threads, the calling thread
+/// among them. 1 is single-threaded: nothing is spawned and every call stays on its caller.
+/// 0 is every CPU (or `RAYON_NUM_THREADS`, as rayon reads it).
+///
+/// Call it once, before anything else, from the thread that will call the library. The pool is
+/// rayon's global one, which starts once: at this call, at the library's first parallel section,
+/// or at the program's own first use of rayon, whichever comes first. After that this returns
+/// the count in force and changes nothing.
+///
+/// Without this call the library still runs in parallel, on rayon's pool as rayon starts it, but
+/// a parallel section started on your thread is handed to a pool thread while yours waits: about
+/// 12 us a section on an M1. A member starts its sections in place. Only the calling thread
+/// becomes a member; other threads calling the library work as they would without the call.
+pub fn set_threads(threads: usize) -> Result<(), ThreadsError> {
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).use_current_thread().build_global() {
+        Ok(()) => {
+            MEMBER.set(true);
+            Ok(())
+        }
+        Err(_) => Err(ThreadsError { threads: rayon::current_num_threads() }),
+    }
+}
+
+// Runs f as a branch of a parallel section, on whichever thread takes it.
+pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
+    struct Leave(bool);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            SECTION.set(self.0);
+        }
+    }
+    let _leave = Leave(SECTION.replace(true));
+    f()
+}
+
+// in_section from its parts: in a section's branch, or anywhere on a pool's own worker.
+pub(crate) fn nested(section: bool, member: bool, on_pool: bool) -> bool {
+    section || (!member && on_pool)
+}
+
+/// Whether a parallel section started here would be nested in another. False at a caller's top
+/// level, whether the caller is outside the pool or a member through [`set_threads`]: the gates
+/// and the series' equation treat the two alike, as they were tuned from outside.
+#[doc(hidden)]
+pub fn in_section() -> bool {
+    nested(SECTION.get(), MEMBER.get(), rayon::current_thread_index().is_some())
+}
+
+// a and b, in parallel on the pool.
+pub(crate) fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    join_at(rayon::current_num_threads(), a, b)
+}
+
+// join on a pool of `threads` threads. On one they run in turn where they are: rayon would hand
+// a join started outside the pool to its lone worker and wait for it.
+pub(crate) fn join_at<A, B, RA, RB>(threads: usize, a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    if threads == 1 {
+        return (section(a), section(b));
+    }
+    rayon::join(|| section(a), || section(b))
+}
 
 thread_local! {
     static SCRATCH_POOL: RefCell<Vec<Vec<u64>>> = RefCell::new(Vec::new());

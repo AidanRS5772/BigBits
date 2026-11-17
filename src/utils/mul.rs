@@ -3,7 +3,6 @@ use crate::utils::verify::Residues;
 use crate::tuning::k;
 use crate::utils::{utils::*, *};
 use core::task;
-use rayon::*;
 use rustfft::num_traits::{One, Zero};
 use rustfft::{num_complex::Complex, Fft, FftDirection, FftPlanner};
 use std::arch::asm;
@@ -3362,7 +3361,7 @@ thread_local! {
 
 // One prime's cyclic convolution of a and b (a squared when b is None) into res,
 // whose length is the transform size. The twiddles are a handle cloned out of the
-// cache, which holds no borrow of it: a thread blocked in rayon::join may run
+// cache, which holds no borrow of it: a thread blocked in a join may run
 // another convolution that needs the same cache.
 fn dyn_convolution<P: NTTPrime>(
     cache: &'static LocalKey<DynNTTCache<P>>,
@@ -3389,13 +3388,13 @@ fn dyn_convolution<P: NTTPrime>(
     }
 }
 
-// The three primes' convolutions, on rayon when par.
+// The three primes' convolutions, joined on the pool when par.
 fn dyn_convolutions(a: &[u64], b: Option<&[u64]>, [r1, r2, r3]: [&mut [u64]; 3], par: bool) {
     let mut c1 = || dyn_convolution(&DYN_NTT_CACHE_P1, a, b, r1);
     let mut c2 = || dyn_convolution(&DYN_NTT_CACHE_P2, a, b, r2);
     let mut c3 = || dyn_convolution(&DYN_NTT_CACHE_P3, a, b, r3);
     if par {
-        rayon::join(c1, || rayon::join(c2, c3));
+        join(c1, || join(c2, c3));
     } else {
         c1();
         c2();
@@ -3456,7 +3455,7 @@ fn static_convolutions<const N: usize>(
     let mut c2 = || static_convolution::<N, P2>(a, b, r2);
     let mut c3 = || static_convolution::<N, P3>(a, b, r3);
     if par {
-        rayon::join(c1, || rayon::join(c2, c3));
+        join(c1, || join(c2, c3));
     } else {
         c1();
         c2();
@@ -3609,7 +3608,7 @@ fn ntt_3<P: NTTPrime, D: NTTDir>(
             let ntt0 = || ntt::<P, D>(b0, new_stride, tw, s0);
             let ntt1 = || ntt::<P, D>(b1, new_stride, tw, s1);
             let ntt2 = || ntt::<P, D>(b2, new_stride, tw, s2);
-            rayon::join(ntt0, || rayon::join(ntt1, ntt2));
+            join(ntt0, || join(ntt1, ntt2));
         } else {
             let child_scratch = &mut scratch[..child_scratch_len];
             ntt::<P, D>(b0, new_stride, tw, child_scratch);
@@ -3664,9 +3663,9 @@ fn ntt_5<P: NTTPrime, D: NTTDir>(
             let ntt2 = || ntt::<P, D>(b2, new_stride, tw, s2);
             let ntt3 = || ntt::<P, D>(b3, new_stride, tw, s3);
             let ntt4 = || ntt::<P, D>(b4, new_stride, tw, s4);
-            rayon::join(
-                || rayon::join(ntt0, ntt1),
-                || rayon::join(ntt2, || rayon::join(ntt3, ntt4)),
+            join(
+                || join(ntt0, ntt1),
+                || join(ntt2, || join(ntt3, ntt4)),
             );
         } else {
             let child_scratch = &mut scratch[..child_scratch_len];
@@ -3769,12 +3768,12 @@ fn ntt_convolution<P: NTTPrime>(
 
         if n > k::mul::ntt_par() && ntt_scratch.len() >= 2 * ntt_scratch_len {
             let (a_ntt_scratch, b_ntt_scratch) = ntt_scratch.split_at_mut(ntt_scratch_len);
-            let (mont_a, mont_b) = rayon::join(ntt_a, ntt_b);
+            let (mont_a, mont_b) = join(ntt_a, ntt_b);
             let mont_a_scratch: &mut [Montgomery<P>] =
                 unsafe { std::mem::transmute(a_ntt_scratch) };
             let mont_b_scratch: &mut [Montgomery<P>] =
                 unsafe { std::mem::transmute(&mut b_ntt_scratch[..ntt_scratch_len]) };
-            rayon::join(
+            join(
                 || ntt::<P, NTTForward>(mont_a, 1, tw, mont_a_scratch),
                 || ntt::<P, NTTForward>(mont_b, 1, tw, mont_b_scratch),
             );

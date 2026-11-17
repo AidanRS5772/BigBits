@@ -60,6 +60,17 @@ Squaring, high products and middle products are also available. The middle produ
 - `StaticScratch<N, K, E>` is the static path's scratch: K·N + E uninitialised limbs in the caller's stack frame, so a call pays for the limbs it uses and not for N.
 - Twiddle factors are computed at runtime: cached per thread for dynamic NTTs, built in stack scratch for each static one.
 
+### Threads
+
+Large operations run in parallel on [rayon](https://crates.io/crates/rayon)'s global thread pool, on every CPU by default. Choose once, at startup, from the thread that will call the library:
+
+```rust
+big_bits::utils::set_threads(1).unwrap(); // single-threaded: nothing is spawned
+big_bits::utils::set_threads(0).unwrap(); // every CPU (or RAYON_NUM_THREADS)
+```
+
+The call also makes the calling thread one of the pool's, so a parallel section starts where it is called, not on another thread while the caller waits. Without it the library still uses rayon's pool as rayon starts it.
+
 ## Project layout
 
 ```
