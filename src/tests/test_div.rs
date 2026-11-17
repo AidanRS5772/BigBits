@@ -3,7 +3,7 @@ use crate::utils::div::*;
 use crate::utils::mul::mul_dyn;
 use crate::utils::utils::{add_buf, cmp_buf, dec_buf, inc_buf, shl_buf, shr_buf, sub_buf, trim_lz};
 use crate::tuning::{k, resolved};
-use crate::utils::{ScratchGuard};
+use crate::utils::{DynScratch};
 
 fn knuth_div_dyn(n: &[u64], d: &[u64], q: &mut [u64]) {
     if let Some(request) = division_preflight(n, d, q) {
@@ -961,7 +961,7 @@ fn run_bz_top_block_knuth(n: &mut [u64], d: &[u64], out: &mut [u64]) {
 fn run_bz_top_block_padded(n: &mut [u64], d: &[u64], out: &mut [u64]) {
     let dlen = d.len();
     let qlen = out.len();
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [top_n, q_tmp, div_scratch] = scratch.get_splits([2 * dlen, dlen, dlen]);
 
     top_n[..n.len()].copy_from_slice(n);
@@ -1769,7 +1769,7 @@ fn test_newton_raphson_div_rem_static_boundaries() {
 #[test]
 fn test_newton_raphson_div_static_tight_fit() {
     // n_len == N exactly, with a 5-smooth and a non-5-smooth N; the latter's
-    // near-N remainder product drives the chunked static NTT split.
+    // near-N remainder product takes transforms larger than N.
     fn run<const N: usize>(d_len: usize, seed: u64) {
         let q_len = N - d_len + 1;
         let n = rand_nonzero_vec(N, seed);

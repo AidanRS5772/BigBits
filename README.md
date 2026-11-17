@@ -9,7 +9,7 @@ BigBits is a high-performance arbitrary-precision arithmetic library for Rust. I
 ## Goals
 
 - **Speed.** Use the fastest known algorithm for each operand size and shape, with architecture-specific assembly in the hot inner loops.
-- **Choice of memory model.** Every core operation has a *dynamic* path (heap `Vec<u64>` with pooled scratch space) and a *static* path (`[u64; N]` on the stack, no heap allocation).
+- **Choice of memory model.** Every core operation has a *dynamic* path (heap `Vec<u64>` with pooled scratch space) and a *static* path (buffers of at most N limbs on the stack, no heap allocation).
 - **Ergonomics.** Number types that work with Rust's standard operators and conversions, while still giving access to the low-level buffer routines.
 - **Correctness.** A broad test suite, differential testing against reference models, and exhaustive checks at tricky algorithm boundaries.
 - **Cutoffs from data.** Algorithm switch points are measured per machine by the built-in tuner (`cargo tune`), not hand-set. The reference for each area is in [`docs/`](docs/).
@@ -56,8 +56,9 @@ Squaring, high products and middle products are also available. The middle produ
 
 ### Infrastructure
 
-- `ScratchGuard` is a thread-local, RAII-managed scratch-buffer pool. It reuses allocations across recursive calls.
-- Twiddle factors are cached: fixed at compile time for static NTTs and computed at runtime for dynamic ones.
+- `DynScratch` is a thread-local, RAII-managed scratch-buffer pool. It reuses allocations across recursive calls.
+- `StaticScratch<N, K, E>` is the static path's scratch: K·N + E uninitialised limbs in the caller's stack frame, so a call pays for the limbs it uses and not for N.
+- Twiddle factors are computed at runtime: cached per thread for dynamic NTTs, built in stack scratch for each static one.
 
 ## Project layout
 

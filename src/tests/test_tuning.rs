@@ -95,7 +95,7 @@ fn test_utils_never_read_resolved() {
     let mut hits = Vec::new();
     walk(&root, &mut hits);
     // The scan itself must be able to find a name it looks for.
-    assert!(std::fs::read_to_string(root.join("mod.rs")).unwrap().contains("ScratchGuard"));
+    assert!(std::fs::read_to_string(root.join("mod.rs")).unwrap().contains("DynScratch"));
     assert!(hits.is_empty(), "src/utils reads `resolved::` at {hits:?}");
 }
 

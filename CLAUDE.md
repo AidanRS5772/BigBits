@@ -50,6 +50,7 @@ docs/            the reference for each area
 | `docs/ln_agm.md` | the theta–AGM logarithm's mathematics |
 | `docs/tuning_system.md` | knobs, accessors, `build.rs`, the tuner, the method, invariants, validation |
 | `docs/tuning_implementation.md` | status, what is left, the x86 handoff, everything already tried |
+| `docs/scratch.md` | `DynScratch` and `StaticScratch`: contracts, guard sizes, zero-reliant code, the debug fill |
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
@@ -60,10 +61,14 @@ harnesses still run in a worktree at `faa9971`.
 ## Conventions that hold everywhere
 
 - Buffers are little-endian `u64` limbs. Operands are trimmed; divisors nonzero.
-- **Dynamic** entries (`*_dyn`) take pooled scratch from `ScratchGuard` (`utils/mod.rs`, a
-  thread-local RAII pool). **Static** entries (`*_static<N>`) use `[u64; N]` and assume every input
-  and output has at most N limbs: behaviour past that is out of contract, not a bug. A static entry
-  whose N is too small returns `CapacityError { min_n }` before touching its output.
+- **Dynamic** entries (`*_dyn`) take pooled scratch from `DynScratch` (`utils/mod.rs`, a
+  thread-local RAII pool). **Static** entries (`*_static<N>`) take `StaticScratch<N, K, E>` (K·N + E
+  uninitialised limbs in the caller's frame) and assume every input and output has at most N limbs:
+  behaviour past that is out of contract, not a bug. A static entry whose N is too small returns
+  `CapacityError { min_n }` before touching its output.
+- **Neither scratch is zeroed.** A kernel writes a scratch limb before reading it; a static function
+  fills wherever its dynamic twin does. Debug builds fill static scratch with a pattern, and
+  `test_static_scratch.rs` requires every static entry's output to ignore it (`docs/scratch.md`).
 - A product or quotient into an exactly sized output returns its overflow limb; a wider output
   stores it and returns 0.
 - Exact operations give the same bits under every tuning. Approximate ones (series, exp, ln, AGM,
@@ -185,7 +190,8 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 ## Known issues
 
 - `ln_static_at::<16600>` and `ln_agm_static_at::<16600, 6>` at 16384 output limbs overflow a
-  spawned worker's stack (fine at N = 4200). Not investigated.
+  spawned worker's stack (fine at N = 4200). Not investigated. `exp_static::<16600>` at 16592 limbs
+  does too (seen 2026-11-17 in a build without LTO; the static scratch change didn't move either).
 - Static Hyper binary splitting can panic in `hi_mul_shifted` when an R product is zero.
 - `ln_dyn_at` (the series path) trips `ratio_to_fraction_dyn`'s "finalize expects S < 1" debug
   assertion for X = 1 + δ with a multi-bit δ far below 1, from about 150 output limbs.

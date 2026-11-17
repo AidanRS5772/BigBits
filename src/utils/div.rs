@@ -1,7 +1,7 @@
 use std::arch::asm;
 
 use crate::tuning::k;
-use crate::utils::{mul::*, rows_dispatch, utils::*, Rows, ScratchGuard};
+use crate::utils::{mul::*, rows_dispatch, utils::*, DynScratch, Rows, StaticScratch};
 
 /// Algorithm selected by dispatch or supplied to a prepared division driver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -682,7 +682,7 @@ fn div_prepared_carry_dyn(
                 NrEstimate::Exact => true,
                 NrEstimate::Failed => false,
                 NrEstimate::NeedsCorrection => {
-                    let mut scratch = ScratchGuard::acquire();
+                    let mut scratch = DynScratch::acquire();
                     let [prod, num] = scratch.get_splits([n.len(), n.len()]);
                     num.copy_from_slice(n);
                     nr_exact_correction(num, d, q, prod, &mut |a, b, o| {
@@ -692,7 +692,7 @@ fn div_prepared_carry_dyn(
             }
         };
         let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            f(ScratchGuard::acquire().get(request.q_len + 1))
+            f(DynScratch::acquire().get(request.q_len + 1))
         };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
@@ -705,7 +705,7 @@ fn div_prepared_carry_dyn(
         return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
     }
     let shift = request.normalization_shift;
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [n_work, d_work] = scratch.get_splits([n.len(), if shift == 0 { 0 } else { d.len() }]);
     n_work.copy_from_slice(n);
     let d = if shift == 0 {
@@ -750,7 +750,7 @@ fn div_rem_prepared_carry_dyn(
             }
             // Even a proven quotient needs the windowed product for the remainder.
             let w = d.len() + 1;
-            let mut scratch = ScratchGuard::acquire();
+            let mut scratch = DynScratch::acquire();
             let [prod, rem] = scratch.get_splits([d.len() + q.len().min(w) - 1, w]);
             if !nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
                 mul_dyn(a, b, o);
@@ -762,7 +762,7 @@ fn div_rem_prepared_carry_dyn(
             true
         };
         let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            f(ScratchGuard::acquire().get(request.q_len + 1))
+            f(DynScratch::acquire().get(request.q_len + 1))
         };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
@@ -782,7 +782,7 @@ fn div_rem_prepared_carry_dyn(
     let d = if shift == 0 {
         d
     } else {
-        scratch = ScratchGuard::acquire();
+        scratch = DynScratch::acquire();
         let d_work = scratch.get(d.len());
         shl_top_copy(d, d_work, shift);
         d_work
@@ -815,18 +815,22 @@ pub fn div_prepared_static<const N: usize>(
                 NrEstimate::Exact => true,
                 NrEstimate::Failed => false,
                 NrEstimate::NeedsCorrection => {
-                    let mut prod = [0u64; N];
-                    let mut num = [0u64; N];
-                    let num = &mut num[..n.len()];
+                    let mut scratch = StaticScratch::<N, 2>::new();
+                    // SAFETY: num is copied in whole, and the product writes all of prod.
+                    let [prod, num] = unsafe { scratch.get_splits([n.len(), n.len()]) };
                     num.copy_from_slice(n);
-                    nr_exact_correction(num, d, q, &mut prod[..n.len()], &mut |a, b, o| {
+                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| {
                         mul_static::<N>(a, b, o);
                     })
                 }
             }
         };
         // The full quotient fits too: q_len + 1 <= n.len() <= N.
-        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| f(&mut [0u64; N]);
+        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
+            let mut scratch = StaticScratch::<N>::new();
+            // SAFETY: an attempt that succeeds has written the whole quotient.
+            f(unsafe { scratch.get(request.q_len + 1) })
+        };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
         }
@@ -838,20 +842,20 @@ pub fn div_prepared_static<const N: usize>(
         return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
     }
     let shift = request.normalization_shift;
-    let mut n_work = [0u64; N];
-    n_work[..n.len()].copy_from_slice(n);
-    let n = &mut n_work[..n.len()];
-    let mut d_work;
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: both are copied in whole before the core reads them.
+    let [n_work, d_work] =
+        unsafe { scratch.get_splits([n.len(), if shift == 0 { 0 } else { d.len() }]) };
+    n_work.copy_from_slice(n);
     let d = if shift == 0 {
         d
     } else {
-        d_work = [0u64; N];
-        shl_top_copy(d, &mut d_work[..d.len()], shift);
-        &d_work[..d.len()]
+        shl_top_copy(d, d_work, shift);
+        d_work
     };
     let overflow = match algorithm {
-        DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, RemainderMode::Discard),
-        _ => bz_div_core_static::<N>(n, d, q, shift, RemainderMode::Discard),
+        DivAlg::Knuth => knuth_div_rem_core(n_work, d, q, shift, RemainderMode::Discard),
+        _ => bz_div_core_static::<N>(n_work, d, q, shift, RemainderMode::Discard),
     };
     absorb_div_overflow(q_tail, overflow)
 }
@@ -878,9 +882,9 @@ pub fn div_rem_prepared_static<const N: usize>(
             }
             // Even a proven quotient needs the windowed product for the remainder.
             let w = d.len() + 1;
-            let mut prod = [0u64; N];
-            let mut rem = [0u64; N];
-            let (prod, rem) = (&mut prod[..d.len() + q.len().min(w) - 1], &mut rem[..w]);
+            let mut scratch = StaticScratch::<N, 2>::new();
+            // SAFETY: nr_rem_finish copies n's window into rem and writes prod by the product.
+            let [prod, rem] = unsafe { scratch.get_splits([d.len() + q.len().min(w) - 1, w]) };
             if !nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
                 mul_static::<N>(a, b, o);
             }) {
@@ -891,7 +895,11 @@ pub fn div_rem_prepared_static<const N: usize>(
             true
         };
         // The full quotient fits too: q_len + 1 <= n.len() <= N.
-        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| f(&mut [0u64; N]);
+        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
+            let mut scratch = StaticScratch::<N>::new();
+            // SAFETY: an attempt that succeeds has written the whole quotient.
+            f(unsafe { scratch.get(request.q_len + 1) })
+        };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
         }
@@ -906,13 +914,14 @@ pub fn div_rem_prepared_static<const N: usize>(
         return absorb_div_overflow(q_tail, overflow);
     }
     let shift = request.normalization_shift;
-    let mut d_work;
+    let mut scratch = StaticScratch::<N>::new();
     let d = if shift == 0 {
         d
     } else {
-        d_work = [0u64; N];
-        shl_top_copy(d, &mut d_work[..d.len()], shift);
-        &d_work[..d.len()]
+        // SAFETY: shl_top_copy writes all of d_work.
+        let d_work = unsafe { scratch.get(d.len()) };
+        shl_top_copy(d, d_work, shift);
+        d_work
     };
     let overflow = match algorithm {
         DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, RemainderMode::Restore),
@@ -934,7 +943,7 @@ pub fn rcp_prepared_dyn(d: &[u64], rcp: &mut [u64], algorithm: RcpAlg) {
     }
 
     let sh = d[d.len() - 1].leading_zeros() as u8;
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     if sh == 0 {
         let win = scratch.get(d.len());
         knuth_rcp_normalized(d, rcp, win, 1);
@@ -958,13 +967,15 @@ pub fn rcp_prepared_static<const N: usize>(d: &[u64], rcp: &mut [u64], algorithm
     }
 
     let sh = d[d.len() - 1].leading_zeros() as u8;
-    let mut win = [0u64; N];
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: knuth_rcp_normalized zeroes its window, and shl_top_copy writes all of d_work.
     if sh == 0 {
-        knuth_rcp_normalized(d, rcp, &mut win[..d.len()], 1);
+        let win = unsafe { scratch.get(d.len()) };
+        knuth_rcp_normalized(d, rcp, win, 1);
     } else {
-        let mut d_work = [0u64; N];
-        shl_top_copy(d, &mut d_work[..d.len()], sh);
-        knuth_rcp_normalized(&d_work[..d.len()], rcp, &mut win[..d.len()], 1u64 << sh);
+        let [d_work, win] = unsafe { scratch.get_splits([d.len(), d.len()]) };
+        shl_top_copy(d, d_work, sh);
+        knuth_rcp_normalized(d_work, rcp, win, 1u64 << sh);
     }
 }
 // Algorithm 3's 11-bit first estimates, floor((2^19 - 3 2^8) / d9) for d's top 9 bits d9.
@@ -1441,7 +1452,7 @@ fn bz_div_core_dyn(
 ) -> u64 {
     let dlen = d.len();
     let top = dyn_bz_top_padded(dlen, (n.len() - dlen) % dlen + 1);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [top_n, s] = scratch.get_splits([if top { 2 * dlen } else { 0 }, 2 * dlen]);
     let mul = |a: &mut [u64], b: &[u64], o: &mut [u64]| {
         mul_dyn(a, b, o);
@@ -1449,6 +1460,9 @@ fn bz_div_core_dyn(
     bz_div_core(n, d, out, shift, mode, top.then_some(top_n), s, mul)
 }
 
+// bz_div_core_dyn on stack scratch, in the smallest frame this shape needs: d.len() limbs of 2/1
+// scratch, or 4 d.len() with the padded top block (which only fits 2 N for a divisor of at most
+// N / 2 limbs).
 fn bz_div_core_static<const N: usize>(
     n: &mut [u64],
     d: &[u64],
@@ -1457,17 +1471,35 @@ fn bz_div_core_static<const N: usize>(
     mode: RemainderMode,
 ) -> u64 {
     let dlen = d.len();
+    let top = use_bz_for_top_block(dlen, (n.len() - dlen) % dlen + 1);
+    match (top, dlen <= N / 2) {
+        (false, _) => bz_div_core_on::<N, 1>(n, d, out, shift, mode, false),
+        (true, true) => bz_div_core_on::<N, 2>(n, d, out, shift, mode, true),
+        (true, false) => bz_div_core_on::<N, 4>(n, d, out, shift, mode, true),
+    }
+}
+
+// Its own frame for each K, so a call holds only the guard it picked.
+#[inline(never)]
+fn bz_div_core_on<const N: usize, const K: usize>(
+    n: &mut [u64],
+    d: &[u64],
+    out: &mut [u64],
+    shift: u8,
+    mode: RemainderMode,
+    top: bool,
+) -> u64 {
+    let dlen = d.len();
     let mul = |a: &mut [u64], b: &[u64], o: &mut [u64]| {
         mul_static::<N>(a, b, o);
     };
-    let mut scratch = [0u64; N];
-    if dlen <= N / 2 && use_bz_for_top_block(dlen, (n.len() - dlen) % dlen + 1) {
-        let mut top_n = [0u64; N];
-        let (top_n, s) = (&mut top_n[..2 * dlen], &mut scratch[..2 * dlen]);
-        bz_div_core(n, d, out, shift, mode, Some(top_n), s, mul)
-    } else {
-        bz_div_core(n, d, out, shift, mode, None, &mut scratch[..dlen], mul)
-    }
+    let mut scratch = StaticScratch::<N, K>::new();
+    // SAFETY: bz_div_core copies the top block into top_n and zeroes the rest of it, and the 2/1
+    // steps write the scratch they read, as the pooled scratch needs too.
+    let [top_n, s] = unsafe {
+        scratch.get_splits(if top { [2 * dlen, 2 * dlen] } else { [0, dlen] })
+    };
+    bz_div_core(n, d, out, shift, mode, top.then_some(top_n), s, mul)
 }
 
 pub fn nr_rcp_schedule(p_target: usize, sizes: &mut [usize; 64]) -> usize {
@@ -1812,7 +1844,7 @@ fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCar
     // The widest refinement reads 2p + 1 divisor limbs and may extend its band one past that.
     let pen_p = if steps >= 2 { sizes[1] } else { 1 };
     let d_len = 2 * pen_p + 1;
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] = scratch
         .get_splits([
             x_len,
@@ -1871,63 +1903,59 @@ fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCar
     estimate
 }
 
+// nr_quo_est_dyn on stack scratch, with no carried reciprocal.
 fn nr_quo_est_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> NrEstimate {
     let Some((h, l)) = nr_split(n.len(), q.len()) else {
         return NrEstimate::Failed;
     };
     // n.len() <= N by the prepared capacity check and 2h + 1 <= n.len(), so every window fits.
     debug_assert!(2 * h + 1 <= N);
-    let mut x = [0u64; N];
-    let x = &mut x[..h + 3];
-    let sh = d[d.len() - 1].leading_zeros() as u8;
-    let reciprocal_ok = {
-        let mut sizes = [0usize; 64];
-        let steps = nr_rcp_schedule(x.len() - 1, &mut sizes);
-        let pen_p = if steps >= 2 { sizes[1] } else { 1 };
-        let d_len = 2 * pen_p + 1;
-        let mut err = [0u64; N];
-        let mut cor = [0u64; N];
-        let mut seed_n = [0u64; 4];
-        let mut d_work = [0u64; N];
-        let d_work = &mut d_work[..d_len];
-        shl_top_copy(d, d_work, sh);
-        nr_rcp_chain(
-            d_work,
-            x,
-            &mut err[..d_len + 1],
-            &mut cor[..d_len + 1],
-            &mut seed_n,
-            &sizes[..steps],
-            &mut |a, b, o| mid_mul_static::<N>(a, b, o),
-            &mut |a, b, o| hi_mul_static::<N>(a, b, o),
-        )
+    let x_len = h + 3;
+    let mut sizes = [0usize; 64];
+    let steps = nr_rcp_schedule(x_len - 1, &mut sizes);
+    let pen_p = if steps >= 2 { sizes[1] } else { 1 };
+    let d_len = 2 * pen_p + 1;
+    // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 12h + 38 limbs at most.
+    let mut scratch = StaticScratch::<N, 6, 64>::new();
+    // SAFETY: x is zeroed and d_work copied in just below; the chain and the refinement write the
+    // rest before reading it, as nr_quo_est_dyn's pooled scratch needs too.
+    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] = unsafe {
+        scratch.get_splits([
+            x_len,
+            x_len,
+            h + 3,
+            h + 4,
+            l + 5,
+            d_len + 1,
+            d_len + 1,
+            4,
+            d_len,
+            2 * h + 1,
+            2 * h + 1,
+        ])
     };
+    let sh = d[d.len() - 1].leading_zeros() as u8;
+    x.fill(0);
+    shl_top_copy(d, d_work, sh);
+    let (mut mid, mut short) = (
+        |a: &[u64], b: &[u64], o: &mut [u64]| mid_mul_static::<N>(a, b, o),
+        |a: &[u64], b: &[u64], o: &mut [u64]| hi_mul_static::<N>(a, b, o),
+    );
     // The static seed can't safely outgrow N, so BZ retries instead.
-    if !reciprocal_ok {
+    if !nr_rcp_chain(
+        d_work,
+        x,
+        rcp_err,
+        rcp_cor,
+        seed_n,
+        &sizes[..steps],
+        &mut mid,
+        &mut short,
+    ) {
         return NrEstimate::Failed;
     }
-    let mut x_norm = [0u64; N];
-    let mut d_top = [0u64; N];
-    let mut n_top = [0u64; N];
-    let mut hq = [0u64; N];
-    let mut err = [0u64; N];
-    let mut corr = [0u64; N];
     nr_refine_quo(
-        n,
-        d,
-        sh,
-        x,
-        &mut x_norm[..h + 3],
-        &mut d_top[..2 * h + 1],
-        &mut n_top[..2 * h + 1],
-        &mut hq[..h + 3],
-        &mut err[..h + 4],
-        &mut corr[..l + 5],
-        q,
-        h,
-        l,
-        &mut |a, b, o| mid_mul_static::<N>(a, b, o),
-        &mut |a, b, o| hi_mul_static::<N>(a, b, o),
+        n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l, &mut mid, &mut short,
     )
 }
 
@@ -2000,7 +2028,7 @@ fn nr_rcp_attempt_dyn(d: &[u64], rcp: &mut [u64]) -> bool {
     let mut sizes = [0usize; 64];
     let steps = nr_rcp_schedule(work_len - 1, &mut sizes);
     let d_len = 2 * if steps >= 2 { sizes[1] } else { 1 } + 1;
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [work, err, cor, seed_n, d_work] =
         scratch.get_splits([work_len, d_len + 1, d_len + 1, work_len.min(2) + 2, d_len]);
     work.fill(0);
@@ -2029,35 +2057,35 @@ fn nr_rcp_attempt_static<const N: usize>(d: &[u64], rcp: &mut [u64]) -> bool {
     let steps = nr_rcp_schedule(work_len - 1, &mut sizes);
     let pen_p = if steps >= 2 { sizes[1] } else { 1 };
     let d_len = 2 * pen_p + 1;
-    // Work and the last divisor window reach up to N + 3 limbs, past N only with d's low zero
-    // padding (which mid_mul_static accepts). Bands stop a couple of limbs past p + 1, so the cap
-    // at N only rejects bands that never occur, unless N is tiny, when Knuth retries.
+    // Work and the last divisor window reach up to N + 3 limbs, d's low zero padding past N. The
+    // bands are hi_mul_static's operands, so they stay within N: they stop a couple of limbs past
+    // p + 1, and the cap only rejects bands that never occur, unless N is tiny, when Knuth retries.
     debug_assert!(d.len() <= N);
     let err_len = (d_len + 1).min(N);
     if pen_p + 2 > err_len {
         return false;
     }
-    let mut work = [[0u64; N]; 2];
-    let mut d_work = [[0u64; N]; 2];
-    let (work, d_work) = (work.as_flattened_mut(), d_work.as_flattened_mut());
-    let mut err = [0u64; N];
-    let mut cor = [0u64; N];
-    let mut seed_n = [0u64; 4];
-    shl_top_copy(d, &mut d_work[..d_len], sh);
+    let mut scratch = StaticScratch::<N, 4, 16>::new();
+    // SAFETY: work is zeroed and d_work copied in just below; the chain writes the rest before
+    // reading it, as nr_rcp_attempt_dyn's pooled scratch needs too.
+    let [work, err, cor, seed_n, d_work] =
+        unsafe { scratch.get_splits([work_len, err_len, err_len, work_len.min(2) + 2, d_len]) };
+    work.fill(0);
+    shl_top_copy(d, d_work, sh);
     if !nr_rcp_chain(
-        &d_work[..d_len],
-        &mut work[..work_len],
-        &mut err[..err_len],
-        &mut cor[..err_len],
-        &mut seed_n,
+        d_work,
+        work,
+        err,
+        cor,
+        seed_n,
         &sizes[..steps],
         &mut |a, b, o| mid_mul_static::<N>(a, b, o),
         &mut |a, b, o| hi_mul_static::<N>(a, b, o),
-    ) || shl_buf(&mut work[..work_len], sh) != 0
+    ) || shl_buf(work, sh) != 0
     {
         return false;
     }
-    rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..work_len]);
+    rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
     true
 }
 

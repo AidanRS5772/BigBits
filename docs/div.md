@@ -34,7 +34,8 @@ quotient width q = M + 1 and the effective divisor width d (after its exact low-
 then runs a prepared driver (`div_prepared_*`, `div_rem_prepared_*`; reciprocals:
 `reciprocal_preflight`, `rcp_prepared_*`). Four division drivers apply operand windows, attempt NR
 and retry through BZ on failure before preparing classical storage; two reciprocal drivers own the
-NR/Knuth choice and retry. Dynamic drivers provide `ScratchGuard` buffers, static ones `[u64; N]`.
+NR/Knuth choice and retry. Dynamic drivers provide `DynScratch` buffers, static ones `StaticScratch`
+(`scratch.md`), cut to the same sizes.
 Tests and benches force `DivAlg`/`RcpAlg` through the same preflight and drivers; the forced-entry
 harnesses live in `src/tests/test_div.rs` and `benches/`, never in the algorithm module.
 
@@ -53,9 +54,10 @@ kernels take multiplication callbacks.
   report success or failure (`NrEstimate`: proven, needs exact correction, failed) and preserve the
   numerator on failure; remainder correction commits only after success. The reciprocal attempt uses
   two internal guard limbs and omits the full `d·rcp` verification product. Its work buffer and last
-  divisor window run up to 3 limbs past R; the static attempt keeps those in `[[u64; N]; 2]`, caps
-  its error bands at N, and relies on the window's limbs past N being zero padding, so static NR
-  completes for every R ≤ N (only N ≤ 3 leaves no room and retries Knuth).
+  divisor window run up to 3 limbs past R; the static attempt holds them in a 4N + 16-limb guard
+  and caps its error bands at N (they are `hi_mul_static`'s operands), so static NR completes for
+  every R ≤ N (only N ≤ 3 leaves no room and retries Knuth). Static BZ pads its top block at any
+  divisor length (to N / 2 only, until 2026-11-17).
 - **Correctness fallbacks** (not performance dispatch): NR division → BZ when estimation or bounded
   correction fails; the reciprocal driver → Knuth when refinement or normalization can't produce a
   usable approximation.
@@ -147,11 +149,13 @@ NR above. There is no BZ reciprocal.
   stores; not looked into). Division's probes are therefore timed at two placements, and the
   tuner's probe builders (`numerator`, `placed_divisor`, `copy_probe`) must keep their order of
   allocation.
-- **Static N.** Static drivers zero-fill `[u64; N]` buffers on every call (about eight for NR, three
-  for BZ). At an N far above the operands a small division mostly times memsets: static NR read
-  3–10× slower than BZ below 400 limbs at N = 16384. Static values are measured with N sized to the
-  operands, and one leaf knob is shared with the dynamic path: `div_rem_static<2048>` at 200/100 is
-  10% slower at the M1's `div.bz` of 99 than at the default 140.
+- **Static N.** Static drivers take uninitialised stack scratch, so a call pays for the limbs it
+  uses and its frame's stack probes, not for N. Until 2026-11-17 they zero-filled `[u64; N]`
+  buffers (about eight for NR, three for BZ) and a small division at a large N mostly timed
+  memsets: static NR read 3–10× slower than BZ below 400 limbs at N = 16384. The static values were
+  measured then, with N sized to the operands, and haven't been remeasured. One leaf knob is shared
+  with the dynamic path: `div_rem_static<2048>` at 200/100 is 10% slower at the M1's `div.bz` of 99
+  than at the default 140.
 - `div_prim2`/`div_prim` are data-dependent: 11–17% slower on fresh data for some divisors, and a
   repeated buffer hides it (the predictor memorises the correction branch).
 - Knuth's equation is fitted from 4-limb divisors and reads 27% high at 2 limbs, 6% at 3.

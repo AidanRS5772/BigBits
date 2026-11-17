@@ -6,8 +6,9 @@ digits, the fold check, the limits) is in `fft_precision.md`; how the knobs are 
 
 ## Entries and contracts
 
-Buffers are little-endian `u64` limbs. Dynamic entries take pooled scratch (`ScratchGuard`); static
-entries take `[u64; N]` and assume every input and output has at most N limbs.
+Buffers are little-endian `u64` limbs. Dynamic entries take pooled scratch (`DynScratch`); static
+entries take stack scratch (`StaticScratch<N, K, E>`, `scratch.md`) and assume every input and
+output has at most N limbs.
 
 | Operation | Dynamic | Static |
 |---|---|---|
@@ -27,9 +28,10 @@ entries take `[u64; N]` and assume every input and output has at most N limbs.
   limb past a transform size can cost 2×. The static guard is clamped so the split paths' low
   buffers fit N; windows from `out.len() = N − 1` are exact, which static `series` merges rely on.
 - **Middle products** take exactly `long[2n−1] × short[n] → out[n]`; callers materialize any low zero
-  padding. `ntt_mid_mul_static` also accepts a `long` that passes N by low zero limbs
-  (`long = T·B^z`): it convolves T at the unchanged transform size and reads the band z coefficients
-  lower, bit-identical to the dynamic product. Both NTT middle products size each prime's transform
+  padding. `ntt_mid_mul_static` is `ntt_mid_mul_dyn` on stack scratch, bit-identical to it, while
+  its three transforms fit the guards: a short operand to about N / 2 limbs, which covers a `long`
+  of N limbs and the three past N that Newton's divisor windows reach. Past that, and below three
+  limbs, it is `mid_mul_buf`. Both NTT middle products size each prime's transform
   for 2n + 1 coefficients (`mid_ntt_size`), because the accumulation reads two coefficients below
   the band. The FFT band holds the value to about 2^34 units of its lowest limb, which can flip a
   run of zeros or ones: compare middle products by value, never limb by limb.
@@ -94,7 +96,8 @@ its rows kernel above (`mul.hi_sqr_row` for squares); the guarded product takes 
 partial cutoffs.
 
 **Middle products.** Dynamic: `mid_mul_buf` below `mul.fft_mid`, the FFT to `FFT_MID_16BIT_CUTOFF`
-(65533 short limbs), then the NTT. Static: `mid_mul_buf` below `mul.ntt_mid`, then the NTT.
+(65533 short limbs), then the NTT. Static: `mid_mul_buf` below `mul.ntt_mid`, then the NTT (which
+falls back to `mid_mul_buf` for a short operand past about N / 2).
 
 ## Karatsuba
 
@@ -104,6 +107,11 @@ zero), so `find_karatsuba_scratch` reserves nothing for it. `chunking_karatsuba`
 up to 2s − 2 limbs, which lands on the Chunking/Recurse boundary. Three silent wrong-result bugs
 lived here (`fixed_bugs.md`); random operands reach none of them. Any change near this buffer
 arithmetic needs structured operands (zero halves, powers of two) against schoolbook `mul_buf`.
+
+The static entries are the dynamic ones on stack scratch: `karatsuba_entry_static` gives
+`karatsuba_mul` up to 2N limbs (a product that fits N asks for under 2N), and
+`karatsuba_sqr_entry_static` N + 192. Until 2026-11-17 their scratch stopped at N and static-only
+variants covered the shapes that needed more.
 
 ## The 16-bit FFT
 
@@ -137,10 +145,13 @@ Real FFT through `rustfft` on 16-bit digits. Details and evidence: `fft_precisio
 ## The NTT
 
 Montgomery arithmetic over three NTT-friendly primes (P1, P2, P3), recombined by CRT. Radix-2, -3
-and -5 butterflies, so transform sizes are 5-smooth. Twiddles: `StaticNTTTwidles<N, P>` at compile
-time; `DynNTTTwidles<P>` computed at run time and cached per thread by size. Static entries handle
-transforms larger than N (N not 5-smooth) through `ntt_chunked_convolution`, which emulates the
-declared size with rescaled sub-transforms clamped to N. The three primes' convolutions and the
+and -5 butterflies, so transform sizes are 5-smooth. Twiddles: `DynNTTTwidles<P>`, computed at run
+time and cached per thread by size; `SliceNTTTwidles<P>`, built for one static convolution in its
+stack scratch. The static entries are the dynamic ones on that scratch (`static_convolutions`): a
+transform size is at most 15/13 of its target, so the three residue buffers of a product that fits
+N limbs, and each convolution's twiddles, second operand and transform scratch, fit 4N + 8 limbs
+(`static_ntt_fits`; schoolbook if they ever don't). Until 2026-11-17 static buffers stopped at N
+and a larger transform (N not 5-smooth) was emulated in chunks. The three primes' convolutions and the
 transforms' internal splits run on rayon behind `mul.ntt_par_conv`, `mul.ntt_par`,
 `mul.ntt_par_radix3` and `mul.ntt_par_radix5`, swept through the NTT entries. In debug builds
 `mul_dyn` and `sqr_dyn` assert every NTT result against the residue verifier.

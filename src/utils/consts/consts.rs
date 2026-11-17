@@ -14,7 +14,7 @@ use crate::utils::{
     mul::{hi_mul_static, mul_dyn, mul_prim},
     sqrt::{sqrt_approx_dyn, sqrt_approx_static},
     utils::{add_buf, add_mul, buf_len, shl_buf, shr_buf, sub_buf},
-    CapacityError, ScratchGuard,
+    CapacityError, DynScratch, StaticScratch,
 };
 use crate::tuning::k;
 
@@ -198,7 +198,7 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
     fn share<S: BBPSeries>(node: &mut Option<DynNodeBBP<S>>, n: u64, w: (u64, i64), t: &mut [u64]) {
         let s = bin_split_extend(&LN2_CTX, node, 0, n);
         let sh = (LN2_CTX.0 * (s.b - s.a)) as i64;
-        let mut scratch = ScratchGuard::acquire();
+        let mut scratch = DynScratch::acquire();
         let dq = scratch.get(t.len() + 3);
         ln2_share((&s.p, &s.q, sh), w, dq, t, ratio_to_fraction_dyn);
     }
@@ -213,7 +213,7 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
         k::consts::dyn_ln2_par(),
         k::consts::dyn_ln2_par_half(),
     );
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [t1, t2, t3, t4] = scratch.get_splits([len; 4]);
     let (s1, s2, s3, s4) = nodes;
     let [w1, w2, w3, w4] = LN2_W;
@@ -245,8 +245,9 @@ pub fn ln2_dyn(out: &mut [u64]) {
 #[inline(never)]
 fn ln2_share_static<const N: usize, S: BBPSeries>(n: u64, w: (u64, i64), len: usize) -> [u64; N] {
     let s = bin_split::<StaticNodeBBP<N, S>>(&LN2_CTX, 0, n);
-    let (mut dq, mut t) = ([0; N], [0; N]);
-    let dq = &mut dq[..(len + 3).min(N)];
+    let (mut dq, mut t) = (StaticScratch::<N>::new(), [0; N]);
+    // SAFETY: the share writes dq before reading it, as ln2_build's pooled one needs too.
+    let dq = unsafe { dq.get((len + 3).min(N)) };
     ln2_share(
         s.ratio(&LN2_CTX),
         w,
@@ -284,14 +285,17 @@ pub(crate) fn ln2_static_sum<const N: usize>(
         &|| ln2_share_static::<N, Ln2S<2, 1>>(n, w3, len),
         &|| ln2_share_static::<N, Ln2S<1, 1>>(n, w4, len),
     ];
-    let mut buf = [0; N];
+    let mut buf = StaticScratch::<N>::new();
+    // SAFETY: zeroed here: the shares add into it.
+    let buf = unsafe { buf.get(len) };
+    buf.fill(0);
     static_jobs::<N, 4, _, _, _>(len >= k::consts::static_ln2_par(), shares, |shares| {
         for t in shares {
-            let carry = add_buf(&mut buf[..len], &t[..len]);
+            let carry = add_buf(buf, &t[..len]);
             debug_assert!(!carry, "ln(2) < 1");
         }
     });
-    out.copy_from_slice(&buf[guard..len]);
+    out.copy_from_slice(&buf[guard..]);
     Ok(())
 }
 
@@ -408,7 +412,7 @@ pub(crate) fn pi_build(node: &mut Option<DynNodeHyper<Pi>>, buf: &mut Vec<u64>, 
         k::consts::dyn_pi_par(),
         k::consts::dyn_pi_par_half(),
     );
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [qt, pt, t, x, root, num] = scratch.get_splits([len, len, len + 1, len + 1, len, 2 * len]);
     let mut den = None;
     rayon::in_place_scope(|sc| {
@@ -459,13 +463,10 @@ fn pi_ratio_static<const N: usize>(f: usize) -> [u64; N] {
     let ctx = StaticHyperCtx::<N>::new(&[1], PI_SHIFT);
     let s = bin_split::<StaticNodeHyper<N, Pi>>(&ctx, 1, pi_end(f));
     debug_assert!(s.is_neg(), "S < 0");
-    let (mut qt, mut t, mut v) = ([0; N], [0; N], [0; N]);
-    let (qt, t) = pi_denominator(
-        s.ratio(&ctx),
-        &mut qt[..f + 1],
-        &mut v[..f + 1],
-        &mut t[..f + 2],
-    );
+    let (mut scratch, mut v) = (StaticScratch::<N, 2>::new(), [0; N]);
+    // SAFETY: pi_denominator writes both before reading them, as pi's pooled ones need too.
+    let [qt, t] = unsafe { scratch.get_splits([f + 1, f + 2]) };
+    let (qt, t) = pi_denominator(s.ratio(&ctx), qt, &mut v[..f + 1], t);
     ratio_to_fraction_static::<N>(qt, t, 0, &mut v[..f + 1]);
     v
 }
@@ -476,8 +477,9 @@ pub(crate) fn pi_static_sum<const N: usize>(out: &mut [u64]) -> Result<(), Capac
         return Err(CapacityError { min_n: f + 3 });
     }
     let sqrt = || {
-        let (mut x, mut root) = ([0; N], [0; N]);
-        pi_root(&mut x[..f + 2], &mut root[..f + 1], sqrt_approx_static::<N>);
+        let (mut x, mut root) = (StaticScratch::<N>::new(), [0; N]);
+        // SAFETY: pi_root writes x before taking its root, as pi's pooled one needs too.
+        pi_root(unsafe { x.get(f + 2) }, &mut root[..f + 1], sqrt_approx_static::<N>);
         root
     };
     let jobs: [&(dyn Fn() -> [u64; N] + Sync); 2] = [&|| pi_ratio_static::<N>(f), &sqrt];
@@ -485,11 +487,13 @@ pub(crate) fn pi_static_sum<const N: usize>(out: &mut [u64]) -> Result<(), Capac
         (r.next().unwrap(), r.next().unwrap())
     });
 
-    let mut buf = [0; N];
+    let mut buf = StaticScratch::<N>::new();
+    // SAFETY: the product writes its window, and its top limb goes above it.
+    let buf = unsafe { buf.get(f + 1) };
     let top = hi_mul_static::<N>(&root[..f + 1], &v[..f + 1], &mut buf[..f]);
     debug_assert_eq!(top, 3);
     buf[f] = top;
-    out.copy_from_slice(&buf[1..f + 1]);
+    out.copy_from_slice(&buf[1..]);
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use super::{rand_vec, to_u128};
 use crate::utils::utils::*;
-use crate::utils::ScratchGuard;
+use crate::utils::DynScratch;
 use std::cmp::Ordering::*;
 
 // ─── trim_lz ────────────────────────────────────────────────────────────────
@@ -566,7 +566,7 @@ fn test_sub_prim_borrow_stays_within_slice() {
 #[test]
 #[should_panic(expected = "scratch split size overflow")]
 fn test_scratch_splits_reject_size_overflow() {
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let _ = scratch.get_splits([usize::MAX, 1]);
 }
 

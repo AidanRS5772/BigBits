@@ -9,7 +9,7 @@ use crate::utils::{
         add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, fold_mod_bnm1, shl_buf, shr_buf,
         sub_buf, sub_mod_bnm1,
     },
-    ScratchGuard, FFT_BNM1_16BIT_CUTOFF,
+    DynScratch, StaticScratch, FFT_BNM1_16BIT_CUTOFF,
 };
 
 // x -= q_sqr; if that went negative, moves the remainder from s to s - 1 (rem + 2s - 1) and returns
@@ -277,7 +277,7 @@ fn zimmerman_sqrt_entry(
         .filter(|&m| m <= FFT_BNM1_16BIT_CUTOFF);
     let mut scratch;
     let residues = if let Some(m) = modulus {
-        scratch = ScratchGuard::acquire();
+        scratch = DynScratch::acquire();
         let [x_hat, s_sqr] = scratch.get_splits([m, m]);
         fold_mod_bnm1(x, x_hat);
         x_hat.rotate_right(2 * s_len - x_len);
@@ -407,7 +407,7 @@ fn sqrt_dyn_output(x: &mut [u64], s: &mut [u64], output: SqrtOutput, wrapped_cut
         if s.len() < knobs.rcp_carry {
             &mut dyn_div
         } else {
-            carry_scratch = ScratchGuard::acquire();
+            carry_scratch = DynScratch::acquire();
             carry = RcpCarry::new(carry_scratch.get(s.len() / 8 + 8));
             carried = |n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool| {
                 if remainder {
@@ -426,7 +426,7 @@ fn sqrt_dyn_output(x: &mut [u64], s: &mut [u64], output: SqrtOutput, wrapped_cut
             div,
             &mut sqr_dyn,
             &mut |square_len, finish| {
-                let mut guard = ScratchGuard::acquire();
+                let mut guard = DynScratch::acquire();
                 finish(guard.get(square_len));
             },
             knobs,
@@ -452,8 +452,9 @@ fn sqrt_static_output<const N: usize>(x: &mut [u64], s: &mut [u64], output: Sqrt
             &mut static_div::<N>,
             &mut sqr_static::<N>,
             &mut |square_len, finish| {
-                let mut s_lo_sqr = [0_u64; N];
-                finish(&mut s_lo_sqr[..square_len]);
+                let mut scratch = StaticScratch::<N>::new();
+                // SAFETY: finish writes the low square over it before comparing.
+                finish(unsafe { scratch.get(square_len) });
             },
             knobs,
         );

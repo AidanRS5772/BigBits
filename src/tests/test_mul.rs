@@ -771,9 +771,6 @@ fn test_montgomery_public_arithmetic_paths() {
     let mont: &[Montgomery<P1>] = unsafe { std::mem::transmute(&res[..]) };
     let got: Vec<u64> = mont.iter().map(|&m| m.from()).collect();
     assert_eq!(&got[..3], &[8, 22, 15]);
-
-    assert_eq!(find_ntt_size_for_split::<24, P1>(), 24);
-    assert_eq!(find_ntt_size_for_split::<25, P2>(), 25);
 }
 
 #[test]
@@ -3033,7 +3030,7 @@ fn test_ntt_mid_mul_static_zero_padded_long_matches_dyn() {
         run::<408>(1, seed);
         run::<407>(2, seed);
         run::<406>(3, seed);
-        // N = 2043 isn't 5-smooth, so its sub-transforms are clamped smaller.
+        // N = 2043 isn't 5-smooth, so its transforms pass N.
         run::<2043>(2, seed);
         run::<2044>(3, seed);
     }
@@ -3074,7 +3071,7 @@ fn test_ntt_mid_mul_exact_size_transform() {
             );
         }
     }
-    // long = T B^z past N, through the static path's chunked convolution.
+    // long = T B^z past N, whose transforms pass N too.
     fn run_padded<const N: usize>(z: usize) {
         let n = (N + 1 + z) / 2;
         for seed in 0u64..3 {
@@ -3100,16 +3097,6 @@ fn test_ntt_mid_mul_exact_size_transform() {
     }
     run_padded::<373>(2);
     run_padded::<1213>(2);
-}
-
-#[test]
-#[should_panic(expected = "long past N must be low zero padding")]
-fn test_ntt_mid_mul_static_rejects_nonzero_long_past_n() {
-    const N: usize = 406;
-    let long = rand_nonzero_vec(N + 3, 8600);
-    let short = rand_nonzero_vec((N + 4) / 2, 8601);
-    let mut out = vec![0u64; short.len()];
-    ntt_mid_mul_static::<N>(&long, &short, &mut out);
 }
 
 #[test]
@@ -3319,13 +3306,13 @@ fn test_sqr_static_ntt_dispatch() {
     assert_eq_result(&out, c, &exp_buf, exp_carry, "sqr_static NTT dispatch");
 }
 
-// ─── Section 14: Static NTT Mul Split Paths ─────────────────────────────────
+// ─── Section 14: Static NTT Mul, Transforms Past N ──────────────────────────
 
 #[test]
 fn test_mul_static_ntt_split() {
-    // mul_static::<128> with balanced ~50-limb inputs should hit NTT path,
-    // potentially triggering the split convolution when find_ntt_size > N.
-    // Also test with smaller N to force the split path.
+    // mul_static::<128> with balanced ~50-limb inputs should hit the NTT path,
+    // with a transform larger than N when find_ntt_size > N. Also a smaller N,
+    // where it always is.
     for seed in 0u64..3 {
         let n = 50 + seed as usize * 5;
         let a = rand_nonzero_vec(n, seed + 8100);
@@ -3381,8 +3368,9 @@ fn test_ntt_static_split_regression() {
     let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt static direct");
 
-    // N = 23 is not 5-smooth: find_ntt_size(out_len) > N forces the chunked
-    // split path, balanced and unbalanced.
+    // N = 23 is not 5-smooth: find_ntt_size(out_len) > N, balanced and
+    // unbalanced. (The static NTT emulated such a transform in chunks until its
+    // scratch could hold it whole.)
     let a = rand_nonzero_vec(12, 8470);
     let b = rand_nonzero_vec(12, 8480);
     let mut out = vec![0u64; 23];
@@ -3536,7 +3524,8 @@ fn test_karatsuba_static_entries() {
 #[test]
 fn test_karatsuba_static_fallback_scratch() {
     // Leaves (half + 1 limbs) past the live boundary recurse, so the scratch exceeds N while the
-    // top level's cross term (2 half + 1) still fits it. The size comes from the boundary and N
+    // top level's cross term (2 half + 1) still fits it: the shape that took a separate cross
+    // buffer until the static entries' scratch could pass N. The size comes from the boundary and N
     // from the sizes below, so any preset's table works.
     fn mul_at<const N: usize>(n: usize) {
         let (a, b) = (rand_nonzero_vec(n, 8950), rand_nonzero_vec(n, 8960));
@@ -3607,8 +3596,7 @@ fn test_karatsuba_static_chunking_scratch_fallback() {
         return;
     }
 
-    // Exact scratch capacity must use the ordinary chunking path, not the
-    // separate-cross fallback intended for balanced recursion.
+    // Scratch of exactly N limbs, on chunking Karatsuba.
     assert_eq!(find_karatsuba_scratch(134, 64), 204);
     check::<204>(134, 64, 12_000, "static chunking exact scratch capacity");
 

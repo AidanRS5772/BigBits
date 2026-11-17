@@ -14,6 +14,7 @@ pub(crate) mod test_div;
 mod test_mul;
 mod test_agm;
 mod test_sqrt;
+mod test_static_scratch;
 mod test_theta;
 mod test_theta_plan;
 mod test_trans;
@@ -26,6 +27,12 @@ use crate::utils::mul::{mul_buf, mul_vec};
 use crate::utils::utils::{add_buf, eq_buf, sub_buf, trim_lz};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+
+// Held by every test that swaps StaticScratch's debug fill pattern, so one never reads another's.
+// The patterns they set are never 0: a zero fill would hide zero-reliant code from the tests
+// running beside them.
+#[cfg(debug_assertions)]
+pub(super) static SCRATCH_POISON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Decode a small buffer (≤2 limbs) to u128 for easy expected-value arithmetic.
 pub(super) fn to_u128(buf: &[u64]) -> u128 {

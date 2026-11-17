@@ -8,7 +8,7 @@ use crate::utils::{
         school_at, HiEq, MulEq,
     },
     utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
-    CapacityError, ScratchGuard,
+    CapacityError, DynScratch, StaticScratch,
 };
 
 pub(crate) fn join2<A: Send, B: Send>(
@@ -662,8 +662,9 @@ fn hi_mul_from<const N: usize>(a: &[u64], b: &[u64], e: u64, out: &mut [u64]) ->
 #[cold]
 #[inline(never)]
 fn hi_mul_shifted<const N: usize>(x: &[u64], y: &[u64], out: &mut [u64]) -> u64 {
-    let mut s = [0; N];
-    let s = &mut s[..x.len()];
+    let mut s = StaticScratch::<N>::new();
+    // SAFETY: x is copied over all of it.
+    let s = unsafe { s.get(x.len()) };
     s.copy_from_slice(x);
     shl_buf(s, x[x.len() - 1].leading_zeros() as u8);
     hi_mul_static::<N>(s, y, out)
@@ -773,7 +774,7 @@ pub fn ratio_to_fraction_dyn(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) 
     let (p, q) = (&p[kp..], &q[kq..]);
     let e = 64 * (len + kp) as i64 - 64 * kq as i64 - shift;
 
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let n = if e >= 0 {
         let (w, v) = split_sh(e as u64);
         let n = scratch.get(w + p.len() + 1);
@@ -807,8 +808,9 @@ pub fn ratio_to_fraction_static<const N: usize>(p: &[u64], q: &[u64], shift: i64
         return;
     }
 
-    let (mut x, mut y) = ([0; N], [0; N]);
-    let x = &mut x[..len + 2];
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: the reciprocal writes all of x; y is the high product's window and its top limb.
+    let [x, y] = unsafe { scratch.get_splits([len + 2, len + 2]) };
     rcp_static::<N>(q, x);
     let bits = 64 * (q.len() + x.len() - 1 - len) as i64 + shift;
     // At w = 1 the window below is the whole product, exactly.
@@ -1539,7 +1541,7 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
                 // and r can add two limbs each.
                 let cap = (terms + 1) * (x.len() + if narrow { 1 } else { 4 }) + 1;
                 let mut p = vec![0; cap + words + 1];
-                let mut scratch = ScratchGuard::acquire();
+                let mut scratch = DynScratch::acquire();
                 let [t, tmp] = scratch.get_splits([cap + x.len(); 2]);
                 let exact =
                     |a: &[u64], b: &[u64], ea, _, out: &mut [u64]| (mul_exact(a, b, out), ea);
@@ -1625,7 +1627,10 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
         q: &mut [u64; N],
         r: &mut [u64; N],
     ) -> (usize, usize, usize, u64, u64, bool) {
-        let (mut t, mut tmp) = ([0; N], [0; N]);
+        let mut scratch = StaticScratch::<N, 2>::new();
+        // SAFETY: the kernel writes each before reading it, as the dynamic leaf's pooled pair
+        // needs too.
+        let [t, tmp] = unsafe { scratch.rows() };
         let t_mul = |t: &[u64], x: &[u64], et: u64, e: u64, out: &mut [u64]| {
             if last {
                 let (off, len) = product_at::<N>(t, x, et, e, out);
@@ -1637,9 +1642,9 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
         };
         let k = (shift, x);
         let (p_len, q_len, ep, t, er, neg) = if fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n)) {
-            hyper_x_leaf_terms::<S, false>(a, b, k, p, q, &mut t, &mut tmp, t_mul)
+            hyper_x_leaf_terms::<S, false>(a, b, k, p, q, t, tmp, t_mul)
         } else {
-            hyper_x_leaf_terms::<S, true>(a, b, k, p, q, &mut t, &mut tmp, t_mul)
+            hyper_x_leaf_terms::<S, true>(a, b, k, p, q, t, tmp, t_mul)
         };
         if !last {
             r[..t.len()].copy_from_slice(t);
@@ -2671,9 +2676,9 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     );
     let x = ctx.x.as_deref().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [acc, tmp, xs, zs] = scratch.get_splits([n, n, x.len(), m]);
-    let mut powers = ScratchGuard::acquire();
+    let mut powers = DynScratch::acquire();
     let mut pw = powers.get_split_vec(std::iter::repeat(n).take(m));
     let (bufs, p) = ([acc, tmp, xs], (&mut pw[..], zs));
     hyper_rect::<S>((ctx.shift, x), a, b, zeros, out, bufs, p, hi_mul_dyn)
@@ -3289,7 +3294,9 @@ impl Shape {
             div: groups,
             term: t,
             call: n_groups + 2.0 * t,
-            // A static Horner's [u64; N] arrays: acc and t; acc; acc, tmp and xs.
+            // A static Horner's N-limb buffers (acc and t; acc; acc, tmp and xs), priced as the
+            // zeroed arrays they were when ns_fill was fitted. They are unfilled scratch now, so
+            // this over-charges until the static model is refitted (docs/series.md).
             fill: self.fill(match self.family {
                 Family::BBP => 2.0,
                 Family::Engel => 1.0,
@@ -3357,6 +3364,7 @@ impl Shape {
             product: (mf - 1.0) * f.power + blocks * block,
             term: t,
             call: mf + n_blocks * (2.0 + 2.0 * per_block) + 2.0 * wl as f64 * t,
+            // The powers and Horner's three buffers, priced as zeroed arrays: as horner's.
             fill: self.fill((RECT_MAX_M + 3) as f64),
         }
     }
@@ -3464,7 +3472,8 @@ impl Shape {
             product: merges + leaf_product + finalize,
             term: leaf_terms,
             call: t * leaf_calls + merge_n * (pairs.len() + 1) as f64 + 4.0,
-            // Leaves' and merges' parts, and finalize's reciprocal and product.
+            // Leaves' and merges' parts (arrays, still filled and moved), and finalize's
+            // reciprocal and product (unfilled scratch now, priced as arrays: as horner's).
             fill: self.fill(leaves * leaf_arrays + merge_n * (parts + 1.0) + 4.0),
         }
     }
@@ -4486,7 +4495,7 @@ impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, usize::MAX);
-        let mut scratch = ScratchGuard::acquire();
+        let mut scratch = DynScratch::acquire();
         let [acc, t] = scratch.get_splits([n, n]);
         let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
         horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
@@ -4512,11 +4521,11 @@ impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, N);
-        let (mut acc, mut t) = ([0; N], [0; N]);
-        let kernel = |bit: Bit, budget, acc: &mut [u64]| {
-            horner_bbp::<S>(a, b, bit, budget, acc, &mut t[..n])
-        };
-        horner_run((ctx.0, a, zeros), out, &mut acc[..n], S::SIGNED, kernel)
+        let mut scratch = StaticScratch::<N, 2>::new();
+        // SAFETY: Horner writes both before reading them, as its pooled pair needs too.
+        let [acc, t] = unsafe { scratch.get_splits([n, n]) };
+        let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
+        horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
     }
 }
 
@@ -4542,7 +4551,7 @@ impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let mut scratch = ScratchGuard::acquire();
+        let mut scratch = DynScratch::acquire();
         let acc = scratch.get(horner_room(out.len(), narrow, usize::MAX));
         let kernel = |bit: Bit, budget, acc: &mut [u64]| {
             horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
@@ -4569,11 +4578,13 @@ impl<const N: usize, S: WideEngelSeries> SeriesNode for StaticNodeEngel<N, S> {
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let (n, mut acc) = (horner_room(out.len(), narrow, N), [0; N]);
+        let mut scratch = StaticScratch::<N>::new();
+        // SAFETY: Horner writes its accumulator before reading it, as its pooled one needs too.
+        let acc = unsafe { scratch.get(horner_room(out.len(), narrow, N)) };
         let kernel = |bit: Bit, budget, acc: &mut [u64]| {
             horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
         };
-        horner_run((ctx.0, a, zeros), out, &mut acc[..n], S::SIGNED, kernel)
+        horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
     }
 }
 
@@ -4611,7 +4622,7 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
     fn horner(ctx: &DynHyperCtx, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
         let (n, x) = (horner_room(out.len(), narrow, usize::MAX), ctx.x.as_deref());
-        let mut scratch = ScratchGuard::acquire();
+        let mut scratch = DynScratch::acquire();
         let bufs = scratch.get_splits([n, n, x.map_or(0, <[u64]>::len)]);
         hyper_horner::<S>((ctx.shift, x), a, b, zeros, out, bufs, hi_mul_dyn)
     }
@@ -4664,8 +4675,9 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
         let n = horner_room(out.len(), narrow, N);
         let x = ctx.x.as_ref().map(|(x, l)| &x[..*l]);
-        let (mut acc, mut tmp, mut xs) = ([0; N], [0; N], [0; N]);
-        let bufs = [&mut acc[..n], &mut tmp[..n], &mut xs[..]];
+        let mut scratch = StaticScratch::<N, 3>::new();
+        // SAFETY: Horner writes each before reading it, as its pooled buffers need too.
+        let bufs = unsafe { scratch.get_splits([n, n, x.map_or(0, <[u64]>::len)]) };
         hyper_horner::<S>((ctx.shift, x), a, b, zeros, out, bufs, hi_mul_static::<N>)
     }
 
@@ -4700,10 +4712,12 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
     );
     let (x, l) = ctx.x.as_ref().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
-    let (mut acc, mut tmp, mut xs) = ([0; N], [0; N], [0; N]);
-    let bufs = [&mut acc[..n], &mut tmp[..n], &mut xs[..]];
-    let mut store = [[0; N]; RECT_MAX_M];
-    let mut pw = store.each_mut().map(|p| &mut p[..n]);
+    let (mut scratch, mut store) =
+        (StaticScratch::<N, 3>::new(), StaticScratch::<N, RECT_MAX_M>::new());
+    // SAFETY: rect writes each buffer and each power before reading it, as its pooled ones need
+    // too.
+    let (bufs, mut pw) =
+        unsafe { (scratch.get_splits([n, n, *l]), store.get_splits([n; RECT_MAX_M])) };
     let mut zs = [0; RECT_MAX_M];
     let x = (ctx.shift, &x[..*l]);
     let p = (&mut pw[..m], &mut zs[..m]);

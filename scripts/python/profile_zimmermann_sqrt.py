@@ -30,7 +30,7 @@ def phase(frames, symbol):
         (("add_buf", "sub_buf", "add_asm", "sub_asm", "inc_asm", "dec_asm", "add_prim", "sub_prim", "inc_buf", "dec_buf"), "limb addition/subtraction (shared)"),
         (("shl_", "shr_"), "limb shifts (shared)"),
         (("cmp_buf", "buf_len", "eq_buf"), "comparison/trimming (shared)"),
-        (("ScratchGuard", "SCRATCH_POOL", "RefCell", "alloc::alloc", "__rust_alloc", "__rust_dealloc", "_int_malloc", "malloc", "free"), "scratch/allocation"),
+        (("DynScratch", "SCRATCH_POOL", "RefCell", "alloc::alloc", "__rust_alloc", "__rust_dealloc", "_int_malloc", "malloc", "free"), "scratch/allocation"),
         (("memcpy", "memmove", "memset", "copy_nonoverlapping", "write_bytes"), "memory operations (shared)"),
         (("big_bits::utils::div::",), "division control/other"),
         (("big_bits::utils::sqrt::",), "sqrt control/other"),

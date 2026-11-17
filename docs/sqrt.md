@@ -74,9 +74,10 @@ to 0.922.
   Each top-level cutoff is the best single threshold on root width.
 - **Root and remainder switches later** than the other two modes, because its Zimmermann entry
   always pays for the final low square and the denormalization.
-- **Static N.** Static division and squaring zero `[u64; N]` scratch on every call, so cost grows
-  with N: on the i7 the best `rem` cutoff went from 20 at N = next_pow2(2n) to past 49 at N = 4096.
-  Static cutoffs assume N close to `x.len()`.
+- **Static N.** Until 2026-11-17 static division and squaring zeroed `[u64; N]` scratch on every
+  call, so cost grew with N: on the i7 the best `rem` cutoff went from 20 at N = next_pow2(2n) to
+  past 49 at N = 4096. They take uninitialised stack scratch now (`scratch.md`). The static cutoffs
+  were measured before that, at N close to `x.len()`, and haven't been remeasured.
 - **A/B traps.** Two runs of one binary share heap and code layout: 128-limb roots once read 16%
   faster by luck, and relinking identical code moved `sqrt_dyn` at 16384 limbs by 6%. Randomize the
   heap with a padding global allocator and give the control copy other seeds; past about 1024 limbs

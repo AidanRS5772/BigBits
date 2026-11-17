@@ -16,7 +16,7 @@ use crate::utils::utils::{
     add_buf, add_prim, buf_len, cmp_buf, inc_buf, shl_buf, shr_buf, split_sh, sub_buf, twos_comp,
 };
 use crate::tuning::k;
-use crate::utils::{CapacityError, ScratchGuard, THETA_STATIC_SLOTS};
+use crate::utils::{CapacityError, DynScratch, StaticScratch, THETA_STATIC_SLOTS};
 
 // `$f` called with `$T`, a const generic, set to a usize knob's value `$v`: a const argument in a
 // normal build (where accessors are `const fn`), and in a tune build a match over the knob's valid
@@ -346,7 +346,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     let (z, v, w) = (f.z, f.v, f.w);
     let slot = |width: u64| width.div_ceil(64) as usize + 1;
     let chunks = || exp_chunks(s + 1, end, k::exp::dyn_chunk_min_bits());
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [a, c, mut rs] = scratch.get_splits([v, v + 1, chunks().map(|(_, wd)| slot(wd)).sum()]);
     let mut parts = Vec::new();
     for (s, width) in chunks() {
@@ -360,7 +360,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         [1] => Engel::<Exp>::new(k).zeros(),
         _ => Hyper::<Exp>::new(r, k).expect(EXP_CHUNK).zeros(),
     };
-    let mut results = ScratchGuard::acquire();
+    let mut results = DynScratch::acquire();
     let mut bs = results.get_split_vec(parts.iter().map(|&(r, k)| w - zeros(r, k)));
     // The top bit's series beside the chunks'.
     let (top, _) = join2(
@@ -496,7 +496,7 @@ pub fn exp_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<u64, ExpError> {
 pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u64, ExpError> {
     let o = out.len();
     let fs = exp_sqr(o, sqr_bits);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let bufs = scratch.get_splits([o + 3, (o + 2).max(fs + 1), (o + 1).max(fs + 3)]);
     exp_reduced(
         x,
@@ -520,8 +520,9 @@ fn exp_chunk_static<const N: usize>(
     width: u64,
     w: usize,
 ) -> Option<([u64; N], usize)> {
-    let mut r = [0; N];
-    let (r, k) = chunk_bits(x, e, s, width, &mut r)?;
+    let mut r = StaticScratch::<N>::new();
+    // SAFETY: chunk_bits copies x's limbs in before it reads them.
+    let (r, k) = chunk_bits(x, e, s, width, unsafe { r.get(N) })?;
     let mut b = [0; N];
     let bl = exp_series::<StaticEval<N>>(r, k, w, &mut b);
     Some((b, bl))
@@ -536,16 +537,19 @@ pub fn exp_static_entry<const N: usize>(
     capacity::<N>(out.len() + 3)?;
     let (e, s, f, end) = exp_frame(x, m, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
-    let (mut a, mut c) = ([0; N], [0; N]);
-    let a = &mut a[..v];
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: the top series writes a's low limbs and the rest is zeroed below; exp_combine writes
+    // c before reading it.
+    let [a, c] = unsafe { scratch.get_splits([v, N]) };
     let chunks = || exp_chunks(s + 1, end, k::exp::static_chunk_min_bits());
     let chunk = |(s, width)| exp_chunk_static::<N>(x, e, s, width, w);
     let par = chunks_par(chunks().count(), v, k::exp::static_chunk_par_work(), false);
     // The caller sums the top bit's series while the chunks run.
     static_jobs::<N, MAX_PAR_CHUNKS, _, _, _>(par, chunks().map(|ch| move || chunk(ch)), |bs| {
-        exp_series::<StaticEval<N>>(&[1], s + 1, w, a);
+        let top = exp_series::<StaticEval<N>>(&[1], s + 1, w, a);
+        a[top..].fill(0);
         for (b, bl) in bs.flatten() {
-            exp_combine(a, &b[..bl], z, &mut c, hi_mul_static::<N>);
+            exp_combine(a, &b[..bl], z, c, hi_mul_static::<N>);
         }
     });
     Ok(f.out(a, false, out))
@@ -564,12 +568,14 @@ pub fn exp_static_at<const N: usize>(
 ) -> Result<u64, ExpError> {
     let o = out.len();
     capacity::<N>(o + 3 + (o + 2 > LN2_LIMBS) as usize)?;
-    let (mut xr, mut l2, mut t) = ([0; N], [0; N], [0; N]);
+    let mut scratch = StaticScratch::<N, 3>::new();
+    // SAFETY: exp_reduced writes each before reading it, as exp_dyn_at's pooled buffers need too.
+    let bufs = unsafe { scratch.get_splits([o + 3, N, N]) };
     exp_reduced(
         x,
         m,
         out,
-        [&mut xr[..o + 3], &mut l2, &mut t],
+        bufs,
         sqr_bits,
         |l2| ln2_static_unguarded::<N>(l2).expect("exp_static checks N"),
         div_rem_static::<N>,
@@ -884,7 +890,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let (f, _, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let cq = 2 * ((end + 64).div_ceil(64) as usize + 1) + 3;
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let [nb, db, acc, qn, qd, qq] = scratch.get_splits([v, v, v, cq, cq.max(v + 1), cq.max(v + 1)]);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
     acc.fill(0);
@@ -902,7 +908,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     });
 
     let par = chunks_par(chunks.len(), v, k::ln::dyn_chunk_par_work(), true);
-    let mut results = ScratchGuard::acquire();
+    let mut results = DynScratch::acquire();
     let mut bs = results.get_split_vec(chunks.iter().map(|_| v + 1));
     let (nb, db) = (&*nb, &*db);
     // The tail reuses qq, which the chain is done with.
@@ -910,7 +916,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
         par,
         || {
             for_each_slot(par, &chunks, &mut bs, |&(i, l, k, c), b| {
-                let mut sc = ScratchGuard::acquire();
+                let mut sc = DynScratch::acquire();
                 let [sq, s] = sc.get_splits([2 * l, c.0 - c.1]);
                 ln_chunk_sum::<DynEval>(&pool[i..i + l], k, c, [sq, s, b], (sqr_dyn, hi_mul_dyn));
             })
@@ -926,12 +932,14 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
 
 #[inline(never)]
 fn ln_chunk_static<const N: usize>(a: &[u64], k: u64, c: LnChunk, v: usize) -> ([u64; N], usize) {
-    let (mut sq, mut s, mut t) = ([0; N], [0; N], [0; N]);
+    let (mut scratch, mut t) = (StaticScratch::<N, 2>::new(), [0; N]);
+    // SAFETY: the sum writes both before reading them, as ln_dyn_entry's pooled pair needs too.
+    let [sq, s] = unsafe { scratch.rows() };
     let l = ln_chunk_sum::<StaticEval<N>>(
         a,
         k,
         c,
-        [&mut sq, &mut s, &mut t[..v + 1]],
+        [sq, s, &mut t[..v + 1]],
         (sqr_static::<N>, hi_mul_static::<N>),
     );
     (t, l)
@@ -947,10 +955,12 @@ pub fn ln_static_entry<const N: usize>(
     capacity::<N>(out.len() + 3)?;
     let (f, lo, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
-    let (mut nb, mut db, mut acc) = ([0; N], [0; N], [0; N]);
-    let (mut qn, mut qd, mut qq) = ([0; N], [0; N], [0; N]);
-    let (nb, db, acc) = (&mut nb[..v], &mut db[..v], &mut acc[..v]);
+    let mut scratch = StaticScratch::<N, 6>::new();
+    // SAFETY: ln_init writes nb and db, acc is zeroed below, and the chain writes qn, qd and qq
+    // before reading them, as ln_dyn_entry's pooled buffers need too.
+    let [nb, db, acc, qn, qd, qq] = unsafe { scratch.get_splits([v, v, v, N, N, N]) };
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
+    acc.fill(0);
 
     // Chunks start at lo + 3 at the earliest, after the top one.
     let chunks = exp_chunks(lo + 3, end, k::ln::static_chunk_min_bits()).count() + 1;
@@ -960,7 +970,7 @@ pub fn ln_static_entry<const N: usize>(
         |acc: &mut [u64],
          carry: &mut bool,
          sum: &mut dyn FnMut(&[u64], u64, LnChunk) -> Option<([u64; N], usize)>| {
-            let bufs = [&mut qn[..], &mut qd[..], &mut qq[..]];
+            let bufs = [&mut *qn, &mut *qd, &mut *qq];
             let min = k::ln::static_chunk_min_bits();
             let sl = ln_chain((&mut *nb, &mut *db), z, end, min, bufs, ops, |a, k, a2| {
                 *carry |= add_buf(acc, a2);
@@ -968,7 +978,7 @@ pub fn ln_static_entry<const N: usize>(
                     *carry |= add_buf(acc, &b[..bl]);
                 }
             });
-            ln_tail(nb, db, sl, (w, v), &mut qq, ratio_to_fraction_static::<N>)
+            ln_tail(nb, db, sl, (w, v), &mut *qq, ratio_to_fraction_static::<N>)
         };
     let mut carry = false;
     let tl = if chunks_par(chunks, v, k::ln::static_chunk_par_work(), false) {
@@ -1179,7 +1189,7 @@ pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64
     let o = out.len();
     // ln_sqrt's widest frame.
     let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let bufs = scratch.get_splits([
         (o + 4).max(fl + 1),
         (o + 3).max(fl + 2),
@@ -1232,12 +1242,14 @@ pub fn ln_static_at<const N: usize>(
     sqrt_a: f64,
 ) -> Result<(i64, bool), LnError> {
     capacity::<N>(out.len() + 4)?;
-    let (mut ys, mut sq, mut ent) = ([0; N], [0; N], [0; N]);
+    let mut scratch = StaticScratch::<N, 3>::new();
+    // SAFETY: ln_reduced writes each before reading it, as ln_dyn_at's pooled buffers need too.
+    let bufs = unsafe { scratch.rows() };
     ln_reduced(
         x,
         m,
         out,
-        [&mut ys, &mut sq, &mut ent],
+        bufs,
         sqrt_a,
         |l2| ln2_static_unguarded::<N>(l2).expect("ln_static checks N"),
         sqrt_approx_static::<N>,
@@ -1706,7 +1718,7 @@ pub fn theta_dyn_at<const T: usize>(
             p.slots
         }
     };
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let sizes = [g2, g3, wq]
         .into_iter()
         .chain(lens[..slots].iter().copied());
@@ -1765,16 +1777,21 @@ pub fn theta_static_at<const N: usize, const T: usize>(
     let g = s.g2.max(s.g3);
     let (p, workers) = theta_plan::<T>(mode, g, k::theta::static_par_limbs(), fits, cpus);
     let t = Theta::new(s, p, x, (hi_mul_static::<N>, hi_sqr_static::<N>));
-    let (mut arena, mut acc2, mut acc3, mut tmp) =
-        ([[0; N]; THETA_STATIC_SLOTS], [0; N], [0; N], [0; N]);
-    let mut acc: Acc = [&mut acc2, &mut acc3, &mut tmp];
+    let (mut arena, mut accs) =
+        (StaticScratch::<N, THETA_STATIC_SLOTS>::new(), StaticScratch::<N, 3>::new());
+    // SAFETY: the two sums are zeroed here, as theta_dyn_at's are; the plan writes the third buffer
+    // and every slot before reading it.
+    let mut acc: Acc = unsafe { accs.rows() };
+    acc[0].fill(0);
+    acc[1].fill(0);
     match workers {
         Some(k) => {
             // Slots of q's width, as many as the arena holds past the plan's.
             let wq = t.w[0];
             let k = k.min(THETA_STATIC_SLOTS * N / wq - p.slots + 1);
             let pool = SlotPool {
-                base: arena.as_flattened_mut().as_mut_ptr(),
+                // SAFETY: as above, a slot is written before it is read.
+                base: unsafe { arena.get(THETA_STATIC_SLOTS * N) }.as_mut_ptr(),
                 len: wq,
             };
             let flow = Mutex::new(Flow::new(
@@ -1784,7 +1801,8 @@ pub fn theta_static_at<const N: usize, const T: usize>(
             ));
             theta_flow_static::<N>(&t, &pool, &flow, k);
         }
-        None => t.serial(&mut arena.each_mut().map(|a| &mut a[..]), &mut acc),
+        // SAFETY: as above.
+        None => t.serial(&mut unsafe { arena.rows() }, &mut acc),
     }
     Ok(t.out(th2, th3, &acc))
 }
@@ -2041,7 +2059,7 @@ pub fn agm_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
 #[doc(hidden)]
 pub fn agm_dyn_at(a: &[u64], b: &[u64], max_terms: usize, out: &mut [u64]) -> (usize, usize) {
     let l = out.len();
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let bufs = scratch.get_splits([l + 2; 5]);
     agm_core(
         a,
@@ -2078,13 +2096,14 @@ pub fn agm_static_at<const N: usize>(
     out: &mut [u64],
 ) -> Result<(usize, usize), CapacityError> {
     capacity::<N>(out.len() + 2)?;
-    let mut bufs = [[0; N]; 5];
+    let mut bufs = StaticScratch::<N, 5>::new();
     Ok(agm_core(
         a,
         b,
         max_terms,
         out,
-        bufs.each_mut().map(|x| &mut x[..]),
+        // SAFETY: the AGM writes each before reading it, as agm_dyn_at's pooled buffers need too.
+        unsafe { bufs.rows() },
         (
             hi_mul_static::<N>,
             hi_sqr_static::<N>,
@@ -2214,7 +2233,7 @@ pub fn ln_agm_dyn_at<const T: usize>(
         return Ok((0, false));
     }
     let (f, k, frame) = agm_frame(&nx, out.len(), T);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     Ok(ln_agm_core(
         &nx,
         (f, frame),
@@ -2240,12 +2259,13 @@ pub fn ln_agm_static_at<const N: usize, const T: usize>(
     }
     let (f, k, frame) = agm_frame(&nx, out.len(), T);
     capacity::<N>(k)?;
-    let mut bufs = [[0; N]; 4];
+    let mut bufs = StaticScratch::<N, 4>::new();
     Ok(ln_agm_core(
         &nx,
         (f, frame),
         out,
-        bufs.each_mut().map(|b| &mut b[..k]),
+        // SAFETY: the core writes each before reading it, as ln_agm_dyn's pooled buffers need too.
+        unsafe { bufs.get_splits([k; 4]) },
         |x, s, a, b| theta_static::<N, T>(x, s, a, b).expect("ln_agm checks N"),
         (hi_mul_static::<N>, |a, b, o| {
             agm_static::<N>(a, b, o).expect("ln_agm checks N")

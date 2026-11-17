@@ -1285,69 +1285,6 @@ pub fn chunking_karatsuba(
     return overflow;
 }
 
-fn chunking_karatsuba_static<const N: usize>(
-    long: &[u64],
-    short: &[u64],
-    out: &mut [u64],
-    val: &mut [u64; N],
-) -> u64 {
-    out.fill(0);
-    let s = short.len();
-    let l = long.len();
-    let chunks = (l - s + 1) / s;
-    let full_len = 2 * s;
-    debug_assert!(full_len <= N);
-    let mut work = [0; N];
-    let mut cross = [0; N];
-
-    for i in 0..chunks {
-        let offset = s * i;
-        let overflow = karatsuba_nonchunk_static::<N>(
-            &long[offset..offset + s],
-            short,
-            &mut val[..full_len],
-            &mut work,
-            &mut cross,
-        );
-        debug_assert_eq!(overflow, 0);
-        let carry = add_buf(&mut out[offset..], &val[..full_len]);
-        debug_assert!(!carry);
-    }
-
-    let offset = chunks * s;
-    let last_chunk = &long[offset..];
-    let last_len = last_chunk.len() + s - 1;
-    let mut overflow = karatsuba_nonchunk_static::<N>(
-        last_chunk,
-        short,
-        &mut val[..last_len],
-        &mut work,
-        &mut cross,
-    );
-    if add_buf(&mut out[offset..], &val[..last_len]) {
-        overflow += 1;
-    }
-    overflow
-}
-
-fn karatsuba_nonchunk_static<const N: usize>(
-    a: &[u64],
-    b: &[u64],
-    out: &mut [u64],
-    scratch: &mut [u64; N],
-    cross: &mut [u64; N],
-) -> u64 {
-    let scratch_sz = find_karatsuba_scratch(a.len(), b.len());
-    if scratch_sz <= N {
-        return karatsuba_mul(a, b, out, scratch);
-    }
-
-    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let half = (long.len() + 1) / 2;
-    debug_assert!(short.len() > half);
-    karatsuba_core(long, short, half, out, &mut cross[..2 * half + 1], scratch)
-}
-
 enum KDispatch {
     Prim,
     Prim2,
@@ -1494,34 +1431,20 @@ pub fn find_karatsuba_scratch(l_in: usize, s_in: usize) -> usize {
 }
 
 pub fn karatsuba_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    let mut scratch_guard = ScratchGuard::acquire();
+    let mut scratch_guard = DynScratch::acquire();
     let scratch_sz = find_karatsuba_scratch(long.len(), short.len());
     karatsuba_mul(long, short, out, scratch_guard.get(scratch_sz))
 }
 
+// karatsuba_entry_dyn on stack scratch. A product that fits N limbs asks for under 2 N (the most is
+// near l = 3 s, about 1.8 N); a table that asks for more runs short at its deepest level, where
+// karatsuba_mul takes schoolbook.
 pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    let scratch_sz = find_karatsuba_scratch(long.len(), short.len());
-    let mut scratch = [0; N];
-    if scratch_sz <= N {
-        karatsuba_mul(long, short, out, &mut scratch)
-    } else {
-        match kdispatch(long.len(), short.len()) {
-            KDispatch::Chunking => chunking_karatsuba_static::<N>(long, short, out, &mut scratch),
-            KDispatch::Recurse => {
-                let mut cross = [0; N];
-                let half = (long.len() + 1) / 2;
-                karatsuba_core(
-                    long,
-                    short,
-                    half,
-                    out,
-                    &mut cross[..2 * half + 1],
-                    &mut scratch,
-                )
-            }
-            _ => karatsuba_mul(long, short, out, &mut scratch),
-        }
-    }
+    type Scratch<const N: usize> = StaticScratch<N, 2>;
+    let scratch_sz = find_karatsuba_scratch(long.len(), short.len()).min(Scratch::<N>::LEN);
+    let mut scratch = Scratch::<N>::new();
+    // SAFETY: karatsuba_mul writes each scratch limb it reads, as the pooled scratch needs too.
+    karatsuba_mul(long, short, out, unsafe { scratch.get(scratch_sz) })
 }
 
 //FFT MULTIPLICATION
@@ -2334,7 +2257,7 @@ pub(crate) fn fft_fold_agrees(x: &[Complex<f64>], a: &[u64], b: &[u64], wrapped:
         return false;
     };
     let fold = FftFold::new(p);
-    let mut guard = ScratchGuard::acquire();
+    let mut guard = DynScratch::acquire();
     let v = guard.get(n / 4);
     let top = fft_accumulate_signed(x, v);
     // What lies above n / 4 limbs weighs 2^(16 n), which is 1 for a wrapped prime.
@@ -2388,7 +2311,7 @@ fn fft_mul_coefs<R>(
     FFT_CACHE.with(|cell| {
         let fft_cache = &mut *cell.borrow_mut();
         let (fwd, bwd, tw, scratch_sz) = fft_cache.prep_mul(n);
-        let mut scratch_gaurd = ScratchGuard::acquire();
+        let mut scratch_gaurd = DynScratch::acquire();
         let complex_scratch: &mut [Complex<f64>] =
             unsafe { std::mem::transmute(scratch_gaurd.get(scratch_sz)) };
         let (x, fft_scratch) = complex_scratch.split_at_mut(n);
@@ -2416,7 +2339,7 @@ fn fft_sqr_coefs<R>(
     FFT_CACHE.with(|cell| {
         let fft_cache = &mut *cell.borrow_mut();
         let (fwd, bwd, tw, scratch_sz) = fft_cache.prep_sqr(m);
-        let mut scratch_gaurd = ScratchGuard::acquire();
+        let mut scratch_gaurd = DynScratch::acquire();
         let complex_scratch: &mut [Complex<f64>] =
             unsafe { std::mem::transmute(scratch_gaurd.get(scratch_sz)) };
         let (x, fft_scratch) = complex_scratch.split_at_mut(m);
@@ -3320,21 +3243,23 @@ impl<P: NTTPrime> DynNTTTwidles<P> {
     }
 }
 
-struct StaticNTTTwidles<const N: usize, P: NTTPrime> {
-    tw: [Montgomery<P>; N],
-    n: usize,
+// The static path's table: built for one convolution in limbs its scratch lends.
+struct SliceNTTTwidles<'t, P: NTTPrime> {
+    tw: &'t [Montgomery<P>],
 }
 
-impl<P: NTTPrime, const N: usize> StaticNTTTwidles<N, P> {
-    fn build(n: usize) -> Self {
+impl<'t, P: NTTPrime> SliceNTTTwidles<'t, P> {
+    // The powers of a primitive buf.len()-th root, written over all of buf.
+    fn build(buf: &'t mut [u64]) -> Self {
+        let n = buf.len();
+        let tw: &mut [Montgomery<P>] = unsafe { std::mem::transmute(buf) };
         let w = Montgomery::G.pow((P::P - 1) / (n as u64));
-        let mut tw = [Montgomery::ZERO; N];
         let mut acc = Montgomery::ONE;
-        for i in 0..n {
-            tw[i] = acc;
+        for t in tw.iter_mut() {
+            *t = acc;
             acc *= w;
         }
-        Self { tw, n }
+        Self { tw }
     }
 }
 
@@ -3390,16 +3315,16 @@ trait NTTTwidles<P: NTTPrime>: Send + Sync {
     ) -> [TwiddleIter<'a, P, D>; R];
 }
 
-impl<const N: usize, P: NTTPrime> NTTTwidles<P> for StaticNTTTwidles<N, P> {
+impl<P: NTTPrime> NTTTwidles<P> for SliceNTTTwidles<'_, P> {
     fn twidles_iter<'a, const R: usize, D: NTTDir>(
         &'a self,
         stride: usize,
     ) -> [TwiddleIter<'a, P, D>; R] {
         std::array::from_fn(|r| TwiddleIter {
-            tw: &self.tw,
+            tw: self.tw,
             idx: 0,
             step: (r + 1) * stride,
-            len: self.n,
+            len: self.tw.len(),
             _dir: PhantomData,
         })
     }
@@ -3454,7 +3379,7 @@ fn dyn_convolution<P: NTTPrime>(
         tw.ensure(n);
         tw.clone()
     });
-    let mut g = ScratchGuard::acquire();
+    let mut g = DynScratch::acquire();
     match b {
         Some(b) => {
             let [bs, ns] = g.get_splits([n, ntt_convolution_scratch_len(n)]);
@@ -3469,6 +3394,67 @@ fn dyn_convolutions(a: &[u64], b: Option<&[u64]>, [r1, r2, r3]: [&mut [u64]; 3],
     let mut c1 = || dyn_convolution(&DYN_NTT_CACHE_P1, a, b, r1);
     let mut c2 = || dyn_convolution(&DYN_NTT_CACHE_P2, a, b, r2);
     let mut c3 = || dyn_convolution(&DYN_NTT_CACHE_P3, a, b, r3);
+    if par {
+        rayon::join(c1, || rayon::join(c2, c3));
+    } else {
+        c1();
+        c2();
+        c3();
+    }
+}
+
+// The static NTT's guards: one for an entry's three residue buffers, one for each convolution's
+// twiddles, second operand and transform scratch. A transform size is at most 15/13 of its target
+// for each prime (the worst is 13 -> 15), so three of them, or one with those buffers, pass
+// 3.5 N + 8 only for a target past N.
+type NttScratch<const N: usize> = StaticScratch<N, 4, 8>;
+
+// The transform scratch static_convolution takes at size n: enough for ntt_convolution to run its
+// two forward transforms side by side when that fits beside the twiddles and the second operand.
+fn static_ntt_scratch_len<const N: usize>(n: usize) -> usize {
+    let par = ntt_convolution_scratch_len(n);
+    if 2 * n + par <= NttScratch::<N>::LEN {
+        par
+    } else {
+        ntt_scratch_len(n)
+    }
+}
+
+// Whether the static NTT can run these three transform sizes on its guards. Always for a product
+// or square that fits N limbs; a middle product's sizes follow 2 s + 1 and fit to about s = N / 2.
+// Entries take schoolbook otherwise.
+pub(crate) fn static_ntt_fits<const N: usize>(sizes: [usize; 3]) -> bool {
+    let cap = NttScratch::<N>::LEN;
+    sizes.iter().sum::<usize>() <= cap && sizes.iter().all(|&n| 2 * n + ntt_scratch_len(n) <= cap)
+}
+
+// dyn_convolution on stack scratch, with the twiddles built in it for this one call. Its own
+// frame, so three in a row don't hold three guards.
+#[inline(never)]
+fn static_convolution<const N: usize, P: NTTPrime>(a: &[u64], b: Option<&[u64]>, res: &mut [u64]) {
+    let n = res.len();
+    let mut g = NttScratch::<N>::new();
+    // SAFETY: build writes every twiddle, and the convolutions write their buffers before reading
+    // them, as the pooled scratch needs too.
+    let bn = if b.is_some() { n } else { 0 };
+    let [tw, bs, ns] = unsafe { g.get_splits([n, bn, static_ntt_scratch_len::<N>(n)]) };
+    let tw = SliceNTTTwidles::<P>::build(tw);
+    match b {
+        Some(b) => ntt_convolution::<P>(a, b, res, &tw, bs, ns),
+        None => ntt_sqr_convolution::<P>(a, res, &tw, &mut ns[..ntt_scratch_len(n)]),
+    }
+}
+
+// dyn_convolutions on stack scratch.
+fn static_convolutions<const N: usize>(
+    a: &[u64],
+    b: Option<&[u64]>,
+    [r1, r2, r3]: [&mut [u64]; 3],
+    par: bool,
+) {
+    let mut c1 = || static_convolution::<N, P1>(a, b, r1);
+    let mut c2 = || static_convolution::<N, P2>(a, b, r2);
+    let mut c3 = || static_convolution::<N, P3>(a, b, r3);
     if par {
         rayon::join(c1, || rayon::join(c2, c3));
     } else {
@@ -3994,7 +3980,7 @@ fn ntt_log_prime_search(
     best
 }
 
-fn find_ntt_size<P: NTTPrime>(n: usize) -> usize {
+pub(crate) fn find_ntt_size<P: NTTPrime>(n: usize) -> usize {
     ntt_log_prime_search(1, n, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
 }
 
@@ -4017,7 +4003,7 @@ pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let n2 = find_ntt_size::<P2>(out_len);
     let n3 = find_ntt_size::<P3>(out_len);
 
-    let mut res_guard = ScratchGuard::acquire();
+    let mut res_guard = DynScratch::acquire();
     let [res1, res2, res3] = res_guard.get_splits([n1, n2, n3]);
 
     dyn_convolutions(
@@ -4032,48 +4018,6 @@ pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     absorb_overflow(out_tail, overflow)
 }
 
-fn ntt_log_prime_search_for_split(
-    init: usize,
-    target: usize,
-    primes: &[usize],
-    max_exps: &[usize],
-) -> Option<usize> {
-    debug_assert_eq!(primes.len(), max_exps.len());
-    if init > target {
-        return None;
-    }
-
-    let Some((&p, rest_primes)) = primes.split_first() else {
-        return Some(init);
-    };
-
-    let (&max_exp, rest_exps) = max_exps.split_first().unwrap();
-    let mut best: Option<usize> = None;
-    let mut val = init;
-    for exp in 0..=max_exp {
-        let cur = ntt_log_prime_search_for_split(val, target, rest_primes, rest_exps);
-        best = match (best, cur) {
-            (Some(b), Some(c)) => Some(b.max(c)),
-            (b, c) => b.or(c),
-        };
-        if best == Some(target) {
-            return best;
-        }
-        if exp < max_exp {
-            match val.checked_mul(p) {
-                Some(next) if next <= target => val = next,
-                _ => break,
-            }
-        }
-    }
-
-    best
-}
-
-pub(crate) fn find_ntt_size_for_split<const N: usize, P: NTTPrime>() -> usize {
-    ntt_log_prime_search_for_split(1, N, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
-}
-
 pub(crate) fn acc_convolution<P: NTTPrime, F>(a_buf: &[u64], b_buf: &[u64], res: &mut [u64], op: F)
 where
     F: Fn(u64, u64) -> Montgomery<P>,
@@ -4086,69 +4030,7 @@ where
     }
 }
 
-// Emulates a declared size-n cyclic convolution inside res (clamped to
-// res.len()) by chunking long into pieces whose transforms fit N; every chunk
-// is re-scaled so the accumulated values carry the size-n scale.
-fn ntt_chunked_convolution<const N: usize, P: NTTPrime>(
-    long: &[u64],
-    short: &[u64],
-    res: &mut [u64],
-    n: usize,
-    buf_scratch: &mut [u64],
-    ntt_scratch: &mut [u64],
-) {
-    let (long, short) = if long.len() >= short.len() {
-        (long, short)
-    } else {
-        (short, long)
-    };
-
-    res.fill(0);
-    let split_n = find_ntt_size_for_split::<N, P>();
-    let chunk_len = split_n + 1 - short.len();
-    debug_assert!(chunk_len > 0);
-
-    let mut tmp = [0; N];
-    let mut offset = 0;
-    while offset < long.len() {
-        let end = (offset + chunk_len).min(long.len());
-        acc_scaled_cyclic_convolution::<N, P>(
-            &long[offset..end],
-            short,
-            offset,
-            n,
-            res,
-            &mut tmp,
-            buf_scratch,
-            ntt_scratch,
-        );
-        offset = end;
-    }
-}
-
-fn ntt_static_convolution<const N: usize, P: NTTPrime>(
-    long: &[u64],
-    short: &[u64],
-    res: &mut [u64],
-    n: usize,
-    buf_scratch: &mut [u64],
-    ntt_scratch: &mut [u64],
-) {
-    if n <= N {
-        let mut tw = StaticNTTTwidles::<N, P>::build(n);
-        ntt_convolution::<P>(
-            long,
-            short,
-            &mut res[..n],
-            &mut tw,
-            &mut buf_scratch[..n],
-            &mut ntt_scratch[..ntt_scratch_len(n)],
-        );
-    } else {
-        ntt_chunked_convolution::<N, P>(long, short, res, n, buf_scratch, ntt_scratch);
-    }
-}
-
+// ntt_entry_dyn on stack scratch.
 pub fn ntt_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
     if long.is_empty() || short.is_empty() {
         return 0;
@@ -4158,94 +4040,26 @@ pub fn ntt_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [
         out_len <= N && out.len() >= out_len,
         "inputs exceed static capacity"
     );
-    let mut res1 = [0; N];
-    let mut res2 = [0; N];
-    let mut res3 = [0; N];
-
-    let n1 = find_ntt_size::<P1>(out_len);
-    let n2 = find_ntt_size::<P2>(out_len);
-    let n3 = find_ntt_size::<P3>(out_len);
-
-    if out_len > k::mul::ntt_par_conv() {
-        let conv1 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_static_convolution::<N, P1>(
-                long,
-                short,
-                &mut res1,
-                n1,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        let conv2 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_static_convolution::<N, P2>(
-                long,
-                short,
-                &mut res2,
-                n2,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        let conv3 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_static_convolution::<N, P3>(
-                long,
-                short,
-                &mut res3,
-                n3,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        rayon::join(conv1, || rayon::join(conv2, conv3));
-    } else {
-        let mut buf_scratch = [0; N];
-        let mut ntt_scratch = [0; N];
-        ntt_static_convolution::<N, P1>(
-            long,
-            short,
-            &mut res1,
-            n1,
-            &mut buf_scratch,
-            &mut ntt_scratch,
-        );
-        ntt_static_convolution::<N, P2>(
-            long,
-            short,
-            &mut res2,
-            n2,
-            &mut buf_scratch,
-            &mut ntt_scratch,
-        );
-        ntt_static_convolution::<N, P3>(
-            long,
-            short,
-            &mut res3,
-            n3,
-            &mut buf_scratch,
-            &mut ntt_scratch,
-        );
-    }
+    let sizes @ [n1, n2, n3] = [
+        find_ntt_size::<P1>(out_len),
+        find_ntt_size::<P2>(out_len),
+        find_ntt_size::<P3>(out_len),
+    ];
     let (out_core, out_tail) = out.split_at_mut(out_len);
-    let overflow = ntt_accumulate(
-        &mut res1[..n1.min(N)],
-        &mut res2[..n2.min(N)],
-        &mut res3[..n3.min(N)],
-        out_core,
-        out_len,
-        n1,
-        n2,
-        n3,
+    if !static_ntt_fits::<N>(sizes) {
+        return absorb_overflow(out_tail, mul_buf(long, short, out_core));
+    }
+
+    let mut res = NttScratch::<N>::new();
+    // SAFETY: each convolution writes all of its residue buffer.
+    let [res1, res2, res3] = unsafe { res.get_splits(sizes) };
+    static_convolutions::<N>(
+        long,
+        Some(short),
+        [&mut *res1, &mut *res2, &mut *res3],
+        out_len > k::mul::ntt_par_conv(),
     );
+    let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
     absorb_overflow(out_tail, overflow)
 }
 
@@ -4855,23 +4669,26 @@ pub fn find_karatsuba_sqr_scratch_sz(n: usize) -> usize {
 // buf.len() from 6 (at 3 and 5 the cross term is a limb wider than out[half..]).
 pub fn karatsuba_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     let half = (buf.len() + 1) / 2;
-    let mut scratch_guard = ScratchGuard::acquire();
+    let mut scratch_guard = DynScratch::acquire();
     let scratch = scratch_guard.get(2 * half + 1 + find_karatsuba_sqr_scratch_sz(half + 1));
     let (cross, rest) = scratch.split_at_mut(2 * half + 1);
     karatsuba_sqr_core(buf, half, out, cross, rest)
 }
 
+// karatsuba_sqr_entry_dyn on stack scratch. A square that fits N limbs asks for N plus about three
+// limbs a level; one that asks for more than the guard holds (out of contract) is schoolbook.
 pub fn karatsuba_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
-    let scratch_sz = find_karatsuba_sqr_scratch_sz(buf.len());
+    type Scratch<const N: usize> = StaticScratch<N, 1, 192>;
     let half = (buf.len() + 1) / 2;
-    let mut scratch = [0; N];
-    if scratch_sz > N {
-        let mut cross = [0; N];
-        karatsuba_sqr_core(buf, half, out, &mut cross[..2 * half + 1], &mut scratch)
-    } else {
-        let (cross, rest) = scratch.split_at_mut(2 * half + 1);
-        karatsuba_sqr_core(buf, half, out, cross, rest)
+    let cross_sz = 2 * half + 1;
+    let scratch_sz = cross_sz + find_karatsuba_sqr_scratch_sz(half + 1);
+    if scratch_sz > Scratch::<N>::LEN {
+        return sqr_buf(buf, out);
     }
+    let mut scratch = Scratch::<N>::new();
+    // SAFETY: karatsuba_sqr_core writes each scratch limb it reads, as the pooled scratch needs.
+    let (cross, rest) = unsafe { scratch.get(scratch_sz) }.split_at_mut(cross_sz);
+    karatsuba_sqr_core(buf, half, out, cross, rest)
 }
 
 //FFT SQUARE
@@ -5154,7 +4971,7 @@ pub fn fft_sqr_mod_bnm1(a: &[u64], out: &mut [u64]) {
         return;
     }
     note_reroute();
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let full = scratch.get(2 * a.len());
     let top = ntt_sqr_entry_dyn(a, &mut full[..2 * a.len() - 1]);
     full[2 * a.len() - 1] = top;
@@ -5212,7 +5029,7 @@ pub fn sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
     if bnm1_fft(a.len(), out.len()) {
         fft_sqr_mod_bnm1(a, out);
     } else {
-        let mut guard = ScratchGuard::acquire();
+        let mut guard = DynScratch::acquire();
         let square = guard.get(2 * a.len());
         sqr_dyn(a, square);
         fold_mod_bnm1(square, out);
@@ -5257,7 +5074,7 @@ pub fn ntt_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     let n2 = find_ntt_size::<P2>(out_len);
     let n3 = find_ntt_size::<P3>(out_len);
 
-    let mut scratch_gaurd = ScratchGuard::acquire();
+    let mut scratch_gaurd = DynScratch::acquire();
     let [res1, res2, res3] = scratch_gaurd.get_splits([n1, n2, n3]);
 
     dyn_convolutions(
@@ -5271,26 +5088,7 @@ pub fn ntt_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     absorb_overflow(out_tail, overflow)
 }
 
-fn ntt_static_sqr_convolution<const N: usize, P: NTTPrime>(
-    buf: &[u64],
-    res: &mut [u64],
-    n: usize,
-    buf_scratch: &mut [u64],
-    ntt_scratch: &mut [u64],
-) {
-    if n <= N {
-        let mut tw = StaticNTTTwidles::<N, P>::build(n);
-        ntt_sqr_convolution::<P>(
-            buf,
-            &mut res[..n],
-            &mut tw,
-            &mut ntt_scratch[..ntt_scratch_len(n)],
-        );
-    } else {
-        ntt_chunked_convolution::<N, P>(buf, buf, res, n, buf_scratch, ntt_scratch);
-    }
-}
-
+// ntt_sqr_entry_dyn on stack scratch.
 pub fn ntt_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;
@@ -5300,69 +5098,26 @@ pub fn ntt_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64
         out_len <= N && out.len() >= out_len,
         "inputs exceed static capacity"
     );
-    let mut res1 = [0; N];
-    let mut res2 = [0; N];
-    let mut res3 = [0; N];
-    let n1 = find_ntt_size::<P1>(out_len);
-    let n2 = find_ntt_size::<P2>(out_len);
-    let n3 = find_ntt_size::<P3>(out_len);
-
-    if out_len > k::mul::ntt_par_conv() {
-        let conv1 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_static_sqr_convolution::<N, P1>(
-                buf,
-                &mut res1,
-                n1,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        let conv2 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_static_sqr_convolution::<N, P2>(
-                buf,
-                &mut res2,
-                n2,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        let conv3 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_static_sqr_convolution::<N, P3>(
-                buf,
-                &mut res3,
-                n3,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        rayon::join(conv1, || rayon::join(conv2, conv3));
-    } else {
-        let mut buf_scratch = [0; N];
-        let mut ntt_scratch = [0; N];
-        ntt_static_sqr_convolution::<N, P1>(buf, &mut res1, n1, &mut buf_scratch, &mut ntt_scratch);
-        ntt_static_sqr_convolution::<N, P2>(buf, &mut res2, n2, &mut buf_scratch, &mut ntt_scratch);
-        ntt_static_sqr_convolution::<N, P3>(buf, &mut res3, n3, &mut buf_scratch, &mut ntt_scratch);
-    }
+    let sizes @ [n1, n2, n3] = [
+        find_ntt_size::<P1>(out_len),
+        find_ntt_size::<P2>(out_len),
+        find_ntt_size::<P3>(out_len),
+    ];
     let (out_core, out_tail) = out.split_at_mut(out_len);
-    let overflow = ntt_accumulate(
-        &mut res1[..n1.min(N)],
-        &mut res2[..n2.min(N)],
-        &mut res3[..n3.min(N)],
-        out_core,
-        out_len,
-        n1,
-        n2,
-        n3,
+    if !static_ntt_fits::<N>(sizes) {
+        return absorb_overflow(out_tail, sqr_buf(buf, out_core));
+    }
+
+    let mut res = NttScratch::<N>::new();
+    // SAFETY: each convolution writes all of its residue buffer.
+    let [res1, res2, res3] = unsafe { res.get_splits(sizes) };
+    static_convolutions::<N>(
+        buf,
+        None,
+        [&mut *res1, &mut *res2, &mut *res3],
+        out_len > k::mul::ntt_par_conv(),
     );
+    let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
     absorb_overflow(out_tail, overflow)
 }
 
@@ -5649,7 +5404,7 @@ pub fn hi_mul_guarded_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         hi_guard_split(b, out.len(), HI_MUL_GUARD_LIMBS),
     );
     let full_len = a_g.len() + a_t.len() + b_g.len() + b_t.len();
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     hi_guarded_window(scratch.get(full_len), (a_g, a_t), (b_g, b_t), out, |p| {
         mul_dyn(a_t, b_t, p);
     })
@@ -5682,8 +5437,10 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
     );
     let full_len = a_g.len() + a_t.len() + b_g.len() + b_t.len();
     if full_len <= N {
-        let mut full = [0; N];
-        return hi_guarded_window(&mut full[..full_len], (a_g, a_t), (b_g, b_t), out, |p| {
+        let mut full = StaticScratch::<N>::new();
+        // SAFETY: the window writes full's top by the core product and zeroes the rest.
+        let full = unsafe { full.get(full_len) };
+        return hi_guarded_window(full, (a_g, a_t), (b_g, b_t), out, |p| {
             mul_static::<N>(a_t, b_t, p);
         });
     }
@@ -5712,21 +5469,28 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
     let mut of = mul_static::<N>(l1, s1, out);
     let mut low_carry = 0u64;
     let low_len = l0.len() + s0.len();
-    let mut low = [0; N];
+    debug_assert!(low_len <= N);
+    // The low product, and the cross products one after the other.
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: low is written just below; each cross product writes tmp to its length first.
+    let [low, tmp] = unsafe { scratch.rows() };
+    let low = &mut low[..low_len];
 
     if !l0.is_empty() && !s0.is_empty() {
-        debug_assert!(low_len <= N);
-        let low_of = mul_static::<N>(l0, s0, &mut low[..low_len]);
+        let low_of = mul_static::<N>(l0, s0, low);
         debug_assert_eq!(low_of, 0);
+    } else {
+        // No low product: the cross terms' carries add into zero.
+        low.fill(0);
     }
 
     if !l0.is_empty() {
         let tmp1_len = l0.len() + s1.len() - 1;
-        let mut tmp1 = [0; N];
-        let tmp1_of = mul_static::<N>(l0, s1, &mut tmp1[..tmp1_len]);
+        let tmp1 = &mut tmp[..tmp1_len];
+        let tmp1_of = mul_static::<N>(l0, s1, tmp1);
 
-        low_carry += add_buf(&mut low[s0.len()..low_len], &tmp1[..l0.len()]) as u64;
-        of += add_buf(out, &tmp1[l0.len()..tmp1_len]) as u64;
+        low_carry += add_buf(&mut low[s0.len()..], &tmp1[..l0.len()]) as u64;
+        of += add_buf(out, &tmp1[l0.len()..]) as u64;
         of += add_prim(&mut out[tmp1_len - l0.len()..], tmp1_of) as u64;
     }
 
@@ -5734,11 +5498,11 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
         // Like tmp1, keep the top limb out of the buffer: l1 * s0 can have
         // N + 1 limbs when out_len == N.
         let tmp2_len = l1.len() + s0.len() - 1;
-        let mut tmp2 = [0; N];
-        let tmp2_of = mul_static::<N>(l1, s0, &mut tmp2[..tmp2_len]);
+        let tmp2 = &mut tmp[..tmp2_len];
+        let tmp2_of = mul_static::<N>(l1, s0, tmp2);
 
-        low_carry += add_buf(&mut low[l0.len()..low_len], &tmp2[..s0.len()]) as u64;
-        of += add_buf(out, &tmp2[s0.len()..tmp2_len]) as u64;
+        low_carry += add_buf(&mut low[l0.len()..], &tmp2[..s0.len()]) as u64;
+        of += add_buf(out, &tmp2[s0.len()..]) as u64;
         of += add_prim(&mut out[tmp2_len - s0.len()..], tmp2_of) as u64;
     }
 
@@ -5844,7 +5608,7 @@ pub fn hi_sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
 // hi_sqr_dyn's counterpart of hi_mul_guarded_dyn.
 pub fn hi_sqr_guarded_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     let (x_g, x_t) = hi_guard_split(buf, out.len(), HI_MUL_GUARD_LIMBS);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let full = scratch.get(2 * (x_g.len() + x_t.len()));
     hi_guarded_window(full, (x_g, x_t), (x_g, x_t), out, |p| {
         sqr_dyn(x_t, p);
@@ -5873,8 +5637,10 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
     let (x_g, x_t) = hi_guard_split(buf, out_len, hi_mul_static_guard::<N>(out_len));
     let full_len = 2 * (x_g.len() + x_t.len());
     if full_len <= N {
-        let mut full = [0; N];
-        return hi_guarded_window(&mut full[..full_len], (x_g, x_t), (x_g, x_t), out, |p| {
+        let mut full = StaticScratch::<N>::new();
+        // SAFETY: the window writes full's top by the core square and zeroes the rest.
+        let full = unsafe { full.get(full_len) };
+        return hi_guarded_window(full, (x_g, x_t), (x_g, x_t), out, |p| {
             sqr_static::<N>(x_t, p);
         });
     }
@@ -5893,7 +5659,10 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
     out[..hi_ofs].fill(0);
     let mut of = sqr_static::<N>(x1, &mut out[hi_ofs..]);
 
-    let mut low = [0u64; N];
+    // x0's square to d limbs (d is its length or one more), and the cross product.
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: the square and its top limb write low[..d], the product cross[..cross_len].
+    let [low, cross] = unsafe { scratch.rows() };
     let x0_sqr_len = 2 * x0.len() - 1;
     let x0_sqr_of = sqr_static::<N>(x0, &mut low[..x0_sqr_len]);
     let x0_high = if x0_sqr_len < d {
@@ -5904,7 +5673,6 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
     };
 
     let cross_len = x0.len() + x1.len() - 1;
-    let mut cross = [0u64; N];
     let mut cross_of = mul_static::<N>(x0, x1, &mut cross[..cross_len]);
     let shl_of = shl_buf(&mut cross[..cross_len], 1);
     let cross_of_hi = cross_of >> 63;
@@ -6077,16 +5845,14 @@ fn fft_mid_mul_impl(
     })
 }
 
-// out[0] is coefficient lo of the convolution: s - 1 for a canonical middle
-// product, lower when the static path drops long's low zero limbs. It reads the
-// coefficients from lo - 2 up, which no wrapped column may reach: every prime's
-// transform covers at least 2s + 1 of them (mid_ntt_size).
+// out[0] is coefficient lo = s - 1 of the convolution. It reads the coefficients
+// from lo - 2 up, which no wrapped column may reach: every prime's transform
+// covers at least 2s + 1 of them (mid_ntt_size).
 fn ntt_mid_accumulate_scaled(
     res1: &mut [u64],
     res2: &mut [u64],
     res3: &mut [u64],
     out: &mut [u64], // len == s
-    lo: usize,
     n1: usize,
     n2: usize,
     n3: usize,
@@ -6095,6 +5861,7 @@ fn ntt_mid_accumulate_scaled(
     let inv_n2 = Montgomery::to(n2 as u64).pow(P2::P - 2);
     let inv_n3 = Montgomery::to(n3 as u64).pow(P3::P - 2);
 
+    let lo = out.len() - 1;
     let hi = lo + out.len();
     for i in lo - 2..hi {
         CRT.crt(
@@ -6115,78 +5882,11 @@ fn ntt_mid_accumulate_scaled(
     (top as u64, res3[hi - 1].wrapping_add((top >> 64) as u64))
 }
 
-fn acc_scaled_cyclic_convolution<const N: usize, P: NTTPrime>(
-    chunk: &[u64],
-    short: &[u64],
-    offset: usize,
-    modulus_len: usize,
-    res: &mut [u64],
-    tmp: &mut [u64],
-    buf_scratch: &mut [u64],
-    ntt_scratch: &mut [u64],
-) {
-    let conv_len = chunk.len() + short.len() - 1;
-    let n = find_ntt_size::<P>(conv_len);
-    debug_assert!(n <= N);
-
-    let mut tw = StaticNTTTwidles::<N, P>::build(n);
-    ntt_convolution::<P>(
-        chunk,
-        short,
-        &mut tmp[..n],
-        &mut tw,
-        &mut buf_scratch[..n],
-        ntt_scratch,
-    );
-
-    let scale =
-        Montgomery::<P>::to(modulus_len as u64) * Montgomery::<P>::to(n as u64).pow(P::P - 2);
-    let mont_tmp: &mut [Montgomery<P>] = unsafe { std::mem::transmute(&mut tmp[..conv_len]) };
-    let mont_res: &mut [Montgomery<P>] = unsafe { std::mem::transmute(res) };
-    for (i, elem) in mont_tmp.iter().enumerate() {
-        let mut idx = offset + i;
-        if idx >= modulus_len {
-            idx -= modulus_len;
-        }
-        if idx < mont_res.len() {
-            mont_res[idx] += *elem * scale;
-        }
-    }
-}
-
-fn ntt_mid_static_convolution<const N: usize, P: NTTPrime>(
-    long: &[u64],
-    short: &[u64],
-    res: &mut [u64],
-    n: usize,
-    buf_scratch: &mut [u64],
-    ntt_scratch: &mut [u64],
-) {
-    debug_assert!(long.len() <= N);
-    debug_assert!(short.len() <= N);
-    debug_assert!(res.len() >= long.len());
-
-    if n <= N {
-        let mut tw = StaticNTTTwidles::<N, P>::build(n);
-        ntt_convolution::<P>(
-            long,
-            short,
-            &mut res[..n],
-            &mut tw,
-            &mut buf_scratch[..n],
-            ntt_scratch,
-        );
-        return;
-    }
-
-    ntt_chunked_convolution::<N, P>(long, short, res, n, buf_scratch, ntt_scratch);
-}
-
 // A middle product's transform size for prime P. The product's columns run to 3s - 3
 // and wrap past the size, so at 2s or less they land on the coefficients the
 // accumulation reads below the band; the three primes pick different sizes, so the
 // CRT would then combine residues that disagree.
-fn mid_ntt_size<P: NTTPrime>(s: usize) -> usize {
+pub(crate) fn mid_ntt_size<P: NTTPrime>(s: usize) -> usize {
     find_ntt_size::<P>(2 * s + 1)
 }
 
@@ -6196,20 +5896,22 @@ pub fn ntt_mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u6
     let n1 = mid_ntt_size::<P1>(sz);
     let n2 = mid_ntt_size::<P2>(sz);
     let n3 = mid_ntt_size::<P3>(sz);
-    let mut scratch_gaurd = ScratchGuard::acquire();
+    let mut scratch_gaurd = DynScratch::acquire();
     let [res1, res2, res3] = scratch_gaurd.get_splits([n1, n2, n3]);
 
     let par = 2 * sz - 1 > k::mul::ntt_par_conv();
     dyn_convolutions(long, Some(short), [&mut *res1, &mut *res2, &mut *res3], par);
-    let mut of = ntt_mid_accumulate_scaled(res1, res2, res3, out, sz - 1, n1, n2, n3);
+    let mut of = ntt_mid_accumulate_scaled(res1, res2, res3, out, n1, n2, n3);
     let (c0, c1) = middle_correction(long, short);
     add_mid_overflow(&mut of, add_prim(out, c0));
     add_mid_overflow(&mut of, add_prim(&mut out[1..], c1));
     return of;
 }
 
-// long may pass N only by low zero padding, long = T B^z: the convolution runs on T
-// at the unchanged mid_ntt_size, with the band z coefficients lower.
+// ntt_mid_mul_dyn on stack scratch, for the shapes whose transforms fit it: a short operand to
+// about N / 2 limbs, which covers a long one of N limbs and the few past N that Newton's divisor
+// windows reach. Longer ones, and those too short for the two coefficients read below the band,
+// are schoolbook.
 pub fn ntt_mid_mul_static<const N: usize>(
     long: &[u64],
     short: &[u64],
@@ -6219,112 +5921,26 @@ pub fn ntt_mid_mul_static<const N: usize>(
     debug_assert!(short.len() <= N);
     debug_assert!(out.len() <= N);
 
-    let z = long.len().saturating_sub(N);
-    if short.len() < z + 3 {
+    let sz = short.len();
+    let sizes @ [n1, n2, n3] = [
+        mid_ntt_size::<P1>(sz),
+        mid_ntt_size::<P2>(sz),
+        mid_ntt_size::<P3>(sz),
+    ];
+    if sz < 3 || !static_ntt_fits::<N>(sizes) {
         return mid_mul_buf(long, short, out);
     }
-    let (pad, long_top) = long.split_at(z);
-    assert!(
-        pad.iter().all(|&l| l == 0),
-        "static middle product: long past N must be low zero padding"
-    );
 
-    let sz = short.len();
-    let n1 = mid_ntt_size::<P1>(sz);
-    let n2 = mid_ntt_size::<P2>(sz);
-    let n3 = mid_ntt_size::<P3>(sz);
-
-    let mut res1 = [0; N];
-    let mut res2 = [0; N];
-    let mut res3 = [0; N];
-
-    if 2 * sz - 1 > k::mul::ntt_par_conv() {
-        let conv1 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_mid_static_convolution::<N, P1>(
-                long_top,
-                short,
-                &mut res1,
-                n1,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        let conv2 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_mid_static_convolution::<N, P2>(
-                long_top,
-                short,
-                &mut res2,
-                n2,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        let conv3 = || {
-            let mut buf_scratch = [0; N];
-            let mut ntt_scratch = [0; N];
-            ntt_mid_static_convolution::<N, P3>(
-                long_top,
-                short,
-                &mut res3,
-                n3,
-                &mut buf_scratch,
-                &mut ntt_scratch,
-            );
-        };
-
-        rayon::join(conv1, || rayon::join(conv2, conv3));
-    } else {
-        let mut buf_scratch = [0; N];
-        let mut ntt_scratch = [0; N];
-        ntt_mid_static_convolution::<N, P1>(
-            long_top,
-            short,
-            &mut res1,
-            n1,
-            &mut buf_scratch,
-            &mut ntt_scratch,
-        );
-        ntt_mid_static_convolution::<N, P2>(
-            long_top,
-            short,
-            &mut res2,
-            n2,
-            &mut buf_scratch,
-            &mut ntt_scratch,
-        );
-        ntt_mid_static_convolution::<N, P3>(
-            long_top,
-            short,
-            &mut res3,
-            n3,
-            &mut buf_scratch,
-            &mut ntt_scratch,
-        );
-    }
-
-    let res1_len = n1.min(N);
-    let res2_len = n2.min(N);
-    let res3_len = n3.min(N);
-    let mut of = ntt_mid_accumulate_scaled(
-        &mut res1[..res1_len],
-        &mut res2[..res2_len],
-        &mut res3[..res3_len],
-        out,
-        sz - 1 - z,
-        n1,
-        n2,
-        n3,
-    );
+    let mut res = NttScratch::<N>::new();
+    // SAFETY: each convolution writes all of its residue buffer.
+    let [res1, res2, res3] = unsafe { res.get_splits(sizes) };
+    let par = 2 * sz - 1 > k::mul::ntt_par_conv();
+    static_convolutions::<N>(long, Some(short), [&mut *res1, &mut *res2, &mut *res3], par);
+    let mut of = ntt_mid_accumulate_scaled(res1, res2, res3, out, n1, n2, n3);
     let (c0, c1) = middle_correction(long, short);
     add_mid_overflow(&mut of, add_prim(out, c0));
     add_mid_overflow(&mut of, add_prim(&mut out[1..], c1));
-    return of;
+    of
 }
 
 pub(crate) enum DynMidDispatch {
@@ -6436,7 +6052,7 @@ pub fn powi_dyn_entry(buf: &[u64], pow: usize, out: &mut [u64]) {
         return;
     }
     let reverse_pow = reverse_pow(pow);
-    let mut scratch = ScratchGuard::acquire();
+    let mut scratch = DynScratch::acquire();
     let tmp = scratch.get(out.len());
     tmp.fill(0);
     // powi_*_core leaves the running result in its `src` argument once
@@ -6493,13 +6109,17 @@ pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64
         return;
     }
     let reverse_pow = reverse_pow(pow);
-    let mut tmp = [0; N];
+    let mut tmp = StaticScratch::<N>::new();
+    // SAFETY: zeroed here, as powi_dyn_entry's is: the core reads each buffer's length from its
+    // top nonzero limb.
+    let tmp = unsafe { tmp.get(N) };
+    tmp.fill(0);
     // See the parity comment in powi_dyn_entry.
     if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
         out[..buf.len()].copy_from_slice(buf);
-        powi_static_core::<N>(buf, reverse_pow, out, &mut tmp)
+        powi_static_core::<N>(buf, reverse_pow, out, tmp)
     } else {
         tmp[..buf.len()].copy_from_slice(buf);
-        powi_static_core::<N>(buf, reverse_pow, &mut tmp, out)
+        powi_static_core::<N>(buf, reverse_pow, tmp, out)
     }
 }

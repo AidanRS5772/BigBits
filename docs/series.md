@@ -215,7 +215,10 @@ Approximate, like every static decision. `SeriesNode::TABLED` is false: no table
   terms. Those two knobs stay unswept: the decision depends on precision, terms and x together.
 - Otherwise the old model: `Work`, each algorithm's primitive counts (division limbs, scalar-pass
   limbs × scalar limbs², product work, terms, kernel calls, N-array limbs zero-filled or moved),
-  times the six shared `series.ns_*` prices (`SeriesModel`). Product work is `mul::mul_work`,
+  times the six shared `series.ns_*` prices (`SeriesModel`). The fill counts are as fitted: since
+  2026-11-17 Horner's and rect's buffers and finalize's two are uninitialised stack scratch, so
+  the model charges fills that no longer happen (nodes' arrays are still filled and moved). See
+  `tuning_implementation.md`, "What is left". Product work is `mul::mul_work`,
   schoolbook limb products along `mul_static`'s tiers, each tier scaled at the crossover that
   selects it so it never jumps. Rect's block length is `rect_best`; the first candidate stands when
   no prediction is a number. On held-out workloads (2026-10-30) its selections were 1.02× the best

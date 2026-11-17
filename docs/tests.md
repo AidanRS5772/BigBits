@@ -30,7 +30,8 @@ cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults
 Big-number oracles use schoolbook `mul_buf` (`mul_ref`), never `mul_dyn`, and forced Knuth for
 division. Shared helpers in `tests/mod.rs`: `rand_vec`, `rand_nonzero_vec`, `to_u128`,
 `structured_vec` (limbs biased to zeros, ones and powers of two), `fft_worst_operand` (balanced
-worst-case kinds), `mul_ref`, `verify_divmod`, `exact_fraction` (a dynamic node's exact P/Q).
+worst-case kinds), `mul_ref`, `verify_divmod`, `exact_fraction` (a dynamic node's exact P/Q),
+`SCRATCH_POISON_LOCK` (held by a test that swaps the static scratch's debug fill).
 
 Each section has a `random_knob_check` that the random-knob test runs under every knob vector
 (`SECTION_CHECKS`); see `tuning_system.md`, "Validation".
@@ -39,6 +40,22 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 
 **`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts), and
 the residues mod B^m − 1 against division by the all-ones divisor.
+
+**`test_static_scratch.rs`** — `StaticScratch` and what rests on it (`scratch.md`).
+- *The guard:* its size and alignment, disjoint buffers in order, the panic past capacity, the debug
+  fill.
+- *Guard sizes:* no prime's transform size passes 15/13 of its target (walked just past every size
+  to 2^33); a product or square that fits N always fits the static NTT's guards, down to N = 1;
+  Newton's middle products fit and a short operand near N doesn't; `find_karatsuba_scratch` stays
+  within 2N at the live table.
+- *The entries the guards changed*, against schoolbook with random, structured and all-ones
+  operands: static Karatsuba with scratch past N, the static NTT with transforms past N, and
+  `ntt_mid_mul_static` equal to `ntt_mid_mul_dyn` in range and to `mid_mul_buf` past it.
+- *Independence from the scratch's contents* (debug builds only): every static entry, forced
+  algorithm and series evaluator runs under four fill patterns and must give identical output. No
+  oracle: the test is that the patterns agree, so it covers approximate results limb for limb.
+  Removing any of the eight fills listed in `scratch.md` fails it; `powi_static_entry`'s fails
+  nothing else in the suite.
 
 **`test_verify.rs`** — `Residues::of`/`of_with_top` against u128 Horner (every length to 40, and
 around the four-lane path's 128-limb threshold with every leftover count); that

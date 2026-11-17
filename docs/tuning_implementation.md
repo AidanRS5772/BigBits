@@ -44,8 +44,13 @@ None of it blocking.
    on it.
 8. **Near ties that flip between retunes:** `div_rem_dyn` 1030/1000 (6% apart on the clock).
 9. **Static entries** share `div.bz` and `mul.kara` with the dynamic ones and lose where they cross
-   later (`div_rem_static<2048>` 200/100: 10%). Approximate by decision, until their memory handling
-   changes.
+   later (`div_rem_static<2048>` 200/100: 10%). Approximate by decision. Their memory handling
+   changed on 2026-11-17 (`scratch.md`: uninitialised stack scratch, no zero-filled `[u64; N]`, and
+   direct Karatsuba and NTT where static-only variants ran), and **no static value has been
+   remeasured since**: every `static_*` cutoff, the static chunk and parallel gates of exp and ln,
+   and the static series model, whose fill counts still charge Horner one to three N-limb fills,
+   rect 19 and finalize two that no longer happen. Whether to retune the static values, and whether
+   to drop those fill counts, is the user's call.
 10. **Knuth's inner loop and buffer placement** (`div.md`): up to 2.45× slower at an unlucky
     alignment. A property of the library, not looked into.
 11. **The "samples" line at the thorough level** sits on its own 5% warning. A threshold for the
@@ -255,6 +260,30 @@ skips a section whose values didn't change) and a clean-up pass (8752 → 7934 l
 955, results bit for bit the same). Both were checked by replay: the series report on kept timings
 byte for byte the same, `list`/`status` identical, bench hashes, both suites. The preset then became
 `presets/aarch64.toml` for every aarch64 target ("for now").
+
+### Static scratch (2026-11-17)
+
+Not a tune: no knob, schema or preset changed. The static entries' zeroed `[u64; N]` arrays became
+`StaticScratch` guards (`scratch.md`), the static-only Karatsuba variants and the chunked NTT
+emulation were deleted for the dynamic kernels on stack scratch, and static BZ pads its top block at
+any divisor length. Recorded here for what it does to the static values, which were all measured
+against the old code:
+
+- **Outputs:** every `tuning_bias` item hashes the same as the tree before, 227 of 227, the 69 static
+  ones included (the approximate ones too), in a release build where the scratch is really
+  uninitialised.
+- **Times** (`tuning_bias --compare`, the tree before against this one, 8 process pairs on mains
+  power): the 158 dynamic items, whose code didn't change, read 0.999 (0.954 to 1.020, the spread a
+  relink gives); the 69 static items 0.910. Seventeen are 10% or more faster, the small shapes under
+  a large N most: `ln_static<1100>` at 2 limbs 0.60, `sqrt_approx_static<4096>` at 32 0.61,
+  `rcp_static<1024>` at 40 0.61, `div_static<2048>` 200/100 0.70. No static item is 2% slower; the
+  worst, `sqrt_only_static<4096>` at 32, reads 1.004 on a path this didn't touch.
+  `sqr_static<8192>` at 4000 read 1.04 in one run of 6 pairs and 0.99 in the next of 12: its three
+  convolutions run on the pool, and it is the noisiest item there.
+- **Stack:** no entry needs more than it did (`scratch.md`, "Stack depth").
+- **What it leaves open** is item 9 of "What is left": the static cutoffs sat where zeroing N limbs
+  a buffer was part of every static call, and the static series model still prices fills that are
+  gone.
 
 ## Lessons
 

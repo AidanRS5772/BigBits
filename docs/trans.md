@@ -11,8 +11,8 @@ evaluators under exp and ln are in `series.md`. Numbers are the M1's unless note
   below an output of x's length. Top zero limbs fold into m (in i128).
 - Results are o·2^(64k) with o in [1, 2^64), `out`'s top limb the integer part, and k returned.
 - Each public function is a thin wrapper over a `*_reduced` routine that takes its ln 2, division,
-  core and high-product functions as `fn` pointers, with pooled scratch (dynamic) or `[u64; N]`
-  arrays (static). Serial and parallel paths give bit-identical output: slots are filled
+  core and high-product functions as `fn` pointers, with pooled scratch (dynamic) or stack scratch
+  (static: `StaticScratch`, `scratch.md`; results passed between threads stay `[u64; N]`). Serial and parallel paths give bit-identical output: slots are filled
   independently and combined in a fixed order.
 - A static entry whose N is too small returns `Err(CapacityError { min_n })` before reading any
   input and leaves `out` untouched. It is a limit of the stack buffers, not an arithmetic failure.

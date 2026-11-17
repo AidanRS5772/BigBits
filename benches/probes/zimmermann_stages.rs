@@ -112,7 +112,7 @@ mod measured {
             &mut div,
             &mut sqr,
             &mut |square_len, finish| {
-                let mut guard = ScratchGuard::acquire();
+                let mut guard = DynScratch::acquire();
                 finish(guard.get(square_len));
             },
             // Classic stages throughout, so the stage timers keep their meaning.

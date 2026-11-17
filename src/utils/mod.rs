@@ -1,4 +1,7 @@
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod consts;
 pub mod div;
@@ -157,11 +160,13 @@ thread_local! {
     static SCRATCH_POOL: RefCell<Vec<Vec<u64>>> = RefCell::new(Vec::new());
 }
 
-pub struct ScratchGuard {
+// Pooled scratch for the dynamic path: a thread-local stack of vectors, one taken per guard and
+// returned on drop. A buffer comes back with whatever its last user left in it.
+pub struct DynScratch {
     buf: Vec<u64>,
 }
 
-impl ScratchGuard {
+impl DynScratch {
     pub fn acquire() -> Self {
         let buf = SCRATCH_POOL.with(|p| p.borrow_mut().pop().unwrap_or_default());
         Self { buf }
@@ -208,9 +213,97 @@ impl ScratchGuard {
     }
 }
 
-impl Drop for ScratchGuard {
+impl Drop for DynScratch {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
         SCRATCH_POOL.with(|p| p.borrow_mut().push(buf));
+    }
+}
+
+// What a debug build fills a StaticScratch request with: neither 0 nor all ones, so code that
+// counted on a zeroed buffer fails the debug suite the same way every run.
+#[cfg(debug_assertions)]
+static STATIC_SCRATCH_POISON: AtomicU64 = AtomicU64::new(0x5CA7_C4ED_5CA7_C4ED);
+
+// Swaps the debug fill pattern, returning the old one: a test runs a static entry under two
+// patterns and compares outputs, which a read of unwritten scratch would make differ.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn static_scratch_poison(pattern: u64) -> u64 {
+    STATIC_SCRATCH_POISON.swap(pattern, Ordering::Relaxed)
+}
+
+// Scratch for the static path: K N + E limbs in the frame that declares the guard, never
+// initialised, so a call pays for the limbs it writes and not for N. K and E give the multiples and
+// the few limbs past N that `[u64; N]` can't: `[[u64; N]; K]` is contiguous, and repr(C) puts the
+// tail straight after it. K and E must be literals, constants or bare parameters (stable Rust has
+// no `{ 2 * N }`).
+//
+// The guard is the storage, so a slice it hands out lives no longer than the guard does: declare
+// it in the function whose frame should hold the limbs. Nothing is freed, so there's no Drop.
+#[repr(C)]
+pub struct StaticScratch<const N: usize, const K: usize = 1, const E: usize = 0> {
+    body: [[MaybeUninit<u64>; N]; K],
+    tail: [MaybeUninit<u64>; E],
+}
+
+impl<const N: usize, const K: usize, const E: usize> StaticScratch<N, K, E> {
+    pub const LEN: usize = N * K + E;
+
+    // A constant rather than an array-repeat expression: unoptimized builds write a repeat's
+    // elements one at a time, which costs more than the zeroing this replaces.
+    // SAFETY: every field is MaybeUninit, which has no invalid values.
+    const UNINIT: Self = unsafe { MaybeUninit::<Self>::uninit().assume_init() };
+
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self::UNINIT
+    }
+
+    /// The first `n` limbs, with unspecified contents on every call.
+    ///
+    /// # Safety
+    /// The caller writes each limb before reading it.
+    #[inline(always)]
+    pub unsafe fn get(&mut self, n: usize) -> &mut [u64] {
+        // Checked in release builds too: past LEN is past the frame's storage.
+        assert!(
+            n <= Self::LEN,
+            "static scratch request of {n} limbs exceeds its {} limbs",
+            Self::LEN
+        );
+        // SAFETY: body and tail are LEN contiguous limbs with u64's alignment and no padding, and
+        // n <= LEN.
+        let limbs = unsafe { std::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), n) };
+        #[cfg(debug_assertions)]
+        limbs.fill(STATIC_SCRATCH_POISON.load(Ordering::Relaxed));
+        limbs
+    }
+
+    /// DynScratch::get_splits' twin: consecutive buffers of the given sizes.
+    ///
+    /// # Safety
+    /// As [`Self::get`].
+    #[inline(always)]
+    pub unsafe fn get_splits<const M: usize>(&mut self, sizes: [usize; M]) -> [&mut [u64]; M] {
+        let tot = sizes
+            .iter()
+            .try_fold(0usize, |sum, &size| sum.checked_add(size))
+            .expect("scratch split size overflow");
+        let mut rest = unsafe { self.get(tot) };
+        sizes.map(|size| {
+            let (s, r) = std::mem::take(&mut rest).split_at_mut(size);
+            rest = r;
+            s
+        })
+    }
+
+    /// K buffers of N limbs each (the tail isn't handed out).
+    ///
+    /// # Safety
+    /// As [`Self::get`].
+    #[inline(always)]
+    pub unsafe fn rows(&mut self) -> [&mut [u64]; K] {
+        unsafe { self.get_splits([N; K]) }
     }
 }
