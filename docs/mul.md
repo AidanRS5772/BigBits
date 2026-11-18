@@ -379,7 +379,7 @@ the engine's digit:
 
 | Part | Range | Where | Cost |
 |---|---|---|---|
-| pre_a, pre_b | 0 to w − 1, one an input | the input's limbs are shifted up before its transform | a shifted copy |
+| pre_a, pre_b | 0 to w − 1, one an input | the input's limbs are shifted up before its transform | a shifted copy, a limb longer where the shift carries |
 | d | ≥ 0 | a twiddle, ω^(d·j) on point j of the spectrum | none; it widens the transform |
 | ρ | 0 to w − 1; 0 when the shifts fit | a scale by 2^ρ in the spectrum (exact) | ρ bits of the bound: precision on the FFT, range on the NTT |
 | base, down | either, never both | the output is shifted up or down as it is written | a linear pass |
@@ -411,26 +411,21 @@ the engine's digit:
 | a² + 2^r·b², r odd | one bit, on the lighter term |
 | shifts at odds across outputs | the least the system allows |
 
-**The limb a pre-shift carries into.** A pre-shifted input can be a limb longer. Its batch is sized
-both ways: if the carried limbs change the transform's size (any of the three, on the NTT) they are
-**stripped** (`strip`), each input transformed at its own length; otherwise they stay in. It matters
-at the common lengths: with l a power of two and full top limbs, a square of a pre-shifted input
-needs one digit more than a transform holds. Stripped limbs go back as the output is written
-(`batch_finish`), with y = y′ + o·β^l for the operand and its limb (β = 2^64, o < 2^w):
-
-    y_a·y_b = y′_a·y′_b + o_a·y′_b·β^(l_a) + o_b·y′_a·β^(l_b) + o_a·o_b·β^(l_a + l_b)
-
-each times the term's own 2^(w·d + ρ) and sign: an `add_mul` or `sub_mul` pass apiece
-(`batch_acc_mul`), two where the multiplier passes a limb. The last is o_b times the multiplier
-o_a·2^bits, as the two limbs' product with a shift can pass 128 bits on the NTT.
+**The limb a pre-shift carries into** is part of its input: the shifted copy is a limb longer, and
+the transform is sized for it (the user's say, 2026-11-18). Nothing is put back after the
+transform. It costs a size at the common lengths: with l a power of two and full top limbs, a
+square of a pre-shifted input needs one digit more than a transform holds and takes the next, a
+ninth to a fifth more points on the FFT (a square of 49,152 limbs pre-shifted goes from 3·2^17
+digits to 7·2^16). The shape prices it, as the size is the shape's. Until then such a limb was
+left out of the transform where it changed the size, and put back as the output was written, in
+three `add_mul` passes a term (`d37862e` has that code).
 
 **Writing an output** (`batch_finish`, both engines). What the transform fused goes into a working
 sum as two's complement, since it can be `down` bits longer than the output and carries a sign. It
 is the output's limbs above its base, two more, and one for each whole limb of `down`
 (`batch_acc_len`): two spare limbs hold a sign and 127 bits, which covers the FFT's 45 and not the
-NTT's 189. The stripped limbs' parts are added there; then the sign comes off and it is shifted
-into place. A term's coefficients stop below its value's top bit, which `batch_out_lens` leaves
-room for, so nothing is cut off.
+NTT's 189. The sign comes off and it is shifted into place. A term's coefficients stop below its
+value's top bit, which `batch_out_lens` leaves room for, so nothing is cut off.
 
 **Term by term** (`batch_terms`): each distinct product once, added into or taken from every output
 that has it (`add_buf`/`sub_buf` when limb-aligned, `add_mul`/`sub_mul` by 2^bit otherwise) under a
@@ -459,11 +454,7 @@ engine allocates nothing.
 
 An engine's largest transform is one number handed to the shape builder (`batch_shape_for`'s
 `max`: `FFT_BATCH_MAX_SIZE`, `NTT_BATCH_MAX_SIZE`, or a static engine's N). A batch past it is not
-sound, and a carried limb is stripped where keeping it would pass it. Whether keeping the carried
-limbs changes a transform's size is one lookup of the sizes without them (`BatchDigits::same`: a
-size is the least at or above its digits, so the limbs fit while none of those sizes is short of
-them), made only where a limb is carried: on the NTT a size is a search over the radices' powers,
-about 0.4 µs for the three primes. `NTT_BATCH_MAX_SIZE` is read
+sound, the limbs its pre-shifts carry into counted. `NTT_BATCH_MAX_SIZE` is read
 from the primes, not assumed: each prime's largest transform is the radices to the powers they
 divide P − 1 by (`NTTPrime::MAX_SIZE`), and the batch's limit is the least of the three, the third
 prime's 2^46·3^4·5^2 limbs. Up to it `find_ntt_size` has an answer for every prime; one limb past
@@ -505,15 +496,15 @@ near 65533/T limbs in one output; a² + 2b² near 21843. A batch outside it goes
 
 **Checks**, as `fft_entry`'s and per output. Past `FFT_FOLD_TRIGGER` the fold check tests the
 output's coefficients against Σ ±2^(16d + ρ)·y_a·y_b mod `FFT_FOLD_PLAIN`, on the operands as they
-were transformed, shifted and stripped (nothing wraps in a batch; `fft_fold_value` is the half it
-shares with `fft_fold_agrees`). It vouches for the transform, not for what is put back afterwards.
-Debug builds or `FFT_RESIDUE_CHECK` check the written output's residues against the form's true
-shifts, which covers the stripped limbs and the move down. An output that fails either is redone
+were transformed, shifted and with their carried limbs (nothing wraps in a batch; `fft_fold_value`
+is the half it shares with `fft_fold_agrees`). It vouches for the transform, not for the move
+down afterwards. Debug builds or `FFT_RESIDUE_CHECK` check the written output's residues against
+the form's true shifts, which covers the move down. An output that fails either is redone
 alone, term by term, after the transforms' borrow of `FFT_CACHE` ends. A wrong output redone is
 still a right answer, so the tests assert routes, not only results.
 
-**Writing an output.** With no move down and no stripped limb (`fft_batch_write`, every batch whose
-shifts agree mod 16) the working sum is skipped: `fft_accumulate_signed` gives the limbs and a
+**Writing an output.** With no move down (`fft_batch_write`, every batch whose shifts agree mod
+16) the working sum is skipped: `fft_accumulate_signed` gives the limbs and a
 signed carry straight into the output; the carry extends over any limbs the transform doesn't reach,
 a negative total is negated into a magnitude, and the base's bit part shifts it into place.
 Otherwise `fft_batch_write_shifted` fills the working sum for `batch_finish`.
@@ -578,7 +569,7 @@ On the M1 it is 1.3-1.8 times as fast as with those stages on one thread at 3,00
 
 | Part | On the NTT |
 |---|---|
-| pre (0–63 bits an input) | a shifted copy; the limb it carries into is nearly a whole one, kept or stripped by the rule above |
+| pre (0–63 bits an input) | a shifted copy; the limb it carries into is nearly a whole one, and in the transform |
 | d limbs | the twiddle w^(d·j). The spectrum is in natural order and the table holds every power of the root, so it is the table read at a stride of d (`twidles_iter::<1, NTTForward>(d)`) |
 | ρ (0–63 bits) | the constant ±2^ρ mod p, folded into the twiddle: exact |
 | base, down | the output shifted as it is written |
@@ -604,8 +595,8 @@ residue verifier, as `mul_dyn` does an NTT product.
 **`ntt_batch_mul_static<N>`.** Every buffer is `[u64; N]` on the stack. Its capacity is its
 outputs': `CapacityError { min_n }` when one's `batch_out_lens` passes N. A batch whose coefficients
 span more than N limbs while its outputs fit goes term by term: an output moved down by its inputs'
-pre-shifts can span a limb or two more than it holds. Where keeping the carried limbs would pass N
-they are stripped. N under 4 goes term by term too (the working sum, up to N + 4 limbs, sits on
+pre-shifts can span a limb or two more than it holds, the limbs they carry into among them. N
+under 4 goes term by term too (the working sum, up to N + 4 limbs, sits on
 two buffers).
 
 Each prime decides for itself, as their sizes differ. One with a size for the span inside N runs

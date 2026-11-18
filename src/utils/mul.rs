@@ -6813,10 +6813,6 @@ struct BatchDigits {
     room: u64,
     // A term's weight in the bound: weight.0 a limb of its shorter operand, plus weight.1.
     weight: (u64, u64),
-    // Whether `more` digits take the transforms `fewer` take: a carried limb is left out where it
-    // would change them. A transform is the least size at or above its digits, so they do when
-    // none of fewer's sizes is short of `more`.
-    same: fn(fewer: u64, more: u64) -> bool,
 }
 
 // 16-bit digits, weighed by the digit products a coefficient sums, as mod.rs counts a product's.
@@ -6824,7 +6820,6 @@ const FFT_DIGITS: BatchDigits = BatchDigits {
     width: 16,
     room: FFT_COEF_ROOM,
     weight: (4, 8),
-    same: |fewer, more| more as usize <= find_fft_size(fewer as usize),
 };
 
 // Whole limbs, weighed by the limb products a coefficient sums; a size a prime.
@@ -6832,7 +6827,6 @@ const NTT_DIGITS: BatchDigits = BatchDigits {
     width: 64,
     room: NTT_COEF_ROOM,
     weight: (1, 0),
-    same: |fewer, more| ntt_sizes(fewer as usize).iter().all(|&n| more as usize <= n),
 };
 
 // The remainders below are masks, and a shift's whole digits a shift.
@@ -6864,12 +6858,9 @@ pub struct BatchShape<const I: usize, const O: usize> {
     /// The digits the transform must hold, which is the longest shifted term of any form; 0 when
     /// no form has a live term.
     pub digits: u64,
-    /// The bits each input is shifted up by before its transform, under a digit's.
+    /// The bits each input is shifted up by before its transform, under a digit's. A shift that
+    /// carries into a new limb makes the input that limb longer in its transform.
     pub pre: [u8; I],
-    /// Whether an input whose pre-shift carries into a new limb leaves that limb out of its
-    /// transform, to be put back as the outputs are written. Only when keeping it would take a
-    /// larger transform.
-    pub strip: bool,
     /// Each output's shift up as it is written. None: no live term, and the output is zero.
     pub base: [Option<u64>; O],
     /// Each output's shift down as it is written, where its terms' pre-shifts pass their own
@@ -7235,9 +7226,8 @@ fn batch_pre_shifts<const I: usize, const O: usize>(
 }
 
 // A batch's shape on engine E's transform, under a given split of its shifts. `max` is the most
-// digits the engine has a transform for (a static engine's N): a batch past it is not sound, and
-// a limb a pre-shift carries into is left out where keeping it would pass that, as it is where
-// keeping it would change the transform.
+// digits the engine has a transform for (a static engine's N): a batch past it is not sound. A
+// limb a pre-shift carries into is part of its input, and of the transform's size.
 fn batch_shape_for<const I: usize, const O: usize>(
     e: &BatchDigits,
     inputs: &[&[u64]; I],
@@ -7276,20 +7266,15 @@ fn batch_shape_tops<const I: usize, const O: usize>(
         "a pre-shift is under a digit's bits"
     );
     // Each input as transformed, x << pre: whether the shift carries into a new limb, and its
-    // digits with that limb and without it (an input that leaves it out is transformed at its own
-    // length).
+    // digits, that limb's among them.
     let carries: [bool; I] =
         std::array::from_fn(|i| lens[i] != 0 && pre[i] != 0 && tops[i] >> (64 - pre[i]) != 0);
-    let kept_len: [u64; I] = std::array::from_fn(|i| match lens[i] {
+    let len: [u64; I] = std::array::from_fn(|i| match lens[i] {
         0 => 0,
         n => {
             let bits = 64 * n as u64 - tops[i].leading_zeros() as u64 + pre[i] as u64;
             bits.div_ceil(w)
         }
-    });
-    let stripped_len: [u64; I] = std::array::from_fn(|i| match carries[i] {
-        true => (64 / w) * lens[i] as u64,
-        false => kept_len[i],
     });
 
     let (mut base, mut down) = ([None; O], [0u8; O]);
@@ -7306,34 +7291,23 @@ fn batch_shape_tops<const I: usize, const O: usize>(
     let mut shape = BatchShape {
         digits: 0,
         pre,
-        strip: false,
         base,
         down,
         sound: false,
     };
 
-    // The transform's digits with the limbs the pre-shifts carry into, and without them.
-    let span = |len: &[u64; I]| {
-        let mut digits = 0u64;
-        for k in 0..O {
-            for (a, b, _, rest) in batch_fused(&shape, live, k) {
-                digits = digits.max((len[a] + len[b] - 1).saturating_add(e.split(rest).0));
-            }
+    // The transform's digits: the longest of the terms' products as shifted, each past its
+    // twiddle's digits.
+    let mut digits = 0u64;
+    for k in 0..O {
+        for (a, b, _, rest) in batch_fused(&shape, live, k) {
+            digits = digits.max((len[a] + len[b] - 1).saturating_add(e.split(rest).0));
         }
-        digits
-    };
-    // The carried limbs come off where keeping them would change a transform's size, or pass the
-    // engine's largest while leaving them out stays inside it. Leaving them out never takes more
-    // digits. The sizes are looked up only where a limb is carried: on the NTT that is a search.
-    let (kept, stripped) = (span(&kept_len), span(&stripped_len));
-    let strip = kept != stripped
-        && stripped <= max
-        && !(kept <= max && (e.same)(stripped, kept));
-    let digits = if strip { stripped } else { kept };
+    }
 
     // What one coefficient of an output can sum, as the engine weighs a term, a term scaled by
     // 2^rho counting 2^rho times. An operand's limbs are its copy's (batch_copy_lens).
-    let limbs = |i: usize| lens[i] + (carries[i] && !strip) as usize;
+    let limbs = |i: usize| lens[i] + carries[i] as usize;
     let mut sound = digits <= max;
     for k in 0..O {
         let weighed = batch_fused(&shape, live, k)
@@ -7341,7 +7315,7 @@ fn batch_shape_tops<const I: usize, const O: usize>(
             .fold(0u128, u128::saturating_add);
         sound &= weighed < e.room as u128;
     }
-    (shape.digits, shape.strip, shape.sound) = (digits, strip, sound);
+    (shape.digits, shape.sound) = (digits, sound);
     shape
 }
 
@@ -7917,10 +7891,10 @@ unsafe fn fft_batch_repack_pairs_x86(y: &mut [Complex<f64>], tw: &[Complex<f64>]
 
 // Whether an output's rounded coefficients y hold what its transform fused, mod the fold's prime:
 // the sum of ±2^rest ya yb over its terms, on the operands as they were transformed (ys: shifted,
-// and without the limb a shift carried into if that was left out). The fold check's identity for a
-// sum of products; nothing wraps in a batch, so any prime holds. It tests the transform alone: what
-// is put back afterwards is the residue check's. rems keeps the operands' remainders for the call's
-// other outputs.
+// the limb a shift carried into among their limbs). The fold check's identity for a sum of
+// products; nothing wraps in a batch, so any prime holds. It tests the transform alone: the move
+// down afterwards is the residue check's. rems keeps the operands' remainders for the call's other
+// outputs.
 fn fft_batch_fold_agrees<const I: usize>(
     y: &[Complex<f64>],
     ys: &[&[u64]; I],
@@ -7971,21 +7945,13 @@ fn fft_batch_accumulate(y: &[Complex<f64>], buf: &mut [u64]) -> i128 {
     carry
 }
 
-// fft_batch_write for an output that is shifted down, or whose terms' operands left a limb out of
-// their transforms: what the transform fused goes into scratch as two's complement, and
-// batch_finish writes it.
-fn fft_batch_write_shifted<const I: usize>(
-    y: &[Complex<f64>],
-    out: &mut [u64],
-    moves: (u64, u8),
-    ys: &[&[u64]; I],
-    over: &[u64; I],
-    fused: impl Iterator<Item = (usize, usize, bool, u64)>,
-) -> bool {
+// fft_batch_write for an output that is shifted down: what the transform fused goes into scratch
+// as two's complement, and batch_finish writes it.
+fn fft_batch_write_shifted(y: &[Complex<f64>], out: &mut [u64], moves: (u64, u8)) -> bool {
     let mut guard = ScratchGuard::acquire();
     let acc = guard.get(batch_acc_len(out, moves));
     fft_batch_accumulate(y, acc);
-    batch_finish(acc, out, moves, ys, over, fused)
+    batch_finish(acc, out, moves)
 }
 
 // The limbs of an output's working sum (batch_finish's acc): out's above its base, two more, and
@@ -7998,33 +7964,13 @@ fn batch_acc_len(out: &[u64], (base, down): (u64, u8)) -> usize {
 
 // The end of an output's write, for any engine; returns whether the output is negative. acc holds
 // what the transform fused, W, in two's complement mod B^acc.len(), batch_acc_len limbs: W can be
-// `down` bits longer than out, and has a sign. A term whose operands left a limb out of their
-// transforms (over, each at the top of its ys) gets its missing part here: with y = y' + o B^l
-// for the operand and its limb,
-//   ya yb = ya' yb' + oa yb' B^la + ob ya' B^lb + oa ob B^(la + lb),
-// each times the term's own 2^rest and sign. Then the sign comes off and W moves into place: down,
+// `down` bits longer than out, and has a sign. The sign comes off and W moves into place: down,
 // which is exact, as every term carries that factor, or up to its base.
-fn batch_finish<const I: usize>(
-    acc: &mut [u64],
-    out: &mut [u64],
-    (base, down): (u64, u8),
-    ys: &[&[u64]; I],
-    over: &[u64; I],
-    fused: impl Iterator<Item = (usize, usize, bool, u64)>,
-) -> bool {
+fn batch_finish(acc: &mut [u64], out: &mut [u64], (base, down): (u64, u8)) -> bool {
     debug_assert_eq!(acc.len(), batch_acc_len(out, (base, down)));
     let (off, bit) = split_sh(base);
     let (low, region) = out.split_at_mut(off);
     low.fill(0);
-    for (a, b, neg, rest) in fused {
-        let (limbs, bits) = split_sh(rest);
-        let (oa, ob) = (over[a] as u128, over[b] as u128);
-        batch_acc_mul(acc, ys[b], oa << bits, limbs + ys[a].len(), neg);
-        batch_acc_mul(acc, ys[a], ob << bits, limbs + ys[b].len(), neg);
-        // oa ob can pass two limbs with a shift, so ob is the limbs and oa the multiplier.
-        let both = limbs + ys[a].len() + ys[b].len();
-        batch_acc_mul(acc, &[over[b]], oa << bits, both, neg);
-    }
     let neg = acc[acc.len() - 1] >> 63 == 1;
     if neg {
         twos_comp(acc);
@@ -8063,8 +8009,7 @@ fn batch_carries(x: &[u64], pre: u8) -> bool {
 }
 
 // The limbs each input's shifted copy takes (batch_operands): none for an input no live term
-// reads or one without a pre-shift, and one past its own only where the shift carries into a limb
-// that stays in the operand.
+// reads or one without a pre-shift, and one past its own where the shift carries into a new limb.
 fn batch_copy_lens<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     slot: &[usize; I],
@@ -8074,20 +8019,17 @@ fn batch_copy_lens<const I: usize, const O: usize>(
         let (x, pre) = (inputs[i], shape.pre[i]);
         match slot[i] == usize::MAX || pre == 0 || x.is_empty() {
             true => 0,
-            false => x.len() + (batch_carries(x, pre) && !shape.strip) as usize,
+            false => x.len() + batch_carries(x, pre) as usize,
         }
     })
 }
 
 // The operands as transformed. An input with a copy (of batch_copy_lens limbs) is shifted up into
-// it by its pre-shift; one without is read as it is. The limb the shift carries into stays at the
-// operand's top where the copy has room for it, and otherwise comes off into `over`, the operand
-// keeping its own length.
+// it by its pre-shift, the limb the shift carries into at its top; one without is read as it is.
 fn batch_operands<'a, const I: usize>(
     inputs: &[&'a [u64]; I],
     copies: [&'a mut [u64]; I],
     pre: &[u8; I],
-    over: &mut [u64; I],
 ) -> [&'a [u64]; I] {
     let mut next = 0;
     copies.map(|copy| {
@@ -8099,29 +8041,13 @@ fn batch_operands<'a, const I: usize>(
         let len = inputs[i].len();
         copy[..len].copy_from_slice(inputs[i]);
         let carry = shl_buf(&mut copy[..len], pre[i]);
+        // The copy is a limb longer exactly where the shift carries (batch_copy_lens).
         match copy.get_mut(len) {
             Some(top) => *top = carry,
-            None => over[i] = carry,
+            None => debug_assert_eq!(carry, 0),
         }
         &*copy
     })
-}
-
-// acc += s m B^at, or -=, in two's complement: m of up to two limbs (an overflow limb, under a
-// digit's bits, times a shift within a limb). What passes acc's top is the sign's and wraps.
-fn batch_acc_mul(acc: &mut [u64], s: &[u64], m: u128, at: usize, neg: bool) {
-    for (limb, at) in [(m as u64, at), ((m >> 64) as u64, at + 1)] {
-        if limb == 0 || at >= acc.len() {
-            continue;
-        }
-        let x = &mut acc[at..];
-        let s = &s[..s.len().min(x.len())];
-        if neg {
-            sub_mul(x, s, limb);
-        } else {
-            add_mul(x, s, limb);
-        }
-    }
 }
 
 // The tasks a batch with these many inputs transformed and outputs hands to the pool when its
@@ -8161,9 +8087,8 @@ fn fft_batch<const I: usize, const O: usize>(
     let (slot, used) = batch_slots(live);
     // The operands as transformed, the shifted ones in scratch.
     let mut copies = ScratchGuard::acquire();
-    let mut over = [0u64; I];
     let bufs = copies.get_splits(batch_copy_lens(inputs, &slot, shape));
-    let ys = batch_operands(inputs, bufs, &shape.pre, &mut over);
+    let ys = batch_operands(inputs, bufs, &shape.pre);
     let n = find_fft_size(shape.digits as usize);
     let m = n / 2;
     let (fwd, bwd, tw, fft_scratch) = FFT_CACHE.with(|cell| cell.borrow_mut().prep_shared(m));
@@ -8214,13 +8139,10 @@ fn fft_batch<const I: usize, const O: usize>(
         if checked && rounding.fold_failed {
             return (None, rounding);
         }
-        // Written in place unless the output moves down or a term's operand left a limb out.
-        let plain = shape.down[k] == 0 && fused().all(|(a, b, _, _)| over[a] | over[b] == 0);
-        let neg = if plain {
-            fft_batch_write(y, out, base)
-        } else {
-            let moves = (base, shape.down[k]);
-            fft_batch_write_shifted(y, out, moves, &ys, &over, fused())
+        // Written in place unless the output moves down.
+        let neg = match shape.down[k] {
+            0 => fft_batch_write(y, out, base),
+            down => fft_batch_write_shifted(y, out, (base, down)),
         };
         (Some(neg), rounding)
     };
@@ -9050,9 +8972,8 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
 ) -> [bool; O] {
     let (slot, used) = batch_slots(live);
     let mut copies = ScratchGuard::acquire();
-    let mut over = [0u64; I];
     let bufs = copies.get_splits(batch_copy_lens(inputs, &slot, shape));
-    let ys = batch_operands(inputs, bufs, &shape.pre, &mut over);
+    let ys = batch_operands(inputs, bufs, &shape.pre);
 
     let span = shape.digits as usize;
     let ns = ntt_sizes(span);
@@ -9070,7 +8991,7 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
     // Each output's residues to its limbs: the CRT, the working sum and the write.
     let finish = |k: usize, base: u64, out: &mut [u64], res: [&mut [u64]; 3], acc: &mut [u64]| {
         ntt_batch_accumulate(res, ns, span, acc);
-        batch_finish(acc, out, (base, shape.down[k]), &ys, &over, batch_fused(shape, live, k))
+        batch_finish(acc, out, (base, shape.down[k]))
     };
     let acc_len = |k: usize, base: u64, out: &[u64]| batch_acc_len(out, (base, shape.down[k]));
     let mut negs = [false; O];
@@ -9267,11 +9188,11 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
     out_lens: &[usize; O],
 ) -> [(bool, BatchRoute); O] {
     let (slot, _) = batch_slots(live);
+    // A copy is within N: an input a term reads is no longer than the span, which is.
     let mut copies = [[0u64; N]; I];
-    let mut over = [0u64; I];
     let mut left = copies.iter_mut();
     let bufs = batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
-    let ys = batch_operands(inputs, bufs, &shape.pre, &mut over);
+    let ys = batch_operands(inputs, bufs, &shape.pre);
 
     // Each prime's size: one short of the span is one its batch wraps at.
     let span = shape.digits as usize;
@@ -9307,8 +9228,7 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
         let acc = &mut acc.as_flattened_mut()[..len];
         let res = [&mut res1[k][..], &mut res2[k][..], &mut res3[k][..]];
         ntt_batch_accumulate(res, sizes, span, acc);
-        let fused = batch_fused(shape, live, k);
-        let neg = batch_finish(acc, out, (base, shape.down[k]), &ys, &over, fused);
+        let neg = batch_finish(acc, out, (base, shape.down[k]));
         (neg, route)
     })
 }
@@ -9345,8 +9265,8 @@ pub(crate) fn ntt_batch_mul_static_at<const N: usize, const I: usize, const O: u
         batch_outs_fit(&inputs, forms, &outputs),
         "outputs are not sized correctly"
     );
-    // Sound only with a span inside N, and with the carried limbs left out where keeping them
-    // would pass it. The working sum's spare limbs sit with an output's in two buffers of N.
+    // Sound only with a span inside N, the limbs the pre-shifts carry into counted. The working
+    // sum's spare limbs sit with an output's in two buffers of N.
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
     let shape = batch_shape_for(&NTT_DIGITS, &inputs, &live, split, N as u64);
     let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;

@@ -92,11 +92,13 @@ leaves every output untouched.
   digit, of a limb and of the most a move down takes, and at the top of a u64); the shape computes
   it by masks and costs a residue once. Debug builds also assert, inside the solver, each
   candidate's short score against its full one.
-  The limb a pre-shift carries into, kept at lengths where it changes nothing and stripped where
-  8l digits is a transform, with each part put back exercised alone and together: one input's, the
-  other's, both, a square's, a lone top bit (shifted low limbs all zero), a top limb too small to
-  carry, terms that subtract, and a multiplier past one limb. The fold check on a pre-shifted,
-  stripped operand large enough to read past the trigger. A 4096-limb batch with unaligned shifts
+  The limb a pre-shift carries into is transformed (`test_batch_carried_limb_is_transformed`): a
+  square of an input that carries takes 8l + 1 digits, which is a larger transform exactly where
+  8l digits is one, on one input's, the other's, both, a lone top bit (shifted low limbs all
+  zero), a top limb too small to carry, terms that subtract, and a carried limb under a term with
+  digits of twiddle and bits of scale. The fold check on a pre-shifted operand with its carried
+  limb, large enough to read past the trigger (45,000 limbs: on the M1 the two kinds read 0.26
+  and 0.28, and one of them must pass 0.25). A 4096-limb batch with unaligned shifts
   that is past the bound with its bits as scale and inside it under the solver, by residues.
 - *The bound:* its edge found with the predicate and both sides exact, with the bits left as scale
   (`BatchSplit::Scaled`); under the solver the same form's edge is two unscaled terms'; a² + 2b²
@@ -113,8 +115,9 @@ leaves every output untouched.
   on all-ones operands; exponent-aligned forms leave nothing to scale mod 64 and are exact under
   any forced pre-shifts under a limb; squares an odd distance apart keep one bit; an output moved
   down 126 bits, and 158, which is past what two spare limbs hold (a wrong working-sum length
-  passes every other case); the carried limb, nearly a whole one, kept and stripped by the primes'
-  sizes, with each part put back under a limb of twiddle and bits of scale.
+  passes every other case); the carried limb, nearly a whole one, in the span at lengths where
+  the primes' sizes are the same with it and where they grow, under a limb of twiddle and bits of
+  scale.
 - *The NTT's bound:* a² − 2^ρ·b² on 511 limbs of all ones is inside `NTT_COEF_ROOM` at ρ = 49 and
   outside at 50, exact both sides and both signs, with coefficients within a part in 500 of 2^186:
   the one case a bias of the wrong size fails. A term weighs its shorter operand's limbs, and an
@@ -122,8 +125,9 @@ leaves every output untouched.
 - *Wrap and unwrap (static):* N = 23, 70, 127 and 4200 with spans from one past the largest size to
   N, on `NttWrapped` (at 127 with a span up to 125, two primes wrap and the third doesn't): a term
   shifted wholly past the wrap, one wholly below it, an input longer than the transform, an input
-  whose top is needed at two lengths, bits of scale. At N = 22 the carried limbs are stripped
-  because keeping them would pass N, with the output moved down 126 bits. The unwrapping batch's
+  whose top is needed at two lengths, bits of scale. Carried limbs that take a span of 21 to 23,
+  with the output moved down 126 bits: wrapped at N = 23, and term by term at N = 22, where the
+  span is past N. The unwrapping batch's
   size fits N at every N to 40,000 (`ntt_batch_unwrap_fits`).
 - *The NTT's largest batch:* `NTT_BATCH_MAX_SIZE` is the least of the primes' largest transforms
   (the third's, 2^46·3^4·5^2): a span of exactly that is sound, one limb more is not, and past it
@@ -158,7 +162,8 @@ leaves every output untouched.
   redone on the NTT (`NttRedo`). Route assertions pin the equations, never read the preset's.
 - *Deliberate bugs (2026-11-16):* 29 planted in a scratch copy, in the twiddle, the scale, the
   signs, the bias, the unwrap (sign, cut, scale, slices), the capacity checks, the weights, the
-  working sum, the stripped limbs and the solver's inverse: every one fails a test here.
+  working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one
+  fails a test here.
 
 **`test_mul.rs`** — products, squares, high and middle products, dyn and static, against schoolbook;
 boundary finders for algorithm transitions.

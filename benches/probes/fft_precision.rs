@@ -397,7 +397,7 @@ fn batch_shape_of(name: &str, (l, gap): (usize, u64), bits: u64) -> BatchShape<4
 
 // The inputs' limbs and spread's gap for a batch that needs t digits, or None when no length does:
 // the longest inputs whose batch fits, by its own shape (a product takes 8 l - 1 digits, a form's
-// shifts more, and a pre-shifted input another where its carried limb stays in).
+// shifts more, and a pre-shifted input another where its shift carries into a new limb).
 fn batch_lengths(name: &str, t: usize, bits: u64) -> Option<(usize, u64)> {
     if name == "spread" {
         // A sixteenth of the transform an input, and the terms set apart by what is left.

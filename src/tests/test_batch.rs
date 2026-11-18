@@ -1602,14 +1602,14 @@ fn test_batch_out_shift_is_the_cheapest_residue() {
     assert!(seen.0 > 500 && seen.1 > 500 && seen.2 > 50, "{seen:?}");
 }
 
-// The limb a pre-shift carries into. At a length whose product just fills a transform (8 l digits,
-// an FFT size) it would take the next size up, so it is left out and put back afterwards; at any
-// other length it stays in. Both against the oracle, on the operands that exercise each part put
-// back: the limb of one input, of the other, of both, of a square; a lone top bit, whose shifted
-// low limbs are all zero; a top limb too small to carry; terms that subtract; and a term whose
-// digits and scale together pass a limb, which takes two passes.
+// The limb a pre-shift carries into is part of its input: it is transformed, and nothing is put
+// back afterwards. At a length whose product just fills a transform (8 l digits, an FFT size) it
+// takes the next size up; at any other length the size is the same with it. Both against the
+// oracle, on operands that carry in each place: one input, the other, both, a square; a lone top
+// bit, whose shifted low limbs are all zero; a top limb too small to carry; terms that subtract;
+// and a carried limb under a term left bits to scale.
 #[test]
-fn test_batch_overflow_limb_kept_or_stripped() {
+fn test_batch_carried_limb_is_transformed() {
     let mut rng = StdRng::seed_from_u64(0xba7d);
     // (limbs, whether 8 l digits is a transform size)
     for (l, fits) in [
@@ -1646,20 +1646,15 @@ fn test_batch_overflow_limb_kept_or_stripped() {
             for pre in [[7u8, 0], [0, 7], [3, 5], [15, 15], [1, 1]] {
                 let split = BatchSplit::Pre(pre);
                 let inputs = [&x[..], &y[..]];
-                // a^2, ab, b^2: the square of an input that carries needs 8 l + 1 digits with its
-                // limb in, so the limb comes out exactly where 8 l digits is a transform.
+                // a^2, ab, b^2: the square of an input that carries needs 8 l + 1 digits, which is
+                // a larger transform exactly where 8 l digits is one.
                 let shape = fft_batch_shape_at(&inputs, &triple(), split);
                 let any = carries(x, pre[0] as u32) || carries(y, pre[1] as u32);
-                assert_eq!(shape.strip, fits && any, "{what} {pre:?}: {shape:?}");
-                if shape.strip {
-                    assert_eq!(
-                        find_fft_size(shape.digits as usize),
-                        8 * l,
-                        "{what} {pre:?}"
-                    );
-                }
-                // The same inputs under terms that subtract and sit digits apart: whichever way
-                // the limb goes, the outputs are the oracle's.
+                let size = find_fft_size(shape.digits as usize);
+                assert_eq!(shape.digits as usize == 8 * l + 1, any, "{what} {pre:?}: {shape:?}");
+                assert_eq!(size > find_fft_size(8 * l), fits && any, "{what} {pre:?}: {shape:?}");
+                // The same inputs under terms that subtract and sit digits apart: the outputs are
+                // the oracle's.
                 let apart = [
                     Form::zero().with::<0, 0>(c(64, true)),
                     Form::zero()
@@ -1675,10 +1670,10 @@ fn test_batch_overflow_limb_kept_or_stripped() {
         }
     }
 
-    // A limb put back by more than one limb's multiplier: b's fifteen bits of overflow, under a
-    // term that sits three digits and eight bits up (2^56), so the product passes 2^64 and takes
-    // two passes. c's square, at a length that just fills the transform, is what strips the limbs;
-    // a is long, so that b's term is the one left the eight bits to scale.
+    // A carried limb under a term with digits of twiddle and bits of scale: b's fifteen bits of
+    // overflow, under a term that sits three digits and eight bits up (2^56). c's square, at a
+    // length that just fills a transform, carries too and takes the next size; a is long, so that
+    // b's term is the one left the eight bits to scale.
     let wide = [
         Form::zero().with::<2, 2>(c(0, false)),
         Form::zero()
@@ -1703,7 +1698,7 @@ fn test_batch_overflow_limb_kept_or_stripped() {
             .collect::<Vec<u64>>();
         let inputs = [&a[..], &b, &top];
         let shape = fft_batch_shape_at(&inputs, &wide, split);
-        assert!(shape.strip, "{shape:?}");
+        assert!(find_fft_size(shape.digits as usize) > 8 * 16, "{shape:?}");
         assert_eq!(shape.rest(1, 1, 1, c(86, true)), 56, "{shape:?}");
         for extra in [0usize, 2] {
             check_at(
@@ -1711,22 +1706,24 @@ fn test_batch_overflow_limb_kept_or_stripped() {
                 &wide,
                 extra,
                 split,
-                &format!("two passes, kind {kind}"),
+                &format!("carried under scale, kind {kind}"),
             );
         }
     }
 }
 
 // The fold check on operands as transformed. A one-sign square large enough to read past the
-// trigger, with its input pre-shifted five bits and the limb that carries left out of the
-// transform: the check must test the coefficients against the shifted, stripped operand (it is the
-// transform it vouches for; what is put back afterwards is the residue check's), and pass a right
-// output. The input is built so that its worst-case digits are the ones the shift produces.
+// trigger, with its input pre-shifted five bits and the limb that carries in its transform: the
+// check must test the coefficients against the shifted operand, its carried limb with it (it is
+// the transform it vouches for; the move down afterwards is the residue check's), and pass a
+// right output. The input is built so that its worst-case digits are the ones the shift produces.
 #[test]
 fn test_batch_fold_check_reads_the_operands_as_transformed() {
     let mut rng = StdRng::seed_from_u64(0xba7f);
-    let l = 49152;
-    assert_eq!(find_fft_size(8 * l), 8 * l);
+    // A length whose square reads past the trigger on the M1 (0.26 and 0.28 for the two kinds;
+    // at 49151 limbs, which just fills the same transform, the first reads 0.25, at the trigger).
+    let l = 45000;
+    let mut past = false;
     for kind in [0usize, 1] {
         // x << 5 is the worst case with its low five bits clear, and 0b10110 carried above it.
         let worst = fft_worst_operand(kind, l, &mut rng);
@@ -1737,11 +1734,8 @@ fn test_batch_fold_check_reads_the_operands_as_transformed() {
         let inputs = [&x[..]];
         let split = BatchSplit::Pre([5]);
         let shape = fft_batch_shape_at(&inputs, &square(), split);
-        assert!(shape.strip && shape.sound, "{shape:?}");
-        assert_eq!(
-            (shape.down, find_fft_size(shape.digits as usize)),
-            ([10], 8 * l)
-        );
+        assert!(shape.sound, "{shape:?}");
+        assert_eq!((shape.down, shape.digits as usize), ([10], 8 * l + 1));
 
         let mut out = vec![POISON; batch_out_lens(&inputs, &square())[0]];
         let (signs, rounding) = fft_batch_mul_raw_at(inputs, &square(), [&mut out[..]], split);
@@ -1752,16 +1746,15 @@ fn test_batch_fold_check_reads_the_operands_as_transformed() {
             !rounding[0].fold_failed,
             "kind {kind}: a right output failed: {rounding:?}"
         );
-        // On the M1 it reads past the trigger, so the check did run.
-        #[cfg(target_arch = "aarch64")]
-        assert!(
-            rounding[0].err > FFT_FOLD_TRIGGER,
-            "kind {kind}: {rounding:?}"
-        );
+        past |= rounding[0].err > FFT_FOLD_TRIGGER;
         // The checked entry keeps the FFT's output.
         let (checked, routes) = run_at(inputs, &square(), 0, split, true, true);
         assert_eq!((&checked[0].1, routes), (&out, [BatchRoute::Fft]));
     }
+    // On the M1 a kind reads past the trigger, so the check did run.
+    #[cfg(target_arch = "aarch64")]
+    assert!(past, "no kind read past the trigger");
+    let _ = past;
 }
 
 // What the pre-shifts are for: a batch whose shifts come from its operands' exponents, at a size
@@ -1794,7 +1787,7 @@ fn test_batch_unaligned_shifts_stay_on_the_fft() {
     ];
     assert!(!fft_batch_shape_at(&inputs, &forms, BatchSplit::Scaled).sound);
     let shape = fft_batch_shape(&inputs, &forms);
-    assert!(shape.sound && shape.strip, "{shape:?}");
+    assert!(shape.sound, "{shape:?}");
     assert!(scales(&inputs, &forms, BatchSplit::Solved)
         .iter()
         .flatten()
@@ -2002,16 +1995,18 @@ fn test_ntt_batch_pre_shifts() {
         check_ntt(three, &form, 3, split, "down 158");
     }
 
-    // 2 l - 1 limbs kept as they are, and 2 l + 1 with the carried limbs: the same sizes for
-    // every prime at 7 limbs (13 and 15 both take 15) and at 21 (45), and not at 8 (15 against
-    // 18) or 16 (32 against 36).
-    for (l, strip) in [(7usize, false), (8, true), (16, true), (21, false)] {
+    // The carried limbs are transformed: 2 l + 1 limbs of span where the inputs as they are
+    // take 2 l - 1. The same sizes for every prime at 7 limbs (13 and 15 both take 15) and at 21
+    // (45), and larger ones at 8 (15 against 18) and 16 (32 against 36).
+    for (l, grows) in [(7usize, false), (8, true), (16, true), (21, false)] {
         let a = vec![u64::MAX; l];
         let b = vec![u64::MAX; l];
         let two = [&a[..], &b];
+        let sizes = (find_max_ntt_size(2 * l - 1), find_max_ntt_size(2 * l + 1));
+        assert_eq!(sizes.1 > sizes.0, grows, "l={l}: {sizes:?}");
         for split in [BatchSplit::Pre([63, 63]), BatchSplit::Pre([1, 62])] {
             let shape = ntt_batch_shape_at(&two, &triple(), split);
-            assert_eq!(shape.strip, strip, "l={l}: {shape:?}");
+            assert_eq!(shape.digits as usize, 2 * l + 1, "l={l}: {shape:?}");
             check_ntt(
                 two,
                 &triple(),
@@ -2020,7 +2015,7 @@ fn test_ntt_batch_pre_shifts() {
                 &format!("carried l={l} {split:?}"),
             );
         }
-        // With bits left to scale, and a limb of twiddle, on the parts put back. Past the
+        // With bits left to scale, and a limb of twiddle, on operands that carry. Past the
         // pre-shifts the terms are 0, 9 and 40 bits into a limb, and the output takes the 40, which
         // leaves the least to scale.
         let apart = [Form::zero()
@@ -2169,25 +2164,22 @@ fn test_ntt_batch_static_wraps() {
     assert!(find_max_ntt_size(23) > 23 && find_max_ntt_size(4200) > 4200);
     assert!(find_max_ntt_size(125) > 127 && find_max_ntt_size(20) == 20);
 
-    // Wrapped, with each operand's carried limb left out and the output moved down 126 bits. The
-    // carried limbs take the span from 21 to 23, which changes no prime's size (24 either way),
-    // so a dynamic batch keeps them. At N = 22 that is past N, so the static one leaves them out.
+    // Each operand's carried limb in its transform, and the output moved down 126 bits. The
+    // carried limbs take the span from 21 to 23. At N = 23 that fits and the batch runs wrapped;
+    // at N = 22 it is past N, so the batch isn't sound there and goes term by term.
     let a = [vec![u64::MAX; 10], vec![2]].concat();
     let b = [structured_vec(10, &mut rng), vec![3]].concat();
     let inputs = [&a[..], &b];
     assert_eq!(batch_out_lens(&inputs, &product()), [21]);
     let split = BatchSplit::Pre([63, 63]);
     let shape = ntt_batch_shape_at(&inputs, &product(), split);
-    assert!(
-        !shape.strip && shape.digits == 23 && shape.down == [126],
-        "{shape:?}"
-    );
+    assert!(shape.digits == 23 && shape.down == [126], "{shape:?}");
     for extra in [0, 2] {
         let (got, routes) = run_static_at::<22, 2, 1>(inputs, &product(), extra, split).unwrap();
-        assert_outputs(&got, &inputs, &product(), "stripped to fit");
-        assert_eq!(routes, [BatchRoute::NttWrapped]);
+        assert_outputs(&got, &inputs, &product(), "past N");
+        assert_eq!(routes, [BatchRoute::Terms]);
         let (got, routes) = run_static_at::<23, 2, 1>(inputs, &product(), extra, split).unwrap();
-        assert_outputs(&got, &inputs, &product(), "kept");
+        assert_outputs(&got, &inputs, &product(), "within N");
         assert_eq!(routes, [BatchRoute::NttWrapped]);
     }
 }

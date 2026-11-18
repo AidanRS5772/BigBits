@@ -269,6 +269,13 @@ None of it blocking.
     - *The FFT batch's price past its gate*, at the line (5.3% and 4.9%) on a machine in use,
       which the user has taken as it is ("Marked problems").
     - *The NTT batch under `mul.ntt_par`*: rule 7 would add batch shapes to that knob's sweep.
+    - *The carried limb is transformed* (2026-11-18, the user's say; `mul.md`, "The limb a
+      pre-shift carries into"). The section's equations were fitted while such a limb was left
+      out of the transform where it changed the size, and put back in passes as the output was
+      written. Of the family's six form sets one pre-shifts (shifts with bits). Its batches at
+      lengths that just fill a transform now take the next size, which the equations price
+      from the shape as before. The fits have not been run again, and `batch` is still
+      version 7.
 
 ## The x86 handoff
 
@@ -746,3 +753,5 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   under 64 to 96 limbs and that a table would leave the entry's fixed work: "it seems that
   adding a simple if statment of the size where it is always faster to send the multiplies to
   individual algorithms is the better approach."
+- The carried limb (2026-11-18): "I think the addition of the carried limb is adds to much
+  complexity simply just bumb it into a new transform size so theres no after the fact fixing."

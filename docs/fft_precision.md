@@ -282,7 +282,10 @@ shifts from an exponent an input and one an output, so every input is pre-shifte
 number of bits apart, so one keeps a bit of scale; terms scaled by 2^4 with pre-shifts off), the 19
 operand kinds, fills 1, 0.5 and 0.01, every transform size from 8 to 524288, 8 batches each, only
 batches inside the bound. A pre-shifted input is built so that the kind's digits are the ones its
-transform sees, and carries into a limb that is stripped at the lengths that just fill a transform.
+transform sees, and carries into a limb that was stripped, when the sweep ran, at the lengths that
+just fill a transform. Since 2026-11-18 that limb is always transformed, so those batches take the
+next size: the shape the sweep ran at every other length, where the limb was already in. The
+sweep has not been run again.
 Where a form's widest shape on a size is past the bound, the longest inputs inside it ran instead,
 so each form's edge is in: 65533 limbs on 524288 for a square, a product and the triple, 32765 on
 262144 for the complex product, 10920 on 98304 where six terms share an output, 21842 on 196608
