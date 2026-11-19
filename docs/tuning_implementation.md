@@ -59,14 +59,15 @@ None of it blocking.
     Cosmetic and left: clippy's style notes in `src/tuning`, the preset's repeated evidence comments.
 16. **The batch dispatcher's section** (`mul.md`, "The dispatchers"; built 2026-11-16, the
     user's design). Section `batch` (version 8, after `mul`) holds its kernel prices (`sqr_dyn`'s
-    three tiers, the NTT product and square, and since version 8 `hi_sqr_buf`'s two kernels, not
-    yet measured), the paths' equations (term by term, the FFT batch
+    three tiers, the NTT product and square, and since version 8 `hi_sqr_buf`'s two kernels),
+    the paths' equations (term by term, the FFT batch
     on one thread and past its pool gate, the NTT batch), the FFT batch's pool gate, the
     dispatcher's floor and the static side's one cutoff, with a tuner
     (`tuner/sections/batch.rs`), gate items and a random-knob check. **Its values are the
-    schema's defaults**: the fits' and the gate's from the second thorough run of 2026-11-17 on
-    version 6's forms, to four figures, and the floor's from version 7's runs. Every target
-    runs on them, the M1 too: the preset has no `batch` section.
+    schema's defaults**, to four figures: the dynamic dispatcher's one-thread side from the
+    thorough tune of 2026-11-18 (below, "Windows"), and the pool's side and the static cutoff
+    from the second thorough run of 2026-11-17 on version 6's forms. Every target runs on
+    them, the M1 too: the preset has no `batch` section.
 
     *Its first caller: binary splitting's dynamic merges (2026-11-17, the user's say:
     "integrate the engine into the binary splitting algorithms").* `batch_products` plans a
@@ -99,7 +100,8 @@ None of it blocking.
     second condition is for). Swept by `floor_sweep_whole`, a rule of its own: the largest size
     up to which the unpriced side never loses by more than the tie band, on the least of two
     measurements. **90 limbs**, in each of five thorough runs; the first loss is at 92 (six
-    products in two outputs, 8%). `cutoff_sweep_whole`, tried first, read 110 twice: the cut
+    products in two outputs, 8%). (91 since 2026-11-18, in each of four runs of a sweep that
+    takes batches with windows as well: "Windows", below.) `cutoff_sweep_whole`, tried first, read 110 twice: the cut
     that loses least takes that 8% to save the decision around it. One measurement alone read
     26 to 70 in three of the five, one slow sample each, which is why the rule takes the
     least. The dispatcher's own cost under the floor went from 0.26-0.33 µs to 0.12-0.15, and
@@ -280,21 +282,163 @@ None of it blocking.
       output shorter than `batch_out_lens` as a high product, cuts each input once to what the
       windows need, and picks between the cut inputs' batch and term by term through
       `hi_mul_dyn` and `hi_sqr_dyn`. `batch` is version 8 with six prices for `hi_sqr_buf`'s
-      kernels and their fits (`fit_hi_square`). **Left, the user's to start: the tune.** Until
-      it runs the six hold `hi_mul_buf`'s defaults, and no fit has seen a window: term by term's
-      passes, both FFT batch equations, the NTT batch's and the floor's sweep are fitted on
-      outputs in full, and their designs get windowed shapes with the tune's own step.
-      `HiEq`, mul's, is read here at windows that aren't the long operand's length, where its
-      fit has one shape (a window of l limbs of l × s); the count it is read with,
-      `hi_products`, is exact for any shape. The guarded product's price adds a pass a guard
-      limb at term by term's `terms_add_mul`: my choice of form, not fitted alone. The preset's
-      `bin_split`, `series`, `exp` and `ln` now warn of other upstream values at every build
-      (`tuning_system.md`): their retune follows the batch's.
+      kernels and their fits (`fit_hi_square`).
+      *The one-thread fits take windows* (the same day, on the user's go-ahead for a tune
+      limited to that side). Term by term's fit takes as many batches again with windows of a
+      tenth to 95% of each output, those whose cut batch is past the floor, where a pick reads
+      the price. The FFT batch's fit under its gate takes half as many again, and the floor's
+      sweep half as many again by the cut batch's longest input. Windows run on the engines
+      alone, as batches in full do: term by term from the windows' floors
+      (`batch_mul_terms_from_dyn`), the FFT batch on the cut inputs. What the dispatcher does
+      around an engine for a window is the same whichever it picks, so it is in neither price
+      (timed through the dispatcher, term by term's small windows read 5-24% under their
+      times). A guarded product's guard limbs are counted with the passes that have bits,
+      which are `add_mul` passes as theirs are (`terms_parts_of`), so `terms_add_mul` is
+      fitted to both. The gate has nine windowed items (`batch window ...`, not exact ones).
+      *Tuned* (2026-11-18, the user's say: "just tune the dynamic section single threaded").
+      Two thorough runs of that side, the M1 in use at a load of 2 to 3; the first's values
+      are the schema's defaults since. Every fit is accepted in both, held out: `hi_sqr_buf`
+      by rows 2.9% and by columns 1.9% (2.0% in the second), their first measurement; term by
+      term 4.0% over 358 shapes (in full 5.1% over 192: 10.1% over the 37 with inputs under
+      60 limbs, 2.8% over the rest; windows 2.6% over 166); the FFT batch on one thread 3.5%
+      over 267 (in full 3.2%, windows' cut batches 4.0% over 61); the squares 4.0%, 2.0% and
+      3.7%. The two runs' values agree within 3.2%. The floor reads 91 limbs over 174 sizes, on each measurement of each run
+      (90 before, in full only). The gate reads 0.9976 [0.9939, 1.0014] and 0.9990 [0.9969,
+      1.0011] over 97 workloads. Against the values before: term by term's passes 1.102 and
+      0.68 a limb for 0.8249 and 0.913, the pass with bits now fitted with the guard limbs'
+      passes; the FFT batch's transforms about a fifth dearer a unit and its points a quarter
+      to a third cheaper (the two are close to collinear: condition 5e1), which is 1 to 3%
+      more at the sizes fitted and about 5% more at 2,000-limb inputs, past them. The file, the fits'
+      dumps and both logs are in `target/tuning/batch_dynamic_2026-11-18/`.
+      *The pick on windows*, timed outside the tuner on one thread, under the values in
+      force: 240 batches of three form sets (a square and a product, a complex product, ten
+      products in two outputs), inputs of 100 to 5,000 limbs with the second pair as long or
+      half, every output a window of 15% to 95%, each way forced through the dispatcher. The
+      pick takes the slower way at 3 of them and loses 0.01% of the time on average, 1.8% at
+      worst.
+      *Against the tree before the batch work* (`tuning_bias`, normal builds, `d37862e`): all
+      237 hashes the same; the batch's ten items 1.005 on the geometric mean, with
+      `triple 24` 1.052 [1.047, 1.058] and `complex 60` 1.013 [1.008, 1.017], the entry's own
+      work now that it reads its outputs' lengths; the series' 26 items 0.998, the constants'
+      0.999.
+      *A review of the branch for reuse, simplification and wasted work* (2026-11-18), applied
+      where it changed no result, no knob and no fitted form. The call's live terms are built
+      once and give its outputs' lengths, so a call in full walks its forms twice and not
+      three times; a component that is the whole batch is not copied; a product is priced at
+      one evaluation of its equations (`dyn_large_priced`); `batch_products` and
+      `batch_products_ns` are one walk (`batch_products_plan`), and a plan refuses operands
+      other than the ones it was made for. Against the build before it: `triple 24` 0.973 and
+      0.980, `complex 60` 0.990 and 0.988, the 19 batch items 0.994 and 0.999, products 0.997
+      and 1.001, series 0.999, all 246 hashes the same. Against `d37862e`: `triple 24` 1.034
+      [1.026, 1.042] and `complex 60` 0.998. (Two schoolbook `hi_sqr_dyn` items read 1-2%
+      slower and `mul_dyn 100x100` 7-11% faster on kernels no line of it touched: the
+      binary's layout.) That review proposed four changes it left for the user, who took three
+      ("implement the first 3 but not the 4th", 2026-11-18). The fourth is not built: a field
+      on a gate item for its exactness, in place of the prefix of its name (`check::exact`),
+      which the windowed items are named around.
+      *One batch for a call with windows* (the first). Term by term runs the cut inputs'
+      batch, each output from its floor in that batch (`BatchWindows::floor`), where it had
+      multiplied the call's own inputs from the call's floors. The second description of a
+      call (`BatchTerms`), the flag for which way an output was made and the origin chosen
+      after the run are gone, and term by term's price is `terms_parts_of` on the cut batch.
+      A window made term by term is the cut inputs' form from its floor up, within the same
+      unit.
+      *A product made in its output* (the second; `batch_direct`, `mul.md`, "Term by term").
+      The first output with no term yet that has a product at a whole-limb shift, from the
+      limb it is made from, takes the product as its own limbs; a first product under a
+      minus sign leaves its output holding the sum negated to the end. The equation counts no
+      pass for that use.
+      *Term by term's form, revised once.* The first thorough run on the form as it was
+      REJECTED it: 5.7% over 356 shapes, 5.5% held out over 176. In full 7.4% over 192
+      (19.0% over the 25 with inputs under 40 limbs, 13% low on the mean; 5.8% over the 21
+      from 40 to 90; 2.1 to 2.8% from 91), and 2.6% over the 164 windows' cut batches. Every
+      large miss is a batch whose products are all made in their outputs (a², a b, b² and the
+      one product: 64 batches with no pass left), which the equation priced at its products'
+      own prices and nothing else; until then the two prices a limb had carried the kernel's
+      fixed work. Refitted outside the tuner on that run's timings (`refit_offline.py`,
+      beside the dumps): a constant a call 2.7% held out (worst shape 9.8%), a constant a
+      product 2.9%, both 2.4% (worst 6.4%). The user took both ("Product + call"):
+      `terms_product` and `terms_call`, `batch` version 9.
+      *A second floor* (the third; `batch.sparse_to`, `mul.md`, "The second floor"). For a
+      component with at most half as many terms as transforms, swept as the first floor is
+      on three such form sets to 1,200 limbs, the other floor at 0 in each sweep. The gate has
+      five such items (`batch_mul_dyn pair ...`, `chain ...`).
+      *Tuned* (the same day; two thorough runs of the one-thread side on the revised form,
+      the M1 in use at a load of 2 to 4, on mains; the first's values are the schema's
+      defaults). Every fit is accepted in both, held out: term by term 2.3% and 2.4% over 176
+      of 356 (worst shape 6.4% and 6.1%), at 0.27 and 0.64 ns a limb of a pass, 19 ns a
+      product and 44 ns a call (1.10 and 0.68 a limb before, with every use a pass); the FFT
+      batch on one thread 3.4% over 132 of 267 in both; the squares 4.3%, 1.7% and 3.7%
+      (4.6%, 2.0%, 3.7%); `hi_sqr_buf` by rows 2.7% (2.9%) and by columns 1.8%. The runs'
+      values agree within 3% but for three small constants (`terms_add` 0.273 and 0.317,
+      `hi_sqr_rows_shift` by 9%, `fft_call` by 10%). The floors read 91 and 129 limbs in
+      both (the second 129 and 121 on the two measurements of one run), and the gate 1.0004
+      [0.9981, 1.0028] and 1.0001 [0.9975, 1.0026] over 102 workloads. The file, the fits'
+      dumps and the three logs are in `target/tuning/batch_direct_2026-11-18/`.
+      *Against the build before these three* (`tuning_bias`, normal builds): all 246 hashes
+      the same, and all 237 of `d37862e`'s. The 19 batch items 0.970: `triple 24` 0.934
+      [0.928, 0.939], `triple 100` 0.958, `complex 60` 0.979, `window triple 60 top 60`
+      0.952, `batch_mul_static<4200> triple 40` 0.72 [0.69, 0.75] (0.74 before the tune;
+      the static path makes its products in its outputs too), `triple 400` 1.006 [1.002,
+      1.009]. Against `d37862e`: the ten batch items 0.946, `triple 24` 0.962 [0.957, 0.968]
+      where it was 1.034. The second floor alone, against the same build with it at 91:
+      `pair 110` 0.976 [0.971, 0.980], `chain 120` 0.980 [0.942, 1.020]. The series' 26
+      items 0.999, the constants' four 1.004, exp's, ln's and theta's 48 0.999, mul's 45
+      1.006 and 0.999 (two readings; `sqr_static<8192> 60` 1.25 and 1.00, on code no line of
+      this touched). One series item is slower, `hyper geo8 w256 t64 x1024` at 1.022 [1.016,
+      1.028]: 1.002 with the new code on the values before, 1.015 [1.011, 1.020] from the
+      values, 1.001 from the second floor alone. *The pick on windows*, timed again as
+      above on the 240 batches: the slower way at 5, each within 3.3%, and 0.04% of the time
+      lost on the mean (3 of 240, 0.01% and 1.8% before).
+      **Left for the user, found by the second floor's sweep and that A/B:**
+      (i) *No fit takes a batch as sparse as the library's one caller's.* The fits' six form
+      sets all have more than half as many terms as transforms; a merge's groups have half
+      or fewer. Past the second floor the pick, scored on the sweep's own 152 batches, loses
+      0.9% on the mean and takes a transform where term by term is 10 to 23% faster at four,
+      the same four in both runs: the chain of three (a d, b c, b d) at 408 × 338, 416 × 290
+      and 451 × 284 limbs, and at 582 × 358 under a window of 38%. Proposed: the three sparse
+      sets among the fits' form sets (rule 3, the shapes an equation is read for), then the
+      section again.
+      (ii) *`hi_alg` reads the window alone.* `hi_mul_dyn` takes `hi_mul_buf` for any window
+      up to `mul.dyn_partial_mul` limbs (244), also where the window is nearly the whole of
+      a product past Karatsuba's cutoff: a b + c d at 130 limbs under a window of 92% is 17%
+      slower term by term than on a transform, and that one batch cuts the second floor at
+      129 where batches in full first lose at 224. The decision is `mul`'s; a rule there for
+      a window that is most of its product would be a design and a sweep of its own.
+      (iii) *The one slower series item* is the new prices' pick: term by term's price of
+      plain products is now their own and two constants, where it carried a pass a product,
+      so a merge near the line goes to its own products where the shared transform was the
+      faster. The FFT batch's price past its gate waits for master's engine (below), and
+      the series' sections for their retune.
+      *A split by outputs, not built* (the user's say, 2026-11-18: "just keep it as is"). A
+      component goes whole to its transforms or whole term by term. With one output in full
+      and another a narrow window, sending the window term by term and the rest to the
+      transforms would take 0.79 to 0.93 of the better of today's two ways at a window of 5%
+      (inputs from 250 limbs), 0.88 to 1.05 at 15%, and lose from 30% up (`mul.md`,
+      "Windows"). No caller has such a batch yet.
+      **Left:** the FFT batch's price past its gate reads the one-thread equation as one of
+      its two sides (`batch_fft_pool_ns`) and was fitted against the one before this tune, so
+      that side sits about 5% higher at 2,000-limb inputs until the pool's side is fitted
+      again, on master's engine; the gates above saw no loss from it. `HiEq`, mul's, is read
+      here at windows that aren't the long operand's length, where its fit has one shape; the
+      count it is read with, `hi_products`, is exact for any shape, and the windowed fit above
+      is its check. The preset's `bin_split`, `series`, `exp` and `ln` warn of other upstream
+      values at every build (`tuning_system.md`): their retune follows the batch's.
     - *The pool's side waits* (2026-11-18, the user's say). The batch is to be put on the
       parallel engine that is on master before it goes into the rest of the crate, so its pool
       gates (`batch.fft_par`, and `mul.ntt_par` as the NTT batch reads it) and its pooled
       equations (`fft_pool_*`, `fft_pool_wait`, `ntt_side_*`) are not to be tuned, or their
-      fits' designs reworked, on this branch.
+      fits' designs reworked, on this branch. `sections/batch.rs` has a switch for it, `POOL`,
+      which is off: a tune of the section then skips the gate's sweep, the FFT batch's price
+      past it, the NTT's kernels and the NTT batch (the fits that run on the pool), and their
+      knobs keep the values in force. Turn it on when the batch is on master's engine. A
+      second switch, `STATIC`, also off, leaves out the static cutoff's sweep: the static code
+      is to change with the threading (the user's say, the same day), which also holds the
+      plan's static windows. The
+      one-thread fit's probes shut the gate (`with_knob` leaves a knob where it put it), and
+      the first limited tune did not put it back: its gate dropped the section at 3.1%, every
+      pooled batch on the "after" side having run on one thread. `time_fit` now restores the
+      values in force after each pass, as the sweeps' timers already did.
 
 ## The x86 handoff
 

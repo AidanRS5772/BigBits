@@ -1087,6 +1087,7 @@ pub(super) mod random {
         ("div.dyn_rem_small", 300),
         ("batch.fft_par", 8192),
         ("batch.terms_to", 300),
+        ("batch.sparse_to", 300),
         ("mul.ntt_par_conv", 4096),
         ("mul.ntt_par", 4096),
         ("mul.ntt_par_radix3", 4096),

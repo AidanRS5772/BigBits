@@ -224,49 +224,49 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "batch",
-        version: 8,
+        version: 9,
         derive: 1,
         after: &["mul"],
         doc: "The batch dispatcher: the prices of the kernels mul's equations don't cover (squares, \
               NTT products), and each path's equation for a component that isn't one product. Its \
               defaults are the M1's fit.",
         knobs: &[
-            Knob::f64("sqr_school_scale", "", 0.1698)
+            Knob::f64("sqr_school_scale", "", 0.1738)
                 .kind(Kind::Model { work: "sqr_buf: n^2 limb products" })
                 .doc("sqr_buf's ns per n^2."),
-            Knob::f64("sqr_school_row", "", 2.856)
+            Knob::f64("sqr_school_row", "", 2.854)
                 .kind(Kind::Model { work: "sqr_buf: n rows" })
                 .doc("sqr_buf's ns a row: its diagonal and its doubling pass."),
             Knob::f64("sqr_school_shift", "", 0.0)
                 .kind(Kind::Model { work: "sqr_buf: a call" })
                 .doc("sqr_buf's ns a call."),
-            Knob::f64("sqr_kara_scale", "", 1.109)
+            Knob::f64("sqr_kara_scale", "", 1.135)
                 .kind(Kind::Model { work: "karatsuba_sqr_entry_dyn: n^1.585" })
                 .doc("The Karatsuba square's ns per n^log2(3)."),
-            Knob::f64("sqr_kara_school", "", 0.02308)
+            Knob::f64("sqr_kara_school", "", 0.02385)
                 .kind(Kind::Model { work: "karatsuba_sqr_entry_dyn: n^2 limb products" })
                 .doc("Its ns per n^2: its leaves' schoolbook share, as mul.kara_rec_school."),
-            Knob::f64("sqr_fft_scale", "", 0.381)
+            Knob::f64("sqr_fft_scale", "", 0.3878)
                 .kind(Kind::Model { work: "fft_sqr_entry: fft_transform_work at fft_sqr_size(n)" })
                 .doc("fft_sqr_entry's ns per unit of transform work."),
-            Knob::f64("hi_sqr_rows_scale", "", 0.3819)
+            Knob::f64("hi_sqr_rows_scale", "", 0.4063)
                 .kind(Kind::Model { work: "hi_sqr_buf_by_rows: the window's multiplications" })
-                .doc("hi_sqr_buf by rows: ns a multiplication of the window (hi_sqr_products). Untuned: these six are hi_mul_buf's defaults until the section is next tuned."),
-            Knob::f64("hi_sqr_rows_row", "", 2.867)
+                .doc("hi_sqr_buf by rows: ns a multiplication of the window (hi_sqr_products)."),
+            Knob::f64("hi_sqr_rows_row", "", 3.793)
                 .kind(Kind::Model { work: "hi_sqr_buf_by_rows: rows that reach the window" })
-                .doc("Its ns a row. Untuned."),
-            Knob::f64("hi_sqr_rows_shift", "", 5.599)
+                .doc("Its ns a row."),
+            Knob::f64("hi_sqr_rows_shift", "", 3.207)
                 .kind(Kind::Model { work: "hi_sqr_buf_by_rows: a call" })
-                .doc("Its ns a call. Untuned."),
-            Knob::f64("hi_sqr_cols_scale", "", 0.4562)
+                .doc("Its ns a call."),
+            Knob::f64("hi_sqr_cols_scale", "", 0.4657)
                 .kind(Kind::Model { work: "hi_sqr_buf_cols: the window's multiplications" })
-                .doc("hi_sqr_buf by columns: ns a multiplication of the window. Untuned."),
-            Knob::f64("hi_sqr_cols_col", "", 1.54)
+                .doc("hi_sqr_buf by columns: ns a multiplication of the window."),
+            Knob::f64("hi_sqr_cols_col", "", 2.379)
                 .kind(Kind::Model { work: "hi_sqr_buf_cols: the window's limbs" })
-                .doc("Its ns a column. Untuned."),
-            Knob::f64("hi_sqr_cols_shift", "", 5.874)
+                .doc("Its ns a column."),
+            Knob::f64("hi_sqr_cols_shift", "", 5.925)
                 .kind(Kind::Model { work: "hi_sqr_buf_cols: a call" })
-                .doc("Its ns a call. Untuned."),
+                .doc("Its ns a call."),
             Knob::f64("ntt_mul_r2", "", 1.039)
                 .kind(Kind::Model { work: "ntt_entry_dyn: points x stages of radix 2" })
                 .doc("ntt_entry_dyn's ns a point a stage of radix 2."),
@@ -291,40 +291,46 @@ pub const SCHEMA: &[Section] = &[
             Knob::f64("ntt_sqr_pow2", "", 1.1)
                 .kind(Kind::Model { work: "ntt_sqr_entry_dyn: points x stages of radix 2 in a power-of-two size" })
                 .doc("ntt_sqr_entry_dyn's ns a point a stage in a power-of-two size."),
-            Knob::f64("terms_add", "", 0.8249)
+            Knob::f64("terms_add", "", 0.2729)
                 .kind(Kind::Model { work: "batch_terms_dyn: limbs of a product added limb-aligned" })
-                .doc("Term by term, past its products: ns a limb of a product added or taken at a whole-limb shift."),
-            Knob::f64("terms_add_mul", "", 0.913)
+                .doc("Term by term, past its products: ns a limb of a product added or taken at a whole-limb shift. The output a product is made in has no such pass."),
+            Knob::f64("terms_add_mul", "", 0.6386)
                 .kind(Kind::Model { work: "batch_terms_dyn: limbs of a product added bit-shifted" })
                 .doc("And a limb of one at a shift with bits, an add_mul pass."),
-            Knob::f64("fft_transform_o1", "", 0.274)
+            Knob::f64("terms_product", "", 18.97)
+                .kind(Kind::Model { work: "batch_terms_dyn: distinct products" })
+                .doc("Its ns a distinct product, whatever the size: the product's entry and its uses' set-up."),
+            Knob::f64("terms_call", "", 43.82)
+                .kind(Kind::Model { work: "batch_terms_dyn: a call" })
+                .doc("Its ns a call."),
+            Knob::f64("fft_transform_o1", "", 0.3482)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: (inputs + outputs) m log2 m, m a power of two" })
                 .doc("The FFT batch on one thread: ns per unit of a transform's n log2 n, a transform an input and an output, at a size that is a power of two. The odd parts have prices of their own, not FFT_ODD_COST's ratios: a batch's transforms under its gate are small."),
-            Knob::f64("fft_transform_o3", "", 0.27)
+            Knob::f64("fft_transform_o3", "", 0.3378)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: (inputs + outputs) m log2 m, m of odd part 3" })
                 .doc("The same at a size of odd part 3."),
-            Knob::f64("fft_transform_o5", "", 0.4261)
+            Knob::f64("fft_transform_o5", "", 0.4928)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: (inputs + outputs) m log2 m, m of odd part 5" })
                 .doc("The same at a size of odd part 5."),
-            Knob::f64("fft_transform_o7", "", 0.3849)
+            Knob::f64("fft_transform_o7", "", 0.4507)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: (inputs + outputs) m log2 m, m of odd part 7" })
                 .doc("The same at a size of odd part 7."),
-            Knob::f64("fft_transform_o9", "", 0.3936)
+            Knob::f64("fft_transform_o9", "", 0.4603)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: (inputs + outputs) m log2 m, m of odd part 9" })
                 .doc("The same at a size of odd part 9."),
-            Knob::f64("fft_point_in", "", 1.416)
+            Knob::f64("fft_point_in", "", 0.7485)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: inputs transformed x m points" })
                 .doc("Its ns a point of an input's transform outside the transform: the split into digits and the packing."),
-            Knob::f64("fft_point_out", "", 2.225)
+            Knob::f64("fft_point_out", "", 1.597)
                 .kind(Kind::Model { work: "fft_batch_mul on one thread: outputs x m points" })
                 .doc("Its ns a point of an output's outside the transform: the sum over its terms, the unpacking, the check and the write."),
-            Knob::f64("fft_shifted", "", 0.7051)
+            Knob::f64("fft_shifted", "", 0.8258)
                 .kind(Kind::Model { work: "fft_batch_mul: digit-shifted terms x m points" })
                 .doc("Its ns more a point for a term shifted by whole digits."),
-            Knob::f64("fft_term", "", 28.19)
+            Knob::f64("fft_term", "", 51.35)
                 .kind(Kind::Model { work: "fft_batch_mul: terms" })
                 .doc("Its ns a term, whatever the size: the term's split, its turn and its share of the fold check."),
-            Knob::f64("fft_call", "", 79.06)
+            Knob::f64("fft_call", "", 155.7)
                 .kind(Kind::Model { work: "fft_batch_mul: a call" })
                 .doc("Its ns a call: the shape, the plan and the scratch."),
             Knob::f64("fft_pool_lead", "", 0.3813)
@@ -385,11 +391,16 @@ pub const SCHEMA: &[Section] = &[
                 "fft_batch_mul runs its stages side by side when the transforms it would hand to \
                  the pool (all but the first of each stage) hold more points than this.",
             ),
-            Knob::usize("terms_to", "", 90).kind(Kind::Sweep).threads(Threads::One).doc(
+            Knob::usize("terms_to", "", 91).kind(Kind::Sweep).threads(Threads::One).doc(
                 "batch_mul_dyn sends a component that isn't one product term by term, with no \
                  shape worked out and no price read, when its longest input has at most this many \
                  limbs and it has no more terms than transforms. Under it a transform never wins \
                  on such a batch, and deciding so costs more than 5% of the call.",
+            ),
+            Knob::usize("sparse_to", "", 129).kind(Kind::Sweep).threads(Threads::One).doc(
+                "The same floor for a sparser component: one with at most half as many terms as \
+                 transforms (two products with an operand in common), where sharing spares a \
+                 third of a product's transforms at most and a transform wins later.",
             ),
             Knob::usize("static_ntt", "", 3074).kind(Kind::Sweep).threads(Threads::Pool).doc(
                 "batch_mul_static sends a component that isn't one product to the NTT batch from \

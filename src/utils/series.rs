@@ -7,7 +7,7 @@ use crate::utils::{
         batch_products, batch_products_ns, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn,
         mul_prim, mul_prim2, mul_static, mul_work, school_at, BatchKnobs, HiEq, MulEq,
     },
-    utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
+    utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul, trim_lz},
     CapacityError, ScratchGuard,
 };
 
@@ -859,6 +859,14 @@ fn dyn_leaf(a: u64, b: u64, shift: u64, narrow: bool, k: LeafKernel) -> (Vec<u64
     (p, q, neg)
 }
 
+// The products a dynamic merge puts to the batch dispatcher together, as index pairs into the
+// parts it passes. Each is read by the merge and by its price in the series' equations
+// (`merge_parts`), which must agree: lp rq and lq rq of [lp, lq, rq]; BBP's lp rq, lq rp and
+// lq rq of [lp, lq, rp, rq]; x a and x b of [x, a, b] (`shared_pair`).
+const MERGE_PAIRS: [(usize, usize); 2] = [(0, 2), (1, 2)];
+const BBP_MERGE_PAIRS: [(usize, usize); 3] = [(0, 3), (1, 2), (1, 3)];
+const SHARED_PAIR: [(usize, usize); 2] = [(0, 1), (0, 2)];
+
 // A dynamic merge's exact P = lp rq 2^sh + u and Q = lq rq, and P's sign. Its two products both
 // read rq: on one transform of it where the batch dispatcher finds that pays, else each its own.
 fn dyn_merge(
@@ -867,7 +875,7 @@ fn dyn_merge(
     sh: u64,
     signed: bool,
 ) -> (Vec<u64>, Vec<u64>, bool) {
-    match shared_products([lp, lq, rq], [(0, 2), (1, 2)], sh, u.len()) {
+    match shared_products([lp, lq, rq], MERGE_PAIRS, sh, u.len()) {
         Some([p, q]) => {
             let (p, neg) = dyn_p(p, lp.len() + rq.len(), u, (ln, un), sh, signed);
             (p, q, neg)
@@ -940,19 +948,17 @@ fn shared_products<const I: usize, const O: usize>(
         if k == 1 { &mut v[sl..sl + lens[0]] } else { &mut v[..] }
     });
     plan.run(parts, outs);
-    for v in &mut bufs[1..] {
-        v.truncate(buf_len(v));
-    }
+    bufs[1..].iter_mut().for_each(trim_lz);
     Some(bufs)
 }
 
 // x a and x b on one transform of x, trimmed, where the batch dispatcher finds that pays.
 fn shared_pair(x: &[u64], a: &[u64], b: &[u64]) -> Option<(Vec<u64>, Vec<u64>)> {
-    let plan = batch_products(&[x, a, b], [(0, 1), (0, 2)])?;
+    let plan = batch_products(&[x, a, b], SHARED_PAIR)?;
     let (mut xa, mut xb) = (vec![0; x.len() + a.len()], vec![0; x.len() + b.len()]);
     plan.run([x, a, b], [&mut xa, &mut xb]);
-    xa.truncate(buf_len(&xa));
-    xb.truncate(buf_len(&xb));
+    trim_lz(&mut xa);
+    trim_lz(&mut xb);
     Some((xa, xb))
 }
 
@@ -1178,8 +1184,7 @@ impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
     fn merge(ctx: &Shift, l: Self, r: Self) -> Self {
         let sh = ctx.0 * (r.b - r.a);
         let parts = [&l.p[..], &l.q, &r.p, &r.q];
-        let pairs = [(0, 3), (1, 2), (1, 3)];
-        let (p, q, neg) = match shared_products(parts, pairs, sh, l.q.len() + r.p.len()) {
+        let (p, q, neg) = match shared_products(parts, BBP_MERGE_PAIRS, sh, l.q.len() + r.p.len()) {
             Some([p, u, q]) => {
                 let tl = l.p.len() + r.q.len();
                 let (p, neg) = dyn_p(p, tl, &u, (l.neg, r.neg), sh, S::SIGNED);
@@ -3755,12 +3760,14 @@ pub struct SeriesEnv {
 
 impl SeriesEnv {
     pub fn read() -> Self {
+        // (The batch dispatcher's knobs hold mul's equations and table: read once.)
+        let batch = BatchKnobs::read();
         SeriesEnv {
-            mul: MulEq::read(),
-            hi: HiEq::read(),
+            mul: batch.mul,
+            hi: batch.hi,
             div: DivEq::read(),
-            batch: BatchKnobs::read(),
-            kara: k::mul::kara(),
+            batch,
+            kara: batch.kara,
             par_limbs: k::bin_split::dyn_par(),
             par_work: k::bin_split::dyn_par_work(),
             par_gain: k::series::bin_split_par_gain(),
@@ -4548,8 +4555,8 @@ impl Shape {
         // The products in the groups the merge puts to the batch dispatcher (`DynNode*::merge`):
         // BBP's three together, the others' lp rq with lq rq.
         match self.family {
-            Family::BBP => env.shared([lp, lq, rp, rq], [(0, 3), (1, 2), (1, 3)], c, w),
-            _ => env.shared([lp, lq, rq], [(0, 2), (1, 2)], c, w),
+            Family::BBP => env.shared([lp, lq, rp, rq], BBP_MERGE_PAIRS, c, w),
+            _ => env.shared([lp, lq, rq], MERGE_PAIRS, c, w),
         }
         w.light += c * (self.part(P, lf + rf) + 2.0 + lq + rq);
         w.alloc += 2.0 * c;
@@ -4563,7 +4570,7 @@ impl Shape {
             Family::Hyper => {
                 let (lr, rr) = (self.part(R, lf), self.part(R, rf));
                 // rp lr with lr rr in the c_r merges that have an R, and alone in the others.
-                env.shared([lr, rp, rr], [(0, 1), (0, 2)], c_r, w);
+                env.shared([lr, rp, rr], SHARED_PAIR, c_r, w);
                 env.mul(rp, lr, c - c_r, w);
                 w.light += c * (rp + lr) + c_r * (lr + rr);
                 w.alloc += c + c_r;

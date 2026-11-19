@@ -153,11 +153,19 @@ the section with them; the FFT batch's five prices by odd part (`fft_transform_o
 prices a point (`fft_point_in`, `fft_point_out`) and its price past the gate as the lesser of
 two (`fft_pool_wait`) are versions 5 and 6, from the M1's thorough tune of 2026-11-17. Version 8
 (2026-11-18) adds `hi_sqr_buf`'s two kernels' prices (`hi_sqr_rows_*`, `hi_sqr_cols_*`), which
-term by term's windowed squares are priced at (`mul.md`, "Windows"). **Those six are not
-measured**: they hold `hi_mul_buf`'s defaults until the section is next tuned, which is the
-user's to start. Adding them changed the hash the preset's `bin_split`, `series`, `exp` and `ln`
-record for `batch`, so every build warns that those four were tuned on other upstream values;
-their values are kept, and nothing they read of `batch` (`batch_products`' pick) has changed.
+term by term's windowed squares are priced at (`mul.md`, "Windows"). Version 9 (the same day)
+adds term by term's constants a product and a call (`terms_product`, `terms_call`: its form's
+one revision, after a product was made in its output and the fit read 5.5%) and a second floor
+(`sparse_to`) for a component with at most half as many terms as transforms. The dynamic
+dispatcher's one-thread side is the M1's second thorough tune of that day, with windowed shapes
+in its fits, on a machine in use (a load of 2 to 4): the squares' prices, `hi_sqr_buf`'s six,
+term by term's four, the FFT batch's ten under its gate and the two floors (`terms_to`, 91;
+`sparse_to`, 129). A tune of `batch` on this branch measures that side alone (the user's
+say): `sections/batch.rs` has two switches, `POOL` and `STATIC`, both off, which leave out
+the fits that run on the pool and the static cutoff's sweep, so `fft_par`, `fft_pool_*`,
+`ntt_*` and `static_ntt` stay the tune of 2026-11-17. The preset's `bin_split`, `series`,
+`exp` and `ln` record another hash for `batch` than its values now give, so every build warns
+that those four were tuned on other upstream values; their values are kept.
 
 ### Accessors and their two backings
 
@@ -268,12 +276,15 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
 **What kind of measurement a decision gets.**
 
 - *One input: a sweep.* A cutoff, a gate or a balance point is measured directly: both sides timed
-  over sizes, the value with the least measured time lost. One knob is a floor and not a
-  crossing, `batch.terms_to`, under which the batch dispatcher decides without looking:
-  `floor_sweep_whole` gives it the largest size up to which that side never loses by more than
-  the tie band, on the least of two measurements (the user's say, 2026-11-17: "the size where
-  it is always faster"). That is 90 limbs on the M1; the least-loss cut read 110 on the same
-  timings, with one batch of 132 under it 8% slower.
+  over sizes, the value with the least measured time lost. Two knobs are floors and not
+  crossings, `batch.terms_to` and `batch.sparse_to`, under which the batch dispatcher decides
+  without looking: `floor_sweep_whole` gives each the largest size up to which that side never
+  loses by more than the tie band, on the least of two measurements (the user's say,
+  2026-11-17: "the size where it is always faster"). The first is 91 limbs on the M1 (90 before
+  the sweep took batches with windows); the least-loss cut read 110 on the timings of
+  2026-11-17, with one batch of 132 under it 8% slower. The second, for a batch with at most
+  half as many terms as transforms, is swept on its own three form sets to 1,200 limbs with
+  the first at 0, and reads 129 (`mul.md`, "The second floor", has what cuts it there).
 - *Several inputs: fitted runtime equations.* Each algorithm gets an equation in its theoretical
   form, with constants fitted to that algorithm's own timings; dispatch compares them per call. An
   equation may include another's fitted time (a Karatsuba level includes schoolbook's). **Never
@@ -290,8 +301,9 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   `dispatch::TABLES` lists every dispatcher with its table (`mul_dyn` and `mul.kara`, `div_dyn` and
   `div.dyn_small`, `div_rem_dyn` and `div.dyn_rem_small`, the series' entry and `series.small`).
   `batch_mul_dyn` has none (the user's say, 2026-11-17): where its decision is dear its answer is
-  always the same, so one swept floor, `batch.terms_to`, sends a batch term by term unpriced
-  under it (`mul.md`, "The dispatchers"). `cargo tune dispatch` does not check it.
+  always the same, so a swept floor, `batch.terms_to` (and `batch.sparse_to` for a sparser
+  batch), sends a batch term by term unpriced under it (`mul.md`, "The dispatchers").
+  `cargo tune dispatch` does not check it.
 - *Only what a decision reads is measured.* A fit or benchmark no dispatcher's decision depends on
   is purged from the tuner, the schema and the docs. A procedure used in tuning one algorithm is
   fitted as part of that algorithm.
@@ -308,7 +320,9 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
 2. *Timing* (`measure::time_fit`): three batches a probe and no spread bound, in rounds that each
    visit every probe once in shuffled order, the whole set twice with its buffers moved. The value
    is the least of the two passes; their difference is the noise ("passes differ"). Rounds are
-   needed: back-to-back batches lost whole probes to one disturbance of a few milliseconds.
+   needed: back-to-back batches lost whole probes to one disturbance of a few milliseconds. The
+   knobs' values in force come back after each pass: a probe may install one (`with_knob`),
+   and it stays where a probe put it.
 3. *Solve*: `nalgebra`'s SVD on relative error (`fit::solve`, through `fit::fit_named`). Every
    equation is linear in its constants. `fit_split` solves without the held-out shapes for the rms
    that is judged, then on all of them for the constants written. One price is the lesser of two
@@ -325,7 +339,11 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
    FFT batch's equations take the two sides of its pool gate, which the section sweeps first; the
    one-thread one starts at transforms of more than 128 points (the user's say, 2026-11-17): the
    pick reads it under that too, where the batch takes 3 to 10 times term by term's time and no
-   smooth form follows its own.
+   smooth form follows its own. A call with windows is priced on other shapes than one in full
+   (a product read as its high product, a transform of the cut inputs), so term by term's fit,
+   the FFT batch's one-thread fit and the two floors' sweeps take batches with windows beside
+   those in full, each fit on the engine alone as a pick would run it, on the cut inputs
+   (`mul.md`, "Windows").
 6. *Which terms a form needs is the developer's question, never a tune's.* `--analyze` prints every
    constant against its standard error and its share of the time, and how each form short of some
    terms holds out. A tune only ever fits the form the equation has.

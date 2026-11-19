@@ -366,7 +366,7 @@ pub const T95: [f64; 30] = [
 ];
 
 // Batches through both dispatchers: a^2, a b, b^2; a complex product; and two products with
-// nothing shared, which go one by one.
+// nothing shared, which go one by one. Then the dynamic one's windows.
 fn batch_items(v: &mut Vec<Item>) {
     let mut r = Rng(0x6a09_e667_f3bc_c908);
     let triple = [Form::<2>::zero().with::<0, 0>(Coef::ONE), Form::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<1, 1>(Coef::ONE)];
@@ -396,6 +396,42 @@ fn batch_items(v: &mut Vec<Item>) {
         v.push(item("batch", format!("batch_mul_static<4200> triple {l}"), move |hs| {
             let [x, y, z] = &mut outs;
             let signs = batch_mul_static::<4200, 2, 3>([&a, &b], &triple, [x, y, z]).unwrap();
+            if hs { h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)]) } else { black_box(signs[0] as u64) }
+        }));
+    }
+    // Windows: the top `o` limbs of each output of batch_mul_dyn, a high product within a unit
+    // (so not an exact item, and not named as one: `check::exact`). The top half, where no input
+    // is cut, and a quarter, where each is cut to half; under the floor and past it.
+    for (l, o) in [(60, 60), (400, 400), (400, 200), (2000, 2000), (2000, 500), (12000, 6000)] {
+        let (a, b) = (r.vec(l), r.vec(l));
+        let mut outs = [vec![0; o], vec![0; o], vec![0; o]];
+        v.push(item("batch", format!("batch window triple {l} top {o}"), move |hs| {
+            let [x, y, z] = &mut outs;
+            let signs = batch_mul_dyn([&a, &b], &triple, [x, y, z]);
+            if hs { h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)]) } else { black_box(signs[0] as u64) }
+        }));
+    }
+    // A complex product's windows, and its real part in full beside the top of the other.
+    for (l, lens) in [(150, [150, 150]), (1500, [1500, 1500]), (1500, [3001, 750])] {
+        let ins = [r.vec(l), r.vec(l), r.vec(l), r.vec(l)];
+        let mut outs = lens.map(|o| vec![0; o]);
+        v.push(item("batch", format!("batch window complex {l} top {lens:?}"), move |hs| {
+            let [x, y] = &mut outs;
+            let signs = batch_mul_dyn([&ins[0], &ins[1], &ins[2], &ins[3]], &complex, [x, y]);
+            if hs { h(&[&outs[0], &outs[1], &signs.map(|s| s as u64)]) } else { black_box(signs[0] as u64) }
+        }));
+    }
+    // Batches with at most half as many terms as transforms, which `batch.sparse_to` is for, as
+    // a merge of binary splitting has them: two products with an operand in common, and three
+    // in a chain; between the two floors, where that one decides, and past it.
+    let pair = [Form::<4>::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<0, 2>(Coef::ONE), Form::zero()];
+    let chain = [Form::<4>::zero().with::<0, 3>(Coef::ONE), Form::zero().with::<1, 2>(Coef::ONE), Form::zero().with::<1, 3>(Coef::ONE)];
+    for (name, forms, l) in [("pair", pair, 110), ("pair", pair, 500), ("pair", pair, 2500), ("chain", chain, 120), ("chain", chain, 1200)] {
+        let ins = [r.vec(l), r.vec(3 * l / 4), r.vec(l), r.vec(3 * l / 4)];
+        let mut outs = [vec![0; 2 * l], vec![0; 2 * l], vec![0; 2 * l]];
+        v.push(item("batch", format!("batch_mul_dyn {name} {l}"), move |hs| {
+            let [x, y, z] = &mut outs;
+            let signs = batch_mul_dyn([&ins[0], &ins[1], &ins[2], &ins[3]], &forms, [x, y, z]);
             if hs { h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)]) } else { black_box(signs[0] as u64) }
         }));
     }

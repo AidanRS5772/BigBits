@@ -80,7 +80,9 @@ lower on shared transforms (a part two products read is then transformed once, a
 transforms run on the pool past the engine's gate). With no plan the merge multiplies exactly as
 it did, its two products side by side from `bin_split.dyn_merge_par` (`dyn_merge_own`), and
 under the dispatcher's floor (parts of at most `batch.terms_to` limbs) nothing but the parts'
-lengths is read. The sums and shifts stay where they were (`dyn_p`): only the plain products go
+lengths is read. A merge's groups have at most half as many products as transforms, so from
+there to `batch.sparse_to` limbs (129 on the M1) a group is refused by that floor too, once
+the groups are found and with no shape worked out or price read. The sums and shifts stay where they were (`dyn_p`): only the plain products go
 to the batch, so a node's bits are what they were. Static merges are as before: their products
 are truncated, which the batch engine doesn't do.
 

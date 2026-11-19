@@ -142,14 +142,21 @@ leaves every output untouched.
   of outputs tied through inputs is one group; a zero input makes no term; a small group beside a
   large one keeps its own transform size. The pick at explicit equations (`batch_pick_at`), at
   sizes nothing is multiplied at: the FFT while sound, the NTT where only that is, term by term
-  when transforms are dear; and what the term-by-term equation counts. `batch_products`
+  when transforms are dear; and what the term-by-term equation counts (a product once, no pass
+  for the output it is made in, a pass for each other use). `batch_products`
   (`test_batch_products_plans_only_a_shared_transform`): no plan under the floor, with transforms
   dear, or for products that share nothing; a plan's products by the schoolbook oracle, zero
   above them, an empty operand's product zero. The floor
   (`test_batch_floor_is_its_predicate`): `batch_terms_at`, the pick at floors on either side of
   a batch's own length, the longest input a term reads and not an idle one, a batch of more
   terms than transforms priced under any floor, and the oracle's outputs under the floor and
-  past it. The FFT batch's pool gate
+  past it; and the second floor (`batch.sparse_to`), which two products with an operand in
+  common go by, pick and plan, and a complex product doesn't. Term by term's direct write
+  (`test_batch_terms_make_a_product_in_its_output`, on poisoned buffers by the oracle): a first
+  term under a minus sign with the sum positive, negative and zero; a product two and three
+  outputs have, at limb shifts and with bits; a first term with bits; buffers of
+  `batch_tight_lens`, a limb short of a product whose top limb is zero, where the product goes
+  by scratch; on each kind of operand, alone and through the dispatcher. The FFT batch's pool gate
   counts the points handed over (`batch_handed`, `fft_batch_par_at`); each transform equation's
   counts at a complex product (`BatchCounts`, `batch_fft_parts` with its transforms' work under
   the price of the size's odd part, one price for each of the five, and the inputs' points apart
@@ -174,18 +181,26 @@ leaves every output untouched.
   `Single`. The anchor (`test_batch_window_is_placed_by_lengths`): 5 × 7 in one limb is zero;
   inputs full to the top, with a top limb of 1 and with zero limbs on top have one
   `batch_out_lens` and the oracle's windows. The cut
-  (`test_batch_windows_cut_each_input_once`): `BatchWindows`' floors, cuts and bases written
-  out for a complex product, an input two windows read cut once to the wider, an output in full
+  (`test_batch_windows_cut_each_input_once`): `BatchWindows`' cuts and bases, and its floors in
+  the cut batch, written out for a complex product, an input two windows read cut once to the wider, an output in full
   keeping its inputs whole, a term under the floor dropped with its inputs, shifts moved by
   whole limbs. A cancelled sum (`test_batch_windows_of_a_cancelled_sum`): a c − b d equal to −a
   and to zero. The pick (`test_batch_pick_reads_the_cut_inputs`): the transform's digits are the
   cut inputs', the floor reads their lengths, the route is the pick, and term by term is priced
-  at its high products (a transform priced a part in a thousand either side of that flips the
-  pick). The NTT (`test_batch_windows_on_the_ntt`): a form that leaves a term eight bits to
+  at the cut inputs' high products, less the pass of the output each is made in (a transform
+  priced a part in a thousand either side of that flips the pick). The NTT (`test_batch_windows_on_the_ntt`): a form that leaves a term eight bits to
   scale, on the NTT at windows of 500 of its 1201 limbs and back on the FFT at 100. A wrong FFT
   (`test_batch_window_redone_after_a_wrong_fft`): `NttRedo` into a window's scratch. The prices'
   counts (`test_batch_window_prices_count_the_kernels`): `hi_products` and `hi_sqr_products`
-  by counting, and `hi_mul_ns` / `hi_sqr_ns` at each of `hi_alg`'s three.
+  by counting, `hi_mul_ns` / `hi_sqr_ns` at each of `hi_alg`'s three, and the two parts
+  `terms_parts_of` gives the tuner for a guarded product (the cores' product among the
+  products, its guard limbs among the passes with bits), with its passes: none for the output
+  a product is made in, one over its limbs for every other use, and over what it reads for an
+  output that reads from higher. Term by term from a floor, alone
+  (`test_batch_terms_from_a_floor`, the entry the tuner times for a window's price,
+  `batch_mul_terms_from_dyn`): each output's limbs from its floor up within two limbs of the
+  oracle's and its limbs under the floor untouched, at floors that leave the products whole, read them as high products and drop a
+  term, with an output from limb 0 beside another's floor, on each kind of operand.
   Twelve bugs planted in the windows' code (2026-11-18: the guard, a cut a limb too far, a
   term's sign and bits, the window's copy, base against floor, a use's skip, a high square's top
   limb, the anchor, a shift's limbs, term by term's price, the cut batch's base) each fail a

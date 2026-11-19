@@ -128,8 +128,9 @@ utils API. Whether to delete them is the user's open decision.
   `div.dyn_rem_small`, `series.small`) and past it compares fitted runtime equations per call
   (`MulEq`, `HiEq`, `DivEq`, `SeriesEq`), each algorithm's own equation next to its code.
   `batch_mul_dyn` compares `BatchEq`'s (section `batch`) and has no table: under a swept floor
-  (`batch.terms_to`) a sparse batch goes term by term unpriced. With a window it compares on the
-  cut inputs, term by term at its high products' prices.
+  (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
+  transforms) a sparse batch goes term by term unpriced. With a window every way runs, and is
+  priced on, the cut inputs, term by term through their high products.
 - **Static dispatchers** keep cutoff rules and the old shared cost model, with approximate values.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
   call. Knobs are read once per call and passed down.
@@ -209,12 +210,18 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   AVX2 is unmeasured for FFT soundness on a real CPU (the batch alone has been swept under
   Rosetta's AVX2: `docs/fft_precision.md`).
 - The batch dispatcher's section (`batch`) runs on the schema's defaults on every machine, the
-  M1 included: they are the M1's thorough tunes of 2026-11-17 (made at version 7: the engines
-  on the pool, the FFT batch's prices on either side of its gate, the floor; version 8's six
-  prices are not measured, below), and the preset has no `batch` section. `batch_mul_dyn` spends about 0.13 µs a
-  call under its floor (`batch.terms_to`, 90 limbs) and 0.3-0.5 past it: over 5% of a batch
-  under about 48 limbs, which is the entry's fixed work and no decision, and 4-6% at 96 limbs;
-  `cargo tune dispatch` does not check it. One of its fits is marked: the FFT batch's price past its pool gate reads at
+  M1 included, and the preset has no `batch` section. They are the M1's thorough tunes: the
+  dynamic dispatcher's one-thread side (the squares' and `hi_sqr_buf`'s prices, term by term,
+  the FFT batch under its gate, the two floors) of 2026-11-18, with windowed shapes in its
+  fits, on a machine in use; the pool's side (the FFT batch's gate and its price past it, the NTT's
+  kernels, the NTT batch) and the static cutoff of 2026-11-17. `batch_mul_dyn` spends about 0.13 µs a
+  call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past it: over 5% of a batch
+  under about 48 limbs, which is the entry's fixed work and no decision, and 4-6% at 96 limbs
+  (timed before the windows; a batch of 24-limb inputs has since gone to 0.96 of its time
+  then, its products now made in its outputs); `cargo tune dispatch` does not check it. Past
+  the second floor (`batch.sparse_to`, 129 limbs) the pick takes a transform at a few sparse
+  batches where term by term is 10-23% faster (three products in a chain, unequal operands
+  of 410-450 limbs): no fit takes a batch as sparse as a merge's. One of its fits is marked: the FFT batch's price past its pool gate reads at
   the line (5.3% and 4.9%, version 6, 2026-11-17) on a machine in use, which the user has
   taken as it is. A thorough tune of the section heats this fanless machine, so its last fit,
   the NTT batch's, is priced 12-27% over a rested machine's time and the dispatcher leans to
@@ -222,14 +229,16 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   timed from 18,000 to 60,000 limbs is wrong, by 9%). How to tune around the heat is the
   user's open decision (`docs/tuning_implementation.md`, "What is left", 16, and "Marked
   problems").
-- The batch dispatcher's windows (2026-11-18) have not been tuned. `batch` is version 8 with
-  six prices for `hi_sqr_buf` that hold `hi_mul_buf`'s defaults, and no fit of the section has
-  seen a window; the tune is the user's to start (`docs/tuning_implementation.md`, "What is
-  left", 16). Until the sections downstream are retuned after it, every build prints four
-  warnings that the preset's `bin_split`, `series`, `exp` and `ln` were tuned on other upstream
-  values: their values are kept. `batch_mul_static` and the engines called alone take no window
-  yet. The batch's pool gates and pooled equations are not to be tuned on this branch: it goes
-  onto master's parallel engine first (the user's say).
+- A tune of `batch` on this branch is the dynamic dispatcher's on one thread (the user's say,
+  2026-11-18): the batch goes onto master's parallel engine first, and the static code changes
+  with the threading. `POOL` and `STATIC` in `src/tuning/tuner/sections/batch.rs` are off for
+  it, so a tune skips the fits that run on the pool and the static cutoff's sweep, and their
+  knobs keep the values in force. The FFT batch's price past its gate reads the one-thread
+  equation as one of its two sides and was fitted against the one before this tune
+  (`docs/tuning_implementation.md`, "What is left", 16). Until the sections downstream are
+  retuned, every build prints four warnings that the preset's `bin_split`, `series`, `exp` and
+  `ln` were tuned on other upstream values: their values are kept. `batch_mul_static` and the
+  engines called alone take no window.
 - The series dispatcher prices binary splitting's merges through the batch dispatcher's pick
   (`series` version 9, retuned 2026-11-17 with `bin_split`, `exp` and `ln`), which makes its own
   decision dearer: 3.6% of a call on average, past 5% at 13 indices the small-series table

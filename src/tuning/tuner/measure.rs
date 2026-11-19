@@ -208,6 +208,9 @@ const FIT_BATCHES: usize = 3;
 /// of its batches, the value the least of the two passes, their difference the noise. (Batches
 /// taken back to back lost all of a probe's batches to one disturbance.)
 pub fn time_fit<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>) -> Timed {
+    // A probe may install a knob's value (`sweep::with_knob`), which stays where it put it: the
+    // values in force come back after each pass, as the sweeps' own timers do.
+    let saved = crate::tuning::snapshot();
     let passes = [0, 1].map(|pass| {
         let mut probes = build(pass);
         let n = probes.len();
@@ -228,6 +231,7 @@ pub fn time_fit<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>
                 eprintln!("    {:<28} {ns:>12.2} ns", p.name);
             }
         }
+        crate::tuning::restore(&saved);
         t
     });
     let noise = pass_noise(&passes[0], &passes[1]);
