@@ -17,6 +17,7 @@ output has at most N limbs.
 | High product | `hi_mul_dyn`, `hi_sqr_dyn` | `hi_mul_static`, `hi_sqr_static` |
 | Middle product | `mid_mul_dyn` | `mid_mul_static` |
 | Square mod B^m − 1 | `sqr_mod_bnm1_dyn` | none |
+| Batch of quadratic forms | `batch_mul_dyn` (engines `fft_batch_mul`, `ntt_batch_mul_dyn`) | `batch_mul_static<N>` (engine `ntt_batch_mul_static<N>`) |
 
 - **Overflow.** A product into `out` of l + s − 1 limbs returns the top limb. A wider `out` stores
   it and zero-fills the tail, and the call returns 0. Division follows the same convention.
@@ -40,6 +41,25 @@ output has at most N limbs.
   digits are an FFT length), a longer than `mul.sqr_bnm1_fft` and m at most `FFT_BNM1_16BIT_CUTOFF`,
   it is one cyclic FFT (`fft_sqr_mod_bnm1`), half the transform of a full square; otherwise
   `sqr_dyn` and a fold.
+- **A batch entry, `(inputs, forms, outputs)`,** computes O outputs from I inputs, output k the
+  value of `forms[k]`: the sum of ±2^sh·x_a·x_b over its set cells (a ≤ b;
+  `Form::zero().with::<A, B>(Coef)`). It returns each output's sign (true: negative) and writes its
+  magnitude. Inputs need not be trimmed; a term with a zero input is dropped, and a form left with
+  none gives zero. `batch_mul_dyn` and `batch_mul_static<N>` are the dispatchers; behind them are
+  three engines that can also be called alone: `fft_batch_mul`, `ntt_batch_mul_dyn` and
+  `ntt_batch_mul_static<N>`. See [Batched products](#batched-products).
+  - **An output's length says how much of it is wanted** (`batch_mul_dyn`; the user's design of
+    2026-11-18). `batch_out_lens` is an output's length in full: the top of its largest shifted
+    term with every input counted as full to its top limb, plus a guard bit per doubling of the
+    term count. It is taken from the inputs' lengths as given and reads no limb. A buffer of that
+    many limbs or more gets the exact value, zero-filled above. A shorter one is a **window**, a
+    high product: the top `out.len()` of those limbs, within one unit of its lowest (the floor of
+    the magnitude; the sign is the computed value's, so a value within a unit of zero may read
+    either). See [Windows](#windows).
+  - The engines called alone and `batch_mul_static<N>` take no window yet: they need
+    `batch_tight_lens` limbs, the value's own (by the inputs' bits, `batch_out_lens` or a limb
+    under it; `batch_outs_fit` checks it), and the static dispatcher returns
+    `CapacityError { min_n }` before touching an output when one needs more than N.
 
 ## Dispatch
 
@@ -99,6 +119,15 @@ partial cutoffs.
 (65533 short limbs), then the NTT. Static: `mid_mul_buf` below `mul.ntt_mid`, then the NTT (which
 falls back to `mid_mul_buf` for a short operand past about N / 2).
 
+**Batches.** `batch_mul_dyn` cuts its inputs to what its outputs' windows need, splits the call
+into components (outputs that share no input) and sends each on its own: a single product to
+`mul_dyn` or `sqr_dyn` (`hi_mul_dyn` or `hi_sqr_dyn` for a window), and any other to shared
+transforms or term by term, whichever the fitted equations of section `batch` price lower
+(`BatchKnobs`, `batch_pick_at`). `batch_mul_static<N>` splits the same way and takes the NTT batch
+from one swept span (`batch.static_ntt`, `batch_static_ntt_at`). An engine called alone still
+takes its transform whenever its own soundness predicate holds, at any size. See
+[The dispatchers](#the-dispatchers).
+
 ## Karatsuba
 
 `karatsuba_core`'s Recurse path adds the part of the cross term that fits `out[half..]` and folds
@@ -121,12 +150,37 @@ Real FFT through `rustfft` on 16-bit digits. Details and evidence: `fft_precisio
   NEON planner runs only 2^k and 3·2^k through radix-4; other odd parts cost 1.2–1.9× per point, and
   sizes outside this set lose to a slightly longer cheap one.
 - **Per-thread cache.** `FFT_CACHE` holds the plans and `fft_twidles(n)`, one exact `cis` table per
-  transform size.
-- **Stages.** `decompose`/`sqr_decompose` write balanced digits in [−2^15, 2^15) (`balance_limb`; an
+  transform size. A product keeps the cache borrowed while it runs. A batch doesn't: it takes the
+  plans and the table out as handles of their own (`FFTCache::prep_shared`), as its transforms can
+  be tasks on the pool, and a thread that waits there may run another FFT.
+- **Two layouts.** A product's operands go in as a pair, one in each component of a point
+  (`decompose`, `FFTCache::prep_mul`): one forward transform of n points for both. A single operand
+  goes in **packed**, two digits a point (`decompose_packed`, `FFTCache::prep_packed`): a forward
+  transform of n/2 points. Squares and batches take the packed layout. Either way the inverse
+  transform has n/2 points.
+- **Stages.** `decompose`/`decompose_packed` write balanced digits in [−2^15, 2^15) (`balance_limb`; an
   operand's top digit stays unsigned, `fft_absorb_top_carry`, so no transform grows). `recombine`
-  and `sqr_recombine` take two conjugate pairs per NEON step (x86 stays scalar). `scale_and_round`
-  multiplies by 1/n at power-of-two lengths, bit-identical to the division other lengths keep, and
-  returns the call's `FftRounding`. `fft_accumulate_signed` carries the signed coefficients.
+  and `sqr_recombine` turn the operands' spectra into the product's, a conjugate pair at a time.
+  `scale_and_round` multiplies by 1/n at power-of-two lengths, bit-identical to the division other
+  lengths keep, and returns the call's `FftRounding`. `fft_accumulate_signed` carries the signed
+  coefficients.
+- **SIMD forms.** The pair loops of `recombine`, `sqr_recombine` and the batch's three kernels each
+  have a scalar loop, which is also the tail of the others and the `*_standard` form the tests
+  compare against:
+
+  | Target | Step | Agreement with the scalar loop |
+  |---|---|---|
+  | AArch64 (`*_aarch`, NEON) | two conjugate pairs | a few ulps: its products are fused |
+  | x86-64 with AVX2 (`*_x86`, picked by `is_x86_feature_detected!("avx2")`) | four conjugate pairs | exact: the same operations in the same order, unfused |
+  | anything else | one pair | it is the scalar loop |
+
+  The AVX2 forms hold four values a register in the order 0, 2, 1, 3 (`load_complex4`,
+  `store_complex4` and their `_rev` forms for the descending half), since `unpack` works inside
+  each 128-bit half. They take no FMA: nothing else here asks for more than AVX2, and it keeps an
+  x86 result the same whichever of the two paths ran. `recombine`'s and `sqr_recombine`'s were
+  added 2026-11-15 (they had been scalar on x86), with every `tuning_bias` output hash of the x86
+  build unchanged by it. `decompose`, `decompose_packed` and `scale_and_round` have AVX2 forms of
+  their own.
 - **Checks.** A call whose rounding distance passes `FFT_FOLD_TRIGGER` (0.25) runs the fold check
   (`fft_fold_agrees`) and is redone on the NTT only if that fails, outside the `FFT_CACHE` borrow.
   Products and squares also check residues (`verify.rs`) in debug builds, and in release when
@@ -142,6 +196,648 @@ Real FFT through `rustfft` on 16-bit digits. Details and evidence: `fft_precisio
   assert allows (a balanced coefficient stays under 2^48); `FFT_BNM1_16BIT_CUTOFF` 57344 modulus
   limbs. They bound soundness, not only speed, and are never knobs.
 
+## Batched products
+
+A batch engine shares transforms across the products of a batch: each input is transformed once
+and each output once, I + O transforms, where separate calls take two a square and three a product
+(a complex product, 4 inputs and 2 outputs: 6 against 12). Three engines do it, and the
+dispatchers choose between them and the term-by-term path:
+
+| Engine | Transform | Sound while | Otherwise |
+|---|---|---|---|
+| `fft_batch_mul` | the 16-bit FFT, checked as `fft_entry` is | `fft_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
+| `ntt_batch_mul_dyn` | the three primes' NTTs, exact | `ntt_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
+| `ntt_batch_mul_static<N>` | the same in `[u64; N]`, wrapped where a size doesn't fit | `ntt_batch_sound`, and a span within N | term by term (`mul_static`, `sqr_static`) |
+
+They share the forms, the split of a term's shift, the pre-shift solver, the write of an output and
+the term-by-term path. What differs is the digit a transform works in (`BatchDigits`: 16 bits on the
+FFT, a limb on the NTT) and how its soundness limit counts a term.
+
+**Live terms** (`BatchLive`). A call reads its forms once, into each output's live terms (both
+inputs nonzero) in the form's order, beside the inputs' trimmed lengths. The components, the shape,
+the solver, the equations' counts and the engines walk those few terms: a form is a grid of I²
+cells, and a call walks its terms dozens of times. A component, or the outputs a failed check
+sends back, is the same list with the other outputs left without a term (`BatchLive::only`). Term
+by term and its equation go product by product, so they read the grids, once, under a mask of
+outputs.
+
+### The dispatchers
+
+(The user's design of 2026-11-16.)
+
+**Components.** Outputs are grouped when live terms of theirs read one input, directly or through
+other outputs (`batch_components`, a fixed point over the inputs' ties, O(O·I²)). Each component
+is a batch of its own: it gets its own shape, so a 40-limb group beside a 300-limb one no longer
+rides on the larger group's transform. A component reaches an engine as the call's live terms
+without the other outputs' (and the term-by-term path as the forms under a mask of its outputs);
+the engines' cores leave an output with no live term alone (the entries clear such outputs), so a
+core writes its own component's outputs and nothing else.
+
+**Singles.** A component of one output with one live term is one product. It goes to `mul_dyn` or
+`sqr_dyn` (`mul_static`, `sqr_static`) straight into the output above the shift's limbs, then the
+bit shift (`batch_single`); its sign is the term's. `[a, b, c, d] → [ab, cd]` is two singles. One
+output of two products is not: it shares an inverse transform. A single that is a window is its
+high product, which term by term makes (`BatchRoute::Single` still).
+
+**What runs side by side** (2026-11-18; asked, the user added nothing to it). In both dynamic
+engines the inputs' transforms run side by side, and then each output's algebra, inverse
+transform, checks and write as one task (inputs → transforms → sums in the spectrum → transforms
+→ outputs), behind the engines' gates ("On the pool", below, for each); on the NTT the three
+primes run beside one another as well. In turn, on the calling thread: the components of one
+call, term by term's products and its sums, a window's last copy, everything under a gate, and
+the static engine but for its three primes.
+
+**The cost model** (dynamic; `BatchEq`, read once a call inside `BatchKnobs`). Each path has its
+own equation, fitted to its own timings by section `batch`:
+
+| Path | Equation |
+|---|---|
+| term by term | the price of each distinct product, once, + a·(limbs of uses at a whole-limb shift) + b·(limbs of uses at a shift with bits), but for the use a product is made in ("Term by term", below), + d·P + e for its P distinct products and the call |
+| FFT batch on one thread, m points | a_o·(U + O)·m·log2 m + pi·U·m + po·O·m + b·T_s·m + d·T + e, with a_o the price of m's odd part o (1, 3, 5, 7 or 9) |
+| FFT batch past its pool gate | the lesser of the one-thread price + w and a·2·`fft_transform_work(m)` + ci·(U − 1)·m + b·T·m + h·H + e |
+| NTT batch | P·(a2·S2 + a3·S3 + a5·S5 + ap·Sp) + H′·(s2·S2 + s3·S3 + s5·S5 + sp·Sp) + b·T·Σ N + c·T_s·Σ N + d·O·span + e |
+
+with U inputs transformed, O outputs, T terms, T_s terms shifted by whole digits and
+H = (U − 1) + (O − 1) the transforms handed to the pool (`BatchCounts`, `batch_fft_parts`,
+`batch_fft_pool_parts`, `batch_ntt_parts`, `terms_parts_of`: the tuner fits the same counts the
+dispatcher reads). On the NTT (P, H′) is (2, H) where a stage's transforms run side by side, past
+`mul.ntt_par` limbs of span, and (U + O, 0) under it. S2, S3 and S5 are the NTT's points times its stages of each radix, summed over the primes
+(`ntt_stages`: a size 2^a·3^b·5^c is a, b and c stages over its points): a stage of radix 3 or 5
+does not cost what log2 3 or log2 5 stages of radix 2 do, and one price for N·log2 N missed by 7%.
+The FFT batch's per-term price a point solved negative and was dropped for a constant a call,
+and a constant a term was added (both 2026-11-16): its misses were all at small transforms. Sp is the stages of a prime whose size is a power of two, counted apart from S2: `ntt`
+has no odd split to hand such a size's parts to the pool, so `ntt_2` runs every stage over the
+whole buffer on one thread, about 40% dearer a point a stage on the M1. A product is priced by the algorithm `mul_dyn` would take (`BatchKnobs::mul_ns`: `MulEq`
+up to the FFT's limit, the NTT price past it) and a square by `sqr_dyn`'s tier
+(`BatchKnobs::sqr_ns`). Squares and NTT-size products had no equation, so the section fits their
+kernels' prices on their forced entries:
+
+| Kernel | Form |
+|---|---|
+| `sqr_buf` | scale·n² + row·n + shift |
+| `karatsuba_sqr_entry_dyn` | scale·n^(log2 3) + school·n² |
+| `fft_sqr_entry` | scale·`fft_transform_work(fft_sqr_size(n))` |
+| `ntt_entry_dyn`, `ntt_sqr_entry_dyn` | a2·S2 + a3·S3 + a5·S5 + ap·Sp (`ntt_stages`), four prices each |
+| `hi_sqr_buf` by rows, by columns | scale·W + row·r + shift; scale·W + col·l + shift (`hi_sqr_products`; "Windows", below) |
+
+They are kept in `batch` so that `mul` needn't be retuned; a kernel's price belongs with its
+kernel, and they can move at `mul`'s next version bump. The section's defaults are the M1's
+thorough fits: the dynamic dispatcher's one-thread side of 2026-11-18, and the pool's side and
+`batch.static_ntt` (3074, swept at N = 8192) of 2026-11-17 (`tuning_system.md`); no preset
+carries the section, so every target runs on them.
+
+**The pool in the equations** (2026-11-16). A stage whose transforms run side by side lasts as
+long as its first, which the calling thread runs, and what the ones beside it add: a wake-up
+each, their points crossing from one core's cache to another's, and a share of their work where
+the fast cores are taken. So a transform the call waits for in turn is counted apart from one
+that runs beside another, each at its own price.
+
+- *The FFT batch has an equation for each side of its gate*, each fitted on the shapes the pick
+  reads it for (`fft_batch_par_at`). `BatchEq::fft` is the engine on one thread, fitted with the
+  gate shut on the shapes under it: a transform's m·log2 m at a price of its own for each odd
+  part of the size. `FFT_ODD_COST`'s ratios are a product's medians, and a batch's transforms
+  under its gate are small, where an odd factor costs more: fitted, a size with a 5 costs 1.35
+  times a power of two a point, one with a 7 1.23 and one with a 9 1.26, against 1.21, 1.18 and
+  1.21 (the same to 0.01 over four runs; with the points priced apart, as now, the m·log2 m
+  alone is at 1.56, 1.40 and 1.44). Outside the transform a point of an input's (pi: the
+  split into digits) and a point of an output's (po: the sum over its terms, the unpacking, the
+  check and the write) have a price each, where the form had one for both: a set of three
+  outputs to two inputs read 4-7% short at every size under one price. The fit starts at
+  transforms of more than 128 points (`FFT_FIT_FROM` in the tuner; the user's say,
+  2026-11-17): up to there the batch takes 3 to 10 times term by term's time and its own time
+  follows the exact size (96 points take 14% more than any such form says).
+- *Past the gate a batch is priced at the lesser of two* (`batch_fft_pool_ns`): its one-thread
+  price and a wait w, and the side-by-side equation `BatchEq::fft_pool` (the two stages' first
+  transforms at a for their work; a point of each input's transform handed over at ci, its
+  spectrum being read on other cores than the one that made it; a point a term; h a task handed
+  over). The lesser, because of how a stage runs (`each_task`): the calling thread keeps taking
+  tasks, so a batch whose helpers wake too late runs as it does on one thread, and then waits
+  for them to have run. Just past the gate most batches are like that, and the side-by-side
+  equation alone priced them 5% high and bent everywhere else to make up for it (5.3% held
+  out). The tuner fits the two in turn, each on the shapes it is the lesser for, until no shape
+  changes sides (`fit_lesser`). The price of an output's points handed over solved to nothing
+  under this form and is gone, as the work of the transforms handed over was before it.
+- *The NTT batch has one*, as every shape it is fitted on (where the FFT isn't sound) is past
+  `mul.ntt_par`: the stages of the transforms waited for in turn at the a's, those of the
+  transforms beside them at the s's. Under the gate its counts take every transform as waited
+  for.
+
+*Term by term's constants* (d a product, e a call; version 9, 2026-11-18, the user's pick of
+the form after a rejection). Once a product was made in its output, a batch whose products all
+are had no term in the equation but their own prices, and its fit read 5.5% held out over 356
+shapes: 19.0% over the batches in full under 40 limbs, which it priced 13% low, and within 2.5%
+from 91 limbs. Until then the two prices a limb had carried that fixed work. With the two
+constants: 2.3% and 2.4% held out in two runs, 2.4% under 40 limbs, the worst shape 6.4%;
+d = 19 ns, e = 44 ns, and the passes at 0.27 and 0.64 ns a limb where they were 1.10 and 0.68
+with every use a pass.
+
+The section's fit of 2026-11-17 on these forms (version 6; the M1, thorough, two runs each
+alone, held out): `sqr_buf` 4.2% and 4.2%, the Karatsuba square 2.0% and 1.9%, the FFT square
+3.8% and 3.7%, the NTT square 3.7% and 3.5%, the NTT product 4.1% and 4.0%, term by term 3.6%
+and 3.5%, the NTT batch 4.4% and 4.0%, the FFT batch on one thread 3.1% and 3.3%, and past its
+gate 5.3% and 4.9%. That last one is the section's marked problem: it reads at the line, on
+runs made with the machine in use, where two timings of one pooled shape differ by several
+percent (`tuning_implementation.md`, "Marked problems", which also has how the one-thread
+price got from 6% to 3%).
+
+**The floor** (`batch.terms_to`, swept; `batch_terms_at`; the user's say, 2026-11-17, in place
+of a table). A component goes term by term with no shape worked out and no price read when its
+longest input in use has at most `batch.terms_to` limbs and it has no more terms than transforms
+(the inputs it reads, and its outputs). Under it a transform never wins on such a batch, and
+working that out was most of a small call. The second condition is what makes the first true: a
+batch shares its transforms among its products, so a denser one wins lower.
+
+The FFT batch's time over term by term's, equal inputs, both forced (M1, 2026-11-17):
+
+| Batch (terms, transforms) | 32 limbs | 48 | 64 | 80 | 96 | 128 | The FFT batch first wins at |
+|---|---|---|---|---|---|---|---|
+| a², ab, b² (3, 5) | 2.40 | 2.01 | 1.65 | 1.93 | 1.23 | 1.09 | past 200 |
+| complex product (4, 6) | 1.76 | 1.25 | 1.23 | 1.12 | 0.84 | 0.72 | 96 |
+| a² + ab + b² (3, 3) | 1.76 | 1.26 | 1.02 | 1.18 | 0.79 | 0.66 | 96 |
+| four squares + ab (5, 5) | 1.49 | 1.25 | 1.02 | 1.20 | 0.80 | 0.68 | 96 |
+| six products in two outputs (6, 6) | 1.56 | 1.19 | 0.99 | 1.19 | 0.77 | 0.68 | 96 (and by 1% at 64) |
+| seven products in one output (7, 5) | 1.12 | 0.89 | 0.70 | 0.81 | 0.58 | 0.46 | 48 |
+| all ten products of four inputs in one output (10, 5) | 0.86 | 0.59 | 0.52 | 0.53 | 0.43 | 0.32 | 32 |
+
+With no more terms than transforms a transform first wins at 96 limbs (at 64 its size is a power
+of two and three sets come within 2%); with more it wins from 32 to 48, and such a batch is
+priced at every size. The floor's sweep (`floor_sweep_whole`) takes the fits' five form sets
+that aren't one product and two with as many terms as transforms, by the longest input, with
+inputs of half to all of that (a shorter second input only moves the crossing up), and half as
+many batches again with windows, by the longest input of the cut batch, which is what the floor
+reads then. It times the dispatcher with its floor past every size against the dispatcher with
+none. The floor is the
+largest size up to which the first never loses by more than the tie band: **91 limbs** on the
+M1 (2026-11-18, the same in four thorough runs with windowed batches in the sweep; 90 in the
+four of 2026-11-17, in full only). The first loss is at 92, six products in two outputs, 8%.
+The cut that loses least over the 132 batches is 110, which takes that loss to save the
+decision on the batches around it; the user's words were "always faster".
+
+**The second floor** (`batch.sparse_to`, swept; version 9, 2026-11-18, proposed by the review
+of that day). A component with at most half as many terms as transforms goes term by term
+unpriced up to `batch.sparse_to` limbs of its longest input, whatever the first floor is. Such
+a batch saves a third of its products' transforms at most (two products with an operand in
+common make five transforms for six), so a transform wins later on it, and until its own floor
+it paid for the decision from 92 limbs. It is the kind the library's one caller has: a merge of
+binary splitting is two or three plain products that share operands (`series.md`). None of the
+first floor's form sets is that sparse, so its sweep never saw one.
+
+The sweep is the first floor's on three such sets (a b and a c; a d, b c and b d, a BBP
+merge's; a b + c d in one output), to 1,200 limbs, each floor swept with the other at 0. It
+reads **129 limbs** on the M1 (2026-11-18; 129 in both thorough runs, 129 and 121 on the two
+measurements of one), over 203 batches:
+
+- *Under it* the floor spares the decision: over the twelve batches in full from 92 to 129
+  limbs the dispatcher with no floor takes 3.3% longer. End to end, against the same build
+  with this floor at 91: a b and a c at 110 limbs 0.976 [0.971, 0.980].
+- *What cuts it at 129 is a window.* In full, term by term first loses at 224 limbs (a b + c d,
+  12%). The loss at 130 is a b + c d under a window of 92% of its limbs, 17%: nothing is cut
+  for such a window, and each product is read from limb 18 as a high product, which
+  `hi_mul_dyn` makes by `hi_mul_buf` for any window up to `mul.dyn_partial_mul` limbs (244):
+  a schoolbook window of nearly the whole 130 × 117 product, where the product in full is
+  Karatsuba's. That choice is `mul`'s (`hi_alg` reads the window's limbs alone) and is left
+  there.
+- *Past it* the pick is scored by the same sweep, on its 152 batches from 130 limbs: the
+  priced side loses 0.9% of the better side's time on average. It takes a transform where
+  term by term is over 3% faster at 4 of them, the same four in both runs and all the chain of
+  three with unequal operands: 408 × 338 limbs (15% and 10% in the two runs), 416 × 290 (13%
+  and 16%), 451 × 284 (19% and 12%), and 582 × 358 under a window of 38% (22% and 23%). Neither
+  equation is fitted on a batch that sparse: the fits' six form sets all have more than half
+  as many terms as transforms. Left for the user: `tuning_implementation.md`, "What is left",
+  16.
+
+**The pick** (`batch_pick_at`, a pure predicate at explicit knobs and output lengths), past the
+floors: the FFT batch against term by term while the FFT's shape is sound; otherwise the NTT batch
+against term by term while the NTT's is; otherwise term by term. The shape computed for the pick
+is the one the engine runs under. With a window, the floors, the shapes and every price are the
+cut inputs' batch's, term by term's at its high products' ("Windows").
+
+**A failed FFT check** in the dispatcher redoes that output on the NTT batch where that is sound
+(`BatchRoute::NttRedo`), else term by term, as a product's failed FFT goes to the NTT. The FFT
+engine called alone still redoes term by term.
+
+**Static.** No fitted equations (static dispatch gets approximate values only). A component that
+isn't a single takes the NTT batch when it is sound, its span fits N and the working sum fits,
+and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static`.
+
+| Entry | Role |
+|---|---|
+| `batch_mul_dyn`, `batch_mul_static<N>` | the dispatchers |
+| `batch_mul_dyn_at(.., forced, kn)` (crate) | explicit knobs, each output's `BatchRoute`, and for the tests the FFT forced under a split |
+| `batch_mul_static_at<N>(.., static_ntt)` (crate) | an explicit cutoff, and each output's route |
+| `batch_pick_at(inputs, forms, out_lens, kn)`, `batch_static_ntt_at`, `batch_terms_at(longest, terms, transforms, (terms_to, sparse_to))` | the predicates |
+| `batch_products(inputs, pairs) -> Option<BatchProducts>`, `.run(inputs, outputs)` | for a caller with plain products that share operands and its own way to multiply them: a plan only where some group of them is priced lower on shared transforms, made before the caller sets up any output (binary splitting's merges: `series.md`). Products in full only: a plan has no windows. `run` refuses operands other than the ones the plan was made for (their lengths and top limbs, which are all its shapes read) and an output shorter than its product |
+
+**The dispatcher's own cost** (M1, 2026-11-17; five form sets of four inputs; the dispatcher's
+time less its path's, called directly). Under the floor it trims the inputs, reads the forms
+into `BatchLive`, finds the components and asks the floor: 0.12-0.15 µs a call, which is 31-47%
+of a batch of 8 limbs, 17-27% at 16, 7-13% at 32, 3-7% at 48, 2-4% at 64 and 1-3% at 90. Past
+the floor it works out a shape and reads the equations: 0.29-0.54 µs, which is 4.0-5.8% at 96
+limbs (two sets of five over `tables::SHARE`'s 5%), 2.7-3.5% at 128 and under 2% from 192. One
+product alone costs 0.04-0.07 µs. Before the floor every batch paid for the shape and the
+equations, 0.26-0.33 µs under 64 limbs: over 5% under about 64-96 limbs and 55-66% at 8. What
+is left over 5%, under about 48 limbs, is the entry's fixed work and no decision; a table would
+not have removed it either. End to end (`tuning_bias --compare`), the floor took `triple 24`
+to 0.87 of its time and `complex 60` to 0.93; a product made in its output (2026-11-18) took
+them to 0.93 and 0.98 of what they were then, and `triple 100` to 0.96. The static
+dispatcher's is 0.24 µs, and 1.8-2.2 with the solver, which works in 64-bit digits there. Until
+the forms were read once into `BatchLive` (2026-11-16) these were 1.0-1.2 µs, 6.8 with the solver
+and 21 on the static side: the shape walked the forms' grids for every count, and the solver took
+a 128-bit remainder a term a candidate.
+
+### Windows
+
+(The user's design of 2026-11-18: "I want the batch multiplier to function ineherently as a high
+product".) An output shorter than `batch_out_lens` is a window: its top `out.len()` limbs, within
+one unit. `batch_mul_dyn` then computes less of every product, and decides per component, as it
+does for outputs in full, between shared transforms and term by term.
+
+**The anchor is the lengths'.** `batch_out_lens` counts every input as full to its top limb, on
+its length as given, so a window of o limbs is the same limbs of the output whatever the inputs
+hold: 5 × 7 in two limbs is [35, 0], and its window of one limb is the top limb, zero. (The
+value's own length, `batch_tight_lens`, moves by a limb with the top limbs' bits.) A sum's top
+limb can hold only its guard bits: a b + c d of l-limb inputs has 2l + 1 limbs in full.
+
+**What is cut** (`BatchWindows`, built once a call that has a window). With c the limbs an
+output's buffer leaves out, the output is computed from its **floor**, c less
+`HI_MUL_GUARD_LIMBS` = 2 (0 for an output in full), up:
+
+- a term that lies under its output's floor, but for the bits of its shift, is dropped;
+- an input keeps its top limbs down to what the term that reads it lowest needs: for x_a·x_b in
+  an output of floor f, x_a loses its low f − l_b − (the shift's whole limbs) limbs. It is cut
+  **once**, so every term reads at least the limbs it needs alone, and an input an output in full
+  reads stays whole.
+
+A cut or a dropped term loses under 2^64·B^f of a term, so an output with T terms is off by
+under 2T·2^64·B^(c − 2), which is 2T/2^64 of a unit of its window, and the window, the floor of
+that magnitude, by one unit at most. What is left is an exact batch of its own, the cut inputs
+under forms whose shifts are less the limbs cut (`BatchWindows::forms`; limb 0 of its output k
+is the call's limb `base[k]`, at or under the window's lowest). Shifts move by whole limbs, so
+the pre-shift solver's system is the call's own, mod 16 and mod 64.
+
+**One batch, every way** (2026-11-18; until then term by term multiplied the call's own inputs,
+which took a second description of the call beside the cut one). The cut batch is what a call
+with windows runs, on shared transforms and term by term alike, and what its pick prices. A
+window's output is made in pooled scratch as that batch has it and its top limbs are copied out;
+an output in full beside a window is written straight to its buffer, and is exact.
+
+**On shared transforms** the engines run that batch as they run any other: the guard limbs are
+transformed, and nothing is put back after a transform. A window's output is then exact for the
+cut inputs, so the fold check, the residue check and the redo vouch for it as for an output in
+full.
+
+**Term by term** runs it from each output's floor, which is the cut batch's limb
+`BatchWindows::floor[k]` (the call's floor less `base[k]`): it makes each distinct product of the
+cut inputs once, from the lowest limb an output reads of it (the output's floor less the term's
+whole limbs of shift), by `hi_mul_dyn` or `hi_sqr_dyn`, which choose the whole product, the
+schoolbook window or the guarded product themselves (`hi_alg`); a use that starts higher skips
+the limbs under its own floor, and nothing is written under an output's floor. A high product is
+within a few units of its lowest limb, which is two limbs under the window, so with the cuts an
+output is still off by under a limb of its guard, and its window by a unit at most. An input is
+cut to the limbs its lowest reader needs with the guard, one more than that reader's high
+product returns under its top limb, so a guarded product of two cut inputs is the two whole, a
+guard limb a side where the call's own inputs gave it two: exact for the cut inputs, at half
+the guard limbs' passes.
+
+**The pick** is the tree of outputs in full, on the cut batch: the floors (`batch.terms_to`,
+`batch.sparse_to`) and the soundness predicates read the cut inputs' lengths, and the FFT and NTT
+batches are priced by their equations at the cut batch's shape. Term by term is priced at what it
+runs (`BatchKnobs::terms_parts_of` on the cut batch, from its floors): each product at its high
+product's price, and a pass over the limbs each use reads, but for the use it is made in.
+
+| A product read from limb `from` of l + s | Price (`hi_mul_ns`, `hi_sqr_ns`) |
+|---|---|
+| `from` = 0 | `mul_ns`, `sqr_ns` |
+| a schoolbook window (up to `mul.dyn_partial_mul`, `mul.dyn_partial_sqr` limbs) | the kernel's own equation at the window's own count: `HiEq`'s prices at `hi_products(l, s, from)` limb products, and `batch.hi_sqr_*` at `hi_sqr_products(n, from)` multiplications; a term a row that reaches the window (by rows) or a column (by columns) |
+| a guarded product | `mul_ns`, `sqr_ns` of the operands' top limbs, and an `add_mul` pass at `batch.terms_add_mul` for each guard limb |
+
+`hi_products` counts a product's limb products in the columns from two under `from`, for any
+l, s and `from` (`hi_window_products(l, s)` is its value at an l × s product's window of l
+limbs, the one shape `HiEq` was fitted on). A square makes half of them, the pairs off the
+diagonal once, and the diagonal's squares (`hi_sqr_products`). `hi_sqr_buf` had no equation; its
+two kernels' prices are section `batch`'s (version 8), in `hi_mul_buf`'s form, fitted on each
+kernel forced over windows of squares 0.55 to 1.5 times as long (2.9% and 1.9% held out).
+
+**The pick on windows, timed** (M1 in use, 2026-11-18, outside the tuner, on one thread: both
+pool gates shut; taken while term by term still multiplied the call's own inputs, and again
+since it runs the cut batch, on that day's second tune: the slower of the two at 5 of the 240,
+each within 3.3%, 0.04% of the time lost on average): 240 batches of three form sets (a square and a product; a complex product; ten
+products in two outputs), inputs of 100 to 5,000 limbs with the second pair as long or half as
+long, every output a window of 15% to 95% of itself, term by term and the FFT batch each forced
+through the dispatcher. The pick takes the slower of the two at 3 batches and loses 0.01% of
+the time on average, 1.8% at worst. (With the pool as it ships, before the tune of that day:
+the slower at 2, 0.04% and 6.4%.) A window of half an output or more of inputs of one length
+cuts nothing, so its transforms are the full batch's, while term by term skips the low
+triangle of each schoolbook product: windows of short inputs go term by term well past the
+sizes where a batch in full takes a transform.
+
+**One way a component: not built, a split by outputs.** A component goes whole to its
+transforms or whole term by term, and each input is cut once, to what its widest reader
+needs. So a narrow window beside an output in full still costs an inverse transform of the
+full size, where its own high products would cost next to nothing. Timed the same day on one
+thread (a complex product and the ten products in two outputs, four inputs of 150 to 1,500
+limbs, one output in full and the other a window), against the better of the two ways the
+call has now: the output in full on its own pick and the window term by term, each in a call
+of its own, takes 0.79 to 0.93 of the time at a window of 5% from 250 limbs up, 0.88 to 1.05
+at 15%, and 1.15 to 3.3 times at 30% and 50%. The gain is one inverse transform in the five
+or six the batch makes, less the window's own products, and no caller has such a batch yet.
+Left as it is (the user's say, 2026-11-18).
+
+**Not windowed:** the engines called alone, the static dispatcher (until it takes the same
+layer), and `batch_products`' plans, which are for products in full. (`batch_mul_terms_from_dyn`
+is term by term from given floors, for the tests and the tuner: it places no window.)
+
+### Shifts
+
+(`BatchShape`; the user's designs of 2026-11-15 for the FFT and 2026-11-16 for the NTT.) A term's
+shift is spent in four places, and only one of them costs the transform anything. With w the bits of
+the engine's digit:
+
+    sh = pre_a + pre_b + w·d + ρ + base − down
+
+| Part | Range | Where | Cost |
+|---|---|---|---|
+| pre_a, pre_b | 0 to w − 1, one an input | the input's limbs are shifted up before its transform | a shifted copy, a limb longer where the shift carries |
+| d | ≥ 0 | a twiddle, ω^(d·j) on point j of the spectrum | none; it widens the transform |
+| ρ | 0 to w − 1; 0 when the shifts fit | a scale by 2^ρ in the spectrum (exact) | ρ bits of the bound: precision on the FFT, range on the NTT |
+| base, down | either, never both | the output is shifted up or down as it is written | a linear pass |
+
+- **`down`**: an input's pre-shift is set by all the terms it is in, so it can pass what one term
+  needs. That output then leaves its transform with bits to spare below and is shifted right,
+  exactly, as each of its terms carries the factor. Up to two pre-shifts and the residue the
+  output takes, 3w − 3 bits: 45 on the FFT, 189 (two limbs and 61 bits) on the NTT.
+- **Choosing the pre-shifts** (`batch_pre_shifts`; it depends on the forms and on which inputs are
+  zero, never on their values). Forms whose terms already agree mod w take none, and no solver
+  runs. Otherwise each term past its output's heaviest gives one row mod w in the pre-shifts,
+  σ(t) − σ(t0) ≡ sh_t − sh_t0 with σ = pre_a + pre_b, or 2·pre_a for a square. `batch_solve`
+  eliminates on the entry divisible by the fewest twos (w is not a prime), which finds a solution
+  whenever there is one. Passing shifts along from term to term does not: on `ab + cd` beside
+  `ac + bd` it fixes two freedoms where the system has one.
+- **Which solution.** The rows have many, and where a row can't be met, more than one nearest
+  miss. Three candidates are scored: no pre-shifts at all, and a solution for each way of rounding
+  an unmet row, each searched over what the rows can't tell apart (one constant on every input that
+  terms tie together; w/2 more on an input whose entries are all even). The best leaves the least
+  to scale, then moves the fewest outputs down, then shifts the fewest inputs by the fewest bits.
+- **Each output's residue.** Under the pre-shifts, an output takes for all its terms the residue
+  mod w that leaves the least to scale (`batch_out_shift`), which may be the one that moves it
+  down: on the FFT two terms fifteen bits apart cost one bit on the other term, not fifteen.
+
+| Form (one output) | Left to scale |
+|---|---|
+| shifts e_a + e_b − E_k: an exponent an input and one an output, as fixed-point alignment gives | nothing |
+| a² + 2ab + 4b²; ab + 2⁵·a² | nothing (a square's pre-shift counts twice, and still fits) |
+| a² + 2^r·b², r odd | one bit, on the lighter term |
+| shifts at odds across outputs | the least the system allows |
+
+**The limb a pre-shift carries into** is part of its input: the shifted copy is a limb longer, and
+the transform is sized for it (the user's say, 2026-11-18). Nothing is put back after the
+transform. It costs a size at the common lengths: with l a power of two and full top limbs, a
+square of a pre-shifted input needs one digit more than a transform holds and takes the next, a
+ninth to a fifth more points on the FFT (a square of 49,152 limbs pre-shifted goes from 3·2^17
+digits to 7·2^16). The shape prices it, as the size is the shape's. Until then such a limb was
+left out of the transform where it changed the size, and put back as the output was written, in
+three `add_mul` passes a term (`d37862e` has that code).
+
+**Writing an output** (`batch_finish`, both engines). What the transform fused goes into a working
+sum as two's complement, since it can be `down` bits longer than the output and carries a sign. It
+is the output's limbs above its base, two more, and one for each whole limb of `down`
+(`batch_acc_len`): two spare limbs hold a sign and 127 bits, which covers the FFT's 45 and not the
+NTT's 189. The sign comes off and it is shifted into place. A term's coefficients stop below its
+value's top bit, which `batch_out_lens` leaves room for, so nothing is cut off.
+
+**Term by term** (`batch_terms`): each distinct product once, added into or taken from every output
+that has it (`add_buf`/`sub_buf` when limb-aligned, `add_mul`/`sub_mul` by 2^bit otherwise) under a
+signed top word. Exact at any size and shift. `batch_terms_dyn` takes its products from `sqr_dyn`
+and `mul_dyn`, `batch_terms_static` from `sqr_static` and `mul_static` in one buffer of N limbs.
+For a window's output it reads each product only from the limb that output is computed from
+("Windows"), and writes nothing under it.
+
+*A product is made in an output where one can take it* (`batch_direct`; 2026-11-18, proposed by
+the review of that day): the first output that has no term yet, has the product at a whole-limb
+shift and reads it from the limb it is made from. The product's limbs are then that output's own,
+with no fill and no pass to put them there, and the other outputs that have it add it from that
+buffer. Until then every product was made in scratch and added into a cleared output, which cost
+a batch of plain products a fill and an `add_buf` pass each over a call of `mul_dyn`. A first
+product under a minus sign goes in as it is and its output holds its sum negated to the end
+(`flip`): its later terms go in with their signs turned, and the sign comes out turned. An output
+whose first term has bits is cleared and takes an `add_mul` pass, as before, and so does one
+whose buffer is a limb short of the product (an engine called alone may be handed
+`batch_tight_lens`). The equation counts no pass for the use a product is made in
+(`terms_parts_of` and `batch_terms` find it by the one rule).
+
+`BatchSplit` forces how the shifts are split: `Solved` is the solver's and what the engines do;
+`Pre(..)` takes the pre-shifts as given (any under a digit's bits are valid, being another split of
+the same shifts); `Scaled` takes none and bases each output at its least-shifted term, so every
+leftover bit is scale. That last one is the only way to walk a batch's coefficients past a bound at
+a size schoolbook can still check.
+
+The solver runs on every call whose shifts don't agree mod w: about 0.5 µs on the FFT's digits
+and 1.6-1.9 on the NTT's, where it tries four times the constants (M1, two outputs of two terms
+over four inputs). Forms are usually constants, so it could run once at compile time; it doesn't
+yet. A start both roundings give is searched once. A start is costed in full; the candidates
+searched from it are not. The search moves an output's terms together mod w (a constant on a
+group's inputs takes twice itself off every term of the group's outputs; w/2 on an input whose
+entries are even comes off all of an output's terms or none), so a candidate leaves what its start
+leaves to scale, each output on the residue of the same term, and is scored by the outputs it moves
+down and its own size alone: a pass over the terms, with no weights. Debug builds assert that
+short score against the full one for every candidate. w is a power of two, so a remainder mod w
+is a mask (`batch_out_cost`, `batch_out_residue`, `batch_out_shift_at`), and a residue two terms
+share is costed once. Its rows and pivots are on the stack (a row a term at most), so the static
+engine allocates nothing.
+
+An engine's largest transform is one number handed to the shape builder (`batch_shape_for`'s
+`max`: `FFT_BATCH_MAX_SIZE`, `NTT_BATCH_MAX_SIZE`, or a static engine's N). A batch past it is not
+sound, the limbs its pre-shifts carry into counted. `NTT_BATCH_MAX_SIZE` is read
+from the primes, not assumed: each prime's largest transform is the radices to the powers they
+divide P − 1 by (`NTTPrime::MAX_SIZE`), and the batch's limit is the least of the three, the third
+prime's 2^46·3^4·5^2 limbs. Up to it `find_ntt_size` has an answer for every prime; one limb past
+it, it has none for that prime.
+
+### The FFT engine
+
+Soundness and the sweep are in `fft_precision.md`.
+
+**One transform size** n = 2m for the whole batch: `find_fft_size` of the most digits any output's
+coefficients span, the longest of its terms' len16_a + len16_b − 1 + d.
+
+**The layout in frequency space.** A packed transform is Z = E + iO, E and O the spectra of the
+operand's even and odd digits. `fft_batch_unpack` turns it, in place, into the operand's own
+spectrum A over its n digits (ω = e^(−2πi/n)):
+
+| Slot | Holds | From Z |
+|---|---|---|
+| 0 | the reals A[0], A[m] | E[0] + O[0], E[0] − O[0] |
+| k and m − k, 0 < k < m/2 | A[k], A[m + k] | E[k] ± ω^k·O[k] (`separate`, then one twiddle) |
+| m/2 | A[m/2] | conj Z[m/2] |
+
+A term is then one complex product a slot (`fft_batch_add_term`), summed into the output's buffer.
+`fft_batch_repack` takes the sum back to the packed layout, times 2 (`repack_pair`, the second half
+of `recombine`), for one inverse transform scaled by n as `fft_core`'s is. The twiddle of a digit
+shift is read from the quarter table `fft_twidles(n)` by quadrant (`fft_batch_twiddle`; a quarter
+turn is a swap and a sign, so nothing rounds twice). The kernels take one a pair, so they step the
+quadrant and the place in the table (`fft_batch_turns`) where dividing them out each time would cost
+a division a pair; the values are the same.
+
+The three kernels' pair loops have NEON and AVX2 forms beside their scalar loops, as `recombine`'s
+do ([The 16-bit FFT](#the-16-bit-fft), "SIMD forms").
+
+**The bound** (`fft_batch_sound`, a soundness limit, never a knob): the transform is at most the
+square's largest (`FFT_BATCH_MAX_SIZE` = 524288 digits), and for every output the sum over its terms
+of (4·min(l_a, l_b) + 8)·2^ρ stays under `FFT_COEF_ROOM` = 2^18, on the limbs as transformed, so a
+coefficient stays under 2^48 as at the four fixed limits. T equal terms with nothing to scale stop
+near 65533/T limbs in one output; a² + 2b² near 21843. A batch outside it goes term by term whole.
+
+**Checks**, as `fft_entry`'s and per output. Past `FFT_FOLD_TRIGGER` the fold check tests the
+output's coefficients against Σ ±2^(16d + ρ)·y_a·y_b mod `FFT_FOLD_PLAIN`, on the operands as they
+were transformed, shifted and with their carried limbs (nothing wraps in a batch; `fft_fold_value`
+is the half it shares with `fft_fold_agrees`). It vouches for the transform, not for the move
+down afterwards. Debug builds or `FFT_RESIDUE_CHECK` check the written output's residues against
+the form's true shifts, which covers the move down. An output that fails either is redone
+alone, term by term, after the transforms' borrow of `FFT_CACHE` ends. A wrong output redone is
+still a right answer, so the tests assert routes, not only results.
+
+**Writing an output.** With no move down (`fft_batch_write`, every batch whose shifts agree mod
+16) the working sum is skipped: `fft_accumulate_signed` gives the limbs and a
+signed carry straight into the output; the carry extends over any limbs the transform doesn't reach,
+a negative total is negated into a magnitude, and the base's bit part shifts it into place.
+Otherwise `fft_batch_write_shifted` fills the working sum for `batch_finish`.
+
+**On the pool** (the user's say, 2026-11-16). rustfft runs a transform on one thread, and a
+batch has several that don't wait on one another. Where the gate opens, the inputs' digits,
+forward transforms and unpackings run side by side, and then the outputs' sums, inverses, checks
+and writes do (`each_task`). A stage of n tasks asks the pool for n − 1 helpers, and the calling
+thread and each helper take the next task until none is left, each on scratch of its own. The
+calling thread works from the start, where it would otherwise wait for a thread to wake, and
+keeps taking, so a helper that is slow to wake costs the stage a task done in turn; a helper
+that wakes to nothing leaves. The stage still ends only when every helper it asked for has run,
+if only to find the queue empty: that wait is the floor under a pooled call (the gate, below). A
+stage with one input or one output asks for none. A task does what the loop does for its input
+or output, so the outputs and their `FftRounding` are the same bits either way and in any order,
+and the fold check, the residue check and the redo are unchanged. Each thread's share of a stage
+is a branch of a parallel section (`utils::section`), and on a pool of one thread the stages run
+in turn on the caller (`parallel.md`; since the merge onto that interface, 2026-11-19).
+
+**The gate** (`batch.fft_par`, swept; `fft_batch_par_at`) is on the points handed to the pool:
+the transforms beyond each stage's first, H = (U − 1) + (O − 1), times the m points of one. What
+the pool saves grows with that, and what it costs doesn't: waking its threads puts a floor of
+about 48 µs under a pooled call on the M1, which batches of 150 to 250 limbs finish in 23-29 on
+one thread. The sweep (52 batches of the tuner's six form sets, 2,048 to 57,344 points handed
+over, each timed both ways, twice) read 6,912 in six thorough runs, and in the two on the driver
+above no batch sits on the wrong side of it: the nearest under it in each form set is 2% to 71%
+slower on the pool, the nearest over it 2% to 14% faster. With equal inputs that opens the gate
+from about 350 limbs (four inputs, three outputs) to about 1,700 (two and one). Points a
+transform alone, the gate's first form, put the cut in the wrong place for most batches: two
+inputs and one output break even near 4,000 points and four and three near 1,500, and on the
+driver before this one a cut over m lost 0.55% on the mean and 31% at worst over 192 shapes,
+where one over H·m lost 0.1% and 7%.
+
+On the M1 the engine as it ships, against itself on one thread (six form sets, inputs of n and
+3n/4 limbs, the least of several samples): 1.0-1.6 times its speed at 512 limbs, 1.2-1.7 at
+1,024, 1.4-2.1 at 2,048, 1.6-2.6 at 4,096, 1.8-3.0 at 8,192 and 1.9-2.9 at 16,384.
+
+| Entry | Role |
+|---|---|
+| `fft_batch_mul` | the checked engine |
+| `fft_batch_mul_at(.., split, gate, fold, fft_par)` (crate) | a forced split, either guard off, an explicit `batch.fft_par` (0: every stage side by side; `usize::MAX`: none), and each output's `BatchRoute` (`Fft`, `Terms`, `FoldRedo`, `ResidueRedo`), for the tests |
+| `fft_batch_mul_raw`, `fft_batch_mul_raw_at(.., split)` (doc-hidden), `fft_batch_mul_raw_par_at(.., split, fft_par)` (crate) | the FFT's own outputs and each one's `FftRounding`, no check or redo |
+| `fft_batch_shape`, `fft_batch_shape_at(.., split)`, `fft_batch_sound` (doc-hidden) | the transform's digits, the split of the shifts, and the bound |
+| `batch_mul_terms_dyn` (doc-hidden) | term by term at any shape |
+| `batch_mul_terms_from_dyn(.., floor)` (doc-hidden) | term by term with each output computed from its limb `floor[k]` up, in a buffer of `batch_out_lens` limbs whose limbs under the floor are left alone, its products read as high products: what a call with windows runs on its cut inputs when it goes term by term, without the dispatcher around it (the tests, and the tuner's fit of that price) |
+
+### The NTT engines
+
+The same batch on the three primes' transforms, each prime's share run alone (on rayon behind
+`mul.ntt_par_conv`, as a product's three convolutions are): every operand to Montgomery form and
+forward once (`ntt_batch_spectrum`), then for each output the sum of its terms' products in the
+spectrum and one inverse (`ntt_batch_output`).
+
+**On the pool** (the dynamic engine; the user's say, 2026-11-16). Three primes keep three
+threads busy. Past `mul.ntt_par` points, the gate of a product's two forward transforms, a
+prime's share runs its operands' transforms side by side and then its outputs' sums and
+inverses; and past it in limbs of span the outputs' CRTs, working sums and writes run side by
+side, where they ran one output after another on the calling thread. Each stage is
+`each_task`'s, as the FFT batch's are: the thread that starts it and a helper for each task past
+the first take tasks until none is left. The arithmetic is exact, so the outputs are the same.
+On the M1 it is 1.3-1.8 times as fast as with those stages on one thread at 3,000 limbs and
+1.2-1.6 from 8,000 to 131,072. The three primes' shares are `utils::join`s (`join3`), in turn on
+one thread, in both engines; the static engine has no other parallel part.
+
+**Shifts.** A digit is a whole limb, so w = 64:
+
+| Part | On the NTT |
+|---|---|
+| pre (0–63 bits an input) | a shifted copy; the limb it carries into is nearly a whole one, and in the transform |
+| d limbs | the twiddle w^(d·j). The spectrum is in natural order and the table holds every power of the root, so it is the table read at a stride of d (`twidles_iter::<1, NTTForward>(d)`) |
+| ρ (0–63 bits) | the constant ±2^ρ mod p, folded into the twiddle: exact |
+| base, down | the output shifted as it is written |
+
+**The bound** (`ntt_batch_sound`, a soundness limit, never a knob): for every output the sum over
+its terms of min(l_a, l_b)·2^ρ stays under `NTT_COEF_ROOM` = 2^58, on the limbs as transformed. A
+limb product is under 2^128, so a coefficient stays under 2^186 either side of zero. With nothing to
+scale that is 2^58 limb products, which no memory holds; what the bound really limits is ρ, to
+58 − log2(limbs) bits. A batch outside it goes term by term whole.
+
+**Signed sums.** A coefficient can be negative, which a product's never is, and the CRT returns a
+value in [0, P1·P2·P3). So each coefficient gets 2^186 added mod p before the CRT, which puts it in
+(0, 2^187), under the primes' product (over 2^187, asserted at compile time). The bias goes on as
+a coefficient's residues are read for the CRT, in the CRT's own pass. `ntt_sum_limbs`, the
+product's, then sums the three-limb values into the working sum, and the 2^186s come off together:
+2^58 at limb j + 2 for coefficient j (`ntt_batch_accumulate`). What is left is the two's-complement
+sum `batch_finish` takes.
+
+**`ntt_batch_mul_dyn`.** Each prime's transform is its own `find_ntt_size` of the span, on the
+per-thread table a product uses (`dyn_ntt_table`). Debug builds assert each output against the
+residue verifier, as `mul_dyn` does an NTT product.
+
+**`ntt_batch_mul_static<N>`.** Every buffer is N-limb rows of `StaticScratch` guards
+(`scratch.md`; since 2026-11-19, zeroed `[u64; N]` arrays before): nothing is cleared, so a call
+pays for the limbs it writes. Its capacity is its
+outputs': `CapacityError { min_n }` when one's `batch_out_lens` passes N. A batch whose coefficients
+span more than N limbs while its outputs fit goes term by term: an output moved down by its inputs'
+pre-shifts can span a limb or two more than it holds, the limbs they carry into among them. N
+under 4 goes term by term too (the working sum, up to N + 4 limbs, sits on
+two buffers).
+
+Each prime decides for itself, as their sizes differ. One with a size for the span inside N runs
+as the dynamic engine does. One without **wraps, then unwraps**, in its own residues
+(`ntt_batch_unwrap`). A product at such an N runs its transforms whole, in guards of 4N + 8 limbs;
+a batch's I spectra and O residues a prime are rows by a count that is a parameter, which holds
+them only inside N (`scratch.md`, "Guard sizes"). With M that prime's largest size inside N (`find_ntt_size_for_split`; the span S is
+under 2M, as powers of two are sizes):
+
+1. **Wrap.** The whole batch at cyclic length M: an input longer than M folds onto itself, limb
+   shifts are twiddles of the M-th root. With c_j the true coefficients it gives
+   w_i = c_i + c_(i+M) mod p. Every input is transformed once.
+2. **Unwrap.** The coefficients at M and above depend only on each operand's top limbs: a term
+   spanning s limbs reaches them through the top s − M of each operand. A second, small batch runs
+   on those top slices (each input's is the longest a term needs of it, transformed once), each
+   term twiddled so that its own cut, where index M falls in the product of its slices, lands on one
+   index. Its coefficients from there up are c_M, c_(M+1), … mod p, exactly; those below are
+   discarded.
+3. **Fix.** c_(M+u) is written at M + u and taken off w_u, rescaled from the small batch's size
+   to M's. The residues are then the true ones at a declared size M, so the bound, the bias and
+   `ntt_accumulate` are as in the fitting case. An output none of whose terms pass M has zeros
+   written from M to the span, which the working sum reads a few limbs of.
+
+The small batch takes between 2 and 3 times S − M points. It always fits N: checked for all three
+primes at every N to 40,000 (`test_ntt_batch_unwrap_fits_every_n`; computed to 200,000), where it is
+40% of the main transform at worst (N = 23) and a fifth at most past 4096 limbs, a prime's sizes
+there being at most 6.7% apart. The engine asserts it.
+
+Stack, in rows of N limbs, none of them cleared: 3·O residues, I shifted inputs, two for the
+working sum, and for each prime, in a frame of its own (`#[inline(never)]`), I spectra and two for
+its table and scratch, with two more when it wraps: 3·O + 2·I + 6 on one thread with the primes in
+turn, which is 0.8 MB at N = 4200 with four inputs and three outputs. With the primes joined each
+one's share is on its worker's stack. Not reduced, and the tests run it on a thread with room.
+
+| Entry | Role |
+|---|---|
+| `ntt_batch_mul_dyn` | the dynamic engine |
+| `ntt_batch_mul_dyn_at(.., split, ntt_par)` (crate) | a forced split, an explicit `mul.ntt_par` (0: every transform and output a task; `usize::MAX`: none), and each output's `BatchRoute` (`Ntt`, `Terms`) |
+| `ntt_batch_mul_static<N>` | the static engine |
+| `ntt_batch_mul_static_at<N>(.., split)` (crate) | a forced split, and each output's `BatchRoute` (`Ntt`, `NttWrapped` when any prime wrapped, `Terms`) |
+| `ntt_batch_shape`, `ntt_batch_shape_at(.., split)`, `ntt_batch_sound` (doc-hidden) | the span in limbs, the split of the shifts, and the bound |
+
 ## The NTT
 
 Montgomery arithmetic over three NTT-friendly primes (P1, P2, P3), recombined by CRT. Radix-2, -3
@@ -155,7 +851,28 @@ and a larger transform (N not 5-smooth) was emulated in chunks. The three primes
 transforms' internal splits are `utils::join`s on rayon (in turn on one thread) behind
 `mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par_radix3` and `mul.ntt_par_radix5`, swept through
 the NTT entries. In debug builds
-`mul_dyn` and `sqr_dyn` assert every NTT result against the residue verifier.
+`mul_dyn`, `sqr_dyn` and `ntt_batch_mul_dyn` assert every NTT result against the residue
+verifier. A static batch keeps its transforms within N: its spectra and residues are N-limb rows
+of its guards, so a prime whose size for the span passes N wraps and is unwrapped
+([The NTT engines](#the-ntt-engines)).
+
+**The CRT** (`ScaledCrt`, built once a call by `CRT::scaled`; every NTT entry ends in it, one
+coefficient at a time, on one thread). A convolution leaves prime i's residue as the coefficient
+times its transform's size n_i, in Montgomery form. Garner's digits of a coefficient c,
+
+    c = x1 + x2·P1 + x3·P1·P2,   x1 = c mod P1,   x2 = (c − x1)/P1 mod P2,
+    x3 = ((c − x1)/P1 − x2)/P2 mod P3,
+
+multiplied out, are each a sum of products of a residue or an earlier digit with a constant:
+x1 = r1·k1, x2 = r2·k2 − x1·k2′, x3 = r3·k3 − x1·k3′ − x2·k3″. The sizes' inverses, the primes'
+inverses and the Montgomery factor are folded into those six constants, so a coefficient takes
+six Montgomery reductions, and its three residues' don't wait on one another. Until 2026-11-16
+each step was its own reduction (a size's inverse, into and out of Montgomery form, a prime's
+inverse): ten and three plain ones, in one chain. A reduction's result is in [0, P), so the
+digits, and every output, are the same numbers. On the M1 the NTT product is 11-16% faster for
+it at 70,000 to 300,000 limbs, the NTT square 16-20%, and the NTT batch 8-20% at 24,000 to
+131,072 (the batch's bias in the same pass is about 1% of that): the batch's CRT and write take
+half the time they did, and are 11-24% of its wall time, on one thread, where they were 19-30%.
 
 ## The residue verifier (`verify.rs`)
 
@@ -184,6 +901,34 @@ residue mod B^m − 1; tests compare those with the NTT.
 - **A chunking FFT (2026-11-12, emulated).** Cutting the long operand into chunks of 4 to 15 times
   the short side is 1.1–1.6× faster than `mul_dyn` from a short side of 192 limbs under a long side
   8 times it. Nothing at 96 limbs and under; a loss under 4 times. The user's call.
+- **Batched products, not built (2026-11-15).** For the shifts one pre-shift an input can't fit (a
+  bit of scale between squares of opposite parity, more where outputs are at odds): a second
+  transform of that input, or a second inverse transform for that output, would take the scale out
+  at a transform's cost. Splitting one output's terms across inverse transforms would also keep a
+  many-term output on the shared FFT up to a single product's limit. The inputs' forward
+  transforms on the pool, and the pre-shift solver at compile time. Components of one call run
+  one after another, not on the pool, and so do term by term's products (asked on 2026-11-18,
+  the user left both as they are: "What runs side by side").
+- **Transform sharing elsewhere (surveyed 2026-11-17, nothing built).** The batch engine takes
+  products that one call holds together, in full or, since 2026-11-18, as windows. Its one caller
+  is binary splitting's dynamic merges (`series.md`), with products in full. What else in the
+  crate multiplies one operand more than once, and what each would need:
+  - *Fits as it is, once written:* a rational type's a/b ± c/d (ad ± cb and bd: the BBP merge's
+    shape, with the sum inside the batch); a complex product; the matrix merges of a holonomic
+    layer (`holonomic_series.md`: r³ products on 3r² transforms).
+  - *High products of one step.* theta's plan reads a value in several ops (`trans.md`, "Plans"),
+    and ln's chain multiplies one chunk by two residuals. The dispatcher's windows are the entry
+    for these (an input cut once, each output's window taken); no caller uses them yet, and
+    theta's dataflow would have to run a level at a time.
+  - *A kept transform*, for an operand multiplied again once a result is known, which no single
+    call can hold: Newton's reciprocal and quotient steps (d·x, then x·e), Burnikel-Ziegler's
+    quotient pieces by the divisor's low half (exact and full: `div_3_2`), Horner's steps by x
+    and rect's by x and its powers, ln's a² and then a·s (`ln_chunk_sum`), `powi`.
+  - *Wrapped and middle products* (`mid_mul_dyn` in Newton division, `sqr_mod_bnm1_dyn` in the
+    square root): a shared transform would have to be of their length and wrap as they do.
+  - *Static nodes' merges*: the dynamic merges' pairs, each product cut at an exponent, on the
+    stack (`product_at`, `hi_mul_norm`); `batch_mul_static` has full products only, until it
+    takes the windows' layer.
 - **Thread-aware FFT/NTT dispatch.** The FFT runs on one thread and the NTT's primes on the pool.
   Past 2^19 digits the 8-thread NTT ties or wins at some sizes, so raising a limit needs this as
   well as a new answer to the 2^48 bound.
@@ -191,6 +936,36 @@ residue mod B^m − 1; tests compare those with the NTT.
   0.57–0.65 of the full product of its own operands in the schoolbook and NTT ranges, but 1.2–2.3×
   an n × n product in the transform range. A high product saves only in the schoolbook range (0.66–0.69
   of a full product at 16–32 limbs); the guarded path costs one full product.
+- **A batch against its products one at a time (2026-11-16, M1).** `batch_mul_dyn` against
+  `batch_mul_terms_dyn` on the tuner's form sets, four equal inputs of 16 to 262,144 limbs, two
+  runs within 5% of each other. Gain is term by term's time over the dispatcher's:
+
+  | Form set | Transforms, singly → shared | The FFT batch wins from | Gain from there to 404 limbs | Singles and batch on the FFT | Singles and batch on the NTT |
+  |---|---|---|---|---|---|
+  | a², ab, b² | 7 → 5 | 228 | 1.1-1.3 | 1.28 | 1.20 |
+  | (a + ib)(c + id) | 12 → 6 | 114 | 1.0-1.8 | 1.88 | 1.89 |
+  | a² + b² + c² + d² | 8 → 5 | 228 | 1.3-1.5 | 1.56 | 1.89 |
+  | six products, limb shifts | 15 → 7 | 161 | 1.1-1.7 | 1.88 | 1.95 |
+  | four products, bit shifts | 11 → 7 | 287 | 1.2-1.4 | 1.47 | 1.42 |
+
+  One product alone is on Karatsuba from 50 limbs to 247 and on the FFT from 404 (it alternates
+  between), a square from 72 to 316, so the batch takes the transform down to a quarter to
+  three quarters of the size a single product needs. Under about 90 limbs the shared transform
+  never wins (2-5 times slower at schoolbook sizes). With both sides on the FFT a batch gets
+  88-97% of what its transform count promises. Between the FFT batch's limit (16,428, 32,923 or
+  65,754 limbs by form set) and 65,533, single products are still on the FFT and the batch has
+  only the NTT: 0.85-1.8, and the dispatcher went term by term at 6 of 30 sizes timed where the
+  NTT batch was 6-23% faster. The NTT batch then gained 8-20% from the shorter CRT ("The NTT")
+  and 1.2-1.6 times more from its pool stages, and the section was fitted again (version 4):
+  from 18,000 to 60,000 limbs the dispatcher had gone term by term at 6 of 36 points where the
+  NTT batch was 13-68% faster, and goes so at one, a² + b² + c² + d² at 32,000, where the NTT
+  batch is 9% faster (the median of 60 calls). Its equation prices the NTT batch 12-27% over
+  what a rested machine takes, as its fit runs last in a tune that heats this machine
+  (`tuning_implementation.md`, "What is left", 16). Where it picks the FFT batch in that range
+  (21 points) the call took 0.37-0.56 of what it did on one thread on the stage driver before
+  this one, which this one beats there by 1-6%. At an exact power of two the
+  sets with shifts gain 1.0-1.3: a single product fills a power-of-two transform and the batch's
+  shifts need the next size.
 - The schema's defaults for mul's sweeps are the i7's 2026-10-27 values, measured at
   `find_fft_size`'s old sizes. Any target without a preset runs on them until it is tuned.
 

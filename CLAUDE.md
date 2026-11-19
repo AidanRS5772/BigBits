@@ -12,6 +12,7 @@ cargo test --lib                              # debug; never judge by --release 
 cargo test --lib --features tune              # adds the tuner's tests and the random-knob test
 cargo test test_mul                           # one module; test_mul::<name> for one test
 cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
+ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
@@ -44,7 +45,7 @@ docs/            the reference for each area
 
 | Doc | Read it for |
 |---|---|
-| `docs/mul.md` | products, squares, high/middle products, Karatsuba, FFT, NTT, the residue verifier |
+| `docs/mul.md` | products, squares, high/middle products, batched products, Karatsuba, FFT, NTT, the residue verifier |
 | `docs/fft_precision.md` | the 16-bit FFT's soundness: balanced digits, fold check, limits, how to remeasure |
 | `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch |
 | `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
@@ -98,7 +99,17 @@ harnesses still run in a worktree at `faa9971`.
   a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
   checked (fold check, residues in debug) and redone on the NTT when a check fails. The four
   `FFT_*16BIT_CUTOFF` limits in `utils/mod.rs` are soundness limits under a compile-time assert,
-  never knobs.
+  never knobs. `batch_mul_dyn` and `batch_mul_static<N>` compute several quadratic forms of
+  several inputs (signed sums of shifted products): they split a call into components that share
+  no input, send a single product to the product or square entry, and any other component to
+  shared transforms (one an input, one an output) or term by term. In `batch_mul_dyn` an output's
+  length says how much of it is wanted: `batch_out_lens` limbs or more is exact, and a shorter
+  buffer is a window, its top limbs within a unit (a high product), placed by the inputs'
+  lengths alone; the inputs are then cut once to what the windows need. The engines behind them,
+  `fft_batch_mul`, `ntt_batch_mul_dyn` and `ntt_batch_mul_static<N>` (the two dynamic ones with
+  their transforms on rayon past `batch.fft_par` and `mul.ntt_par`), each have a per-call
+  soundness predicate (`fft_batch_sound`, `ntt_batch_sound`), a limit like the four, past which
+  they go term by term.
 - **`verify.rs`** — linear-time product checks by residues mod the NTT primes.
 - **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth,
   Burnikel–Ziegler and Newton–Raphson. A call is preflight, dispatch, then a prepared driver; NR
@@ -108,7 +119,8 @@ harnesses still run in a worktree at `faa9971`.
   root and remainder, exact root only, and approximate. Large dynamic stages form their remainder
   from one square mod B^m − 1 and carry a reciprocal up the recursion.
 - **`series.rs`** — general evaluators for BBP, Engel and Hyper series: reverse Horner, rectangular
-  splitting, binary splitting. Public entries `series_eval_dyn`/`series_eval_static` take a typed
+  splitting, binary splitting (its dynamic merges put their products to the batch dispatcher,
+  which shares a transform of a part two of them read where that is cheaper). Public entries `series_eval_dyn`/`series_eval_static` take a typed
   context (`Bbp`, `Engel`, `Hyper`); `bin_split*` builds exact (dynamic) or truncated (static) nodes.
 - **`trans.rs`**, **`theta_plan.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
   `ln` (square roots, atanh chunks; or theta and the AGM), `theta_*`, `agm_*`, compile-time plans
@@ -129,6 +141,10 @@ utils API. Whether to delete them is the user's open decision.
   entry) reads a small measured table at small sizes (`mul.kara`, `div.dyn_small`,
   `div.dyn_rem_small`, `series.small`) and past it compares fitted runtime equations per call
   (`MulEq`, `HiEq`, `DivEq`, `SeriesEq`), each algorithm's own equation next to its code.
+  `batch_mul_dyn` compares `BatchEq`'s (section `batch`) and has no table: under a swept floor
+  (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
+  transforms) a sparse batch goes term by term unpriced. With a window every way runs, and is
+  priced on, the cut inputs, term by term through their high products.
 - **Static dispatchers** keep cutoff rules and the old shared cost model, with approximate values.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
   call. Knobs are read once per call and passed down.
@@ -147,16 +163,17 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
    where reading the equations costs more than 5% of the call (`tables::SHARE`, the user's number).
    Tables stay small (about 200 change points; mean loss under 2%, time-weighted under 3%). Don't
    add a guard, table or shortcut computed from the equations: propose it.
-3. **A fit is accepted at a held-out relative rms ≤ 5%**, on the shapes its equation is read for.
-   Effort goes into more shapes scattered over the area, not tighter samples. A term that solves
-   negative is dropped, not a rejection. Which terms a form needs is developer analysis
-   (`--analyze`), never part of a tune.
+3. **A fit is accepted at a held-out relative rms ≤ 5% at the thorough level**, on the shapes its
+   equation is read for, and a form that meets it there is final. Quick and normal fit fewer
+   shapes and aren't the standard. Effort goes into more shapes scattered over the area, not
+   tighter samples. A term that solves negative is dropped, not a rejection. Which terms a form
+   needs is developer analysis (`--analyze`), never part of a tune.
 4. **A rejected fit: stop and ask, once.** Report the fit, its equation and its rms, propose a form,
    wait. Changing an equation's terms is the user's call. A model already revised once that still
    misses is accepted, marked NOISY and recorded under "Marked problems".
 5. **When a count-based fit won't conform**, fit the times to the kernel's own counts first
-   (counters in a scratch copy), then compare counts before touching prices. Tune a new form at all
-   three levels before calling it sound. A kernel's price belongs in the kernel's own section.
+   (counters in a scratch copy), then compare counts before touching prices. Judge the new form at
+   the thorough level (rule 3). A kernel's price belongs in the kernel's own section.
 6. **Only what a decision reads is measured.** Purge a fit or benchmark nothing reads, from the
    tuner, the schema and the docs.
 7. **Tune a helper through its callers**, and give a sweep workloads that span every caller's shape.
@@ -207,7 +224,45 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 - `ln_dyn_at` (the series path) trips `ratio_to_fraction_dyn`'s "finalize expects S < 1" debug
   assertion for X = 1 + δ with a multi-bit δ far below 1, from about 150 output limbs.
 - Products and squares haven't been swept with worst-case operands on the 2^19-digit FFT transform;
-  AVX2 is unmeasured for FFT soundness.
+  AVX2 is unmeasured for FFT soundness on a real CPU (the batch alone has been swept under
+  Rosetta's AVX2: `docs/fft_precision.md`).
+- The batch dispatcher's section (`batch`) runs on the schema's defaults on every machine, the
+  M1 included, and the preset has no `batch` section. They are the M1's thorough tunes: the
+  dynamic dispatcher's one-thread side (the squares' and `hi_sqr_buf`'s prices, term by term,
+  the FFT batch under its gate, the two floors) of 2026-11-18, with windowed shapes in its
+  fits, on a machine in use; the pool's side (the FFT batch's gate and its price past it, the NTT's
+  kernels, the NTT batch) and the static cutoff of 2026-11-17. `batch_mul_dyn` spends about 0.13 µs a
+  call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past it: over 5% of a batch
+  under about 48 limbs, which is the entry's fixed work and no decision, and 4-6% at 96 limbs
+  (timed before the windows; a batch of 24-limb inputs has since gone to 0.96 of its time
+  then, its products now made in its outputs); `cargo tune dispatch` does not check it. Past
+  the second floor (`batch.sparse_to`, 129 limbs) the pick takes a transform at a few sparse
+  batches where term by term is 10-23% faster (three products in a chain, unequal operands
+  of 410-450 limbs): no fit takes a batch as sparse as a merge's. One of its fits is marked: the FFT batch's price past its pool gate reads at
+  the line (5.3% and 4.9%, version 6, 2026-11-17) on a machine in use, which the user has
+  taken as it is. A thorough tune of the section heats this fanless machine, so its last fit,
+  the NTT batch's, is priced 12-27% over a rested machine's time and the dispatcher leans to
+  term by term where single products are on the FFT and the batch on the NTT (one pick of 36
+  timed from 18,000 to 60,000 limbs is wrong, by 9%). How to tune around the heat is the
+  user's open decision (`docs/tuning_implementation.md`, "What is left", 16, and "Marked
+  problems").
+- A tune of `batch` is still the dynamic dispatcher's on one thread (the user's say,
+  2026-11-18). The batch has been on `utils::join` and `section` and its static side on
+  `StaticScratch` since the merge of 2026-11-19, but `POOL` and `STATIC` in
+  `src/tuning/tuner/sections/batch.rs` stay off until the user asks for that tune, so a tune
+  skips the fits that run on the pool and the static cutoff's sweep, and their knobs keep the
+  values of 2026-11-17: `batch.static_ntt` from before the static batch stopped clearing its
+  buffers, which will have moved it down. On one thread the batch's stages run in turn, and its
+  pick still reads the pooled equations past the gates (`docs/parallel.md`, "One thread"). The FFT batch's price past its gate reads the one-thread
+  equation as one of its two sides and was fitted against the one before this tune
+  (`docs/tuning_implementation.md`, "What is left", 16). Until the sections downstream are
+  retuned, every build prints four warnings that the preset's `bin_split`, `series`, `exp` and
+  `ln` were tuned on other upstream values: their values are kept. `batch_mul_static` and the
+  engines called alone take no window.
+- The series dispatcher prices binary splitting's merges through the batch dispatcher's pick
+  (`series` version 9, retuned 2026-11-17 with `bin_split`, `exp` and `ln`), which makes its own
+  decision dearer: 3.6% of a call on average, past 5% at 13 indices the small-series table
+  hands to the equations (`docs/series.md`, "Shared transforms in a dynamic merge").
 - No x86 preset yet: x86 builds run on the schema's defaults until the i7 is tuned.
 
 ## Features and build

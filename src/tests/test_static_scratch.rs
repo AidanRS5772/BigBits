@@ -508,6 +508,51 @@ mod poison {
         mid::<256>(40, 23);
     }
 
+    // The static batch on each of its ways: the dispatcher sent to the NTT batch from any span
+    // and term by term, and the engine alone. With N not 5-smooth a prime's transform wraps
+    // short of the span: there an output none of whose terms pass the wrap, but long enough to
+    // be read past it (c d of m limbs), takes its zeros from the unwrap's fill.
+    #[test]
+    fn test_static_batches_ignore_scratch_contents() {
+        fn run<const N: usize>(lens: [usize; 4], seed: u64, wraps: bool) {
+            let z = Form::<4>::zero;
+            let forms = [
+                z().with::<0, 1>(Coef::ONE),
+                z().with::<2, 3>(Coef::NEG_ONE),
+                z().with::<0, 2>(Coef { sh: 7, neg: false }).with::<1, 3>(Coef::NEG_ONE),
+            ];
+            let kinds: [Vec<Vec<u64>>; 4] = std::array::from_fn(|i| operands(lens[i], seed + i as u64));
+            for round in 0..kinds[0].len() {
+                // A different kind of operand for each input.
+                let ins: [&[u64]; 4] = std::array::from_fn(|i| &kinds[i][(round + i) % kinds[i].len()][..]);
+                let what = format!("N = {N}, {lens:?}, round {round}");
+                let route = ntt_batch_mul_static_at::<N, 4, 3>(ins, &forms, [&mut [0; N], &mut [0; N], &mut [0; N]], BatchSplit::Solved);
+                let wrapped = route.unwrap()[0].1 == BatchRoute::NttWrapped;
+                assert_eq!(wrapped, wraps, "{what}: the batch's route");
+                for (name, static_ntt) in [("the NTT batch", 0), ("term by term", usize::MAX)] {
+                    same_under_every_fill(&format!("batch_mul_static, {name}, {what}"), || {
+                        let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
+                        let [x, y, w] = &mut outs;
+                        let done = batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], static_ntt).unwrap();
+                        (outs, done)
+                    });
+                }
+                same_under_every_fill(&format!("ntt_batch_mul_static {what}"), || {
+                    let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
+                    let [x, y, w] = &mut outs;
+                    let signs = ntt_batch_mul_static::<N, 4, 3>(ins, &forms, [x, y, w]).unwrap();
+                    (outs, signs)
+                });
+            }
+        }
+        // 5-smooth N, where every transform fits; and N = 23 and 407, where a b spans past the
+        // largest size inside N (20 and 405) and c d spans exactly that size.
+        run::<600>([300, 290, 150, 140], 30, false);
+        run::<256>([100, 60, 90, 80], 31, false);
+        run::<23>([11, 11, 10, 10], 32, true);
+        run::<407>([203, 203, 203, 202], 33, true);
+    }
+
     #[test]
     fn test_static_powers_ignore_scratch_contents() {
         for (i, buf) in operands(5, 30).into_iter().enumerate() {

@@ -19,9 +19,12 @@ Two rules keep these true:
 
 - **A two-way split is `utils::join`, never `rayon::join`.**
 - **Any other construct wraps each task in `section` and checks the thread count itself.** There
-  are three: `for_each_slot`'s `par_iter` (exp's and ln's chunks, behind `chunks_par`, which
-  reads the thread count), `theta_flow_dyn`'s `rayon::scope` (behind the plan's worker count) and
-  `pi_build`'s `in_place_scope` (which spawns only on two or more threads).
+  are four: `for_each_slot`'s `par_iter` (exp's and ln's chunks, behind `chunks_par`, which
+  reads the thread count), `theta_flow_dyn`'s `rayon::scope` (behind the plan's worker count),
+  `pi_build`'s `in_place_scope` (which spawns only on two or more threads) and `mul::each_task`'s
+  `in_place_scope` (a batch engine's stage, behind `batch.fft_par` or `mul.ntt_par`: the caller
+  and a helper for each task past the first take tasks from one queue, each as a branch; on one
+  thread they run in turn). The batch's three primes are `join`s (`mul::join3`).
 
 A gate that needs to know whether it is nested asks `in_section()`, never
 `rayon::current_thread_index()`.
@@ -78,6 +81,14 @@ outside a one-thread pool hands the call to the lone worker and waits, which is 
 and the constants' joins did: their gates read sizes, not the thread count. π's build went
 further and ran its series on that worker beside the root on the caller. The series' trees,
 exp's and ln's chunks and theta's dataflow already read the thread count.
+
+The batch engines' stages (merged 2026-11-19) were an `in_place_scope` that read no thread count:
+under `RAYON_NUM_THREADS=1` the caller worked beside the lone worker, two threads in a mode that
+is to have one (CPU time 1.2 times the wall time over the batch's `tuning_bias` items). They run
+in turn now (0.99), which takes a batch past its pool gate 1.3 to 1.6 times as long as it took
+on those two threads. The dispatcher's pick still prices such a batch by its pooled equation on
+one thread, as the products' equations do theirs: open (`tuning_implementation.md`, "What is
+left", 16).
 
 ## Measured, 2026-11-17 (M1, 8 threads)
 

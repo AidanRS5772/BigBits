@@ -56,6 +56,7 @@ and fill where the twin fills. The fills that the zeroed arrays used to supply:
 | `ln_static_entry` | `acc` | the chunks add into it |
 | `theta_static_at` | the two sums | terms add into them |
 | `ln2_static_sum` | `buf` | the shares add into it |
+| `ntt_batch_unwrap` | an output's residues from the wrap up, when none of its terms pass it | the working sum reads a few limbs past the wrap (`test_batch`'s static shapes fail without it) |
 
 ### The debug fill
 
@@ -81,8 +82,18 @@ inline asm, so reading each converted body is the control for those.
 | `nr_rcp_attempt_static` | `<N, 4, 16>` | work N + 2, the divisor window N + 3, two bands capped at N, the seed |
 | `rect_static_m` | `<N, RECT_MAX_M>` and `<N, 3>` | the powers, and Horner's three buffers |
 | `theta_static_at` | `<N, THETA_STATIC_SLOTS>` and `<N, 3>` | the plan's slots, and the two sums with a temporary |
+| `ntt_batch_static` (I inputs, O outputs) | `<N, I>`, three of `<N, O>` and `<N, 2>` | the shifted operands' copies, each prime's residues an output, and the working sum (an output and four limbs) |
+| `ntt_batch_static_prime`, `ntt_batch_unwrap` | `<N, I>` and `<N, 2>`; `<N, 2>` | a spectrum an input, and the table with the transforms' scratch (at most 4/5 of a size); the unwrapping batch's table and its coefficients |
+| `batch_terms_static` | `<N>` | a product that no output takes whole |
 
 Everything else is one N-limb row for each array it replaced.
+
+**Rows by a count that is a parameter.** The static batch's buffers number its inputs and its
+outputs, so its guards take those as K (`StaticScratch<N, I>`, `rows()`), which a bare const
+parameter can be. That is also why the batch keeps its transforms inside N where a product's
+now pass it: I spectra at 15/13 of N are more than I rows, and stable Rust can't name the
+multiple. A prime whose size for the span passes N still wraps and is unwrapped (`mul.md`,
+"The NTT engines").
 
 **Pick K by shape where the largest shape is rare.** A guard's frame is its full K·N + E limbs
 whatever the request, so a function that needs 4N for one shape and N for the rest holds 4N on

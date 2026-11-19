@@ -73,6 +73,40 @@ Nested in a section the limb gate alone decides. A `set_threads` member pays no 
 level and is held to the same rule (`parallel.md`). A
 merge's two products run in parallel from `bin_split.dyn_merge_par` limbs.
 
+**Shared transforms in a dynamic merge** (2026-11-17, the batch engine: `mul.md`, "The
+dispatchers"). A merge's exact products read some parts twice: BBP's lp·rq, lq·rp and lq·rq read
+lq and rq twice each; Engel's lp·rq and lq·rq read rq; Hyper's are two such pairs, lp·rq with
+lq·rq on rq and rp·lr with lr·rr on lr, that share nothing between them. Each group is put to
+`batch_products`, which answers with a plan only where the batch dispatcher prices the group
+lower on shared transforms (a part two products read is then transformed once, and their
+transforms run on the pool past the engine's gate). With no plan the merge multiplies exactly as
+it did, its two products side by side from `bin_split.dyn_merge_par` (`dyn_merge_own`), and
+under the dispatcher's floor (parts of at most `batch.terms_to` limbs) nothing but the parts'
+lengths is read. A merge's groups have at most half as many products as transforms, so from
+there to `batch.sparse_to` limbs (129 on the M1) a group is refused by that floor too, once
+the groups are found and with no shape worked out or price read. The sums and shifts stay where they were (`dyn_p`): only the plain products go
+to the batch, so a node's bits are what they were. Static merges are as before: their products
+are truncated, which the batch engine doesn't do.
+
+On the M1 (one call a fresh process, the machine in use): ln 2 through `ln2_dyn` takes 0.75-0.88
+of its time from 1,500 to 100,000 limbs, and π through `pi_dyn` 0.82-0.91 from 6,000 to 100,000
+and 0.96-1.04 under that. The series the gate times, which mostly merge little, read 1.005 on
+the geometric mean: four with a handful of merges the dispatcher declines are 2% slower, each
+decline costing its decision (0.3-0.5 µs) on a series of some 100 µs. The series' equation
+for binary splitting prices a merge's products the same way (`SeriesEnv::shared` over
+`batch_products_ns`, the batch dispatcher's pick and price from the parts' lengths alone;
+section `series` version 9), and sections `bin_split`, `series`, `exp` and `ln` were tuned
+again on it into the preset (2026-11-17, thorough, mains, the machine quiet). Held out:
+Horner 3.1%, rect 3.2%, binary splitting 4.1% (3.4%, 2.7% and 3.6% before), and
+`bin_split_par_gain` 0.45 (0.5); every swept knob of the four kept its value, and `series.small`
+has 254 change points (232). No output of the 237 `tuning_bias` items changed, and timed
+against the commit before the retune they read 1.001 (series), 1.001 (exp, ln, theta, the AGM)
+and 0.997 (the constants), against 1.001 for the build with itself. **The decision is dearer:**
+a merge past the batch's floor is priced through its pick, a shape worked out at each tree level
+the walk reaches, and `cargo tune dispatch` reads the series' decision at 3.6% of a call on
+average, 2.4% before, past 5% at 13 indices (11 before), worst 24% on 16 terms of a 600-limb
+BBP frame; all of them indices `series.small` hands to the equations as its kinds' choice.
+
 **Merges and finalize.** `Family::products` lists a merge's products (Hyper: P = lp·rq·2^(…) +
 rp·lr, with Q and R). The Hyper x-leaf multiplies by x before each term, so a node sums
 x^(n−a+1); a node built with `last = true` drops the R a later merge needs, so `bin_split_extend`
@@ -191,7 +225,9 @@ plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`
   (`group_of`). Its block length is the fastest predicted of three candidates (`Shape::rect_len`:
   the a/m + b·m balance, 1, and the length whose power fills the accumulator).
 - **Binary splitting.** The parts walk the tree `bin_split_tree_at` builds, level by level: each
-  merge's products at its children's part sizes, each leaf's passes over parts that grow, and
+  merge's products at its children's part sizes, in the groups the merge puts to the batch
+  dispatcher (`SeriesEnv::shared`: the batch's price where it would share a transform, each
+  product's own otherwise; since version 9), each leaf's passes over parts that grow, and
   finalize (division's equations, or `div1`/`div2` a quotient limb by a Q of one or two limbs:
   Knuth's equation reads 27% high at two). An x-leaf's terms are `step`s. A tree wide enough to
   split has each level's work divided by 1 + gain·(threads − 1) and pays one wake

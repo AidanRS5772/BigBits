@@ -28,18 +28,33 @@
 //!   benches/probes/fft_precision.rs \
 //!   --extern big_bits=target/release/deps/libbig_bits-HASH.rlib \
 //!   -L dependency=target/release/deps -o target/fft_precision
-//! target/fft_precision <worst|rate|sweep> <sqr|mul|mid|cyclic> <lo N> <hi N> <count> [seed]
+//! target/fft_precision <worst|rate|sweep> <sqr|mul|mid|cyclic|batch> <lo N> <hi N> <count> [seed]
 //!   [no-oracle]
 //! STOP=k ends a size after k + 1 trips (count then shows the calls made), for the rate limits'
 //! "more than k trips" rule.
 //! The size column is operand limbs for sqr, output limbs for mul, short limbs n for mid and
 //! modulus limbs m for cyclic.
+//!
+//! `batch` runs fft_batch_mul_raw_at: four inputs of one length and kind through a named set of
+//! forms (BATCH_FORMS below), each output judged by its form's residues and counted as one call,
+//! since each has its own inverse transform, rounding and fold check. `sweep` takes every form in
+//! FORMS (default: all); `worst` and `rate` take FORM (default complex). An input the batch
+//! pre-shifts is built so that the kind's digits are the ones its transform sees (pre_shifted), and
+//! carries into a new limb, which the batch strips where it would take a larger transform. BITS=r
+//! sets the bits of scale of the `bits` forms (default 4), the one set whose shifts are left as
+//! scale and not pre-shifted. REACHABLE=1 keeps only batches inside fft_batch_sound,
+//! which holds a batch to a coefficient bound as well as a transform size, so a form of several
+//! terms stops at shorter inputs: the `spread` forms shift their terms apart to reach the largest
+//! transforms with inputs the bound allows. Where a fill's shape is past the bound, the sweep runs
+//! the longest inputs inside it on that transform instead: the bound's edge for that form. The size
+//! column is the inputs' limbs.
 use big_bits::utils::mul::{
-    bnm1_size, fft_entry_raw, fft_mid_mul_raw, fft_sqr_entry_raw, fft_sqr_mod_bnm1_raw,
-    find_fft_size, ntt_mid_mul_dyn, ntt_sqr_entry_dyn, FftRounding,
+    fft_batch_mul_raw_at, batch_out_lens, fft_batch_shape_at, bnm1_size, fft_entry_raw,
+    fft_mid_mul_raw, fft_sqr_entry_raw, fft_sqr_mod_bnm1_raw, find_fft_size, ntt_mid_mul_dyn,
+    ntt_sqr_entry_dyn, BatchShape, BatchSplit, Coef, FftRounding, Form,
 };
 use big_bits::utils::utils::{fold_mod_bnm1, sub_buf};
-use big_bits::utils::verify::{verify_mul, verify_sqr};
+use big_bits::utils::verify::{verify_mul, verify_sqr, Residues};
 use big_bits::utils::{
     FFT_16BIT_CUTOFF, FFT_BNM1_16BIT_CUTOFF, FFT_FOLD_TRIGGER, FFT_MID_16BIT_CUTOFF,
     FFT_SQR_16BIT_CUTOFF,
@@ -287,6 +302,270 @@ fn run(
     }
 }
 
+// The batch probe's forms over four inputs a, b, c, d, three outputs a set (an empty form's output
+// has no limbs and isn't counted). sqr, mul, triple and complex are the plain uses; sum has every
+// square in one output and every cross product in another, all of one sign, the most a coefficient
+// can hold; mixed has their signs opposed; odd shifts by odd and even counts of digits over a base
+// with a bit part; spread sets its terms `gap` and `gap + 1` digits apart. exp takes its shifts
+// from an exponent an input and one an output, as fixed-point alignment does, so that every input
+// is pre-shifted and nothing is left to scale; parity sets squares an odd number of bits apart,
+// which no pre-shift fits, so that one term keeps a bit of scale. bits leaves `bits` bits of every
+// shift as scale (batch_split), which is the dial that walks coefficients past the bound.
+const BATCH_FORMS: [&str; 11] = [
+    "sqr", "mul", "triple", "complex", "sum", "mixed", "odd", "spread", "exp", "parity", "bits",
+];
+
+// How a set's shifts are split: the solver's pre-shifts, but for bits, which is there to scale.
+fn batch_split(name: &str) -> BatchSplit<4> {
+    match name {
+        "bits" => BatchSplit::Scaled,
+        _ => BatchSplit::Solved,
+    }
+}
+
+fn batch_forms(name: &str, gap: u64, bits: u64) -> [Form<4>; 3] {
+    let p = |sh: u64| Coef { sh, neg: false };
+    let m = |sh: u64| Coef { sh, neg: true };
+    let z = Form::<4>::zero;
+    match name {
+        "sqr" => [z().with::<0, 0>(p(0)), z(), z()],
+        "mul" => [z().with::<0, 1>(p(0)), z(), z()],
+        "triple" => [
+            z().with::<0, 0>(p(0)),
+            z().with::<0, 1>(p(0)),
+            z().with::<1, 1>(p(0)),
+        ],
+        "complex" => [
+            z().with::<0, 2>(p(0)).with::<1, 3>(m(0)),
+            z().with::<0, 3>(p(0)).with::<1, 2>(p(0)),
+            z(),
+        ],
+        "sum" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(p(0)).with::<2, 2>(p(0)).with::<3, 3>(p(0)),
+            z().with::<0, 1>(p(0))
+                .with::<0, 2>(p(0))
+                .with::<0, 3>(p(0))
+                .with::<1, 2>(p(0))
+                .with::<1, 3>(p(0))
+                .with::<2, 3>(p(0)),
+            z(),
+        ],
+        "mixed" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(m(0)).with::<2, 2>(p(0)).with::<3, 3>(m(0)),
+            z().with::<0, 1>(m(0)).with::<2, 3>(p(0)).with::<0, 3>(m(0)),
+            z().with::<1, 2>(p(0)).with::<0, 0>(m(0)),
+        ],
+        "odd" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(p(16)).with::<0, 1>(m(48)),
+            z().with::<2, 3>(p(80)).with::<2, 2>(m(0)).with::<3, 3>(p(32)),
+            z().with::<0, 2>(p(7)).with::<1, 3>(p(7 + 80)),
+        ],
+        "spread" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(p(16 * gap)),
+            z().with::<0, 1>(m(0)).with::<2, 3>(p(16 * gap)),
+            z().with::<2, 2>(p(3)).with::<3, 3>(m(3 + 16 * (gap + 1))),
+        ],
+        // Exponents 3, 11, 6, 14 on the inputs and 5, 9, 2 on the outputs, a limb or two up.
+        "exp" => [
+            z().with::<0, 2>(p(3 + 6 + 64 - 5)).with::<1, 3>(m(11 + 14 + 64 - 5)),
+            z().with::<0, 3>(p(3 + 14 + 128 - 9))
+                .with::<1, 2>(p(11 + 6 + 128 - 9))
+                .with::<0, 0>(m(3 + 3 + 128 - 9)),
+            z().with::<1, 1>(p(11 + 11 + 64 - 2))
+                .with::<2, 2>(m(6 + 6 + 64 - 2))
+                .with::<3, 3>(p(14 + 14 + 64 - 2)),
+        ],
+        "parity" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(p(1)),
+            z().with::<2, 2>(p(7)).with::<3, 3>(m(0)).with::<2, 3>(p(4)),
+            z().with::<0, 0>(m(65)).with::<3, 3>(p(0)),
+        ],
+        "bits" => [
+            z().with::<0, 0>(p(0)).with::<1, 1>(m(bits)),
+            z().with::<0, 1>(p(0)).with::<2, 3>(p(16 + bits)),
+            z().with::<2, 2>(m(bits)).with::<3, 3>(p(0)),
+        ],
+        _ => panic!("a batch form is one of {BATCH_FORMS:?}"),
+    }
+}
+
+// The shape of a set's batch on four inputs of l limbs with full top limbs, as run_batch's are.
+fn batch_shape_of(name: &str, (l, gap): (usize, u64), bits: u64) -> BatchShape<4, 3> {
+    let x = vec![u64::MAX; l];
+    fft_batch_shape_at(&[&x[..]; 4], &batch_forms(name, gap, bits), batch_split(name))
+}
+
+// The inputs' limbs and spread's gap for a batch that needs t digits, or None when no length does:
+// the longest inputs whose batch fits, by its own shape (a product takes 8 l - 1 digits, a form's
+// shifts more, and a pre-shifted input another where its shift carries into a new limb).
+fn batch_lengths(name: &str, t: usize, bits: u64) -> Option<(usize, u64)> {
+    if name == "spread" {
+        // A sixteenth of the transform an input, and the terms set apart by what is left.
+        let l = (t / 16).max(1);
+        return (t >= 8 * l).then(|| (l, (t - 8 * l) as u64));
+    }
+    let (mut lo, mut hi) = (0, t / 8 + 2);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if batch_shape_of(name, (mid, 0), bits).digits as usize <= t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo != 0).then_some((lo, 0))
+}
+
+// Whether inputs of these lengths make a batch inside fft_batch_sound, and the transform it takes.
+fn batch_fits(name: &str, lengths: (usize, u64), bits: u64) -> (bool, usize) {
+    let shape = batch_shape_of(name, lengths, bits);
+    (shape.sound, find_fft_size(shape.digits as usize))
+}
+
+// The longest inputs under `lengths` that keep the batch inside fft_batch_sound on transform n: the
+// coefficient bound's edge for this form, where its widest shape on n is past it. spread keeps its
+// transform by widening its gap as its inputs shrink; another form's edge may lie on a smaller
+// transform, and is then that size's to run.
+fn batch_edge(name: &str, (l, gap): (usize, u64), bits: u64, n: usize) -> Option<(usize, u64)> {
+    let at = |len: usize| {
+        let wider = if name == "spread" { gap + 8 * (l - len) as u64 } else { gap };
+        (len, wider)
+    };
+    let (mut lo, mut hi) = (0, l);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if batch_fits(name, at(mid), bits).0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo != 0 && batch_fits(name, at(lo), bits) == (true, n)).then(|| at(lo))
+}
+
+// An operand whose shift up by s bits is operand(kind): what goes into the transform of an input
+// the batch pre-shifts by s, so that the kinds' digits are the transform's and not scrambled by
+// the shift. Its low s bits are lost, and its top s bits are ones, so the shift carries into a
+// new limb as a full-length operand's does.
+fn pre_shifted(kind: usize, len: usize, s: u8, seed: &mut u64) -> Vec<u64> {
+    let whole = operand(kind, len, seed);
+    if s == 0 {
+        return whole;
+    }
+    (0..len)
+        .map(|i| whole[i] >> s | whole.get(i + 1).map_or(u64::MAX, |&up| up) << (64 - s))
+        .collect()
+}
+
+// One raw batch: every output's rounding and whether it is wrong, or None for a batch outside
+// fft_batch_sound when only those inside are wanted.
+fn run_batch(
+    name: &str,
+    (l, gap): (usize, u64),
+    bits: u64,
+    kind: usize,
+    reachable: bool,
+    seed: &mut u64,
+) -> Option<Vec<(FftRounding, bool)>> {
+    // The pre-shifts depend on the forms and the lengths alone.
+    let pre = batch_shape_of(name, (l, gap), bits).pre;
+    let ins: [Vec<u64>; 4] = std::array::from_fn(|i| pre_shifted(kind, l, pre[i], seed));
+    let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
+    let (forms, split) = (batch_forms(name, gap, bits), batch_split(name));
+    let shape = fft_batch_shape_at(&inputs, &forms, split);
+    assert_eq!(shape.pre, pre, "the pre-shifts moved with the operands");
+    if reachable && !shape.sound {
+        return None;
+    }
+    let lens = batch_out_lens(&inputs, &forms);
+    let mut bufs: [Vec<u64>; 3] = std::array::from_fn(|k| vec![0; lens[k]]);
+    let mut left = bufs.iter_mut();
+    let outs: [&mut [u64]; 3] = std::array::from_fn(|_| left.next().unwrap().as_mut_slice());
+    let (signs, rounding) = fft_batch_mul_raw_at(inputs, &forms, outs, split);
+    let residues = inputs.map(Residues::of);
+    let judged = (0..3).filter(|&k| lens[k] != 0).map(|k| {
+        let mut want = Residues::ZERO;
+        for (a, b, c) in forms[k].terms() {
+            let term = residues[a].mul(residues[b]).shl_bits(c.sh);
+            want = if c.neg { want.sub(term) } else { want.add(term) };
+        }
+        let got = Residues::of(&bufs[k]);
+        let got = if signs[k] { Residues::ZERO.sub(got) } else { got };
+        (rounding[k], got != want)
+    });
+    Some(judged.collect())
+}
+
+// The digits a batch at transform size n takes for a fill, as shape's t.
+fn batch_target(n: usize, fill: f64) -> usize {
+    let prev = previous_size(n);
+    prev + (((n - prev) as f64 * fill).ceil() as usize).clamp(1, n - prev)
+}
+
+fn sweep_batch(lo: usize, hi: usize, count: usize, seed: &mut u64) {
+    let list = |name: &str, default: &str| -> Vec<String> {
+        let all = std::env::var(name).unwrap_or_else(|_| default.to_string());
+        all.split(',').map(str::to_string).collect()
+    };
+    let fills = list("FILLS", "1,0.5,0.01");
+    let kinds = list("KINDS", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18");
+    let names = list("FORMS", &BATCH_FORMS.join(","));
+    let bits: u64 = std::env::var("BITS").map_or(4, |b| b.parse().unwrap());
+    let reachable = std::env::var("REACHABLE").is_ok();
+    let mut total = Tally::new();
+    let mut t = lo;
+    while t <= hi {
+        let n = find_fft_size(t);
+        t = n + 1;
+        if n > hi {
+            break;
+        }
+        // A form's shapes on this size, so that fills that clamp to one edge run it once.
+        let mut ran: Vec<(String, (usize, u64))> = Vec::new();
+        for fill in &fills {
+            let target = batch_target(n, fill.parse().unwrap());
+            for name in &names {
+                let Some(mut lengths) = batch_lengths(name, target, bits) else {
+                    continue;
+                };
+                if reachable && !batch_fits(name, lengths, bits).0 {
+                    match batch_edge(name, lengths, bits, n) {
+                        Some(edge) => lengths = edge,
+                        None => continue,
+                    }
+                }
+                if ran.contains(&(name.clone(), lengths)) {
+                    continue;
+                }
+                ran.push((name.clone(), lengths));
+                for kind in &kinds {
+                    let kind: usize = kind.parse().unwrap();
+                    let mut tally = Tally::new();
+                    for _ in 0..count {
+                        let Some(outputs) = run_batch(name, lengths, bits, kind, reachable, seed)
+                        else {
+                            break;
+                        };
+                        for (r, bad) in outputs {
+                            tally.add(r, Some(bad));
+                        }
+                    }
+                    if tally.calls == 0 {
+                        continue;
+                    }
+                    println!(
+                        "sweep batch form={name} N={n} l={} gap={} kind={kind} {}",
+                        lengths.0,
+                        lengths.1,
+                        tally.row()
+                    );
+                    total.merge(&tally);
+                }
+            }
+        }
+    }
+    println!("summary batch {}", total.row());
+}
 
 // Every shape the soundness run covers at sizes [lo, hi], with a summary by largest coefficient.
 // How a call fared: whether the fold check ran, and for a wrong call whether it caught it, ran and
@@ -454,7 +733,11 @@ fn main() {
         "mode is worst, rate or sweep"
     );
     if mode == "sweep" {
-        sweep(op, lo, hi, count, &mut seed, oracle);
+        if op == "batch" {
+            sweep_batch(lo, hi, count, &mut seed);
+        } else {
+            sweep(op, lo, hi, count, &mut seed, oracle);
+        }
         return;
     }
     let env_num = |name: &str| std::env::var(name).ok().map(|v| v.parse::<f64>().unwrap());
@@ -473,15 +756,43 @@ fn main() {
         if op == "cyclic" && bnm1_size(n / 4) != n / 4 {
             continue;
         }
+        let pick = |i: usize| match (mode, forced_kind) {
+            ("rate", _) => 5,
+            (_, Some(k)) => k,
+            _ => i % 5,
+        };
+        if op == "batch" {
+            let name = std::env::var("FORM").unwrap_or_else(|_| "complex".to_string());
+            let bits: u64 = std::env::var("BITS").map_or(4, |b| b.parse().unwrap());
+            let lengths = match limbs {
+                Some(l) => Some((l, 0)),
+                None => batch_lengths(&name, batch_target(n, fill), bits),
+            };
+            let Some(lengths) = lengths else {
+                continue;
+            };
+            let reachable = std::env::var("REACHABLE").is_ok();
+            let mut tally = Tally::new();
+            for i in 0..count {
+                let Some(outputs) = run_batch(&name, lengths, bits, pick(i), reachable, &mut seed)
+                else {
+                    break;
+                };
+                for (r, bad) in outputs {
+                    tally.add(r, Some(bad));
+                }
+                if stop.is_some_and(|k| tally.trips > k) {
+                    break;
+                }
+            }
+            println!("{mode} batch form={name} N={n} size={} {}", lengths.0, tally.row());
+            continue;
+        }
         let form = shape(op, n, fill, ratio, limbs);
         let mut size = 0;
         let mut tally = Tally::new();
         for i in 0..count {
-            let kind = match (mode, forced_kind) {
-                ("rate", _) => 5,
-                (_, Some(k)) => k,
-                _ => i % 5,
-            };
+            let kind = pick(i);
             let (sz, r, bad) = run(op, n, form, kind, oracle, &mut seed);
             size = sz;
             tally.add(r, bad);

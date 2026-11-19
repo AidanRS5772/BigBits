@@ -4,8 +4,9 @@
 //! A table whose rows stand for kinds of call (`series.small`) may hand an index past the share
 //! to the equations as its own pick, where no one algorithm serves the kind: the check reports
 //! those and doesn't count them against the rule.
-//! `TABLES` is every dispatcher in the library that reads fitted equations at run time, with its
-//! table; `test_every_table_is_a_dispatchers` holds the schema to it.
+//! `TABLES` is every dispatcher in the library that reads fitted equations at run time and has a
+//! table, with it; `test_every_table_is_a_dispatchers` holds the schema to it. `batch_mul_dyn` has
+//! a swept floor in a table's place (`batch.terms_to`) and is not checked here.
 
 use crate::tuning::k;
 use crate::tuning::tuner::measure::{less_harness, pad, time_fit, Level, Probe};

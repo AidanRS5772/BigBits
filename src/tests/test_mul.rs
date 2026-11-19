@@ -411,13 +411,21 @@ fn test_scale_and_round_matches_standard() {
 }
 
 // recombine and sqr_recombine against their scalar loops, on spectra with the magnitudes of real
-// ones, at every m that leaves a different count of pairs for the scalar tail. Fused products make
-// the rounding differ, so the two must agree to a few ulps of the largest term, not bit for bit.
+// ones, at every m that leaves a different count of pairs for the scalar tail (NEON takes two pairs
+// a step, AVX2 four). NEON's fused products make the rounding differ, so there the two must agree to
+// a few ulps of the largest term, not bit for bit. AVX2 takes the scalar loop's own operations,
+// unfused, so there they must agree exactly: an x86 result can't depend on which of the two ran.
 #[test]
 fn test_recombine_matches_standard() {
     use rand::{Rng, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x2ec0);
     let close = |a: &[Complex<f64>], b: &[Complex<f64>], what: &str| {
+        if cfg!(target_arch = "x86_64") {
+            if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+                panic!("{what}: element {i}: {} vs {}", a[i], b[i]);
+            }
+            return;
+        }
         let largest = b
             .iter()
             .fold(0f64, |m, c| m.max(c.re.abs()).max(c.im.abs()));
@@ -498,7 +506,7 @@ fn test_fft_accumulate_matches_digit_sum() {
     }
 }
 
-// decompose and sqr_decompose write digits in [-2^15, 2^15) that sum to the operand, except an
+// decompose and decompose_packed write digits in [-2^15, 2^15) that sum to the operand, except an
 // unsigned top digit of at most 2^16, and nothing past that top digit, so no transform grows. Edge
 // operands: digits that carry all the way up, top limbs of every digit count, a zero top limb (the
 // middle product's), and a top digit that only fits with the carry folded back in.
@@ -563,9 +571,9 @@ fn test_balanced_digits_sum_to_the_operand() {
         assert_eq!(x[0].im, 3.0);
         assert!(x[1..].iter().all(|c| c.im == 0.0));
         let mut y = vec![Complex::new(7.0, 7.0); n / 2];
-        sqr_decompose(a, &mut y);
+        decompose_packed(a, &mut y);
         let flat: Vec<f64> = y.iter().flat_map(|c| [c.re, c.im]).collect();
-        check(&flat, "sqr_decompose");
+        check(&flat, "decompose_packed");
     }
 }
 
@@ -680,7 +688,7 @@ fn test_fft_decompose_standard_helpers() {
 
     let poison = Complex::new(-1.0, -2.0);
     let mut sqr = vec![poison; 8];
-    sqr_decompose_16_standard(&[0x4444_3333_2222_1111], &mut sqr);
+    decompose_packed_16_standard(&[0x4444_3333_2222_1111], &mut sqr);
     assert_eq!(sqr[0], Complex::new(0x1111 as f64, 0x2222 as f64));
     assert_eq!(sqr[1], Complex::new(0x3333 as f64, 0x4444 as f64));
     assert!(
@@ -771,6 +779,53 @@ fn test_montgomery_public_arithmetic_paths() {
     let mont: &[Montgomery<P1>] = unsafe { std::mem::transmute(&res[..]) };
     let got: Vec<u64> = mont.iter().map(|&m| m.from()).collect();
     assert_eq!(&got[..3], &[8, 22, 15]);
+}
+
+// The CRT's three limbs against the number they stand for. A coefficient is chosen by its Garner
+// digits, c = x1 + x2 P1 + x3 P1 P2, each at 0, 1, its prime's two largest and at random, so c
+// runs from 0 to the primes' product less one. Its remainders mod the primes, worked out here in
+// u128, go in as convolutions of several sizes leave them, and c's limbs must come back. The
+// digits' constants hold the sizes' and the primes' inverses folded together, so one wrong
+// constant fails every case, and the ends are where a reduction's last subtraction is wrong first.
+#[test]
+fn test_ntt_crt_returns_the_coefficient() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    let (p1, p2, p3) = (P1::P as u128, P2::P as u128, P3::P as u128);
+    let p1p2 = p1 * p2;
+    let mut rng = StdRng::seed_from_u64(0xc27);
+    let digit = |rng: &mut StdRng, p: u64| match rng.gen_range(0..6) {
+        0 => 0,
+        1 => 1,
+        2 => p - 1,
+        3 => p - 2,
+        _ => rng.gen_range(0..p),
+    };
+    let sizes = [
+        [1, 1, 1],
+        [8, 9, 10],
+        [1 << 20, 3 << 19, 5 << 18],
+        [81 * 25 * 64, 1 << 30, 243 * 128],
+    ];
+    for round in 0..20_000 {
+        let (x1, x2, x3) = (digit(&mut rng, P1::P), digit(&mut rng, P2::P), digit(&mut rng, P3::P));
+        let (x1, x2, x3) = (x1 as u128, x2 as u128, x3 as u128);
+        // c in 192 bits: x1 + x2 P1 is under P1 P2, and x3 P1 P2 goes on in two halves.
+        let low = x1 + x2 * p1;
+        let (m0, m1) = (x3 * (p1p2 as u64) as u128, x3 * (p1p2 >> 64));
+        let l0 = (low as u64) as u128 + (m0 as u64) as u128;
+        let l1 = (low >> 64) + (m0 >> 64) + (m1 as u64) as u128 + (l0 >> 64);
+        let l2 = (m1 >> 64) + (l1 >> 64);
+        assert_eq!(l2 >> 64, 0);
+        let want = [l0 as u64, l1 as u64, l2 as u64];
+        let rem = [
+            x1 as u64,
+            ((x1 + x2 * (p1 % p2)) % p2) as u64,
+            ((x1 + x2 % p3 * (p1 % p3) + x3 * (p1p2 % p3)) % p3) as u64,
+        ];
+        let n = sizes[round % sizes.len()];
+        assert_eq!(crt_limbs(rem, n), want, "digits ({x1}, {x2}, {x3}), sizes {n:?}");
+    }
 }
 
 #[test]
@@ -4196,7 +4251,7 @@ fn test_fft_fold_agrees_on_right_and_wrong_coefficients() {
     let coefficients = |a: &[u64], b: &[u64], n: usize| -> Vec<f64> {
         let digits = |x: &[u64]| -> Vec<(usize, f64)> {
             let mut y = vec![Complex::zero(); n / 2];
-            sqr_decompose(x, &mut y);
+            decompose_packed(x, &mut y);
             y.iter()
                 .flat_map(|c| [c.re, c.im])
                 .enumerate()

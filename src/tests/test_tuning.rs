@@ -1067,6 +1067,7 @@ pub(super) mod random {
     pub(crate) const SECTION_CHECKS: &[(&str, Check)] =
         &[
             ("mul", crate::tests::test_mul::random_knob_check),
+            ("batch", crate::tests::test_batch::random_knob_check),
             ("div", crate::tests::test_div::random_knob_check),
             ("sqrt", crate::tests::test_sqrt::random_knob_check),
             ("bin_split", crate::tests::test_bin_split::random_knob_check),
@@ -1084,6 +1085,9 @@ pub(super) mod random {
         ("mul.kara", 200),
         ("div.dyn_small", 300),
         ("div.dyn_rem_small", 300),
+        ("batch.fft_par", 8192),
+        ("batch.terms_to", 300),
+        ("batch.sparse_to", 300),
         ("mul.ntt_par_conv", 4096),
         ("mul.ntt_par", 4096),
         ("mul.ntt_par_radix3", 4096),

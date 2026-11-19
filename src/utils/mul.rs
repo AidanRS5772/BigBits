@@ -1,6 +1,6 @@
 #![allow(dead_code)]
-use crate::utils::verify::Residues;
 use crate::tuning::k;
+use crate::utils::verify::Residues;
 use crate::utils::{utils::*, *};
 use core::task;
 use rustfft::num_traits::{One, Zero};
@@ -1464,9 +1464,14 @@ pub(crate) fn fft_twidles(n: usize) -> Box<[Complex<f64>]> {
 struct FFTCache {
     planner: FftPlanner<f64>,
     // One exact table per transform size n, so a size's table doesn't depend on the sizes the
-    // thread saw before it, and a call reads it straight.
-    twidles: HashMap<usize, Box<[Complex<f64>]>>,
+    // thread saw before it, and a call reads it straight. Shared, so a batch can take one out of
+    // the cache (prep_shared).
+    twidles: HashMap<usize, Arc<[Complex<f64>]>>,
 }
+
+// A packed transform's plans for both directions at m points, the twiddles of its 2m digits and
+// the points rustfft's scratch takes, as handles of their own.
+type FftShared = (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, Arc<[Complex<f64>]>, usize);
 
 impl FFTCache {
     fn new() -> Self {
@@ -1482,28 +1487,52 @@ impl FFTCache {
     ) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, &[Complex<f64>], usize) {
         let fwd = self.planner.plan_fft_forward(n);
         let bwd = self.planner.plan_fft_inverse(n / 2);
-        let tw = self.twidles.entry(n).or_insert_with(|| fft_twidles(n));
+        let tw = self.twidles.entry(n).or_insert_with(|| fft_twidles(n).into());
         let scratch_sz = n + fwd
             .get_inplace_scratch_len()
             .max(bwd.get_inplace_scratch_len());
         (fwd, bwd, tw, 2 * scratch_sz)
     }
 
-    fn prep_sqr(
+    // For one operand packed two digits a point (decompose_packed): both directions at m points,
+    // the twiddles of its 2m digits, and the points rustfft's scratch takes.
+    fn packed(
         &mut self,
         m: usize,
-    ) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, &[Complex<f64>], usize) {
+    ) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, &Arc<[Complex<f64>]>, usize) {
         let fwd = self.planner.plan_fft_forward(m);
         let bwd = self.planner.plan_fft_inverse(m);
         let tw = self
             .twidles
             .entry(2 * m)
-            .or_insert_with(|| fft_twidles(2 * m));
-        let scratch_sz = m + fwd
+            .or_insert_with(|| fft_twidles(2 * m).into());
+        let scratch = fwd
             .get_inplace_scratch_len()
             .max(bwd.get_inplace_scratch_len());
-        (fwd, bwd, tw, 2 * scratch_sz)
+        (fwd, bwd, tw, scratch)
     }
+
+    // The square's layout: `packed`, and the u64s that one buffer and rustfft's scratch take.
+    fn prep_packed(
+        &mut self,
+        m: usize,
+    ) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, &[Complex<f64>], usize) {
+        let (fwd, bwd, tw, scratch) = self.packed(m);
+        (fwd, bwd, tw, 2 * (m + scratch))
+    }
+
+    // `packed` for a batch, which keeps no borrow of the cache while it runs: its transforms
+    // can be tasks on the pool, and a thread that waits there may run another FFT, which borrows
+    // the cache again.
+    fn prep_shared(&mut self, m: usize) -> FftShared {
+        let (fwd, bwd, tw, scratch) = self.packed(m);
+        (fwd, bwd, Arc::clone(tw), scratch)
+    }
+}
+
+// A scratch buffer's limbs as points, two limbs a point.
+fn as_points(limbs: &mut [u64]) -> &mut [Complex<f64>] {
+    unsafe { std::slice::from_raw_parts_mut(limbs.as_mut_ptr() as *mut Complex<f64>, limbs.len() / 2) }
 }
 
 thread_local! {
@@ -1707,17 +1736,46 @@ fn separate_mul(x: Complex<f64>, y: Complex<f64>) -> Complex<f64> {
     Complex::new(ar * br - ai * bi, ar * bi + ai * br)
 }
 
+// A conjugate pair of a transform of u + i v, u and v real sequences: x at k and y at its mirror
+// give u's and v's own spectra at k, (x + conj y) / 2 and (x - conj y) / 2i. For a packed operand
+// those are the spectra of its even and odd digits.
+#[inline(always)]
+fn separate(x: Complex<f64>, y: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
+    let a = (x.re + y.re) * 0.5;
+    let b = (x.im - y.im) * 0.5;
+    let c = (x.im + y.im) * 0.5;
+    let d = (x.re - y.re) * 0.5;
+    (Complex::new(a, b), Complex::new(c, -d))
+}
+
+// A product's spectrum at k (pk) and at m + k (pj), of its 2m digits, back to the packed layout
+// the inverse transform takes: with E and O the spectra of the product's even and odd digits,
+// pk + pj = 2 E and (pk - pj) tw = 2 O for tw = e^(2 pi i k / 2m), and the pair is 2 (E + i O) at
+// k and at its mirror m - k. Unscaled: the caller owns the powers of two.
+#[inline(always)]
+fn repack_pair(
+    pk: Complex<f64>,
+    pj: Complex<f64>,
+    tw: Complex<f64>,
+) -> (Complex<f64>, Complex<f64>) {
+    let s = pk + pj;
+    let d = pk - pj;
+    let dw = d * tw;
+    (
+        Complex::new(s.re - dw.im, s.im + dw.re),
+        Complex::new(s.re + dw.im, dw.re - s.im),
+    )
+}
+
 // The pairs k..m/2 of recombine, one at a time.
 #[inline]
 fn recombine_pairs(x: &mut [Complex<f64>], m: usize, n: usize, tw: &[Complex<f64>], from: usize) {
     for k in from..m / 2 {
         let pk = separate_mul(x[k], x[n - k]);
         let pj = separate_mul(x[m + k], x[m - k]);
-        let s = pk + pj;
-        let d = pk - pj;
-        let dw = d * tw[k];
-        x[k] = Complex::new(s.re - dw.im, s.im + dw.re).scale(0.25);
-        x[m - k] = Complex::new(s.re + dw.im, dw.re - s.im).scale(0.25);
+        let (lo, hi) = repack_pair(pk, pj, tw[k]);
+        x[k] = lo.scale(0.25);
+        x[m - k] = hi.scale(0.25);
     }
 }
 
@@ -1753,6 +1811,47 @@ unsafe fn store_complex2(p: *mut f64, re: float64x2_t, im: float64x2_t) {
 unsafe fn store_complex2_rev(p: *mut f64, re: float64x2_t, im: float64x2_t) {
     vst1q_f64(p, vtrn1q_f64(re, im));
     vst1q_f64(p.sub(2), vtrn2q_f64(re, im));
+}
+
+// Four consecutive complex values at p, split into a real and an imaginary register, and back.
+// unpack works inside each 128-bit half, so a register holds the four in the order 0, 2, 1, 3:
+// every load and store here keeps that order, and an operation a lane never sees it. The _rev forms
+// take p down to p - 3, for the descending half of four conjugate pairs.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load_complex4(p: *const f64) -> (__m256d, __m256d) {
+    let (a, b) = (_mm256_loadu_pd(p), _mm256_loadu_pd(p.add(4)));
+    (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load_complex4_rev(p: *const f64) -> (__m256d, __m256d) {
+    let (a, b) = (_mm256_loadu_pd(p.sub(2)), _mm256_loadu_pd(p.sub(6)));
+    let (re, im) = (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b));
+    (
+        _mm256_permute2f128_pd(re, re, 0x01),
+        _mm256_permute2f128_pd(im, im, 0x01),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_complex4(p: *mut f64, re: __m256d, im: __m256d) {
+    _mm256_storeu_pd(p, _mm256_unpacklo_pd(re, im));
+    _mm256_storeu_pd(p.add(4), _mm256_unpackhi_pd(re, im));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_complex4_rev(p: *mut f64, re: __m256d, im: __m256d) {
+    let (lo, hi) = (_mm256_unpacklo_pd(re, im), _mm256_unpackhi_pd(re, im));
+    _mm256_storeu_pd(p.sub(2), _mm256_permute2f128_pd(lo, lo, 0x01));
+    _mm256_storeu_pd(p.sub(6), _mm256_permute2f128_pd(hi, hi, 0x01));
 }
 
 // recombine_pairs two pairs at a time, returning the first k it left. Fused products, so its
@@ -1805,6 +1904,58 @@ unsafe fn recombine_pairs_aarch(
     k
 }
 
+// recombine_pairs four pairs at a time, returning the first k it left. Unfused, each element
+// taking the scalar loop's own operations in its order, so the two agree exactly and an x86 result
+// is the same whichever ran.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn recombine_pairs_x86(
+    x: &mut [Complex<f64>],
+    m: usize,
+    n: usize,
+    tw: &[Complex<f64>],
+) -> usize {
+    debug_assert!(tw.len() >= m / 2 && x.len() >= n);
+    let p = x.as_mut_ptr() as *mut f64;
+    let t = tw.as_ptr() as *const f64;
+    let quarter = _mm256_set1_pd(0.25);
+    let mut k = 1;
+    while k + 3 < m / 2 {
+        let (xr, xi) = load_complex4(p.add(2 * k));
+        let (yr, yi) = load_complex4_rev(p.add(2 * (n - k)));
+        let (ur, ui) = load_complex4(p.add(2 * (m + k)));
+        let (vr, vi) = load_complex4_rev(p.add(2 * (m - k)));
+        let (wr, wi) = load_complex4(t.add(2 * k));
+        // separate_mul(x[k], x[n - k])
+        let (ar, ai) = (_mm256_add_pd(xr, yr), _mm256_sub_pd(xi, yi));
+        let (br, bi) = (_mm256_add_pd(xi, yi), _mm256_sub_pd(yr, xr));
+        let pkr = _mm256_sub_pd(_mm256_mul_pd(ar, br), _mm256_mul_pd(ai, bi));
+        let pki = _mm256_add_pd(_mm256_mul_pd(ar, bi), _mm256_mul_pd(ai, br));
+        // separate_mul(x[m + k], x[m - k])
+        let (ar, ai) = (_mm256_add_pd(ur, vr), _mm256_sub_pd(ui, vi));
+        let (br, bi) = (_mm256_add_pd(ui, vi), _mm256_sub_pd(vr, ur));
+        let pjr = _mm256_sub_pd(_mm256_mul_pd(ar, br), _mm256_mul_pd(ai, bi));
+        let pji = _mm256_add_pd(_mm256_mul_pd(ar, bi), _mm256_mul_pd(ai, br));
+        // repack_pair(pk, pj, tw[k]), each half then scaled by a quarter
+        let (sr, si) = (_mm256_add_pd(pkr, pjr), _mm256_add_pd(pki, pji));
+        let (dr, di) = (_mm256_sub_pd(pkr, pjr), _mm256_sub_pd(pki, pji));
+        let dwr = _mm256_sub_pd(_mm256_mul_pd(dr, wr), _mm256_mul_pd(di, wi));
+        let dwi = _mm256_add_pd(_mm256_mul_pd(dr, wi), _mm256_mul_pd(di, wr));
+        store_complex4(
+            p.add(2 * k),
+            _mm256_mul_pd(_mm256_sub_pd(sr, dwi), quarter),
+            _mm256_mul_pd(_mm256_add_pd(si, dwr), quarter),
+        );
+        store_complex4_rev(
+            p.add(2 * (m - k)),
+            _mm256_mul_pd(_mm256_add_pd(sr, dwi), quarter),
+            _mm256_mul_pd(_mm256_sub_pd(dwr, si), quarter),
+        );
+        k += 4;
+    }
+    k
+}
+
 // The two terms with no conjugate pair: no pair reads or writes them.
 #[inline(always)]
 fn recombine_ends(x: &mut [Complex<f64>], m: usize, n: usize) {
@@ -1815,16 +1966,31 @@ fn recombine_ends(x: &mut [Complex<f64>], m: usize, n: usize) {
     x[k] = separate_mul(x[k], x[n - k]).conj().scale(0.5);
 }
 
+// The first pair a kernel's SIMD form left for its scalar loop: NEON's on AArch64, AVX2's on
+// x86-64 where the CPU has it, and otherwise 1, the first pair there is.
+macro_rules! simd_pairs {
+    ($aarch:ident, $x86:ident; $($arg:expr),*) => {{
+        #[cfg(target_arch = "aarch64")]
+        let from = unsafe { $aarch($($arg),*) };
+        #[cfg(target_arch = "x86_64")]
+        let from = if is_x86_feature_detected!("avx2") {
+            unsafe { $x86($($arg),*) }
+        } else {
+            1
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let from = 1;
+        from
+    }};
+}
+
 pub(crate) fn recombine(x: &mut [Complex<f64>], m: usize, n: usize, tw: &[Complex<f64>]) {
     recombine_ends(x, m, n);
-    #[cfg(target_arch = "aarch64")]
-    let from = unsafe { recombine_pairs_aarch(x, m, n, tw) };
-    #[cfg(not(target_arch = "aarch64"))]
-    let from = 1;
+    let from = simd_pairs!(recombine_pairs_aarch, recombine_pairs_x86; x, m, n, tw);
     recombine_pairs(x, m, n, tw, from);
 }
 
-// recombine without NEON, for the tests.
+// recombine on its scalar loops alone, for the tests.
 #[cfg(test)]
 pub(crate) fn recombine_standard(x: &mut [Complex<f64>], m: usize, n: usize, tw: &[Complex<f64>]) {
     recombine_ends(x, m, n);
@@ -2045,6 +2211,84 @@ pub(crate) fn decompose(long: &[u64], short: &[u64], x: &mut [Complex<f64>]) {
     fft_absorb_top_carry(coefs, 1, 2, short, c_s);
 }
 
+// THE PACKED LAYOUT: one operand, two digits a point (digit 2j real, digit 2j + 1 imaginary), so
+// its transform has half the points of its digits. Squares and the batch take their operands so.
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decompose_packed_16_x86(buf: &[u64], x: &mut [Complex<f64>]) -> u64 {
+    let out = x.as_mut_ptr() as *mut f64;
+    let mut idx = 0usize;
+    let mut carry = 0;
+    for &b in buf {
+        // The limb's four balanced digits in the low half of a 128-bit register.
+        let v = _mm_set1_epi64x(balance_limb(b, &mut carry) as i64);
+        // pmovsxwd: sign-extend 4 i16s → 4 i32s
+        let i32s = _mm_cvtepi16_epi32(v);
+        // cvtepi32_pd: 4 i32 → 4 f64
+        let f = _mm256_cvtepi32_pd(i32s);
+        _mm256_storeu_pd(out.add(idx), f);
+        idx += 4;
+    }
+    let written = buf.len() * 4;
+    if written < x.len() * 2 {
+        std::ptr::write_bytes(out.add(written), 0, x.len() * 2 - written);
+    }
+    carry
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decompose_packed_16_aarch64(buf: &[u64], x: &mut [Complex<f64>]) -> u64 {
+    let out = x.as_mut_ptr() as *mut f64;
+    let mut idx = 0usize;
+    let mut carry = 0;
+    for &b in buf {
+        let (f0, f1) = u64_into_2x2f64s_aarch(balance_limb(b, &mut carry));
+        vst1q_f64(out.add(idx), f0);
+        vst1q_f64(out.add(idx + 2), f1);
+        idx += 4;
+    }
+    let written = buf.len() * 4;
+    if written < x.len() * 2 {
+        std::ptr::write_bytes(out.add(written), 0, x.len() * 2 - written);
+    }
+    carry
+}
+
+pub fn decompose_packed_16_standard(buf: &[u64], x: &mut [Complex<f64>]) -> u64 {
+    let coefs = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut f64, x.len() * 2) };
+    let mut idx = 0;
+    let mut carry = 0;
+    for &b in buf {
+        let b = balance_limb(b, &mut carry);
+        for i in 0..4 {
+            coefs[idx + i] = balanced_digit(b, i);
+        }
+        idx += 4;
+    }
+    if idx < coefs.len() {
+        coefs[idx..].fill(0.0);
+    }
+    carry
+}
+
+// buf in balanced digits, packed, with its top digit unsigned. x holds at least 4 digits a limb.
+pub(crate) fn decompose_packed(buf: &[u64], x: &mut [Complex<f64>]) {
+    #[cfg(target_arch = "x86_64")]
+    let carry = if is_x86_feature_detected!("avx2") {
+        unsafe { decompose_packed_16_x86(buf, x) }
+    } else {
+        decompose_packed_16_standard(buf, x)
+    };
+
+    #[cfg(target_arch = "aarch64")]
+    let carry = unsafe { decompose_packed_16_aarch64(buf, x) };
+
+    let coefs = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut f64, x.len() * 2) };
+    fft_absorb_top_carry(coefs, 0, 1, buf, carry);
+}
+
 // One limb's four 16-bit coefficients, which are signed integers of magnitude below 2^53:
 // c0 + c1 2^16 + c2 2^32 + c3 2^48, added in two halves rather than shifted digit by digit.
 #[inline(always)]
@@ -2144,6 +2388,9 @@ const FFT_MUL_MAX_SIZE: usize = find_fft_size(4 * (FFT_16BIT_CUTOFF + 1));
 const FFT_SQR_MAX_SIZE: usize = find_fft_size(8 * FFT_SQR_16BIT_CUTOFF);
 const FFT_MID_MAX_SIZE: usize = find_fft_size(8 * FFT_MID_16BIT_CUTOFF + 4);
 const FFT_BNM1_MAX_SIZE: usize = 4 * FFT_BNM1_16BIT_CUTOFF;
+// A batch's one transform, in the square's layout, so the largest a square takes. Its coefficients
+// have their own bound per call (fft_batch_shape), as several terms land in each.
+const FFT_BATCH_MAX_SIZE: usize = FFT_SQR_MAX_SIZE;
 
 // THE FOLD CHECK
 //
@@ -2256,16 +2503,22 @@ pub(crate) fn fft_fold_agrees(x: &[Complex<f64>], a: &[u64], b: &[u64], wrapped:
         return false;
     };
     let fold = FftFold::new(p);
+    let got = fft_fold_value(x, &fold);
+    let ra = fold.rem(a);
+    let rb = if std::ptr::eq(a, b) { ra } else { fold.rem(b) };
+    fold_mul(ra, rb, p) == got
+}
+
+// V mod the fold's prime: the n rounded coefficients x, signed, at their digit positions.
+fn fft_fold_value(x: &[Complex<f64>], fold: &FftFold) -> u64 {
+    let (n, p) = (x.len() * 2, fold.p);
     let mut guard = DynScratch::acquire();
     let v = guard.get(n / 4);
     let top = fft_accumulate_signed(x, v);
     // What lies above n / 4 limbs weighs 2^(16 n), which is 1 for a wrapped prime.
     let weight = fold_pow(fold.b[1], (n / 4) as u64, p);
     let top = top.rem_euclid(p as i128) as u64;
-    let got = add_mod(fold.rem(v), fold_mul(top, weight, p), p);
-    let ra = fold.rem(a);
-    let rb = if std::ptr::eq(a, b) { ra } else { fold.rem(b) };
-    fold_mul(ra, rb, p) == got
+    add_mod(fold.rem(v), fold_mul(top, weight, p), p)
 }
 
 // The call's rounding, running the fold check if it read above the trigger, in a raw entry too, so
@@ -2280,12 +2533,19 @@ fn fft_fold_judge(
     b: &[u64],
     wrapped: bool,
 ) -> FftRounding {
+    fft_fold_judge_with(err, checked, || fft_fold_agrees(x, a, b, wrapped))
+}
+
+// fft_fold_judge for any identity the coefficients must satisfy: `agrees` is the fold check, run
+// only past the trigger.
+#[inline(always)]
+fn fft_fold_judge_with(err: f64, checked: bool, agrees: impl FnOnce() -> bool) -> FftRounding {
     let mut rounding = FftRounding {
         err,
         fold_failed: false,
     };
     if !(err <= FFT_FOLD_TRIGGER) {
-        rounding.fold_failed = !fft_fold_agrees(x, a, b, wrapped);
+        rounding.fold_failed = !agrees();
         if checked {
             FFT_FOLD_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if rounding.fold_failed {
@@ -2311,9 +2571,7 @@ fn fft_mul_coefs<R>(
         let fft_cache = &mut *cell.borrow_mut();
         let (fwd, bwd, tw, scratch_sz) = fft_cache.prep_mul(n);
         let mut scratch_gaurd = DynScratch::acquire();
-        let complex_scratch: &mut [Complex<f64>] =
-            unsafe { std::mem::transmute(scratch_gaurd.get(scratch_sz)) };
-        let (x, fft_scratch) = complex_scratch.split_at_mut(n);
+        let (x, fft_scratch) = as_points(scratch_gaurd.get(scratch_sz)).split_at_mut(n);
 
         decompose(long, short, x);
         let err = fft_core(x, fwd.as_ref(), bwd.as_ref(), tw, fft_scratch);
@@ -2337,13 +2595,11 @@ fn fft_sqr_coefs<R>(
 ) -> (Option<R>, FftRounding) {
     FFT_CACHE.with(|cell| {
         let fft_cache = &mut *cell.borrow_mut();
-        let (fwd, bwd, tw, scratch_sz) = fft_cache.prep_sqr(m);
+        let (fwd, bwd, tw, scratch_sz) = fft_cache.prep_packed(m);
         let mut scratch_gaurd = DynScratch::acquire();
-        let complex_scratch: &mut [Complex<f64>] =
-            unsafe { std::mem::transmute(scratch_gaurd.get(scratch_sz)) };
-        let (x, fft_scratch) = complex_scratch.split_at_mut(m);
+        let (x, fft_scratch) = as_points(scratch_gaurd.get(scratch_sz)).split_at_mut(m);
 
-        sqr_decompose(a, x);
+        decompose_packed(a, x);
         let err = fft_sqr_core(x, fwd.as_ref(), bwd.as_ref(), tw, fft_scratch);
         let rounding = fft_fold_judge(err, checked, x, a, a, wrapped);
         if checked && rounding.fold_failed {
@@ -2371,12 +2627,7 @@ pub fn fft_entry(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
 }
 
 // fft_entry with the fold check optional: the tests turn it off to reach the residue check.
-pub(crate) fn fft_entry_checked(
-    long: &[u64],
-    short: &[u64],
-    out: &mut [u64],
-    fold: bool,
-) -> u64 {
+pub(crate) fn fft_entry_checked(long: &[u64], short: &[u64], out: &mut [u64], fold: bool) -> u64 {
     if let Some(overflow) = fft_entry_impl(long, short, out, fold).0 {
         if !FFT_RESIDUES
             || Residues::of_with_top(out, overflow) == Residues::of(long).mul(Residues::of(short))
@@ -2432,8 +2683,9 @@ fn fft_entry_impl(
     if checked && n > FFT_MUL_MAX_SIZE {
         return (None, FftRounding::default());
     }
-    let (overflow, rounding) =
-        fft_mul_coefs(long, short, n, false, checked, |x| fft_accumulate(x, out_core));
+    let (overflow, rounding) = fft_mul_coefs(long, short, n, false, checked, |x| {
+        fft_accumulate(x, out_core)
+    });
     (
         overflow.map(|overflow| absorb_overflow(out_tail, overflow)),
         rounding,
@@ -2535,6 +2787,15 @@ pub(crate) const fn mod_mul(a: u64, b: u64, p: u64) -> u64 {
 pub(crate) trait NTTPrime: Send + Sync {
     const P: u64;
     const EXP: [usize; NTT_RADIX_CNT] = exp_cnt(Self::P - 1);
+    // The largest transform the prime has: every radix to the power it divides P - 1 by.
+    const MAX_SIZE: u64 = {
+        let (mut n, mut idx) = (1u64, 0);
+        while idx < NTT_RADIX_CNT {
+            n *= (NTT_RADIX[idx] as u64).pow(Self::EXP[idx] as u32);
+            idx += 1;
+        }
+        n
+    };
     const R: u64 = (u64::MAX % Self::P) + 1;
     const P_INV: u64 = neg_inv_mod_2_64(Self::P);
     const R_SQR: u64 = mod_mul(Self::R, Self::R, Self::P);
@@ -3359,10 +3620,25 @@ thread_local! {
     static DYN_NTT_CACHE_P3: DynNTTCache<P3> = RefCell::new(HashMap::new());
 }
 
+// This thread's table for a transform of n points, kept by n's odd part and grown to n: a handle
+// cloned out of the cache, which holds no borrow of it, as a thread blocked in a join may run
+// another transform that needs the same cache.
+fn dyn_ntt_table<P: NTTPrime>(
+    cache: &'static LocalKey<DynNTTCache<P>>,
+    n: usize,
+) -> DynNTTTwidles<P> {
+    cache.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let tw = cache
+            .entry(n >> n.trailing_zeros())
+            .or_insert_with(|| DynNTTTwidles::build(n));
+        tw.ensure(n);
+        tw.clone()
+    })
+}
+
 // One prime's cyclic convolution of a and b (a squared when b is None) into res,
-// whose length is the transform size. The twiddles are a handle cloned out of the
-// cache, which holds no borrow of it: a thread blocked in a join may run
-// another convolution that needs the same cache.
+// whose length is the transform size, on dyn_ntt_table's twiddles.
 fn dyn_convolution<P: NTTPrime>(
     cache: &'static LocalKey<DynNTTCache<P>>,
     a: &[u64],
@@ -3370,14 +3646,7 @@ fn dyn_convolution<P: NTTPrime>(
     res: &mut [u64],
 ) {
     let n = res.len();
-    let tw = cache.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let tw = cache
-            .entry(n >> n.trailing_zeros())
-            .or_insert_with(|| DynNTTTwidles::build(n));
-        tw.ensure(n);
-        tw.clone()
-    });
+    let tw = dyn_ntt_table(cache, n);
     let mut g = DynScratch::acquire();
     match b {
         Some(b) => {
@@ -3388,18 +3657,66 @@ fn dyn_convolution<P: NTTPrime>(
     }
 }
 
+// A stage of a batch: `task` once for each of `items`, with scratch. With no helpers, or on a pool
+// of one thread, in turn on this thread. Otherwise this thread and that many jobs on the pool
+// each take the next item until none is left, each as a branch of a section (docs/parallel.md),
+// so a stage whose helpers are slow to wake is done by those awake. The scope still waits for
+// every helper to have run: the floor under a pooled call. A stage of n tasks asks for n - 1
+// helpers.
+fn each_task<T: Send>(
+    helpers: usize,
+    items: impl Iterator<Item = T> + Send,
+    task: impl Fn(T, &mut DynScratch) + Sync,
+) {
+    if helpers == 0 || rayon::current_num_threads() == 1 {
+        let mut guard = DynScratch::acquire();
+        return items.for_each(|item| task(item, &mut guard));
+    }
+    let queue = std::sync::Mutex::new(items);
+    let work = || {
+        section(|| {
+            let mut guard = DynScratch::acquire();
+            loop {
+                // The queue is let go before the task runs.
+                let item = queue.lock().unwrap().next();
+                match item {
+                    Some(item) => task(item, &mut guard),
+                    None => break,
+                }
+            }
+        })
+    };
+    rayon::in_place_scope(|pool| {
+        for _ in 0..helpers {
+            pool.spawn(|_| work());
+        }
+        work();
+    });
+}
+
+// Three jobs, joined on the pool when par: the three primes' shares of a product or of a batch.
+fn join3<RA: Send, RB: Send, RC: Send>(
+    par: bool,
+    a: impl FnOnce() -> RA + Send,
+    b: impl FnOnce() -> RB + Send,
+    c: impl FnOnce() -> RC + Send,
+) -> (RA, RB, RC) {
+    if par {
+        let (ra, (rb, rc)) = join(a, || join(b, c));
+        (ra, rb, rc)
+    } else {
+        (a(), b(), c())
+    }
+}
+
 // The three primes' convolutions, joined on the pool when par.
 fn dyn_convolutions(a: &[u64], b: Option<&[u64]>, [r1, r2, r3]: [&mut [u64]; 3], par: bool) {
-    let mut c1 = || dyn_convolution(&DYN_NTT_CACHE_P1, a, b, r1);
-    let mut c2 = || dyn_convolution(&DYN_NTT_CACHE_P2, a, b, r2);
-    let mut c3 = || dyn_convolution(&DYN_NTT_CACHE_P3, a, b, r3);
-    if par {
-        join(c1, || join(c2, c3));
-    } else {
-        c1();
-        c2();
-        c3();
-    }
+    join3(
+        par,
+        || dyn_convolution(&DYN_NTT_CACHE_P1, a, b, r1),
+        || dyn_convolution(&DYN_NTT_CACHE_P2, a, b, r2),
+        || dyn_convolution(&DYN_NTT_CACHE_P3, a, b, r3),
+    );
 }
 
 // The static NTT's guards: one for an entry's three residue buffers, one for each convolution's
@@ -3451,16 +3768,12 @@ fn static_convolutions<const N: usize>(
     [r1, r2, r3]: [&mut [u64]; 3],
     par: bool,
 ) {
-    let mut c1 = || static_convolution::<N, P1>(a, b, r1);
-    let mut c2 = || static_convolution::<N, P2>(a, b, r2);
-    let mut c3 = || static_convolution::<N, P3>(a, b, r3);
-    if par {
-        join(c1, || join(c2, c3));
-    } else {
-        c1();
-        c2();
-        c3();
-    }
+    join3(
+        par,
+        || static_convolution::<N, P1>(a, b, r1),
+        || static_convolution::<N, P2>(a, b, r2),
+        || static_convolution::<N, P3>(a, b, r3),
+    );
 }
 
 fn ntt<P: NTTPrime, D: NTTDir>(
@@ -3824,28 +4137,65 @@ impl<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> CRT<P1, P2, P3> {
         }
     }
 
-    fn crt(
-        &self,
-        r1: &mut u64,
-        r2: &mut u64,
-        r3: &mut u64,
-        inv_n1: Montgomery<P1>,
-        inv_n2: Montgomery<P2>,
-        inv_n3: Montgomery<P3>,
-    ) {
-        let r1_p1 = Montgomery::cast(*r1) * inv_n1;
-        let x1 = r1_p1.from();
+    // The CRT for residues that carry their transforms' sizes: prime i's is its coefficient
+    // times n_i, in Montgomery form, as a convolution leaves it.
+    fn scaled(&self, n1: usize, n2: usize, n3: usize) -> ScaledCrt<P1, P2, P3> {
+        let inv_n1 = Montgomery::<P1>::to(n1 as u64).pow(P1::P - 2);
+        let inv_n2 = Montgomery::<P2>::to(n2 as u64).pow(P2::P - 2);
+        let inv_n3 = Montgomery::<P3>::to(n3 as u64).pow(P3::P - 2);
+        let inv_p1p2_p3 = self.inv_p1_p3 * self.inv_p2_p3;
+        // A reduction divides by 2^64. A residue comes in Montgomery form, so its constant is
+        // plain (`from`); a digit is plain, so its constant stays in Montgomery form (`val`).
+        ScaledCrt {
+            k1: inv_n1.from(),
+            k2: [(inv_n2 * self.inv_p1_p2).from(), self.inv_p1_p2.val],
+            k3: [
+                (inv_n3 * inv_p1p2_p3).from(),
+                inv_p1p2_p3.val,
+                self.inv_p2_p3.val,
+            ],
+            p1p2: (self.p1p2_lo, self.p1p2_hi),
+            _phantom: PhantomData,
+        }
+    }
+}
 
-        let r2_p2 = Montgomery::cast(*r2) * inv_n2;
-        let x1_p2 = Montgomery::to(x1);
-        let mont_x2 = (r2_p2 - x1_p2) * self.inv_p1_p2;
-        let x2 = mont_x2.from();
+// Garner's digits of a coefficient c from its three scaled residues, c = x1 + x2 P1 + x3 P1 P2:
+//   x1 = c mod P1,  x2 = (c - x1) / P1 mod P2,  x3 = ((c - x1) / P1 - x2) / P2 mod P3.
+// Multiplied out, each digit is a sum of products of a residue or an earlier digit with a
+// constant: the sizes' inverses, the primes' and the Montgomery factor are folded into six
+// constants, so a digit costs one reduction a term, six in all, and the residues' three don't
+// wait on one another. A reduction's result is in [0, P), so the digits are the same numbers
+// however the products are grouped.
+struct ScaledCrt<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> {
+    // x1 = r1 k1.
+    k1: u64,
+    // x2 = r2 k2[0] - x1 k2[1].
+    k2: [u64; 2],
+    // x3 = r3 k3[0] - x1 k3[1] - x2 k3[2].
+    k3: [u64; 3],
+    p1p2: (u64, u64),
+    _phantom: PhantomData<(P1, P2, P3)>,
+}
 
-        let r3_p3 = Montgomery::cast(*r3) * inv_n3;
-        let x1_p3 = Montgomery::to(x1);
-        let x2_p3 = Montgomery::to(x2);
-        let mont_x3 = ((r3_p3 - x1_p3) * self.inv_p1_p3 - x2_p3) * self.inv_p2_p3;
-        let x3 = mont_x3.from();
+impl<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> ScaledCrt<P1, P2, P3> {
+    // A coefficient's residues to its three limbs, low first, in place.
+    #[inline(always)]
+    fn crt(&self, r1: &mut u64, r2: &mut u64, r3: &mut u64) {
+        [*r1, *r2, *r3] = self.limbs(*r1, *r2, *r3);
+    }
+
+    // A coefficient's three limbs, low first, from its residues.
+    #[inline(always)]
+    fn limbs(&self, r1: u64, r2: u64, r3: u64) -> [u64; 3] {
+        let x1 = mul_reduce_mont(r1, self.k1, P1::P, P1::P_INV);
+
+        let c2 = mul_reduce_mont(r2, self.k2[0], P2::P, P2::P_INV);
+        let x2 = sub_mod(c2, mul_reduce_mont(x1, self.k2[1], P2::P, P2::P_INV), P2::P);
+
+        let c3 = mul_reduce_mont(r3, self.k3[0], P3::P, P3::P_INV);
+        let c3 = sub_mod(c3, mul_reduce_mont(x1, self.k3[1], P3::P, P3::P_INV), P3::P);
+        let x3 = sub_mod(c3, mul_reduce_mont(x2, self.k3[2], P3::P, P3::P_INV), P3::P);
 
         let mask = u64::MAX as u128;
 
@@ -3855,8 +4205,8 @@ impl<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> CRT<P1, P2, P3> {
         let part2_lo = part2 & mask;
         let part2_hi = part2 >> 64;
 
-        let part3_bot = (x3 as u128) * (self.p1p2_lo as u128);
-        let part3_top = (part3_bot >> 64) + (x3 as u128) * (self.p1p2_hi as u128);
+        let part3_bot = (x3 as u128) * (self.p1p2.0 as u128);
+        let part3_top = (part3_bot >> 64) + (x3 as u128) * (self.p1p2.1 as u128);
         let part3_lo = part3_bot & mask;
         let part3_mid = part3_top & mask;
         let part3_hi = part3_top >> 64;
@@ -3865,13 +4215,25 @@ impl<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> CRT<P1, P2, P3> {
         let sum2 = (sum1 >> 64) + part2_hi + part3_mid;
         let sum3 = (sum2 >> 64) + part3_hi;
 
-        *r1 = sum1 as u64;
-        *r2 = sum2 as u64;
-        *r3 = sum3 as u64;
+        [sum1 as u64, sum2 as u64, sum3 as u64]
     }
 }
 
 static CRT: LazyLock<CRT<P1, P2, P3>> = LazyLock::new(|| CRT::<P1, P2, P3>::new());
+
+// The CRT's limbs for a coefficient given by its remainders mod the primes, each carried as a
+// convolution of that size leaves it: for the tests.
+#[cfg(test)]
+pub(crate) fn crt_limbs(rem: [u64; 3], sizes: [usize; 3]) -> [u64; 3] {
+    fn carried<P: NTTPrime>(rem: u64, n: usize) -> u64 {
+        (Montgomery::<P>::to(rem) * Montgomery::to(n as u64)).val
+    }
+    CRT.scaled(sizes[0], sizes[1], sizes[2]).limbs(
+        carried::<P1>(rem[0], sizes[0]),
+        carried::<P2>(rem[1], sizes[1]),
+        carried::<P3>(rem[2], sizes[2]),
+    )
+}
 
 #[inline]
 fn absorb_overflow(out_tail: &mut [u64], overflow: u64) -> u64 {
@@ -3897,20 +4259,20 @@ fn ntt_accumulate(
     n2: usize,
     n3: usize,
 ) -> u64 {
-    let inv_n1 = Montgomery::to(n1 as u64).pow(P1::P - 2);
-    let inv_n2 = Montgomery::to(n2 as u64).pow(P2::P - 2);
-    let inv_n3 = Montgomery::to(n3 as u64).pow(P3::P - 2);
-    for i in 0..out_len {
-        CRT.crt(
-            &mut res1[i],
-            &mut res2[i],
-            &mut res3[i],
-            inv_n1,
-            inv_n2,
-            inv_n3,
-        );
+    let crt = CRT.scaled(n1, n2, n3);
+    for ((r1, r2), r3) in res1[..out_len]
+        .iter_mut()
+        .zip(&mut res2[..out_len])
+        .zip(&mut res3[..out_len])
+    {
+        crt.crt(r1, r2, r3);
     }
+    ntt_sum_limbs(res1, res2, res3, out)
+}
 
+// The coefficients' limbs (ScaledCrt::crt: res1 the low ones, res3 the high) summed into out, each
+// coefficient a limb past the one before. Returns what passes out's top.
+fn ntt_sum_limbs(res1: &[u64], res2: &[u64], res3: &[u64], out: &mut [u64]) -> u64 {
     let len1 = res1.len().min(out.len());
     out[..len1].copy_from_slice(&res1[..len1]);
     let len2 = res2.len().min(out.len().saturating_sub(1));
@@ -3941,52 +4303,58 @@ fn ntt_accumulate(
     res2_carry + res3_carry + of1 + of2
 }
 
-fn ntt_log_prime_search(
+// The transform size init times powers of the primes, each within its exponent, nearest target:
+// the least at or over it, or with UNDER the greatest at or under it.
+fn ntt_size_search<const UNDER: bool>(
     init: usize,
     target: usize,
     primes: &[usize],
     max_exps: &[usize],
 ) -> Option<usize> {
-    debug_assert_eq!(primes.len(), max_exps.len());
-    if init >= target {
+    if UNDER && init > target {
+        return None;
+    }
+    if !UNDER && init >= target {
         return Some(init);
     }
-
     let Some((&p, rest_primes)) = primes.split_first() else {
-        return None;
+        return UNDER.then_some(init);
     };
-
     let (&max_exp, rest_exps) = max_exps.split_first().unwrap();
-    let mut best: Option<usize> = None;
-    let mut val = init;
+    let (mut best, mut val) = (None::<usize>, init);
     for exp in 0..=max_exp {
-        let cur = ntt_log_prime_search(val, target, rest_primes, rest_exps);
+        let cur = ntt_size_search::<UNDER>(val, target, rest_primes, rest_exps);
         best = match (best, cur) {
-            (Some(b), Some(c)) => Some(b.min(c)),
+            (Some(b), Some(c)) => Some(if UNDER { b.max(c) } else { b.min(c) }),
             (b, c) => b.or(c),
         };
-        if best == Some(target) {
-            return best;
+        if best == Some(target) || exp == max_exp {
+            break;
         }
-        if exp < max_exp {
-            match val.checked_mul(p) {
-                Some(next) if best.map_or(true, |b| next < b) => val = next,
-                _ => break,
-            }
+        match val.checked_mul(p) {
+            Some(next) if UNDER && next <= target => val = next,
+            Some(next) if !UNDER && best.map_or(true, |b| next < b) => val = next,
+            _ => break,
         }
     }
-
     best
 }
 
 pub(crate) fn find_ntt_size<P: NTTPrime>(n: usize) -> usize {
-    ntt_log_prime_search(1, n, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
+    ntt_size_search::<false>(1, n, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
+}
+
+// The three primes' transform sizes for n coefficients.
+fn ntt_sizes(n: usize) -> [usize; 3] {
+    [
+        find_ntt_size::<P1>(n),
+        find_ntt_size::<P2>(n),
+        find_ntt_size::<P3>(n),
+    ]
 }
 
 pub fn find_max_ntt_size(n: usize) -> usize {
-    find_ntt_size::<P1>(n)
-        .max(find_ntt_size::<P2>(n))
-        .max(find_ntt_size::<P3>(n))
+    ntt_sizes(n).into_iter().max().unwrap()
 }
 
 pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -3998,9 +4366,7 @@ pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         out.len() >= out_len,
         "out is not large enough for multiplication"
     );
-    let n1 = find_ntt_size::<P1>(out_len);
-    let n2 = find_ntt_size::<P2>(out_len);
-    let n3 = find_ntt_size::<P3>(out_len);
+    let [n1, n2, n3] = ntt_sizes(out_len);
 
     let mut res_guard = DynScratch::acquire();
     let [res1, res2, res3] = res_guard.get_splits([n1, n2, n3]);
@@ -4015,6 +4381,10 @@ pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (out_core, out_tail) = out.split_at_mut(out_len);
     let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
     absorb_overflow(out_tail, overflow)
+}
+
+pub(crate) fn find_ntt_size_for_split<const N: usize, P: NTTPrime>() -> usize {
+    ntt_size_search::<true>(1, N, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
 }
 
 pub(crate) fn acc_convolution<P: NTTPrime, F>(a_buf: &[u64], b_buf: &[u64], res: &mut [u64], op: F)
@@ -4111,9 +4481,17 @@ pub fn mul_work(l: usize, s: usize) -> f64 {
     }
     const SCALE: f64 = 2.0 - 1.584962501;
     let (kara, cut, ratio) = if s <= (l + 1) / 2 {
-        (chunking_karatsuba_cost(l, s), k::mul::chunking_karatsuba() as f64, k::mul::ntt_chunking_karatsuba())
+        (
+            chunking_karatsuba_cost(l, s),
+            k::mul::chunking_karatsuba() as f64,
+            k::mul::ntt_chunking_karatsuba(),
+        )
     } else {
-        (karatsuba_cost(l, s), k::mul::karatsuba(), k::mul::ntt_karatsuba())
+        (
+            karatsuba_cost(l, s),
+            k::mul::karatsuba(),
+            k::mul::ntt_karatsuba(),
+        )
     };
     cut.powf(SCALE) * kara.min(ratio * fft_cost(l, s))
 }
@@ -4208,7 +4586,11 @@ impl MulEq {
     /// Recursive Karatsuba's predicted ns for l x s, l >= s.
     pub fn kara_ns(&self, l: usize, s: usize) -> f64 {
         let (lf, sf) = (l as f64, s as f64);
-        let ([a, q], work) = if s > (l + 1) / 2 { (self.kara, karatsuba_cost(l, s)) } else { (self.chunk, chunking_karatsuba_cost(l, s)) };
+        let ([a, q], work) = if s > (l + 1) / 2 {
+            (self.kara, karatsuba_cost(l, s))
+        } else {
+            (self.chunk, chunking_karatsuba_cost(l, s))
+        };
         a * work + q * lf * sf
     }
 
@@ -4232,6 +4614,27 @@ pub fn hi_window_products(l: f64, s: f64) -> f64 {
     l * s - (s - 2.0) * (s - 3.0) / 2.0
 }
 
+/// The limb products hi_mul_buf makes for an la x lb product read from its limb `from` up: every
+/// column from two under it, its guard columns. `hi_window_products(l, s)` is this at
+/// `from` = s - 1, an l x s product's window of l limbs.
+pub fn hi_products(la: usize, lb: usize, from: usize) -> f64 {
+    // Less its lowest m columns': the pairs i < la, j < lb with i + j < m.
+    let m = from.saturating_sub(2);
+    let below = |x: usize| x as f64 * (x as f64 + 1.0) / 2.0;
+    let low = below(m) - below(m.saturating_sub(la)) - below(m.saturating_sub(lb))
+        + below(m.saturating_sub(la + lb));
+    (la * lb) as f64 - low
+}
+
+/// The multiplications hi_sqr_buf makes for an n-limb square read from its limb `from` up: of
+/// each column's limb products, the ones off the diagonal once (they are doubled), and the
+/// square on the diagonal that a column of even index has.
+pub fn hi_sqr_products(n: usize, from: usize) -> f64 {
+    let low = from.saturating_sub(2);
+    let squares = n.saturating_sub(low.div_ceil(2)) as f64;
+    (hi_products(n, n, from) + squares) / 2.0
+}
+
 /// The fitted runtime equation of `hi_mul_buf`, the high product of windows within
 /// `mul.dyn_partial_mul` limbs (knobs `mul.hi_rows_*` and `mul.hi_cols_*`, since 2026-11-12, the
 /// user's decision: the price of a kernel belongs to the kernel, where the series' equations
@@ -4252,8 +4655,16 @@ pub struct HiEq {
 impl HiEq {
     pub fn read() -> Self {
         HiEq {
-            rows: [k::mul::hi_rows_scale(), k::mul::hi_rows_row(), k::mul::hi_rows_shift()],
-            cols: [k::mul::hi_cols_scale(), k::mul::hi_cols_col(), k::mul::hi_cols_shift()],
+            rows: [
+                k::mul::hi_rows_scale(),
+                k::mul::hi_rows_row(),
+                k::mul::hi_rows_shift(),
+            ],
+            cols: [
+                k::mul::hi_cols_scale(),
+                k::mul::hi_cols_col(),
+                k::mul::hi_cols_shift(),
+            ],
             row: k::mul::hi_mul_row() as f64,
         }
     }
@@ -4300,12 +4711,21 @@ pub fn dyn_dispatch(l: usize, s: usize) -> MulDynDispatch {
 }
 
 // mul_dyn's choice at explicit knobs (invariant 6): `kara` is mul.kara's table.
-pub fn dyn_dispatch_at(l: usize, s: usize, kara: &crate::tuning::table::Table2, eq: &MulEq) -> MulDynDispatch {
+pub fn dyn_dispatch_at(
+    l: usize,
+    s: usize,
+    kara: &crate::tuning::table::Table2,
+    eq: &MulEq,
+) -> MulDynDispatch {
     dyn_small_dispatch(l, s, kara).unwrap_or_else(|| dyn_large_dispatch(l, s, eq))
 }
 
 // The single-limb, two-limb and schoolbook tiers, or None past the table's schoolbook boundary.
-fn dyn_small_dispatch(l: usize, s: usize, kara: &crate::tuning::table::Table2) -> Option<MulDynDispatch> {
+fn dyn_small_dispatch(
+    l: usize,
+    s: usize,
+    kara: &crate::tuning::table::Table2,
+) -> Option<MulDynDispatch> {
     if s == 1 {
         Some(MulDynDispatch::Prim)
     } else if s == 2 {
@@ -4326,13 +4746,23 @@ fn dyn_small_dispatch(l: usize, s: usize, kara: &crate::tuning::table::Table2) -
 // comparison (the FFT's equation at the size it would use: there is no fitted NTT equation), as
 // a very unbalanced product still belongs to chunking Karatsuba there.
 fn dyn_large_dispatch(l: usize, s: usize, eq: &MulEq) -> MulDynDispatch {
-    if eq.kara_ns(l, s) < eq.fft_ns(l, s) {
+    dyn_large_priced(l, s, eq).0
+}
+
+// dyn_large_dispatch with the ns it compared: the choice, and the lesser of the two equations,
+// which is `MulEq::mul_ns` there. For a price that follows the choice (the batch dispatcher's),
+// at one evaluation of the equations.
+#[inline(always)]
+fn dyn_large_priced(l: usize, s: usize, eq: &MulEq) -> (MulDynDispatch, f64) {
+    let (kara, fft) = (eq.kara_ns(l, s), eq.fft_ns(l, s));
+    let alg = if kara < fft {
         MulDynDispatch::Karatsuba
     } else if (l + s - 1) <= FFT_16BIT_CUTOFF {
         MulDynDispatch::FFT
     } else {
         MulDynDispatch::NTT
-    }
+    };
+    (alg, kara.min(fft))
 }
 
 pub fn mul_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -4400,10 +4830,6 @@ enum StaticDispatch {
     NTT,
 }
 
-fn static_dispatch(l: usize, s: usize) -> StaticDispatch {
-    static_dispatch_at(l, s, &MulKnobs::static_read())
-}
-
 // mul_static's choice for l >= s at explicit knobs (invariant 6).
 fn static_dispatch_at(l: usize, s: usize, kn: &MulKnobs) -> StaticDispatch {
     if s == 1 {
@@ -4430,7 +4856,7 @@ pub fn mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 
     );
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let out_core = &mut out[..out_len];
-    let overflow = match static_dispatch(long.len(), short.len()) {
+    let overflow = match static_dispatch_at(long.len(), short.len(), &MulKnobs::static_read()) {
         StaticDispatch::Prim => {
             out_core[..long.len()].copy_from_slice(long);
             mul_prim(out_core, short[0])
@@ -4692,21 +5118,12 @@ pub fn karatsuba_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) 
 
 //FFT SQUARE
 
-#[inline(always)]
-fn seperate(x: Complex<f64>, y: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let a = (x.re + y.re) * 0.5;
-    let b = (x.im - y.im) * 0.5;
-    let c = (x.im + y.im) * 0.5;
-    let d = (x.re - y.re) * 0.5;
-    (Complex::new(a, b), Complex::new(c, -d))
-}
-
 // The pairs k..m/2 of sqr_recombine, one at a time.
 #[inline]
 fn sqr_recombine_pairs(x: &mut [Complex<f64>], m: usize, tw: &[Complex<f64>], from: usize) {
     for k in from..m / 2 {
-        let (e, o) = seperate(x[k], x[m - k]);
-        let (a, b) = seperate(e, tw[k] * o.conj());
+        let (e, o) = separate(x[k], x[m - k]);
+        let (a, b) = separate(e, tw[k] * o.conj());
         let s = (a + b) * (a - b);
         let t = e * o;
         x[k] = Complex::new(s.re - t.im, s.im + t.re).scale(2.0);
@@ -4734,7 +5151,7 @@ unsafe fn sqr_recombine_pairs_aarch(
         let (xr, xi) = load_complex2(p.add(2 * k));
         let (yr, yi) = load_complex2_rev(p.add(2 * (m - k)));
         let (wr, wi) = load_complex2(t.add(2 * k));
-        // (e, o) = seperate(x[k], x[m - k]), both doubled
+        // (e, o) = separate(x[k], x[m - k]), both doubled
         let er = vaddq_f64(xr, yr);
         let ei = vsubq_f64(xi, yi);
         let or = vaddq_f64(xi, yi);
@@ -4742,7 +5159,7 @@ unsafe fn sqr_recombine_pairs_aarch(
         // v = tw[k] * o.conj(), doubled
         let vr = vfmaq_f64(vmulq_f64(wr, or), wi, oi);
         let vi = vfmsq_f64(vmulq_f64(wi, or), wr, oi);
-        // (a, b) = seperate(e, v), times 4
+        // (a, b) = separate(e, v), times 4
         let ar = vaddq_f64(er, vr);
         let ai = vsubq_f64(ei, vi);
         let br = vaddq_f64(ei, vi);
@@ -4764,6 +5181,57 @@ unsafe fn sqr_recombine_pairs_aarch(
     k
 }
 
+// sqr_recombine_pairs four pairs at a time, as recombine_pairs_x86: unfused and in the scalar
+// loop's order (its halvings where the scalar loop has them, not gathered up as NEON's are), so the
+// two agree exactly.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sqr_recombine_pairs_x86(x: &mut [Complex<f64>], m: usize, tw: &[Complex<f64>]) -> usize {
+    debug_assert!(tw.len() >= m / 2 && x.len() >= m);
+    let p = x.as_mut_ptr() as *mut f64;
+    let t = tw.as_ptr() as *const f64;
+    let (half, two) = (_mm256_set1_pd(0.5), _mm256_set1_pd(2.0));
+    let mut k = 1;
+    while k + 3 < m / 2 {
+        let (xr, xi) = load_complex4(p.add(2 * k));
+        let (yr, yi) = load_complex4_rev(p.add(2 * (m - k)));
+        let (wr, wi) = load_complex4(t.add(2 * k));
+        // (e, o) = separate(x[k], x[m - k])
+        let er = _mm256_mul_pd(_mm256_add_pd(xr, yr), half);
+        let ei = _mm256_mul_pd(_mm256_sub_pd(xi, yi), half);
+        let or = _mm256_mul_pd(_mm256_add_pd(xi, yi), half);
+        let oi = _mm256_mul_pd(_mm256_sub_pd(yr, xr), half);
+        // v = tw[k] * o.conj()
+        let vr = _mm256_add_pd(_mm256_mul_pd(wr, or), _mm256_mul_pd(wi, oi));
+        let vi = _mm256_sub_pd(_mm256_mul_pd(wi, or), _mm256_mul_pd(wr, oi));
+        // (a, b) = separate(e, v)
+        let ar = _mm256_mul_pd(_mm256_add_pd(er, vr), half);
+        let ai = _mm256_mul_pd(_mm256_sub_pd(ei, vi), half);
+        let br = _mm256_mul_pd(_mm256_add_pd(ei, vi), half);
+        let bi = _mm256_mul_pd(_mm256_sub_pd(vr, er), half);
+        // s = (a + b) * (a - b)
+        let (pr, pi) = (_mm256_add_pd(ar, br), _mm256_add_pd(ai, bi));
+        let (qr, qi) = (_mm256_sub_pd(ar, br), _mm256_sub_pd(ai, bi));
+        let sr = _mm256_sub_pd(_mm256_mul_pd(pr, qr), _mm256_mul_pd(pi, qi));
+        let si = _mm256_add_pd(_mm256_mul_pd(pr, qi), _mm256_mul_pd(pi, qr));
+        // t = e * o
+        let tr = _mm256_sub_pd(_mm256_mul_pd(er, or), _mm256_mul_pd(ei, oi));
+        let ti = _mm256_add_pd(_mm256_mul_pd(er, oi), _mm256_mul_pd(ei, or));
+        store_complex4(
+            p.add(2 * k),
+            _mm256_mul_pd(_mm256_sub_pd(sr, ti), two),
+            _mm256_mul_pd(_mm256_add_pd(si, tr), two),
+        );
+        store_complex4_rev(
+            p.add(2 * (m - k)),
+            _mm256_mul_pd(_mm256_add_pd(sr, ti), two),
+            _mm256_mul_pd(_mm256_sub_pd(tr, si), two),
+        );
+        k += 4;
+    }
+    k
+}
+
 // The two terms with no conjugate pair: no pair reads or writes them.
 #[inline(always)]
 fn sqr_recombine_ends(x: &mut [Complex<f64>], m: usize) {
@@ -4777,14 +5245,11 @@ fn sqr_recombine_ends(x: &mut [Complex<f64>], m: usize) {
 
 pub(crate) fn sqr_recombine(x: &mut [Complex<f64>], m: usize, tw: &[Complex<f64>]) {
     sqr_recombine_ends(x, m);
-    #[cfg(target_arch = "aarch64")]
-    let from = unsafe { sqr_recombine_pairs_aarch(x, m, tw) };
-    #[cfg(not(target_arch = "aarch64"))]
-    let from = 1;
+    let from = simd_pairs!(sqr_recombine_pairs_aarch, sqr_recombine_pairs_x86; x, m, tw);
     sqr_recombine_pairs(x, m, tw, from);
 }
 
-// sqr_recombine without NEON, for the tests.
+// sqr_recombine on its scalar loops alone, for the tests.
 #[cfg(test)]
 pub(crate) fn sqr_recombine_standard(x: &mut [Complex<f64>], m: usize, tw: &[Complex<f64>]) {
     sqr_recombine_ends(x, m);
@@ -4803,81 +5268,6 @@ fn fft_sqr_core(
     sqr_recombine(x, m, tw);
     bwd.process_with_scratch(x, fft_scratch);
     scale_and_round(x, m as f64)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sqr_decompose_16_x86(buf: &[u64], x: &mut [Complex<f64>]) -> u64 {
-    let out = x.as_mut_ptr() as *mut f64;
-    let mut idx = 0usize;
-    let mut carry = 0;
-    for &b in buf {
-        // loadl loads 64 bits into the low half of a 128-bit register
-        let v = _mm_set1_epi64x(balance_limb(b, &mut carry) as i64);
-        // pmovsxwd: sign-extend 4 i16s → 4 i32s
-        let i32s = _mm_cvtepi16_epi32(v);
-        // cvtepi32_pd: 4 i32 → 4 f64
-        let f = _mm256_cvtepi32_pd(i32s);
-        _mm256_storeu_pd(out.add(idx), f);
-        idx += 4;
-    }
-    let written = buf.len() * 4;
-    if written < x.len() * 2 {
-        std::ptr::write_bytes(out.add(written), 0, x.len() * 2 - written);
-    }
-    carry
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn sqr_decompose_16_aarch64(buf: &[u64], x: &mut [Complex<f64>]) -> u64 {
-    let out = x.as_mut_ptr() as *mut f64;
-    let mut idx = 0usize;
-    let mut carry = 0;
-    for &b in buf {
-        let (f0, f1) = u64_into_2x2f64s_aarch(balance_limb(b, &mut carry));
-        vst1q_f64(out.add(idx), f0);
-        vst1q_f64(out.add(idx + 2), f1);
-        idx += 4;
-    }
-    let written = buf.len() * 4;
-    if written < x.len() * 2 {
-        std::ptr::write_bytes(out.add(written), 0, x.len() * 2 - written);
-    }
-    carry
-}
-
-pub fn sqr_decompose_16_standard(buf: &[u64], x: &mut [Complex<f64>]) -> u64 {
-    let coefs = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut f64, x.len() * 2) };
-    let mut idx = 0;
-    let mut carry = 0;
-    for &b in buf {
-        let b = balance_limb(b, &mut carry);
-        for i in 0..4 {
-            coefs[idx + i] = balanced_digit(b, i);
-        }
-        idx += 4;
-    }
-    if idx < coefs.len() {
-        coefs[idx..].fill(0.0);
-    }
-    carry
-}
-
-// buf in balanced digits, with its top digit unsigned.
-pub(crate) fn sqr_decompose(buf: &[u64], x: &mut [Complex<f64>]) {
-    #[cfg(target_arch = "x86_64")]
-    let carry = if is_x86_feature_detected!("avx2") {
-        unsafe { sqr_decompose_16_x86(buf, x) }
-    } else {
-        sqr_decompose_16_standard(buf, x)
-    };
-
-    #[cfg(target_arch = "aarch64")]
-    let carry = unsafe { sqr_decompose_16_aarch64(buf, x) };
-
-    let coefs = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut f64, x.len() * 2) };
-    fft_absorb_top_carry(coefs, 0, 1, buf, carry);
 }
 
 /// buf² into `out` by the 16-bit FFT, redone on the NTT ([`ntt_sqr_entry_dyn`]) when the fold check
@@ -5069,9 +5459,7 @@ pub fn ntt_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
         out.len() >= out_len,
         "out is not large enough for multiplication"
     );
-    let n1 = find_ntt_size::<P1>(out_len);
-    let n2 = find_ntt_size::<P2>(out_len);
-    let n3 = find_ntt_size::<P3>(out_len);
+    let [n1, n2, n3] = ntt_sizes(out_len);
 
     let mut scratch_gaurd = DynScratch::acquire();
     let [res1, res2, res3] = scratch_gaurd.get_splits([n1, n2, n3]);
@@ -5129,10 +5517,6 @@ enum DynSqrDispatch {
     NTT,
 }
 
-fn dyn_sqr_dispatch(n: usize) -> DynSqrDispatch {
-    dyn_sqr_dispatch_at(n, k::mul::karatsuba_sqr(), k::mul::fft_sqr())
-}
-
 // sqr_dyn's choice at explicit `mul.karatsuba_sqr` and `mul.fft_sqr` (invariant 6).
 fn dyn_sqr_dispatch_at(n: usize, kara: usize, fft: usize) -> DynSqrDispatch {
     if n <= kara {
@@ -5156,7 +5540,7 @@ pub fn sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
         "out is not large enough for multiplication"
     );
     let (out_core, out_tail) = out.split_at_mut(out_len);
-    let alg = dyn_sqr_dispatch(buf.len());
+    let alg = dyn_sqr_dispatch_at(buf.len(), k::mul::karatsuba_sqr(), k::mul::fft_sqr());
     let overflow = match alg {
         DynSqrDispatch::School => sqr_buf(buf, out_core),
         DynSqrDispatch::Karatsuba => karatsuba_sqr_entry_dyn(buf, out_core),
@@ -5193,10 +5577,6 @@ enum StaticSqrDispatch {
     NTT,
 }
 
-fn static_sqr_dispatch(n: usize) -> StaticSqrDispatch {
-    static_sqr_dispatch_at(n, k::mul::karatsuba_sqr(), k::mul::static_ntt_sqr())
-}
-
 // sqr_static's choice at explicit `mul.karatsuba_sqr` and `mul.static_ntt_sqr` (invariant 6).
 fn static_sqr_dispatch_at(n: usize, kara: usize, ntt: usize) -> StaticSqrDispatch {
     if n <= kara {
@@ -5222,7 +5602,8 @@ pub fn sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
         "out is not large enough for multiplication"
     );
     let (out_core, out_tail) = out.split_at_mut(out_len);
-    let overflow = match static_sqr_dispatch(buf.len()) {
+    let knobs = (k::mul::karatsuba_sqr(), k::mul::static_ntt_sqr());
+    let overflow = match static_sqr_dispatch_at(buf.len(), knobs.0, knobs.1) {
         StaticSqrDispatch::School => sqr_buf(buf, out_core),
         StaticSqrDispatch::Karatsubaa => karatsuba_sqr_entry_static::<N>(buf, out_core),
         StaticSqrDispatch::NTT => ntt_sqr_entry_static::<N>(buf, out_core),
@@ -5419,7 +5800,11 @@ pub fn hi_mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u
         out.len() <= N,
         "out is to large for static parameter N: {N}"
     );
-    match hi_alg(a.len() + b.len() - 1, out.len(), k::mul::static_partial_mul()) {
+    match hi_alg(
+        a.len() + b.len() - 1,
+        out.len(),
+        k::mul::static_partial_mul(),
+    ) {
         HiAlg::Full => mul_static::<N>(a, b, out),
         HiAlg::School => hi_mul_buf(a, b, out),
         HiAlg::Guarded => hi_mul_guarded_static::<N>(a, b, out),
@@ -5856,21 +6241,12 @@ fn ntt_mid_accumulate_scaled(
     n2: usize,
     n3: usize,
 ) -> (u64, u64) {
-    let inv_n1 = Montgomery::to(n1 as u64).pow(P1::P - 2);
-    let inv_n2 = Montgomery::to(n2 as u64).pow(P2::P - 2);
-    let inv_n3 = Montgomery::to(n3 as u64).pow(P3::P - 2);
+    let crt = CRT.scaled(n1, n2, n3);
 
     let lo = out.len() - 1;
     let hi = lo + out.len();
     for i in lo - 2..hi {
-        CRT.crt(
-            &mut res1[i],
-            &mut res2[i],
-            &mut res3[i],
-            inv_n1,
-            inv_n2,
-            inv_n3,
-        );
+        crt.crt(&mut res1[i], &mut res2[i], &mut res3[i]);
     }
 
     out.copy_from_slice(&res1[lo..hi]);
@@ -5948,10 +6324,6 @@ pub(crate) enum DynMidDispatch {
     NTT,
 }
 
-fn dyn_mid_dispatch(n: usize) -> DynMidDispatch {
-    dyn_mid_dispatch_at(n, k::mul::fft_mid())
-}
-
 // mid_mul_dyn's choice for a short operand of n limbs at an explicit `mul.fft_mid` (invariant 6).
 pub(crate) fn dyn_mid_dispatch_at(n: usize, fft_mid: usize) -> DynMidDispatch {
     return if n < fft_mid {
@@ -5965,7 +6337,7 @@ pub(crate) fn dyn_mid_dispatch_at(n: usize, fft_mid: usize) -> DynMidDispatch {
 
 pub fn mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     debug_assert_mid_mul_shape(long, short, out);
-    match dyn_mid_dispatch(short.len()) {
+    match dyn_mid_dispatch_at(short.len(), k::mul::fft_mid()) {
         DynMidDispatch::School => mid_mul_buf(long, short, out),
         DynMidDispatch::FFT => fft_mid_mul(long, short, out),
         DynMidDispatch::NTT => ntt_mid_mul_dyn(long, short, out),
@@ -5987,14 +6359,10 @@ pub fn static_mid_ntt(n: usize, ntt_mid: usize) -> bool {
     n >= ntt_mid
 }
 
-//FAST EXPONENTIATION
-// does an integer powers via log(n) squaring s
-// pow's binary form is `1 r_{k-1} ... r_0` (k = pow.ilog2() rest bits below
-// the leading one). reverse_pow packs those rest bits in reverse (bit i holds
-// r_{k-1-i}, the order powi_dyn_core/powi_static_core consume them in via
-// repeated `& 1` then `>> 1`) with a sentinel 1-bit at position k so the
-// recursion's `reverse_pow == 1` check fires exactly once all k rest bits are
-// consumed.
+// FAST EXPONENTIATION: integer powers by log(n) squarings.
+// pow in binary is `1 r_{k-1} ... r_0`. reverse_pow packs those k rest bits in reverse (bit i
+// holds r_{k-1-i}, the order powi_core takes them in by `& 1` then `>> 1`) under a sentinel 1 at
+// bit k, so powi_core's `reverse_pow != 1` ends once all are consumed.
 fn reverse_pow(pow: usize) -> usize {
     let k = pow.ilog2() as usize;
     if k == 0 {
@@ -6024,19 +6392,25 @@ pub fn powi_sz(buf: &[u64], pow: usize) -> (usize, usize) {
     )
 }
 
-fn powi_dyn_core(buf: &[u64], reverse_pow: usize, src: &mut [u64], dst: &mut [u64]) {
-    if reverse_pow == 1 {
-        return;
+// One square a rest-bit of reverse_pow, and a product by buf on a 1: a 0 bit swaps src and dst, a
+// 1 bit keeps them. The running result is in `src` once the bits are consumed.
+fn powi_core<'a>(
+    buf: &[u64],
+    mut reverse_pow: usize,
+    mut src: &'a mut [u64],
+    mut dst: &'a mut [u64],
+    sqr: impl Fn(&[u64], &mut [u64]) -> u64,
+    mul: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
+) {
+    while reverse_pow != 1 {
+        sqr(&src[..buf_len(src)], dst);
+        if reverse_pow & 1 == 1 {
+            mul(&dst[..buf_len(dst)], buf, src);
+        } else {
+            std::mem::swap(&mut src, &mut dst);
+        }
+        reverse_pow >>= 1;
     }
-    let src_len = buf_len(src);
-    sqr_dyn(&src[..src_len], dst);
-    if reverse_pow & 1 == 1 {
-        let dst_len = buf_len(dst);
-        mul_dyn(&dst[..dst_len], buf, src);
-        powi_dyn_core(buf, reverse_pow >> 1, src, dst);
-        return;
-    }
-    powi_dyn_core(buf, reverse_pow >> 1, dst, src);
 }
 
 pub fn powi_dyn_entry(buf: &[u64], pow: usize, out: &mut [u64]) {
@@ -6062,31 +6436,11 @@ pub fn powi_dyn_entry(buf: &[u64], pow: usize, out: &mut [u64]) {
     // needs to start in the src slot for the result to land back in `out`.
     if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
         out[..buf.len()].copy_from_slice(buf);
-        powi_dyn_core(buf, reverse_pow, out, tmp);
+        powi_core(buf, reverse_pow, out, tmp, sqr_dyn, mul_dyn);
     } else {
         tmp[..buf.len()].copy_from_slice(buf);
-        powi_dyn_core(buf, reverse_pow, tmp, out);
+        powi_core(buf, reverse_pow, tmp, out, sqr_dyn, mul_dyn);
     }
-}
-
-fn powi_static_core<const N: usize>(
-    buf: &[u64],
-    reverse_pow: usize,
-    src: &mut [u64],
-    dst: &mut [u64],
-) {
-    if reverse_pow == 1 {
-        return;
-    }
-    let src_len = buf_len(src);
-    sqr_static::<N>(&src[..src_len], dst);
-    if reverse_pow & 1 == 1 {
-        let dst_len = buf_len(dst);
-        mul_static::<N>(&dst[..dst_len], buf, src);
-        powi_static_core::<N>(buf, reverse_pow >> 1, src, dst);
-        return;
-    }
-    powi_static_core::<N>(buf, reverse_pow >> 1, dst, src)
 }
 
 pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64]) {
@@ -6116,9 +6470,3590 @@ pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64
     // See the parity comment in powi_dyn_entry.
     if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
         out[..buf.len()].copy_from_slice(buf);
-        powi_static_core::<N>(buf, reverse_pow, out, tmp)
+        powi_core(
+            buf,
+            reverse_pow,
+            out,
+            tmp,
+            sqr_static::<N>,
+            mul_static::<N>,
+        )
     } else {
         tmp[..buf.len()].copy_from_slice(buf);
-        powi_static_core::<N>(buf, reverse_pow, tmp, out)
+        powi_core(
+            buf,
+            reverse_pow,
+            tmp,
+            out,
+            sqr_static::<N>,
+            mul_static::<N>,
+        )
+    }
+}
+
+// BATCHED MULTIPLICATION
+//
+// O outputs, each a signed sum of shifted products of pairs of I inputs (a quadratic form), on
+// shared transforms: one an input, one an output. Engines: fft_batch_mul, ntt_batch_mul_dyn,
+// ntt_batch_mul_static. Dispatchers: batch_mul_dyn, batch_mul_static.
+//
+// FFT layout: a packed transform is unpacked in place to the operand's spectrum A over n = 2m
+// digits. Slot k holds A[k] and slot m - k holds A[m + k] for 0 < k < m/2; slot 0 the reals A[0]
+// and A[m]; slot m/2 A[m/2]. A term is one product a slot, twiddled by w^(d j) for d digits of
+// shift. docs/mul.md has the contract, docs/fft_precision.md the FFT's soundness.
+
+/// One term's coefficient in a [`Form`]: ±2^sh.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Coef {
+    pub sh: u64,
+    pub neg: bool,
+}
+
+impl Coef {
+    pub const ONE: Coef = Coef { sh: 0, neg: false };
+    pub const NEG_ONE: Coef = Coef { sh: 0, neg: true };
+}
+
+/// A quadratic form over I inputs: the sum of c·x_a·x_b over its set cells (a ≤ b).
+#[derive(Clone, Copy)]
+pub struct Form<const I: usize>([[Option<Coef>; I]; I]);
+
+impl<const I: usize> Form<I> {
+    pub const fn zero() -> Self {
+        Form([[None; I]; I])
+    }
+    pub const fn with<const A: usize, const B: usize>(mut self, c: Coef) -> Self {
+        const { assert!(A < I && B < I, "form index out of range") };
+        let (a, b) = if A <= B { (A, B) } else { (B, A) };
+        assert!(self.0[a][b].is_none(), "cell set twice");
+        self.0[a][b] = Some(c);
+        self
+    }
+    pub fn terms(&self) -> impl Iterator<Item = (usize, usize, Coef)> + '_ {
+        (0..I).flat_map(move |a| (a..I).filter_map(move |b| self.0[a][b].map(|c| (a, b, c))))
+    }
+}
+
+fn bit_len(x: &[u64]) -> u64 {
+    let n = buf_len(x);
+    if n == 0 {
+        return 0;
+    }
+    64 * n as u64 - x[n - 1].leading_zeros() as u64
+}
+
+/// The limbs each output of a batch has in full, from its inputs' lengths as given: the top of
+/// its largest shifted term, every input counted as full to its top limb, and a guard bit for
+/// each doubling of its terms. A dispatcher writes this many limbs or more exactly and takes a
+/// shorter buffer as a window, that many of these limbs from the top. No limb is read.
+pub fn batch_out_lens<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+) -> [usize; O] {
+    batch_lens_of(&inputs.map(|x| x.len()), forms)
+}
+
+// batch_out_lens for inputs of these lengths.
+fn batch_lens_of<const I: usize, const O: usize>(
+    lens: &[usize; I],
+    forms: &[Form<I>; O],
+) -> [usize; O] {
+    let bits = lens.map(|l| 64 * l as u64);
+    std::array::from_fn(|k| batch_form_limbs(&bits, &forms[k]))
+}
+
+// The limbs a form's value can take for inputs of these bits (0: an input that is zero).
+fn batch_form_limbs<const I: usize>(bits: &[u64; I], form: &Form<I>) -> usize {
+    let (mut top, mut live) = (0u64, 0u32);
+    for (a, b, c) in form.terms() {
+        if bits[a] != 0 && bits[b] != 0 {
+            top = top.max(bits[a] + bits[b] + c.sh);
+            live += 1;
+        }
+    }
+    batch_sum_limbs(top, live)
+}
+
+// The limbs a sum of `live` terms can take, the largest reaching `top` bits: a guard bit for each
+// doubling of the terms, however their signs fall.
+fn batch_sum_limbs(top: u64, live: u32) -> usize {
+    if live == 0 {
+        return 0;
+    }
+    let guard = (live - 1).checked_ilog2().map_or(0, |b| b + 1) as u64;
+    (top + guard).div_ceil(64) as usize
+}
+
+/// The limbs each output's value can take by its inputs' own bits, which is `batch_out_lens` or a
+/// limb under it: what an engine called alone, which takes no window, needs of a buffer
+/// (doc-hidden).
+#[doc(hidden)]
+pub fn batch_tight_lens<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+) -> [usize; O] {
+    let bits = inputs.map(bit_len);
+    std::array::from_fn(|k| batch_form_limbs(&bits, &forms[k]))
+}
+
+/// Whether every output can hold its form's whole value ([`batch_tight_lens`]).
+pub fn batch_outs_fit<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: &[&mut [u64]; O],
+) -> bool {
+    batch_tight_lens(inputs, forms)
+        .iter()
+        .zip(outputs)
+        .all(|(&n, out)| out.len() >= n)
+}
+
+// An entry's inputs, trimmed, once every output is seen to have the limbs its form needs.
+fn batch_trimmed<'a, const I: usize, const O: usize>(
+    inputs: [&'a [u64]; I],
+    forms: &[Form<I>; O],
+    outputs: &[&mut [u64]; O],
+) -> [&'a [u64]; I] {
+    debug_assert!(
+        batch_outs_fit(&inputs, forms, outputs),
+        "outputs are not sized correctly"
+    );
+    inputs.map(|x| &x[..buf_len(x)])
+}
+
+// One live term of an output, ±2^sh x_a x_b: (a, b, its coefficient).
+type LiveTerm = (usize, usize, Coef);
+
+// A batch's live terms, those whose inputs are both nonzero, an output after another in its
+// form's order. A call reads its forms once, into this: the shape, the solver and an engine walk
+// the terms dozens of times between them.
+#[derive(Clone, Copy)]
+struct BatchLive<const I: usize, const O: usize> {
+    // The inputs' trimmed lengths.
+    lens: [usize; I],
+    // Output k's terms are the first count[k] of terms[k].
+    terms: [[[LiveTerm; I]; I]; O],
+    count: [usize; O],
+}
+
+impl<const I: usize, const O: usize> BatchLive<I, O> {
+    fn new(forms: &[Form<I>; O], lens: &[usize; I]) -> Self {
+        let mut live = BatchLive {
+            lens: *lens,
+            terms: [[[(0, 0, Coef::ONE); I]; I]; O],
+            count: [0; O],
+        };
+        for k in 0..O {
+            let terms = live.terms[k].as_flattened_mut();
+            for a in (0..I).filter(|&a| lens[a] != 0) {
+                for b in (a..I).filter(|&b| lens[b] != 0) {
+                    if let Some(c) = forms[k].0[a][b] {
+                        terms[live.count[k]] = (a, b, c);
+                        live.count[k] += 1;
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    // For inputs that may not be trimmed.
+    fn of_inputs(inputs: &[&[u64]; I], forms: &[Form<I>; O]) -> Self {
+        Self::new(forms, &inputs.map(buf_len))
+    }
+
+    // batch_out_lens for inputs of these lengths, from the live terms: they are the cells it
+    // counts.
+    fn out_lens(&self) -> [usize; O] {
+        std::array::from_fn(|k| {
+            let of = self.of(k);
+            let top = of.iter().map(|&(a, b, c)| 64 * (self.lens[a] + self.lens[b]) as u64 + c.sh);
+            batch_sum_limbs(top.max().unwrap_or(0), of.len() as u32)
+        })
+    }
+
+    // Output k's live terms.
+    #[inline(always)]
+    fn of(&self, k: usize) -> &[LiveTerm] {
+        &self.terms[k].as_flattened()[..self.count[k]]
+    }
+
+    // The batch of the outputs `member` selects, the others left with no term: a component, or
+    // the outputs a check sends back. The batch itself where that is all of it.
+    fn only(&self, member: &[bool; O]) -> std::borrow::Cow<'_, Self> {
+        if (0..O).all(|k| member[k] || self.count[k] == 0) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut part = *self;
+        for k in (0..O).filter(|&k| !member[k]) {
+            part.count[k] = 0;
+        }
+        std::borrow::Cow::Owned(part)
+    }
+}
+
+// What an engine's transform is to the split of a term's shift (BatchShape).
+struct BatchDigits {
+    // A digit's bits, a power of two: a pre-shift is under it, and a term's twiddle is whole
+    // digits.
+    width: u8,
+    // What an output's terms may weigh together, each counted 2^rho times.
+    room: u64,
+    // A term's weight in the bound: weight.0 a limb of its shorter operand, plus weight.1.
+    weight: (u64, u64),
+}
+
+// 16-bit digits, weighed by the digit products a coefficient sums, as mod.rs counts a product's.
+const FFT_DIGITS: BatchDigits = BatchDigits {
+    width: 16,
+    room: FFT_COEF_ROOM,
+    weight: (4, 8),
+};
+
+// Whole limbs, weighed by the limb products a coefficient sums; a size a prime.
+const NTT_DIGITS: BatchDigits = BatchDigits {
+    width: 64,
+    room: NTT_COEF_ROOM,
+    weight: (1, 0),
+};
+
+// The remainders below are masks, and a shift's whole digits a shift.
+const _: () = assert!(FFT_DIGITS.width.is_power_of_two() && NTT_DIGITS.width.is_power_of_two());
+
+impl BatchDigits {
+    // What a term leaves its transform, w d + rho, as (d, rho).
+    #[inline(always)]
+    fn split(&self, rest: u64) -> (u64, u32) {
+        let (log, mask) = (self.width.trailing_zeros(), self.width as u64 - 1);
+        (rest >> log, (rest & mask) as u32)
+    }
+
+    // A term's weight in the bound, from the limbs of its shorter operand.
+    #[inline(always)]
+    fn weigh(&self, short: usize) -> u128 {
+        (self.weight.0 * short as u64 + self.weight.1) as u128
+    }
+}
+
+/// A batch on a shared transform (doc-hidden: for the tests and the probes). A term's shift is
+/// spent in four places, sh = pre[a] + pre[b] + w d + rho + base - down for a digit of w bits (16
+/// on the FFT, 64 on the NTT): on its two inputs before their transforms, as d digits of twiddle,
+/// as rho bits of scale, and on its output as it is written. Only rho costs the transform: the
+/// FFT precision, the NTT range.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchShape<const I: usize, const O: usize> {
+    /// The digits the transform must hold, which is the longest shifted term of any form; 0 when
+    /// no form has a live term.
+    pub digits: u64,
+    /// The bits each input is shifted up by before its transform, under a digit's. A shift that
+    /// carries into a new limb makes the input that limb longer in its transform.
+    pub pre: [u8; I],
+    /// Each output's shift up as it is written. None: no live term, and the output is zero.
+    pub base: [Option<u64>; O],
+    /// Each output's shift down as it is written, where its terms' pre-shifts pass their own
+    /// shifts: exact, as every term then carries that factor. Zero wherever base isn't.
+    pub down: [u8; O],
+    /// Whether the engine can vouch for the batch: see [`fft_batch_sound`], [`ntt_batch_sound`].
+    pub sound: bool,
+}
+
+impl<const I: usize, const O: usize> BatchShape<I, O> {
+    // What a term of output k leaves to its transform, w d + rho: d digits and rho bits.
+    pub(crate) fn rest(&self, k: usize, a: usize, b: usize, c: Coef) -> u64 {
+        let spent = self.pre[a] as u64 + self.pre[b] as u64 + self.base[k].unwrap_or(0);
+        c.sh.wrapping_add(self.down[k] as u64).wrapping_sub(spent)
+    }
+
+    // The outputs with a live term: an inverse transform each.
+    fn outs(&self) -> usize {
+        self.base.iter().flatten().count()
+    }
+}
+
+// Output k's live terms as its transform fuses them: (a, b, negative, w d + rho).
+fn batch_fused<'a, const I: usize, const O: usize>(
+    shape: &'a BatchShape<I, O>,
+    live: &'a BatchLive<I, O>,
+    k: usize,
+) -> impl Iterator<Item = (usize, usize, bool, u64)> + 'a {
+    live.of(k)
+        .iter()
+        .map(move |&(a, b, c)| (a, b, c.neg, shape.rest(k, a, b, c)))
+}
+
+/// How a batch splits its terms' shifts (doc-hidden: the tests and the probe force it).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchSplit<const I: usize> {
+    /// The solver's pre-shifts: what the engines do.
+    Solved,
+    /// These pre-shifts, each under a digit's bits. Any are valid: they are another split of the
+    /// same shifts.
+    Pre([u8; I]),
+    /// No pre-shifts, and each output based at its least-shifted term, so that every leftover bit
+    /// of a term's shift is scale: the way to walk a batch's coefficients past the bound.
+    Scaled,
+}
+
+// A term's shift less its inputs' pre-shifts: what its output and its transform share.
+#[inline(always)]
+fn batch_left<const I: usize>(&(a, b, c): &LiveTerm, pre: &[u8; I]) -> i128 {
+    c.sh as i128 - pre[a] as i128 - pre[b] as i128
+}
+
+// What an output's terms are left to scale, as the bound counts it, when the output takes the
+// residue of u mod the digit's width w. x & mask is x's remainder mod w, never negative, as w is
+// a power of two.
+fn batch_out_cost<const I: usize>(
+    e: &BatchDigits,
+    terms: &[LiveTerm],
+    lens: &[usize; I],
+    pre: &[u8; I],
+    u: i128,
+) -> u128 {
+    let mask = e.width as i128 - 1;
+    terms
+        .iter()
+        .map(|t| e.weigh(lens[t.0].min(lens[t.1])) << ((batch_left(t, pre) - u) & mask) as u32)
+        .fold(0u128, u128::saturating_add)
+}
+
+// The residue mod w an output takes for all its terms under the pre-shifts: the first of its
+// terms' to leave the least to scale. Returns that term's place and what it leaves; None with no
+// live term. A residue met before costs what it did then, so each is costed once.
+fn batch_out_residue<const I: usize>(
+    e: &BatchDigits,
+    terms: &[LiveTerm],
+    lens: &[usize; I],
+    pre: &[u8; I],
+) -> Option<(usize, u128)> {
+    let mask = e.width as i128 - 1;
+    let (mut best, mut met) = (None::<(usize, u128)>, 0u64);
+    for (at, t) in terms.iter().enumerate() {
+        let u = batch_left(t, pre) & mask;
+        if met >> u & 1 == 1 {
+            continue;
+        }
+        met |= 1 << u;
+        let cost = batch_out_cost(e, terms, lens, pre, u);
+        if best.map_or(true, |(_, least)| cost < least) {
+            best = Some((at, cost));
+        }
+    }
+    best
+}
+
+// An output's shift once it takes the residue of u mod w: the most that leaves every term's
+// digits nonnegative. A negative shift moves the output down.
+fn batch_out_shift_at<const I: usize>(
+    e: &BatchDigits,
+    terms: &[LiveTerm],
+    pre: &[u8; I],
+    u: i128,
+) -> Option<i128> {
+    let mask = e.width as i128 - 1;
+    let left = |t| batch_left(t, pre);
+    terms.iter().map(|t| left(t) - ((left(t) - u) & mask)).min()
+}
+
+// An output's own shift under the pre-shifts, and what that leaves its terms to scale as the bound
+// counts it; None with no live term. The output takes one residue mod the digit's width for all
+// its terms (batch_out_residue's, which leaves the least to scale, rho; or its least-shifted
+// term's when `scaled`), and then the most that leaves every term's digits nonnegative.
+fn batch_out_shift<const I: usize>(
+    e: &BatchDigits,
+    terms: &[LiveTerm],
+    lens: &[usize; I],
+    pre: &[u8; I],
+    scaled: bool,
+) -> Option<(i128, u128)> {
+    let (u, left_to_scale) = match scaled {
+        true => {
+            let u = terms.iter().map(|t| batch_left(t, pre)).min()?;
+            (u, batch_out_cost(e, terms, lens, pre, u))
+        }
+        false => {
+            let (at, cost) = batch_out_residue(e, terms, lens, pre)?;
+            (batch_left(&terms[at], pre), cost)
+        }
+    };
+    Some((batch_out_shift_at(e, terms, pre, u)?, left_to_scale))
+}
+
+// tie[i]: the least input tied to i by a term, or by two terms of one output, however far.
+fn batch_ties<const I: usize, const O: usize>(live: &BatchLive<I, O>) -> [usize; I] {
+    let mut tie: [usize; I] = std::array::from_fn(|i| i);
+    loop {
+        let before = tie;
+        for k in 0..O {
+            let terms = live.of(k);
+            let Some(least) = terms.iter().map(|&(a, b, _)| tie[a].min(tie[b])).min() else {
+                continue;
+            };
+            for &(a, b, _) in terms {
+                (tie[a], tie[b]) = (least, least);
+            }
+        }
+        if tie == before {
+            return tie;
+        }
+    }
+}
+
+// Each output's component, named by the least input tied to its own (None with no live term).
+// Outputs of different components share no input, so each component is a batch of its own.
+fn batch_components<const I: usize, const O: usize>(live: &BatchLive<I, O>) -> [Option<usize>; O] {
+    let tie = batch_ties(live);
+    std::array::from_fn(|k| live.of(k).first().map(|&(a, _, _)| tie[a]))
+}
+
+// The most bits an output moves down: its terms' two pre-shifts and the residue it takes, each
+// under a digit's bits. The working sum's spare limbs are counted from it (batch_acc_len).
+const fn batch_max_down(width: u8) -> usize {
+    3 * width as usize - 3
+}
+
+// u^-1 mod w for an odd u and w a power of two up to 64: u is its own inverse mod 8, and each
+// Newton step doubles the bits that hold.
+fn inv_odd(u: u8, w: u8) -> u8 {
+    let u = u as u32;
+    let x = u.wrapping_mul(2u32.wrapping_sub(u.wrapping_mul(u)));
+    (x & (w as u32 - 1)) as u8
+}
+
+// One s with s . coef = rhs mod w for each row, as far as the rows allow, w the digit's width. w
+// is not a prime, so the elimination takes as its pivot the entry divisible by the fewest twos:
+// every other entry is then a multiple of it and comes out exactly, which is what finds a solution
+// whenever there is one. A row whose right side its pivot can't reach takes the nearest it can,
+// below it or (`up`) above: either way one of the row's terms is left the difference to scale.
+// The rows are the caller's scratch, and are reduced in place.
+fn batch_solve<const I: usize>(rows: &mut [([u8; I], u8)], up: bool, w: u8) -> [u8; I] {
+    let (mask, w) = (w as i32 - 1, w as i32);
+    // Each pivot's row and column, a column pivoting once.
+    let (mut pivots, mut count) = ([(0usize, 0usize); I], 0);
+    let mut pivoted = [false; I];
+    loop {
+        let used = |r: usize| pivots[..count].iter().any(|&(row, _)| row == r);
+        let mut best: Option<(u32, usize, usize)> = None;
+        for (r, (coef, _)) in rows.iter().enumerate() {
+            for col in (0..I).filter(|&col| !used(r) && !pivoted[col] && coef[col] != 0) {
+                let twos = coef[col].trailing_zeros();
+                if best.map_or(true, |(least, _, _)| twos < least) {
+                    best = Some((twos, r, col));
+                }
+            }
+        }
+        let Some((twos, r, col)) = best else {
+            break;
+        };
+        // The pivot reaches multiples of 2^twos only.
+        let short = rows[r].1 % (1 << twos);
+        if short != 0 {
+            let near = rows[r].1 - short + if up { 1 << twos } else { 0 };
+            rows[r].1 = (near as i32 & mask) as u8;
+        }
+        let (pivot, right) = rows[r];
+        let unit = inv_odd(pivot[col] >> twos, w as u8) as i32;
+        for (j, (coef, rhs)) in rows.iter_mut().enumerate() {
+            let q = ((coef[col] >> twos) as i32 * unit) & mask;
+            if used(j) || j == r || q == 0 {
+                continue;
+            }
+            for (x, &p) in coef.iter_mut().zip(&pivot) {
+                *x = (*x as i32 - q * p as i32).rem_euclid(w) as u8;
+            }
+            *rhs = (*rhs as i32 - q * right as i32).rem_euclid(w) as u8;
+        }
+        pivoted[col] = true;
+        pivots[count] = (r, col);
+        count += 1;
+    }
+    // Back from the last pivot: a row's other entries are its later pivots' columns, solved by
+    // now, and columns never pivoted, which are free and stay 0. All are multiples of its pivot.
+    let mut s = [0u8; I];
+    for &(r, col) in pivots[..count].iter().rev() {
+        let (coef, rhs) = rows[r];
+        let twos = coef[col].trailing_zeros();
+        let others: i32 = (0..I)
+            .filter(|&i| i != col)
+            .map(|i| coef[i] as i32 * s[i] as i32)
+            .sum();
+        let left = (rhs as i32 - others).rem_euclid(w);
+        let unit = inv_odd(coef[col] >> twos, w as u8) as i32;
+        s[col] = (((left >> twos) * unit) & ((w >> twos) - 1)) as u8;
+    }
+    s
+}
+
+// The inputs' pre-shifts: s with s_a + s_b equal to the term's shift mod w, up to one constant an
+// output, wherever the forms allow it. It depends on the forms and on which inputs are zero, never
+// on their values.
+//
+// Each term past its output's heaviest gives one row, sigma(t) - sigma(t0) = sh_t - sh_t0 mod w,
+// sigma = s_a + s_b (2 s_a for a square). Of the rows' many solutions it takes the best of: no
+// pre-shifts, and one for each way of rounding a row that can't be met, each searched over what
+// the rows can't tell apart. Best leaves the least to scale, then moves the fewest outputs down,
+// then shifts the fewest inputs by the fewest bits.
+fn batch_pre_shifts<const I: usize, const O: usize>(
+    e: &BatchDigits,
+    live: &BatchLive<I, O>,
+) -> [u8; I] {
+    let (w, lens) = (e.width, &live.lens);
+    // Terms that already agree mod w need no pre-shift.
+    let aligned = (0..O).all(|k| {
+        let mut rests = live.of(k).iter().map(|&(_, _, c)| c.sh % w as u64);
+        rests.next().map_or(true, |first| rests.all(|r| r == first))
+    });
+    if aligned {
+        return [0; I];
+    }
+    // A row a term at most, on the stack: the static engine comes through here too.
+    let mut store = [[[([0u8; I], 0u8); I]; I]; O];
+    let mut count = 0;
+    for k in 0..O {
+        let terms = live.of(k);
+        let heaviest = terms.iter().max_by_key(|&&(a, b, _)| lens[a].min(lens[b]));
+        let Some(&(a0, b0, c0)) = heaviest else {
+            continue;
+        };
+        for &(a, b, c) in terms {
+            if (a, b) == (a0, b0) {
+                continue;
+            }
+            let mut coef = [0u8; I];
+            coef[a] += 1;
+            coef[b] += 1;
+            coef[a0] = coef[a0].wrapping_sub(1) & (w - 1);
+            coef[b0] = coef[b0].wrapping_sub(1) & (w - 1);
+            let rhs = (c.sh.wrapping_sub(c0.sh) % w as u64) as u8;
+            store.as_flattened_mut().as_flattened_mut()[count] = (coef, rhs);
+            count += 1;
+        }
+    }
+    let rows = &store.as_flattened().as_flattened()[..count];
+    // What is left to scale, as the bound counts it; outputs moved down; inputs shifted; bits.
+    let score = |s: &[u8; I]| {
+        let (mut scale, mut downs) = (0u128, 0usize);
+        for k in 0..O {
+            if let Some((shift, cost)) = batch_out_shift(e, live.of(k), lens, s, false) {
+                scale = scale.saturating_add(cost);
+                downs += (shift < 0) as usize;
+            }
+        }
+        let bits: usize = s.iter().map(|&x| x as usize).sum();
+        (scale, downs, s.iter().filter(|&&x| x != 0).count(), bits)
+    };
+    // What the rows can't tell apart. Every row's entries sum to zero, so one constant on all the
+    // inputs that terms tie together changes no row; nor does w/2 on an input whose entries are
+    // even.
+    let even: [bool; I] = std::array::from_fn(|i| rows.iter().all(|(coef, _)| coef[i] % 2 == 0));
+    let tie = batch_ties(live);
+    // Each candidate with its score.
+    let scored = |s: [u8; I]| (score(&s), s);
+    let mut best = scored([0; I]);
+    let mut solved = None;
+    for up in [false, true] {
+        let mut work = store;
+        let start = batch_solve(
+            &mut work.as_flattened_mut().as_flattened_mut()[..count],
+            up,
+            w,
+        );
+        // The search below depends on its start alone: one both roundings give is searched once.
+        if solved.replace(start) == Some(start) {
+            continue;
+        }
+        let mut s = scored(start);
+        // The search moves an output's terms together mod w: a constant on a group's inputs takes
+        // twice itself off every term of the group's outputs, and w/2 on an input whose entries
+        // are even comes off all of an output's terms or none (they hold that input an odd
+        // number of times together, or an even one). So each candidate leaves what the start
+        // leaves to scale, every output on the residue of the same term, and is scored again
+        // only by the outputs it moves down and by its own size.
+        let taken: [Option<usize>; O] = std::array::from_fn(|k| {
+            batch_out_residue(e, live.of(k), lens, &start).map(|(at, _)| at)
+        });
+        let scale = s.0 .0;
+        let rescored = |s: [u8; I]| {
+            let down = |&k: &usize| {
+                let (terms, Some(at)) = (live.of(k), taken[k]) else {
+                    return false;
+                };
+                let u = batch_left(&terms[at], &s);
+                batch_out_shift_at(e, terms, &s, u).is_some_and(|shift| shift < 0)
+            };
+            let bits: usize = s.iter().map(|&x| x as usize).sum();
+            let inputs = s.iter().filter(|&&x| x != 0).count();
+            let fast = (scale, (0..O).filter(down).count(), inputs, bits);
+            debug_assert_eq!(fast, score(&s), "the search keeps what is left to scale");
+            (fast, s)
+        };
+        for group in (0..I).filter(|&i| tie[i] == i && lens[i] != 0) {
+            let mut near = s;
+            for constant in 0..w {
+                let mut tried = s.1;
+                for i in (0..I).filter(|&i| tie[i] == group) {
+                    tried[i] = (tried[i] + constant) & (w - 1);
+                }
+                let mut tried = rescored(tried);
+                for i in (0..I).filter(|&i| tie[i] == group && even[i]) {
+                    let mut other = tried.1;
+                    other[i] ^= w / 2;
+                    let other = rescored(other);
+                    if other.0 < tried.0 {
+                        tried = other;
+                    }
+                }
+                if tried.0 < near.0 {
+                    near = tried;
+                }
+            }
+            s = near;
+        }
+        if s.0 < best.0 {
+            best = s;
+        }
+    }
+    best.1
+}
+
+// A batch's shape on engine E's transform, under a given split of its shifts. `max` is the most
+// digits the engine has a transform for (a static engine's N): a batch past it is not sound. A
+// limb a pre-shift carries into is part of its input, and of the transform's size.
+fn batch_shape_for<const I: usize, const O: usize>(
+    e: &BatchDigits,
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    split: BatchSplit<I>,
+    max: u64,
+) -> BatchShape<I, O> {
+    batch_shape_tops(e, &batch_tops(inputs, &live.lens), live, split, max)
+}
+
+// Each trimmed input's top limb (0 for an empty one): with its length, all a shape reads of it.
+fn batch_tops<const I: usize>(inputs: &[&[u64]; I], lens: &[usize; I]) -> [u64; I] {
+    std::array::from_fn(|i| match lens[i] {
+        0 => 0,
+        n => inputs[i][n - 1],
+    })
+}
+
+// batch_shape_for from the inputs' lengths (in `live`) and top limbs: a caller with no operands
+// yet prices a batch at top limbs of its own choosing (`batch_products_ns`).
+fn batch_shape_tops<const I: usize, const O: usize>(
+    e: &BatchDigits,
+    tops: &[u64; I],
+    live: &BatchLive<I, O>,
+    split: BatchSplit<I>,
+    max: u64,
+) -> BatchShape<I, O> {
+    let (w, lens) = (e.width as u64, &live.lens);
+    let (pre, scaled) = match split {
+        BatchSplit::Solved => (batch_pre_shifts(e, live), false),
+        BatchSplit::Pre(pre) => (pre, false),
+        BatchSplit::Scaled => ([0; I], true),
+    };
+    assert!(
+        pre.iter().all(|&s| s < e.width),
+        "a pre-shift is under a digit's bits"
+    );
+    // Each input as transformed, x << pre: whether the shift carries into a new limb, and its
+    // digits, that limb's among them.
+    let carries: [bool; I] = std::array::from_fn(|i| lens[i] != 0 && batch_carry(tops[i], pre[i]));
+    let len: [u64; I] = std::array::from_fn(|i| match lens[i] {
+        0 => 0,
+        n => {
+            let bits = 64 * n as u64 - tops[i].leading_zeros() as u64 + pre[i] as u64;
+            bits.div_ceil(w)
+        }
+    });
+
+    let (mut base, mut down) = ([None; O], [0u8; O]);
+    for k in 0..O {
+        match batch_out_shift(e, live.of(k), lens, &pre, scaled) {
+            Some((shift, _)) if shift >= 0 => base[k] = Some(shift as u64),
+            Some((shift, _)) => {
+                debug_assert!(-shift <= batch_max_down(e.width) as i128);
+                (base[k], down[k]) = (Some(0), (-shift) as u8);
+            }
+            None => {}
+        }
+    }
+    let mut shape = BatchShape {
+        digits: 0,
+        pre,
+        base,
+        down,
+        sound: false,
+    };
+
+    // The transform's digits: the longest of the terms' products as shifted, each past its
+    // twiddle's digits. And what one coefficient of an output can sum, as the engine weighs a
+    // term, one scaled by 2^rho counting 2^rho times; an operand's limbs are its copy's
+    // (batch_copy_lens).
+    let limbs = |i: usize| lens[i] + carries[i] as usize;
+    let (mut digits, mut sound) = (0u64, true);
+    for k in 0..O {
+        let mut weighed = 0u128;
+        for (a, b, _, rest) in batch_fused(&shape, live, k) {
+            let (d, rho) = e.split(rest);
+            digits = digits.max((len[a] + len[b] - 1).saturating_add(d));
+            weighed = weighed.saturating_add(e.weigh(limbs(a).min(limbs(b))) << rho);
+        }
+        sound &= weighed < e.room as u128;
+    }
+    (shape.digits, shape.sound) = (digits, sound && digits <= max);
+    shape
+}
+
+// A batch's shape on the FFT under a given split of its shifts: fft_batch_shape's is the solver's,
+// and the tests and the probe force the others.
+#[doc(hidden)]
+pub fn fft_batch_shape_at<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    split: BatchSplit<I>,
+) -> BatchShape<I, O> {
+    fft_shape(inputs, &BatchLive::of_inputs(inputs, forms), split)
+}
+
+// fft_batch_shape_at on a batch's live terms, which a call that has them needn't read again.
+fn fft_shape<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    split: BatchSplit<I>,
+) -> BatchShape<I, O> {
+    batch_shape_for(&FFT_DIGITS, inputs, live, split, FFT_BATCH_MAX_SIZE as u64)
+}
+
+// The shape of a batch on the FFT, under the pre-shifts that leave its terms the least to scale.
+#[doc(hidden)]
+pub fn fft_batch_shape<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+) -> BatchShape<I, O> {
+    fft_batch_shape_at(inputs, forms, BatchSplit::Solved)
+}
+
+/// Whether [`fft_batch_mul`] runs a batch on the shared transform: its transform is at most the
+/// largest a square's takes, and every output's coefficients stay under 2^48, counting a term's
+/// digit products 2^rho times for the rho bits of shift its inputs' pre-shifts couldn't take
+/// (`FFT_COEF_ROOM`). A soundness limit, like the four in `utils/mod.rs`, and never a knob. A
+/// batch outside it goes term by term.
+#[doc(hidden)]
+pub fn fft_batch_sound<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+) -> bool {
+    fft_batch_shape(inputs, forms).sound
+}
+
+// A packed operand's transform (m points) to its own spectrum over its 2m digits, in place, in the
+// layout above: A[k] = E[k] + w^k O[k] and A[m + k] = E[k] - w^k O[k], for E and O the spectra of
+// its even and odd digits and w^k = conj(tw[k]).
+pub(crate) fn fft_batch_unpack(x: &mut [Complex<f64>], tw: &[Complex<f64>]) {
+    fft_batch_unpack_ends(x);
+    let from = simd_pairs!(fft_batch_unpack_pairs_aarch, fft_batch_unpack_pairs_x86; x, tw);
+    fft_batch_unpack_pairs(x, tw, from);
+}
+
+// fft_batch_unpack on its scalar loops alone, for the tests.
+#[cfg(test)]
+pub(crate) fn fft_batch_unpack_standard(x: &mut [Complex<f64>], tw: &[Complex<f64>]) {
+    fft_batch_unpack_ends(x);
+    fft_batch_unpack_pairs(x, tw, 1);
+}
+
+// Slots 0 and m/2, which no pair reads or writes: E and O are real there, and w^(m/2) = -i.
+#[inline(always)]
+fn fft_batch_unpack_ends(x: &mut [Complex<f64>]) {
+    let m = x.len();
+    x[0] = Complex::new(x[0].re + x[0].im, x[0].re - x[0].im);
+    x[m / 2] = x[m / 2].conj();
+}
+
+// The pairs k..m/2 of fft_batch_unpack, one at a time.
+#[inline]
+fn fft_batch_unpack_pairs(x: &mut [Complex<f64>], tw: &[Complex<f64>], from: usize) {
+    let m = x.len();
+    for k in from..m / 2 {
+        let (e, o) = separate(x[k], x[m - k]);
+        let ow = tw[k].conj() * o;
+        x[k] = e + ow;
+        x[m - k] = e - ow;
+    }
+}
+
+// fft_batch_unpack_pairs two pairs at a time, returning the first k it left. Fused products, so its
+// rounding differs slightly from the scalar loop's.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fft_batch_unpack_pairs_aarch(x: &mut [Complex<f64>], tw: &[Complex<f64>]) -> usize {
+    let m = x.len();
+    debug_assert!(tw.len() >= m / 2);
+    let p = x.as_mut_ptr() as *mut f64;
+    let t = tw.as_ptr() as *const f64;
+    // separate's halvings come off at the end: scaling by a power of two is exact.
+    let half = vdupq_n_f64(0.5);
+    let mut k = 1;
+    while k + 1 < m / 2 {
+        let (xr, xi) = load_complex2(p.add(2 * k));
+        let (yr, yi) = load_complex2_rev(p.add(2 * (m - k)));
+        let (wr, wi) = load_complex2(t.add(2 * k));
+        // (e, o) = separate(x[k], x[m - k]), both doubled
+        let (er, ei) = (vaddq_f64(xr, yr), vsubq_f64(xi, yi));
+        let (or, oi) = (vaddq_f64(xi, yi), vsubq_f64(yr, xr));
+        // ow = conj(tw[k]) * o, doubled
+        let owr = vfmaq_f64(vmulq_f64(wr, or), wi, oi);
+        let owi = vfmsq_f64(vmulq_f64(wr, oi), wi, or);
+        store_complex2(
+            p.add(2 * k),
+            vmulq_f64(vaddq_f64(er, owr), half),
+            vmulq_f64(vaddq_f64(ei, owi), half),
+        );
+        store_complex2_rev(
+            p.add(2 * (m - k)),
+            vmulq_f64(vsubq_f64(er, owr), half),
+            vmulq_f64(vsubq_f64(ei, owi), half),
+        );
+        k += 2;
+    }
+    k
+}
+
+// fft_batch_unpack_pairs four pairs at a time, returning the first k it left. Unfused, each element
+// taking the scalar loop's own operations in its order, so the two agree exactly.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fft_batch_unpack_pairs_x86(x: &mut [Complex<f64>], tw: &[Complex<f64>]) -> usize {
+    let m = x.len();
+    debug_assert!(tw.len() >= m / 2);
+    let p = x.as_mut_ptr() as *mut f64;
+    let t = tw.as_ptr() as *const f64;
+    let half = _mm256_set1_pd(0.5);
+    let mut k = 1;
+    while k + 3 < m / 2 {
+        let (xr, xi) = load_complex4(p.add(2 * k));
+        let (yr, yi) = load_complex4_rev(p.add(2 * (m - k)));
+        let (wr, wi) = load_complex4(t.add(2 * k));
+        // (e, o) = separate(x[k], x[m - k])
+        let er = _mm256_mul_pd(_mm256_add_pd(xr, yr), half);
+        let ei = _mm256_mul_pd(_mm256_sub_pd(xi, yi), half);
+        let or = _mm256_mul_pd(_mm256_add_pd(xi, yi), half);
+        let oi = _mm256_mul_pd(_mm256_sub_pd(yr, xr), half);
+        // ow = conj(tw[k]) * o
+        let owr = _mm256_add_pd(_mm256_mul_pd(wr, or), _mm256_mul_pd(wi, oi));
+        let owi = _mm256_sub_pd(_mm256_mul_pd(wr, oi), _mm256_mul_pd(wi, or));
+        store_complex4(p.add(2 * k), _mm256_add_pd(er, owr), _mm256_add_pd(ei, owi));
+        store_complex4_rev(
+            p.add(2 * (m - k)),
+            _mm256_sub_pd(er, owr),
+            _mm256_sub_pd(ei, owi),
+        );
+        k += 4;
+    }
+    k
+}
+
+// e^(-2 pi i q / n) for q < n, from the quarter table tw[j] = e^(2 pi i j / n), j <= n / 4. A
+// quarter turn is a swap and a sign, so the table's values are all it rounds.
+#[inline(always)]
+pub(crate) fn fft_batch_twiddle(tw: &[Complex<f64>], n: usize, q: usize) -> Complex<f64> {
+    fft_batch_quarter_turns(tw[q % (n / 4)], q / (n / 4))
+}
+
+// A table entry, the conjugate of w^r for r under a quarter turn, to w^r turned by `quads` quarter
+// turns.
+#[inline(always)]
+fn fft_batch_quarter_turns(w: Complex<f64>, quads: usize) -> Complex<f64> {
+    match quads {
+        0 => Complex::new(w.re, -w.im),
+        1 => Complex::new(-w.im, -w.re),
+        2 => Complex::new(-w.re, w.im),
+        _ => Complex::new(w.im, w.re),
+    }
+}
+
+// The twiddles w^(d (k + 1)), w^(d (k + 2)), ... in turn, as fft_batch_twiddle reads each. The
+// kernels take one a pair, so the quarter turns and the place in the table are stepped, not
+// divided out of d k each time.
+#[inline(always)]
+fn fft_batch_turns(
+    tw: &[Complex<f64>],
+    n: usize,
+    d: usize,
+    k: usize,
+) -> impl FnMut() -> Complex<f64> + '_ {
+    let (quarter, q) = (n / 4, d * k % n);
+    // d k mod n as quads * quarter + at, and d the same way.
+    let (mut quads, mut at, by) = (q / quarter, q % quarter, (d / quarter, d % quarter));
+    move || {
+        (quads, at) = (quads + by.0, at + by.1);
+        if at >= quarter {
+            (quads, at) = (quads + 1, at - quarter);
+        }
+        quads &= 3;
+        fft_batch_quarter_turns(tw[at], quads)
+    }
+}
+
+// y += scale w^(d j) a[j] b[j] over the layout's slots, j the slot's index into the spectrum: the
+// product of two unpacked operands, shifted up d < n digits, times scale (a term's sign and its
+// leftover bits, a power of two, so exact).
+pub(crate) fn fft_batch_add_term(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+    tw: &[Complex<f64>],
+) {
+    let mirror = fft_batch_term_slot0(y, a, b, d, scale);
+    if d == 0 {
+        let from = simd_pairs!(
+            fft_batch_products_aarch, fft_batch_products_x86;
+            y, a, b, scale
+        );
+        return fft_batch_products(y, a, b, scale, from);
+    }
+    fft_batch_term_middle(y, a, b, d, scale);
+    let from = simd_pairs!(
+        fft_batch_shifted_pairs_aarch, fft_batch_shifted_pairs_x86;
+        y, a, b, d, scale, mirror, tw
+    );
+    fft_batch_shifted_pairs(y, a, b, d, scale, mirror, tw, from);
+}
+
+// fft_batch_add_term on its scalar loops alone, for the tests.
+#[cfg(test)]
+pub(crate) fn fft_batch_add_term_standard(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+    tw: &[Complex<f64>],
+) {
+    let mirror = fft_batch_term_slot0(y, a, b, d, scale);
+    if d == 0 {
+        return fft_batch_products(y, a, b, scale, 1);
+    }
+    fft_batch_term_middle(y, a, b, d, scale);
+    fft_batch_shifted_pairs(y, a, b, d, scale, mirror, tw, 1);
+}
+
+// Slot 0, the reals at indices 0 and m. Returns the scale of the mirror slots m - k, which hold
+// index m + k: w^(d m) = (-1)^d times slot k's.
+#[inline(always)]
+fn fft_batch_term_slot0(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+) -> f64 {
+    let m = y.len();
+    debug_assert!(a.len() == m && b.len() == m && d < 2 * m);
+    let mirror = if d % 2 == 0 { scale } else { -scale };
+    y[0].re += scale * (a[0].re * b[0].re);
+    y[0].im += mirror * (a[0].im * b[0].im);
+    mirror
+}
+
+// Slot m/2 of a shifted term: w^(d m / 2) = (-i)^d.
+#[inline(always)]
+fn fft_batch_term_middle(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+) {
+    let h = y.len() / 2;
+    let p = a[h] * b[h];
+    let p = match d % 4 {
+        0 => p,
+        1 => Complex::new(p.im, -p.re),
+        2 => -p,
+        _ => Complex::new(-p.im, p.re),
+    };
+    y[h] += p.scale(scale);
+}
+
+// An unshifted term's slots from..m, one at a time: every twiddle is 1.
+#[inline]
+fn fft_batch_products(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    scale: f64,
+    from: usize,
+) {
+    for ((y, a), b) in y[from..].iter_mut().zip(&a[from..]).zip(&b[from..]) {
+        *y += (a * b).scale(scale);
+    }
+}
+
+// fft_batch_products two slots at a time, returning the first it left.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fft_batch_products_aarch(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    scale: f64,
+) -> usize {
+    let m = y.len();
+    let (py, pa, pb) = (
+        y.as_mut_ptr() as *mut f64,
+        a.as_ptr() as *const f64,
+        b.as_ptr() as *const f64,
+    );
+    let s = vdupq_n_f64(scale);
+    let mut j = 1;
+    while j + 1 < m {
+        let (ar, ai) = load_complex2(pa.add(2 * j));
+        let (br, bi) = load_complex2(pb.add(2 * j));
+        let (yr, yi) = load_complex2(py.add(2 * j));
+        let pr = vfmsq_f64(vmulq_f64(ar, br), ai, bi);
+        let pi = vfmaq_f64(vmulq_f64(ar, bi), ai, br);
+        // The scale is a power of two, so fusing it rounds as the scalar loop does.
+        store_complex2(py.add(2 * j), vfmaq_f64(yr, pr, s), vfmaq_f64(yi, pi, s));
+        j += 2;
+    }
+    j
+}
+
+// fft_batch_products four slots at a time, returning the first it left; exact against the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fft_batch_products_x86(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    scale: f64,
+) -> usize {
+    let m = y.len();
+    let (py, pa, pb) = (
+        y.as_mut_ptr() as *mut f64,
+        a.as_ptr() as *const f64,
+        b.as_ptr() as *const f64,
+    );
+    let s = _mm256_set1_pd(scale);
+    let mut j = 1;
+    while j + 3 < m {
+        let (ar, ai) = load_complex4(pa.add(2 * j));
+        let (br, bi) = load_complex4(pb.add(2 * j));
+        let (yr, yi) = load_complex4(py.add(2 * j));
+        let pr = _mm256_sub_pd(_mm256_mul_pd(ar, br), _mm256_mul_pd(ai, bi));
+        let pi = _mm256_add_pd(_mm256_mul_pd(ar, bi), _mm256_mul_pd(ai, br));
+        store_complex4(
+            py.add(2 * j),
+            _mm256_add_pd(yr, _mm256_mul_pd(pr, s)),
+            _mm256_add_pd(yi, _mm256_mul_pd(pi, s)),
+        );
+        j += 4;
+    }
+    j
+}
+
+// A shifted term's pairs from..m/2, one at a time: slot k takes w^(d k), stepped by d a slot.
+#[inline]
+fn fft_batch_shifted_pairs(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+    mirror: f64,
+    tw: &[Complex<f64>],
+    from: usize,
+) {
+    let m = y.len();
+    let mut turn = fft_batch_turns(tw, 2 * m, d, from - 1);
+    for k in from..m / 2 {
+        let w = turn();
+        y[k] += (w * (a[k] * b[k])).scale(scale);
+        y[m - k] += (w * (a[m - k] * b[m - k])).scale(mirror);
+    }
+}
+
+// fft_batch_shifted_pairs two pairs at a time, returning the first k it left.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fft_batch_shifted_pairs_aarch(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+    mirror: f64,
+    tw: &[Complex<f64>],
+) -> usize {
+    let m = y.len();
+    let n = 2 * m;
+    let (py, pa, pb) = (
+        y.as_mut_ptr() as *mut f64,
+        a.as_ptr() as *const f64,
+        b.as_ptr() as *const f64,
+    );
+    let (s, sm) = (vdupq_n_f64(scale), vdupq_n_f64(mirror));
+    let mut turn = fft_batch_turns(tw, n, d, 0);
+    let mut k = 1;
+    while k + 1 < m / 2 {
+        let (w0, w1) = (turn(), turn());
+        let wr = vcombine_f64(vdup_n_f64(w0.re), vdup_n_f64(w1.re));
+        let wi = vcombine_f64(vdup_n_f64(w0.im), vdup_n_f64(w1.im));
+        // Slots k and k + 1: y += scale w (a b).
+        let (ar, ai) = load_complex2(pa.add(2 * k));
+        let (br, bi) = load_complex2(pb.add(2 * k));
+        let (yr, yi) = load_complex2(py.add(2 * k));
+        let pr = vfmsq_f64(vmulq_f64(ar, br), ai, bi);
+        let pi = vfmaq_f64(vmulq_f64(ar, bi), ai, br);
+        let tr = vfmsq_f64(vmulq_f64(wr, pr), wi, pi);
+        let ti = vfmaq_f64(vmulq_f64(wr, pi), wi, pr);
+        store_complex2(py.add(2 * k), vfmaq_f64(yr, tr, s), vfmaq_f64(yi, ti, s));
+        // Their mirrors m - k and m - k - 1, under the same twiddles.
+        let (ar, ai) = load_complex2_rev(pa.add(2 * (m - k)));
+        let (br, bi) = load_complex2_rev(pb.add(2 * (m - k)));
+        let (yr, yi) = load_complex2_rev(py.add(2 * (m - k)));
+        let pr = vfmsq_f64(vmulq_f64(ar, br), ai, bi);
+        let pi = vfmaq_f64(vmulq_f64(ar, bi), ai, br);
+        let tr = vfmsq_f64(vmulq_f64(wr, pr), wi, pi);
+        let ti = vfmaq_f64(vmulq_f64(wr, pi), wi, pr);
+        store_complex2_rev(
+            py.add(2 * (m - k)),
+            vfmaq_f64(yr, tr, sm),
+            vfmaq_f64(yi, ti, sm),
+        );
+        k += 2;
+    }
+    k
+}
+
+// fft_batch_shifted_pairs four pairs at a time, returning the first k it left; exact against the scalar
+// loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fft_batch_shifted_pairs_x86(
+    y: &mut [Complex<f64>],
+    a: &[Complex<f64>],
+    b: &[Complex<f64>],
+    d: usize,
+    scale: f64,
+    mirror: f64,
+    tw: &[Complex<f64>],
+) -> usize {
+    let m = y.len();
+    let n = 2 * m;
+    let (py, pa, pb) = (
+        y.as_mut_ptr() as *mut f64,
+        a.as_ptr() as *const f64,
+        b.as_ptr() as *const f64,
+    );
+    let (s, sm) = (_mm256_set1_pd(scale), _mm256_set1_pd(mirror));
+    let mut turn = fft_batch_turns(tw, n, d, 0);
+    let mut k = 1;
+    while k + 3 < m / 2 {
+        let w = [turn(), turn(), turn(), turn()];
+        // In the registers' order, 0, 2, 1, 3.
+        let wr = _mm256_setr_pd(w[0].re, w[2].re, w[1].re, w[3].re);
+        let wi = _mm256_setr_pd(w[0].im, w[2].im, w[1].im, w[3].im);
+        // Slots k to k + 3: y += scale w (a b).
+        let (ar, ai) = load_complex4(pa.add(2 * k));
+        let (br, bi) = load_complex4(pb.add(2 * k));
+        let (yr, yi) = load_complex4(py.add(2 * k));
+        let pr = _mm256_sub_pd(_mm256_mul_pd(ar, br), _mm256_mul_pd(ai, bi));
+        let pi = _mm256_add_pd(_mm256_mul_pd(ar, bi), _mm256_mul_pd(ai, br));
+        let tr = _mm256_sub_pd(_mm256_mul_pd(wr, pr), _mm256_mul_pd(wi, pi));
+        let ti = _mm256_add_pd(_mm256_mul_pd(wr, pi), _mm256_mul_pd(wi, pr));
+        store_complex4(
+            py.add(2 * k),
+            _mm256_add_pd(yr, _mm256_mul_pd(tr, s)),
+            _mm256_add_pd(yi, _mm256_mul_pd(ti, s)),
+        );
+        // Their mirrors m - k down to m - k - 3, under the same twiddles.
+        let (ar, ai) = load_complex4_rev(pa.add(2 * (m - k)));
+        let (br, bi) = load_complex4_rev(pb.add(2 * (m - k)));
+        let (yr, yi) = load_complex4_rev(py.add(2 * (m - k)));
+        let pr = _mm256_sub_pd(_mm256_mul_pd(ar, br), _mm256_mul_pd(ai, bi));
+        let pi = _mm256_add_pd(_mm256_mul_pd(ar, bi), _mm256_mul_pd(ai, br));
+        let tr = _mm256_sub_pd(_mm256_mul_pd(wr, pr), _mm256_mul_pd(wi, pi));
+        let ti = _mm256_add_pd(_mm256_mul_pd(wr, pi), _mm256_mul_pd(wi, pr));
+        store_complex4_rev(
+            py.add(2 * (m - k)),
+            _mm256_add_pd(yr, _mm256_mul_pd(tr, sm)),
+            _mm256_add_pd(yi, _mm256_mul_pd(ti, sm)),
+        );
+        k += 4;
+    }
+    k
+}
+
+// An output's spectrum in the layout back to a packed transform, times 2: fft_batch_unpack undone on a
+// product, as recombine does for one. The inverse transform's scale is then n = 2m, as fft_core's.
+pub(crate) fn fft_batch_repack(y: &mut [Complex<f64>], tw: &[Complex<f64>]) {
+    fft_batch_repack_ends(y);
+    let from = simd_pairs!(fft_batch_repack_pairs_aarch, fft_batch_repack_pairs_x86; y, tw);
+    fft_batch_repack_pairs(y, tw, from);
+}
+
+// fft_batch_repack on its scalar loops alone, for the tests.
+#[cfg(test)]
+pub(crate) fn fft_batch_repack_standard(y: &mut [Complex<f64>], tw: &[Complex<f64>]) {
+    fft_batch_repack_ends(y);
+    fft_batch_repack_pairs(y, tw, 1);
+}
+
+#[inline(always)]
+fn fft_batch_repack_ends(y: &mut [Complex<f64>]) {
+    let m = y.len();
+    y[0] = Complex::new(y[0].re + y[0].im, y[0].re - y[0].im);
+    y[m / 2] = y[m / 2].conj().scale(2.0);
+}
+
+// The pairs k..m/2 of fft_batch_repack, one at a time.
+#[inline]
+fn fft_batch_repack_pairs(y: &mut [Complex<f64>], tw: &[Complex<f64>], from: usize) {
+    let m = y.len();
+    for k in from..m / 2 {
+        let (lo, hi) = repack_pair(y[k], y[m - k], tw[k]);
+        y[k] = lo;
+        y[m - k] = hi;
+    }
+}
+
+// fft_batch_repack_pairs two pairs at a time, as recombine_pairs_aarch's second half.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fft_batch_repack_pairs_aarch(y: &mut [Complex<f64>], tw: &[Complex<f64>]) -> usize {
+    let m = y.len();
+    debug_assert!(tw.len() >= m / 2);
+    let p = y.as_mut_ptr() as *mut f64;
+    let t = tw.as_ptr() as *const f64;
+    let mut k = 1;
+    while k + 1 < m / 2 {
+        let (pkr, pki) = load_complex2(p.add(2 * k));
+        let (pjr, pji) = load_complex2_rev(p.add(2 * (m - k)));
+        let (wr, wi) = load_complex2(t.add(2 * k));
+        let (sr, si) = (vaddq_f64(pkr, pjr), vaddq_f64(pki, pji));
+        let (dr, di) = (vsubq_f64(pkr, pjr), vsubq_f64(pki, pji));
+        let dwr = vfmsq_f64(vmulq_f64(dr, wr), di, wi);
+        let dwi = vfmaq_f64(vmulq_f64(dr, wi), di, wr);
+        store_complex2(p.add(2 * k), vsubq_f64(sr, dwi), vaddq_f64(si, dwr));
+        store_complex2_rev(p.add(2 * (m - k)), vaddq_f64(sr, dwi), vsubq_f64(dwr, si));
+        k += 2;
+    }
+    k
+}
+
+// fft_batch_repack_pairs four pairs at a time, returning the first k it left; exact against the scalar
+// loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fft_batch_repack_pairs_x86(y: &mut [Complex<f64>], tw: &[Complex<f64>]) -> usize {
+    let m = y.len();
+    debug_assert!(tw.len() >= m / 2);
+    let p = y.as_mut_ptr() as *mut f64;
+    let t = tw.as_ptr() as *const f64;
+    let mut k = 1;
+    while k + 3 < m / 2 {
+        let (pkr, pki) = load_complex4(p.add(2 * k));
+        let (pjr, pji) = load_complex4_rev(p.add(2 * (m - k)));
+        let (wr, wi) = load_complex4(t.add(2 * k));
+        let (sr, si) = (_mm256_add_pd(pkr, pjr), _mm256_add_pd(pki, pji));
+        let (dr, di) = (_mm256_sub_pd(pkr, pjr), _mm256_sub_pd(pki, pji));
+        let dwr = _mm256_sub_pd(_mm256_mul_pd(dr, wr), _mm256_mul_pd(di, wi));
+        let dwi = _mm256_add_pd(_mm256_mul_pd(dr, wi), _mm256_mul_pd(di, wr));
+        store_complex4(p.add(2 * k), _mm256_sub_pd(sr, dwi), _mm256_add_pd(si, dwr));
+        store_complex4_rev(
+            p.add(2 * (m - k)),
+            _mm256_add_pd(sr, dwi),
+            _mm256_sub_pd(dwr, si),
+        );
+        k += 4;
+    }
+    k
+}
+
+// Whether an output's rounded coefficients y hold what its transform fused, mod the fold's prime:
+// the sum of ±2^rest ya yb over its terms, on the operands as transformed (ys). Nothing wraps in
+// a batch, so any prime holds. It tests the transform alone: the move down afterwards is the
+// residue check's. rems keeps the operands' remainders for the call's other outputs.
+fn fft_batch_fold_agrees<const I: usize>(
+    y: &[Complex<f64>],
+    ys: &[&[u64]; I],
+    fused: impl Iterator<Item = (usize, usize, bool, u64)>,
+    fold: &FftFold,
+    rems: &mut [Option<u64>; I],
+) -> bool {
+    let p = fold.p;
+    let mut want = 0;
+    for (a, b, neg, rest) in fused {
+        let ra = *rems[a].get_or_insert_with(|| fold.rem(ys[a]));
+        let rb = *rems[b].get_or_insert_with(|| fold.rem(ys[b]));
+        let term = fold_mul(fold_mul(ra, rb, p), fold_pow(2, rest, p), p);
+        want = if neg {
+            sub_mod(want, term, p)
+        } else {
+            add_mod(want, term, p)
+        };
+    }
+    fft_fold_value(y, fold) == want
+}
+
+// The value of an output's n rounded coefficients, times 2^base, into out as a magnitude; returns
+// whether it is negative. A term's coefficients stop below its value's top bit, which out has room
+// for (batch_out_lens), so the coefficients out's limbs don't reach are zero, as a product's are.
+fn fft_batch_write(y: &[Complex<f64>], out: &mut [u64], base: u64) -> bool {
+    let (off, bit) = split_sh(base);
+    let (low, region) = out.split_at_mut(off);
+    low.fill(0);
+    let neg = fft_batch_accumulate(y, region) < 0;
+    if neg {
+        twos_comp(region);
+    }
+    shl_buf(region, bit);
+    neg
+}
+
+// An output's rounded coefficients summed into buf as two's complement: the limbs the transform
+// reaches, and the signed carry extended over the rest. Returns the carry past buf, whose sign is
+// the sum's.
+fn fft_batch_accumulate(y: &[Complex<f64>], buf: &mut [u64]) -> i128 {
+    let (body, tail) = buf.split_at_mut(buf.len().min(y.len() / 2));
+    let mut carry = fft_accumulate_signed(y, body);
+    for limb in tail {
+        *limb = carry as u64;
+        carry >>= 64;
+    }
+    carry
+}
+
+// fft_batch_write for an output that is shifted down: what the transform fused goes into scratch
+// as two's complement, and batch_finish writes it.
+fn fft_batch_write_shifted(y: &[Complex<f64>], out: &mut [u64], moves: (u64, u8)) -> bool {
+    let mut guard = DynScratch::acquire();
+    let acc = guard.get(batch_acc_len(out, moves));
+    fft_batch_accumulate(y, acc);
+    batch_finish(acc, out, moves)
+}
+
+// The limbs of an output's working sum (batch_finish's acc): out's above its base, two more, and
+// one for each whole limb it moves down. The sum is the output times 2^down, with a sign, so two
+// limbs hold it while down is under 127 bits: always on the FFT, where an output moves down 45
+// bits at most (batch_max_down), and not on the NTT, where that is 189.
+fn batch_acc_len(out: &[u64], (base, down): (u64, u8)) -> usize {
+    out.len() - split_sh(base).0 + 2 + down as usize / 64
+}
+
+// The end of an output's write, for any engine; returns whether the output is negative. acc holds
+// what the transform fused, W, in two's complement mod B^acc.len(), batch_acc_len limbs: W can be
+// `down` bits longer than out, and has a sign. The sign comes off and W moves into place: down,
+// which is exact, as every term carries that factor, or up to its base.
+fn batch_finish(acc: &mut [u64], out: &mut [u64], (base, down): (u64, u8)) -> bool {
+    debug_assert_eq!(acc.len(), batch_acc_len(out, (base, down)));
+    let (off, bit) = split_sh(base);
+    let (low, region) = out.split_at_mut(off);
+    low.fill(0);
+    let neg = acc[acc.len() - 1] >> 63 == 1;
+    if neg {
+        twos_comp(acc);
+    }
+    // Down by whole limbs too on the NTT: those are the limbs acc has past its two spare ones.
+    let (limbs, bits) = split_sh(down as u64);
+    if down != 0 {
+        shr_buf(acc, bits);
+    } else {
+        shl_buf(acc, bit);
+    }
+    region.copy_from_slice(&acc[limbs..limbs + region.len()]);
+    neg
+}
+
+// The inputs a live term reads, numbered in their own order (usize::MAX: none reads it), and how
+// many.
+fn batch_slots<const I: usize, const O: usize>(live: &BatchLive<I, O>) -> ([usize; I], usize) {
+    let mut read = [false; I];
+    for k in 0..O {
+        for &(a, b, _) in live.of(k) {
+            (read[a], read[b]) = (true, true);
+        }
+    }
+    let mut used = 0;
+    let slot = read.map(|read| if read { used += 1; used - 1 } else { usize::MAX });
+    (slot, used)
+}
+
+// The inputs with a slot, in their slots' order.
+fn batch_read<const I: usize>(slot: &[usize; I]) -> impl Iterator<Item = usize> + Send + '_ {
+    (0..I).filter(|&i| slot[i] != usize::MAX)
+}
+
+// Whether a pre-shift carries a trimmed input into a limb past its own, from its top limb: the
+// bits it shifts out of that limb aren't all zero. The shape counts the limb and the copy holds
+// it, by this one test.
+fn batch_carry(top: u64, pre: u8) -> bool {
+    pre != 0 && top >> (64 - pre) != 0
+}
+
+// The limbs each input's shifted copy takes (batch_operands): none for an input no live term
+// reads or one without a pre-shift, and one past its own where the shift carries into a new limb.
+fn batch_copy_lens<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    slot: &[usize; I],
+    shape: &BatchShape<I, O>,
+) -> [usize; I] {
+    std::array::from_fn(|i| {
+        let (x, pre) = (inputs[i], shape.pre[i]);
+        match slot[i] == usize::MAX || pre == 0 || x.is_empty() {
+            true => 0,
+            false => x.len() + x.last().is_some_and(|&top| batch_carry(top, pre)) as usize,
+        }
+    })
+}
+
+// The operands as transformed. An input with a copy (of batch_copy_lens limbs) is shifted up into
+// it by its pre-shift, the limb the shift carries into at its top; one without is read as it is.
+fn batch_operands<'a, const I: usize>(
+    inputs: &[&'a [u64]; I],
+    copies: [&'a mut [u64]; I],
+    pre: &[u8; I],
+) -> [&'a [u64]; I] {
+    let mut next = 0;
+    copies.map(|copy| {
+        let i = next;
+        next += 1;
+        if copy.is_empty() {
+            return inputs[i];
+        }
+        let len = inputs[i].len();
+        copy[..len].copy_from_slice(inputs[i]);
+        let carry = shl_buf(&mut copy[..len], pre[i]);
+        // The copy is a limb longer exactly where the shift carries (batch_copy_lens).
+        match copy.get_mut(len) {
+            Some(top) => *top = carry,
+            None => debug_assert_eq!(carry, 0),
+        }
+        &*copy
+    })
+}
+
+// The tasks a batch with these many inputs transformed and outputs hands to the pool when its
+// stages run side by side: every transform past the first of its stage, a helper asked for each
+// (each_task).
+pub(crate) fn batch_handed(used: usize, outs: usize) -> usize {
+    used.saturating_sub(1) + outs.saturating_sub(1)
+}
+
+// Whether the FFT batch runs its transforms side by side, at an explicit `batch.fft_par`
+// (invariant 6): when the transforms it would hand to the pool hold more points than that. What
+// the pool saves grows with those points, and what it costs is paid a call.
+pub(crate) fn fft_batch_par_at(handed_points: usize, fft_par: usize) -> bool {
+    handed_points > fft_par
+}
+
+// The batch on shared transforms, for trimmed inputs and a shape with a live term. Per output: its
+// sign, or None (out untouched) when `checked` and its rounding fails the fold check, which the
+// caller redoes; and its rounding. Past `fft_par` points handed to the pool (fft_batch_par_at)
+// the inputs' transforms run side by side, then the outputs' sums, inverses and writes
+// (each_task): a task does what the loop does, so the bits are the same either way.
+fn fft_batch<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    outputs: &mut [&mut [u64]; O],
+    shape: &BatchShape<I, O>,
+    checked: bool,
+    fft_par: usize,
+) -> [(Option<bool>, FftRounding); O] {
+    // The raw entries run past the limits, but not past memory.
+    assert!(shape.digits <= 1 << 28, "a batch of 2^28 digits or more");
+    // A buffer for each input a live term reads.
+    let (slot, used) = batch_slots(live);
+    // The operands as transformed, the shifted ones in scratch.
+    let mut copies = DynScratch::acquire();
+    let bufs = copies.get_splits(batch_copy_lens(inputs, &slot, shape));
+    let ys = batch_operands(inputs, bufs, &shape.pre);
+    let n = find_fft_size(shape.digits as usize);
+    let m = n / 2;
+    let (fwd, bwd, tw, fft_scratch) = FFT_CACHE.with(|cell| cell.borrow_mut().prep_shared(m));
+    let (fwd, bwd, tw) = (&*fwd, &*bwd, &*tw);
+    let outs = shape.outs();
+    // Side by side past the gate, on a pool with a thread to hand a task to (each_task).
+    let par = fft_batch_par_at(batch_handed(used, outs) * m, fft_par) && rayon::current_num_threads() > 1;
+
+    // Each input a live term reads, to its spectrum in its slot.
+    let mut guard = DynScratch::acquire();
+    let spectra = as_points(guard.get(2 * m * used));
+    let forward = |x: &mut [Complex<f64>], i: usize, scratch: &mut [Complex<f64>]| {
+        debug_assert!(4 * ys[i].len() <= n);
+        decompose_packed(ys[i], x);
+        fwd.process_with_scratch(x, scratch);
+        fft_batch_unpack(x, tw);
+    };
+    let helpers = |tasks: usize| if par { tasks - 1 } else { 0 };
+    each_task(helpers(used), spectra.chunks_exact_mut(m).zip(batch_read(&slot)), |(x, i), guard| {
+        forward(x, i, as_points(guard.get(2 * fft_scratch)))
+    });
+
+    // Each output from the spectra: its terms' sum, one inverse, the checks and the write. `work`
+    // is a buffer of m points and rustfft's scratch; `fold` the fold check's prime and the
+    // operands' remainders, built by the first output to need them.
+    let spectra = &*spectra;
+    let spectrum = |i: usize| &spectra[slot[i] * m..][..m];
+    type Fold<const I: usize> = (Option<FftFold>, [Option<u64>; I]);
+    let output = |k: usize, base: u64, out: &mut [u64], work: &mut [Complex<f64>], fold: &mut Fold<I>| {
+        let (y, scratch) = work.split_at_mut(m);
+        let fused = || batch_fused(shape, live, k);
+        y.fill(Complex::zero());
+        for (a, b, neg, rest) in fused() {
+            let (d, rho) = FFT_DIGITS.split(rest);
+            let scale = (1u64 << rho) as f64;
+            let scale = if neg { -scale } else { scale };
+            fft_batch_add_term(y, spectrum(a), spectrum(b), d as usize, scale, tw);
+        }
+        fft_batch_repack(y, tw);
+        bwd.process_with_scratch(y, scratch);
+        let err = scale_and_round(y, n as f64);
+        let rounding = fft_fold_judge_with(err, checked, || {
+            let prime = fold.0.get_or_insert_with(|| FftFold::new(FFT_FOLD_PLAIN));
+            fft_batch_fold_agrees(y, &ys, fused(), prime, &mut fold.1)
+        });
+        if checked && rounding.fold_failed {
+            return (None, rounding);
+        }
+        // Written in place unless the output moves down.
+        let neg = match shape.down[k] {
+            0 => fft_batch_write(y, out, base),
+            down => fft_batch_write_shifted(y, out, (base, down)),
+        };
+        (Some(neg), rounding)
+    };
+    let mut done = [(Some(false), FftRounding::default()); O];
+    let tasks = outputs
+        .iter_mut()
+        .zip(&mut done)
+        .zip(shape.base)
+        .enumerate()
+        .filter_map(|(k, ((out, done), base))| base.map(|base| (k, base, &mut **out, done)));
+    if par {
+        each_task(helpers(outs), tasks, |(k, base, out, done), guard| {
+            let work = as_points(guard.get(2 * (m + fft_scratch)));
+            *done = output(k, base, out, work, &mut (None, [None; I]));
+        });
+    } else {
+        // One prime and one set of remainders for the outputs in turn.
+        let mut guard = DynScratch::acquire();
+        let work = as_points(guard.get(2 * (m + fft_scratch)));
+        let mut fold = (None, [None; I]);
+        for (k, base, out, done) in tasks {
+            *done = output(k, base, out, work, &mut fold);
+        }
+    }
+    done
+}
+
+// Where an output computed from its limb `floor` up reads a term's product of `full` limbs: from
+// the product's limb that the term's whole limbs of shift put at the floor. None for a term that
+// lies under the floor but for the bits of its shift, which is dropped: it is under 2^64 B^floor.
+fn batch_term_from(full: usize, c: Coef, floor: usize) -> Option<usize> {
+    let from = floor.saturating_sub(split_sh(c.sh).0);
+    (from < full).then_some(from)
+}
+
+// Each output's use of the product x_a x_b, of `full` limbs, among the outputs `which` selects,
+// each computed from its limb `floor` up: its coefficient, and the product's limb it reads from.
+// With them the lowest of those limbs, which the product is made from. None where no output
+// reads it.
+type BatchUses<const O: usize> = ([Option<(Coef, usize)>; O], usize);
+
+fn batch_uses<const I: usize, const O: usize>(
+    forms: &[Form<I>; O],
+    (a, b): (usize, usize),
+    full: usize,
+    which: &[bool; O],
+    floor: &[usize; O],
+) -> Option<BatchUses<O>> {
+    let uses: [Option<(Coef, usize)>; O] = std::array::from_fn(|k| {
+        let c = forms[k].0[a][b].filter(|_| which[k])?;
+        Some((c, batch_term_from(full, c, floor[k])?))
+    });
+    let from = uses.iter().flatten().map(|&(_, from)| from).min()?;
+    Some((uses, from))
+}
+
+// The output a product is made in (batch_terms): the first that has no term yet, has the product
+// at a whole-limb shift and reads it from the limb it is made from. The product's limbs are then
+// that output's, with no pass to put them there. `fresh` marks the outputs with no term yet.
+fn batch_direct<const O: usize>(
+    uses: &[Option<(Coef, usize)>; O],
+    fresh: &[bool; O],
+    from: usize,
+) -> Option<usize> {
+    (0..O).find(|&k| fresh[k] && matches!(uses[k], Some((c, at)) if c.sh % 64 == 0 && at == from))
+}
+
+// The outputs `which` selects, term by term: each product once, made in the first output that
+// can take it as its own limbs (batch_direct) or in `prod`, and added into or taken from every
+// other output that has it, at its shift. An output is two's complement under a signed top word
+// until its last term, then a magnitude. Exact where every floor is 0.
+//
+// `floor[k]` is the limb output k is computed from (BatchWindows); its limbs under it are left
+// alone. `product(a, b, from, buf)` gives x_a x_b from its limb `from` up, the lowest an output
+// reads (buf those limbs, or prod's where that is less: a static product's cap), within a few
+// units of that limb. A use that starts higher skips the limbs under its own floor.
+fn batch_terms<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: &mut [&mut [u64]; O],
+    which: &[bool; O],
+    floor: &[usize; O],
+    prod: &mut [u64],
+    product: impl Fn(usize, usize, usize, &mut [u64]),
+) -> [bool; O] {
+    // An output whose first product went in under a minus sign holds its sum negated (`flip`),
+    // which spares that product a pass: its later terms go in with their signs turned.
+    let (mut top, mut fresh, mut flip) = ([0i64; O], *which, [false; O]);
+    for a in 0..I {
+        for b in a..I {
+            if inputs[a].is_empty() || inputs[b].is_empty() {
+                continue;
+            }
+            let full = inputs[a].len() + inputs[b].len();
+            let Some((uses, from)) = batch_uses(forms, (a, b), full, which, floor) else {
+                continue;
+            };
+            let len = (full - from).min(prod.len());
+            // Made in an output where its buffer has the product's limbs (an engine called alone
+            // may be handed a limb less, the product's top limb being zero), at the output's
+            // limb `at`.
+            let direct = batch_direct(&uses, &fresh, from).and_then(|k| {
+                let (c, _) = uses[k]?;
+                let at = from + split_sh(c.sh).0;
+                (outputs[k].len() >= at + len).then_some((k, at, c.neg))
+            });
+            match direct {
+                Some((k, at, neg)) => {
+                    let out = &mut *outputs[k];
+                    out[floor[k]..at].fill(0);
+                    out[at + len..].fill(0);
+                    product(a, b, from, &mut out[at..at + len]);
+                    (fresh[k], flip[k]) = (false, neg);
+                }
+                None => product(a, b, from, &mut prod[..len]),
+            }
+            for k in 0..O {
+                let Some((c, _)) = uses[k].filter(|_| direct.map(|d| d.0) != Some(k)) else {
+                    continue;
+                };
+                let (made, out) = match direct {
+                    Some((d, at, _)) => {
+                        let [made, out] = outputs.get_disjoint_mut([d, k]).expect("two outputs");
+                        (&made[at..at + len], &mut **out)
+                    }
+                    None => (&prod[..len], &mut *outputs[k]),
+                };
+                if std::mem::take(&mut fresh[k]) {
+                    out[floor[k]..].fill(0);
+                }
+                // made[0] is the output's limb `at`: past its floor, or `skip` limbs under it.
+                let (limbs, bit) = split_sh(c.sh);
+                let at = from + limbs;
+                let (skip, off) = (floor[k].saturating_sub(at), at.max(floor[k]));
+                let made = &made[..buf_len(made)];
+                let made = &made[skip.min(made.len())..];
+                let region = &mut out[off..];
+                top[k] += match (c.neg != flip[k], bit) {
+                    (false, 0) => add_buf(region, made) as i64,
+                    (true, 0) => -(sub_buf(region, made) as i64),
+                    (false, _) => add_mul(region, made, 1 << bit) as i64,
+                    (true, _) => -(sub_mul(region, made, 1 << bit) as i64),
+                };
+            }
+        }
+    }
+    std::array::from_fn(|k| {
+        if !which[k] {
+            return false;
+        }
+        let above = floor[k].min(outputs[k].len());
+        let out = &mut outputs[k][above..];
+        // No term reached it.
+        if fresh[k] {
+            out.fill(0);
+            return false;
+        }
+        debug_assert!(
+            top[k] == 0 || top[k] == -1,
+            "an output too short for its form"
+        );
+        if top[k] < 0 {
+            twos_comp(out);
+        }
+        // What it held is minus its value where it is flipped.
+        match top[k] < 0 {
+            true => !flip[k],
+            false => flip[k] && buf_len(out) != 0,
+        }
+    })
+}
+
+// batch_terms on the dynamic products: where a batch a dynamic engine can't vouch for goes, and
+// what redoes an output that fails a check. A product read from limb 0 is sqr_dyn's or mul_dyn's;
+// one from higher is hi_sqr_dyn's or hi_mul_dyn's window and top limb (`hi_alg`).
+fn batch_terms_dyn<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: &mut [&mut [u64]; O],
+    which: &[bool; O],
+    floor: &[usize; O],
+) -> [bool; O] {
+    let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
+    let mut guard = DynScratch::acquire();
+    let product = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
+        let (x, y) = (inputs[a], inputs[b]);
+        if from == 0 {
+            match a == b {
+                true => sqr_dyn(x, prod),
+                false => mul_dyn(x, y, prod),
+            };
+        } else {
+            let (window, top) = prod.split_at_mut(prod.len() - 1);
+            top[0] = match a == b {
+                true => hi_sqr_dyn(x, window),
+                false => hi_mul_dyn(x, y, window),
+            };
+        }
+    };
+    batch_terms(inputs, forms, outputs, which, floor, guard.get(most), product)
+}
+
+// batch_terms on sqr_static and mul_static, a product made in its output or in a buffer of N
+// limbs: where a batch the static engine can't run on its transforms goes. A product's limbs
+// past N are zero for outputs within N, as it is no longer than the output it goes into.
+fn batch_terms_static<const N: usize, const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: &mut [&mut [u64]; O],
+    which: &[bool; O],
+) -> [bool; O] {
+    let mut prod = StaticScratch::<N>::new();
+    let product = |a: usize, b: usize, _: usize, prod: &mut [u64]| {
+        let top = if a == b {
+            sqr_static::<N>(inputs[a], prod)
+        } else {
+            mul_static::<N>(inputs[a], inputs[b], prod)
+        };
+        debug_assert_eq!(top, 0, "a product longer than N limbs");
+    };
+    // SAFETY: a product is written whole before batch_terms reads it.
+    batch_terms(inputs, forms, outputs, which, &[0; O], unsafe { prod.get(N) }, product)
+}
+
+// Whether a written output (its magnitude, and its sign) holds its form's value mod the NTT
+// primes: the residue check of fft_entry for a sum of products.
+fn batch_residues_agree<const I: usize>(
+    residues: &[Residues; I],
+    terms: &[LiveTerm],
+    out: &[u64],
+    neg: bool,
+) -> bool {
+    let mut want = Residues::ZERO;
+    for &(a, b, c) in terms {
+        let term = residues[a].mul(residues[b]).shl_bits(c.sh);
+        want = if c.neg {
+            want.sub(term)
+        } else {
+            want.add(term)
+        };
+    }
+    let got = Residues::of(out);
+    want == if neg { Residues::ZERO.sub(got) } else { got }
+}
+
+/// The dynamic batch entry: every output k = its form's value, the sum of ±2^sh·x_a·x_b over
+/// `forms[k]`'s terms. Returns each output's sign (true: negative); the buffer holds its
+/// magnitude. Inputs need not be trimmed.
+///
+/// An output of [`batch_out_lens`] limbs or more is exact, zero above its value. A shorter one
+/// is a **window**, a high product: the top `out.len()` of those limbs, within one unit of its
+/// lowest (a value within a unit of zero may read either sign), placed by the inputs' lengths as
+/// given, never by their limbs.
+///
+/// Outputs that share no input are done apart. A single product goes to `mul_dyn` or `sqr_dyn`
+/// (`hi_mul_dyn`, `hi_sqr_dyn` for a window); any other group to the shared transforms of
+/// [`fft_batch_mul`] or [`ntt_batch_mul_dyn`], or term by term.
+pub fn batch_mul_dyn<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+) -> [bool; O] {
+    batch_mul_dyn_at(inputs, forms, outputs, None, &BatchKnobs::read()).map(|(neg, _)| neg)
+}
+
+// batch_mul_dyn at explicit knobs, with each output's route beside its sign. `forced` sends every
+// component that isn't one product to the FFT under that split, sound or not: the tests' way to
+// a wrong FFT output and its redo. A call with a window runs its cut inputs' batch
+// (BatchWindows), a window's output made in scratch and its top limbs copied out.
+pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    forced: Option<BatchSplit<I>>,
+    kn: &BatchKnobs,
+) -> [(bool, BatchRoute); O] {
+    let given = inputs.map(|x| x.len());
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let cut = batch_call_cuts(&given, &live, forms, &outputs.each_ref().map(|out| out.len()));
+    if cut == [0; O] {
+        return batch_run(&inputs, forms, &live, &[0; O], &mut outputs, forced, kn, &[None; I]);
+    }
+    let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
+    let cut_lens = cut_live.out_lens();
+    let mut guard = DynScratch::acquire();
+    let sizes: [usize; O] = std::array::from_fn(|k| if cut[k] == 0 { 0 } else { cut_lens[k] });
+    let mut scratch = guard.get_splits(sizes);
+    let done = {
+        let mut bufs = scratch.each_mut().into_iter().zip(outputs.each_mut());
+        let mut work: [&mut [u64]; O] = std::array::from_fn(|k| {
+            let (scratch, out) = bufs.next().unwrap();
+            match cut[k] {
+                0 => &mut **out,
+                _ => &mut **scratch,
+            }
+        });
+        batch_run(&cut_inputs, &win.forms, &cut_live, &win.floor, &mut work, forced, kn, &[None; I])
+    };
+    for k in (0..O).filter(|&k| cut[k] != 0) {
+        let window = scratch[k].get(cut[k] - win.base[k]..).unwrap_or(&[]);
+        let n = window.len().min(outputs[k].len());
+        outputs[k][..n].copy_from_slice(&window[..n]);
+        outputs[k][n..].fill(0);
+    }
+    done
+}
+
+// A call with an output shorter than its full length (batch_out_lens): a window, its top limbs,
+// computed only from its floor, HI_MUL_GUARD_LIMBS under the window's lowest limb. A term under
+// an output's floor is dropped, and an input loses the low limbs no term needs to reach its
+// output's floor. Each loses under 2^64 B^floor of a term, so a window is off by a unit at most.
+//
+// What is left is an exact batch of its own, the cut inputs under `forms` (each term's shift
+// less the limbs cut from it), which every way runs as any other: the transforms in full, term
+// by term from each output's floor. Shifts move by whole limbs, so the solver's system is the
+// call's.
+pub(crate) struct BatchWindows<const I: usize, const O: usize> {
+    // The low limbs each input loses: all of them where no term reads it.
+    pub(crate) drop: [usize; I],
+    // The cut inputs' batch, and the limb of each of the call's outputs its limb 0 is, at or
+    // under the lowest limb of the window.
+    pub(crate) forms: [Form<I>; O],
+    pub(crate) base: [usize; O],
+    // The limb of that batch's output it is computed from: 0 for an output in full.
+    pub(crate) floor: [usize; O],
+}
+
+impl<const I: usize, const O: usize> BatchWindows<I, O> {
+    // For inputs of `lens` limbs, trimmed, and outputs whose buffers leave out their low `cut`
+    // limbs.
+    pub(crate) fn new(lens: &[usize; I], forms: &[Form<I>; O], cut: &[usize; O]) -> Self {
+        let floor = cut.map(|c| c.saturating_sub(HI_MUL_GUARD_LIMBS));
+        // Output k's terms that reach its floor, with their shifts' whole limbs.
+        let kept = |k: usize| {
+            forms[k].terms().filter_map(move |(a, b, c)| {
+                let live = lens[a] != 0 && lens[b] != 0;
+                batch_term_from(lens[a] + lens[b], c, floor[k]).filter(|_| live)?;
+                Some((a, b, c, split_sh(c.sh).0))
+            })
+        };
+        // An input keeps what the term that reads lowest needs: cutting z limbs of x_a loses under
+        // B^(z + l_b) of x_a x_b.
+        let mut drop = *lens;
+        for k in 0..O {
+            for (a, b, _, limbs) in kept(k) {
+                drop[a] = drop[a].min(floor[k].saturating_sub(lens[b] + limbs));
+                drop[b] = drop[b].min(floor[k].saturating_sub(lens[a] + limbs));
+            }
+        }
+        let (mut cut_forms, mut base) = ([Form::<I>::zero(); O], *cut);
+        for k in 0..O {
+            for (a, b, _, limbs) in kept(k) {
+                base[k] = base[k].min(limbs + drop[a] + drop[b]);
+            }
+            for (a, b, c, limbs) in kept(k) {
+                let up = (limbs + drop[a] + drop[b] - base[k]) as u64;
+                cut_forms[k].0[a][b] = Some(Coef { sh: 64 * up + c.sh % 64, neg: c.neg });
+            }
+        }
+        let floor = std::array::from_fn(|k| floor[k].saturating_sub(base[k]));
+        BatchWindows { drop, forms: cut_forms, base, floor }
+    }
+}
+
+// The low limbs each output's buffer leaves out of its full length, for inputs of the lengths
+// given: 0 for an output in full, more for a window.
+pub(crate) fn batch_cuts<const I: usize, const O: usize>(
+    given: &[usize; I],
+    forms: &[Form<I>; O],
+    out_lens: &[usize; O],
+) -> [usize; O] {
+    let full = batch_lens_of(given, forms);
+    std::array::from_fn(|k| full[k].saturating_sub(out_lens[k]))
+}
+
+// batch_cuts for a call whose trimmed inputs' live terms are `live`, which give the full lengths
+// with no walk of the forms unless an input came with zero limbs on top: its windows go by its
+// length as given.
+fn batch_call_cuts<const I: usize, const O: usize>(
+    given: &[usize; I],
+    live: &BatchLive<I, O>,
+    forms: &[Form<I>; O],
+    out_lens: &[usize; O],
+) -> [usize; O] {
+    if *given != live.lens {
+        return batch_cuts(given, forms, out_lens);
+    }
+    let full = live.out_lens();
+    std::array::from_fn(|k| full[k].saturating_sub(out_lens[k]))
+}
+
+// A call with windows as it is run: the windows, the cut inputs (each trimmed input's limbs above
+// those it loses) and their live terms under the cut forms.
+type BatchCut<'a, const I: usize, const O: usize> =
+    (BatchWindows<I, O>, [&'a [u64]; I], BatchLive<I, O>);
+
+fn batch_cut<'a, const I: usize, const O: usize>(
+    inputs: &[&'a [u64]; I],
+    lens: &[usize; I],
+    forms: &[Form<I>; O],
+    cut: &[usize; O],
+) -> BatchCut<'a, I, O> {
+    let win = BatchWindows::new(lens, forms, cut);
+    let cut_inputs: [&[u64]; I] = std::array::from_fn(|i| &inputs[i][win.drop[i]..]);
+    let live = BatchLive::new(&win.forms, &cut_inputs.map(|x| x.len()));
+    (win, cut_inputs, live)
+}
+
+// A batch's components: for each c, its outputs, the first of them and whether it is one product.
+type BatchGroup<const O: usize> = ([bool; O], usize, bool);
+
+fn batch_group<const I: usize, const O: usize>(
+    live: &BatchLive<I, O>,
+    group: &[Option<usize>; O],
+    c: usize,
+) -> Option<BatchGroup<O>> {
+    let member = group.map(|g| g == Some(c));
+    let first = member.iter().position(|&m| m)?;
+    let single = member.iter().filter(|&&m| m).count() == 1 && live.of(first).len() == 1;
+    Some((member, first, single))
+}
+
+// A batch's components, each on its way: the call's own batch, or its cut inputs' under windows,
+// where `floor` is the limb each output is computed from (BatchWindows; 0 for one in full).
+// Returns each output's sign and route.
+fn batch_run<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    live: &BatchLive<I, O>,
+    floor: &[usize; O],
+    outputs: &mut [&mut [u64]; O],
+    forced: Option<BatchSplit<I>>,
+    kn: &BatchKnobs,
+    picks: &[Option<BatchPick<I, O>>; I],
+) -> [(bool, BatchRoute); O] {
+    let group = batch_components(live);
+    let mut done = [(false, BatchRoute::Terms); O];
+    for k in (0..O).filter(|&k| group[k].is_none()) {
+        outputs[k].fill(0);
+    }
+    for c in 0..I {
+        let Some((member, first, single)) = batch_group(live, &group, c) else {
+            continue;
+        };
+        // One product in full: straight from the product's entry.
+        if single && floor[first] == 0 {
+            let term = live.of(first)[0];
+            let neg = batch_single(inputs, term, outputs[first], mul_dyn, sqr_dyn);
+            done[first] = (neg, BatchRoute::Single);
+            continue;
+        }
+        let part = &*live.only(&member);
+        // One product as a window is its high product, which term by term makes.
+        let pick = match (single, picks[c], forced) {
+            (true, ..) => BatchPick::Terms,
+            (_, Some(pick), _) => pick,
+            (_, None, Some(split)) => BatchPick::Fft(fft_shape(inputs, part, split)),
+            (_, None, None) => batch_pick(inputs, forms, &member, part, kn, floor),
+        };
+        let ran = match pick {
+            BatchPick::Terms => {
+                let route = if single { BatchRoute::Single } else { BatchRoute::Terms };
+                batch_terms_dyn(inputs, forms, outputs, &member, floor).map(|neg| (neg, route))
+            }
+            BatchPick::Ntt(ntt) => {
+                ntt_batch_dyn(inputs, part, outputs, &ntt, kn.par.1).map(|neg| (neg, BatchRoute::Ntt))
+            }
+            BatchPick::Fft(fft) => {
+                fft_batch_checked(inputs, forms, part, outputs, &fft, true, kn.par.0, Some(kn.par.1))
+            }
+        };
+        for k in (0..O).filter(|&k| member[k]) {
+            done[k] = ran[k];
+        }
+    }
+    done
+}
+
+/// Plain products that share operands, planned for shared transforms: what `batch_products`
+/// found worth doing, to `run` on the operands it was made for.
+pub struct BatchProducts<const I: usize, const O: usize> {
+    forms: [Form<I>; O],
+    // The operands the plan was made for, as its shapes read them: their limbs, with the live
+    // terms, and their top limbs.
+    live: BatchLive<I, O>,
+    tops: [u64; I],
+    picks: [Option<BatchPick<I, O>>; I],
+    kn: BatchKnobs<'static>,
+}
+
+/// For a caller with plain products that share operands and its own way to multiply them:
+/// product k is `inputs[pairs[k].0]` x `inputs[pairs[k].1]`. Some when a group that shares an
+/// operand is cheaper on shared transforms, by `batch_mul_dyn`'s pick; None otherwise, and the
+/// caller multiplies as it would have. Nothing is multiplied here, and under the dispatcher's
+/// floor only the inputs' lengths are read. Inputs must be trimmed.
+pub fn batch_products<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    pairs: [(usize, usize); O],
+) -> Option<BatchProducts<I, O>> {
+    if batch_products_floored(&inputs.map(|x| x.len()), &pairs, k::batch::terms_to()) {
+        return None;
+    }
+    batch_products_at(inputs, pairs, BatchKnobs::read())
+}
+
+// Whether every one of `pairs` is under the floor, by the operands' lengths: O products on O
+// outputs and their operands never have more terms than transforms.
+fn batch_products_floored<const I: usize, const O: usize>(
+    lens: &[usize; I],
+    pairs: &[(usize, usize); O],
+    terms_to: usize,
+) -> bool {
+    let longest = pairs.iter().map(|&(a, b)| lens[a].max(lens[b])).max();
+    batch_terms_at(longest.unwrap_or(0), O, O + 1, (terms_to, 0))
+}
+
+// A plan's forms, live terms and picks, and its predicted ns where `priced` asks.
+type BatchPlan<const I: usize, const O: usize> =
+    ([Form<I>; O], BatchLive<I, O>, [Option<BatchPick<I, O>>; I], f64);
+
+// batch_products' plan for operands of these lengths and top limbs: each group that isn't one
+// product at the dispatcher's pick, and with `priced` the ns of it all. None under the floor,
+// and where no group shares. A plan and its price in a cost model are this one walk.
+#[inline]
+fn batch_products_plan<const I: usize, const O: usize>(
+    lens: &[usize; I],
+    tops: &[u64; I],
+    pairs: [(usize, usize); O],
+    kn: &BatchKnobs,
+    priced: bool,
+) -> Option<BatchPlan<I, O>> {
+    if batch_products_floored(lens, &pairs, kn.terms_to) {
+        return None;
+    }
+    let mut forms = [Form::<I>::zero(); O];
+    for (form, (a, b)) in forms.iter_mut().zip(pairs) {
+        form.0[a.min(b)][a.max(b)] = Some(Coef::ONE);
+    }
+    let live = BatchLive::new(&forms, lens);
+    let group = batch_components(&live);
+    let (mut picks, mut ns) = ([None; I], 0.0);
+    for (c, pick) in picks.iter_mut().enumerate() {
+        match batch_group(&live, &group, c) {
+            None => {}
+            Some((_, first, true)) if priced => {
+                let (a, b, _) = live.of(first)[0];
+                ns += match a == b {
+                    true => kn.sqr_ns(lens[a]),
+                    false => kn.mul_ns(lens[a], lens[b]),
+                };
+            }
+            Some((_, _, true)) => {}
+            Some((member, _, false)) => {
+                let part = &*live.only(&member);
+                let (picked, price) = batch_decide(tops, &forms, &member, part, kn, priced, &[0; O]);
+                *pick = Some(picked);
+                ns += price;
+            }
+        }
+    }
+    let shares = |p: &Option<BatchPick<I, O>>| matches!(p, Some(BatchPick::Fft(_) | BatchPick::Ntt(_)));
+    picks.iter().any(shares).then_some((forms, live, picks, ns))
+}
+
+/// `batch_products` at explicit knobs.
+pub(crate) fn batch_products_at<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    pairs: [(usize, usize); O],
+    kn: BatchKnobs<'static>,
+) -> Option<BatchProducts<I, O>> {
+    let lens = inputs.map(|x| x.len());
+    let tops = batch_tops(inputs, &lens);
+    let (forms, live, picks, _) = batch_products_plan(&lens, &tops, pairs, &kn, false)?;
+    Some(BatchProducts { forms, live, tops, picks, kn })
+}
+
+impl<const I: usize, const O: usize> BatchProducts<I, O> {
+    /// The products, on the plan's transforms: output k zero above its product, in a buffer of
+    /// its two operands' limbs together or more. `inputs` are the ones the plan was made for: its
+    /// shapes are theirs, so others are refused.
+    pub fn run(&self, inputs: [&[u64]; I], mut outputs: [&mut [u64]; O]) {
+        let lens = inputs.map(|x| x.len());
+        assert!(
+            lens == self.live.lens && batch_tops(&inputs, &lens) == self.tops,
+            "a plan runs on the operands it was made for"
+        );
+        let full = self.live.out_lens();
+        assert!((0..O).all(|k| outputs[k].len() >= full[k]), "a plan's outputs are in full");
+        batch_run(&inputs, &self.forms, &self.live, &[0; O], &mut outputs, None, &self.kn, &self.picks);
+    }
+}
+
+/// The predicted ns of the plan `batch_products` would make for operands of these lengths, each
+/// full to its top limb: a group on shared transforms at the batch's equation, the rest at their
+/// products' prices. None where it would make no plan. For a cost model with no operands yet
+/// (binary splitting's merges); the pick is `batch_products`'s up to the top limbs' bits.
+pub fn batch_products_ns<const I: usize, const O: usize>(
+    lens: &[usize; I],
+    pairs: [(usize, usize); O],
+    kn: &BatchKnobs,
+) -> Option<f64> {
+    batch_products_plan(lens, &[u64::MAX; I], pairs, kn, true).map(|plan| plan.3)
+}
+
+// A component that is one product: ±2^sh x_a x_b from the product or square entry, straight into
+// out above the shift's limbs. Returns its sign, which is the term's, as the product isn't zero.
+fn batch_single<const I: usize>(
+    inputs: &[&[u64]; I],
+    (a, b, c): (usize, usize, Coef),
+    out: &mut [u64],
+    mul: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
+    sqr: impl Fn(&[u64], &mut [u64]) -> u64,
+) -> bool {
+    let (off, bit) = split_sh(c.sh);
+    let (low, region) = out.split_at_mut(off);
+    low.fill(0);
+    let top = match a == b {
+        true => sqr(inputs[a], region),
+        false => mul(inputs[a], inputs[b], region),
+    };
+    let carry = shl_buf(region, bit);
+    debug_assert!(top == 0 && carry == 0, "an output too short for its form");
+    c.neg
+}
+
+/// The FFT batch engine: every output k = its form's value on transforms the outputs share.
+/// Returns each output's sign (true: negative); the buffer holds its magnitude, zero above it,
+/// and must have [`batch_out_lens`] limbs or more. Inputs need not be trimmed.
+///
+/// It runs on the 16-bit FFT while [`fft_batch_sound`] holds, with [`fft_entry`]'s checks; an
+/// output that fails one is redone term by term, as is any other batch (`mul_dyn`, `sqr_dyn`).
+pub fn fft_batch_mul<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+) -> [bool; O] {
+    let fft_par = k::batch::fft_par();
+    fft_batch_mul_at(inputs, forms, outputs, BatchSplit::Solved, true, true, fft_par)
+        .map(|(neg, _)| neg)
+}
+
+// How an output was come by: a single product's own entry; a shared transform's own (the FFT's;
+// the NTT's; the NTT's with a prime's transform wrapped at the size its static buffers hold);
+// term by term from the start; or redone after the fold check or the residue check refused the
+// FFT's, term by term, or on the NTT (NttRedo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchRoute {
+    Single,
+    Fft,
+    Ntt,
+    NttWrapped,
+    Terms,
+    FoldRedo,
+    ResidueRedo,
+    NttRedo,
+}
+
+// The FFT batch with its checks and its redo, for trimmed inputs and a shape with a live term,
+// `live` holding the batch's live terms and no others': each output's sign and route. An output
+// the fold check or the residue check refuses is redone, on the NTT batch where `ntt_par`
+// (`mul.ntt_par`) is given and that is sound (NttRedo), else term by term, its route then the
+// check that refused it. An output with no live term is left alone and reads as Fft.
+fn fft_batch_checked<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    live: &BatchLive<I, O>,
+    outputs: &mut [&mut [u64]; O],
+    shape: &BatchShape<I, O>,
+    fold: bool,
+    fft_par: usize,
+    ntt_par: Option<usize>,
+) -> [(bool, BatchRoute); O] {
+    let done = fft_batch(inputs, live, outputs, shape, fold, fft_par);
+    let residues = FFT_RESIDUES.then(|| inputs.map(Residues::of));
+    let mut ran: [(bool, BatchRoute); O] = std::array::from_fn(|k| match done[k].0 {
+        _ if shape.base[k].is_none() => (false, BatchRoute::Fft),
+        None => (false, BatchRoute::FoldRedo),
+        Some(neg) => {
+            let right = residues.as_ref().map_or(true, |r| {
+                batch_residues_agree(r, live.of(k), outputs[k], neg)
+            });
+            if !right {
+                note_residue_reroute();
+            }
+            match right {
+                true => (neg, BatchRoute::Fft),
+                false => (neg, BatchRoute::ResidueRedo),
+            }
+        }
+    });
+    let redo = ran.map(|(_, route)| route != BatchRoute::Fft);
+    if redo.contains(&true) {
+        let again = &*live.only(&redo);
+        let ntt = ntt_par
+            .map(|par| (ntt_shape(inputs, again, BatchSplit::Solved), par))
+            .filter(|(ntt, _)| ntt.sound);
+        let signs = match &ntt {
+            Some((ntt, par)) => ntt_batch_dyn(inputs, again, outputs, ntt, *par),
+            None => batch_terms_dyn(inputs, forms, outputs, &redo, &[0; O]),
+        };
+        for k in (0..O).filter(|&k| redo[k]) {
+            note_reroute();
+            ran[k].0 = signs[k];
+            if ntt.is_some() {
+                ran[k].1 = BatchRoute::NttRedo;
+            }
+        }
+    }
+    ran
+}
+
+// fft_batch_mul with its two guards optional and each output's route, for the tests: without
+// `gate` a batch outside fft_batch_sound takes the FFT too, and without `fold` the fold check
+// redoes nothing, leaving the residue check alone. `split` forces how the shifts are split
+// (BatchSplit::Scaled is the way past the bound at a size schoolbook still checks). `fft_par` is
+// an explicit `batch.fft_par`: 0 puts every transform on the pool, usize::MAX none.
+pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    split: BatchSplit<I>,
+    gate: bool,
+    fold: bool,
+    fft_par: usize,
+) -> [(bool, BatchRoute); O] {
+    let inputs = batch_trimmed(inputs, forms, &outputs);
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let shape = fft_shape(&inputs, &live, split);
+    if shape.digits == 0 || (gate && !shape.sound) {
+        let signs = batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], &[0; O]);
+        return signs.map(|neg| (neg, BatchRoute::Terms));
+    }
+    batch_clear_empty(&mut outputs, &shape);
+    fft_batch_checked(&inputs, forms, &live, &mut outputs, &shape, fold, fft_par, None)
+}
+
+/// [`fft_batch_mul`] without any check or redo, at any size the memory holds: the FFT's own
+/// outputs, which may be wrong outside [`fft_batch_sound`], and each one's rounding. For the
+/// precision probe and the tests.
+#[doc(hidden)]
+pub fn fft_batch_mul_raw<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+) -> ([bool; O], [FftRounding; O]) {
+    fft_batch_mul_raw_at(inputs, forms, outputs, BatchSplit::Solved)
+}
+
+/// [`fft_batch_mul_raw`] under a given split of the shifts ([`fft_batch_shape_at`]).
+/// [`BatchSplit::Scaled`] leaves every leftover bit of a term's shift as scale, which is how the
+/// probe and the tests walk a batch's coefficients past the bound.
+#[doc(hidden)]
+pub fn fft_batch_mul_raw_at<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+    split: BatchSplit<I>,
+) -> ([bool; O], [FftRounding; O]) {
+    fft_batch_mul_raw_par_at(inputs, forms, outputs, split, k::batch::fft_par())
+}
+
+// fft_batch_mul_raw_at at an explicit `batch.fft_par`, for the tests: the pool's outputs and
+// roundings are the loop's.
+pub(crate) fn fft_batch_mul_raw_par_at<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    split: BatchSplit<I>,
+    fft_par: usize,
+) -> ([bool; O], [FftRounding; O]) {
+    let inputs = batch_trimmed(inputs, forms, &outputs);
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let shape = fft_shape(&inputs, &live, split);
+    if shape.digits == 0 {
+        outputs.iter_mut().for_each(|out| out.fill(0));
+        return ([false; O], [FftRounding::default(); O]);
+    }
+    batch_clear_empty(&mut outputs, &shape);
+    let done = fft_batch(&inputs, &live, &mut outputs, &shape, false, fft_par);
+    (
+        done.map(|(neg, _)| neg.expect("the raw entry never trips")),
+        done.map(|(_, rounding)| rounding),
+    )
+}
+
+/// A batch term by term at any shape, with no transform shared, on the dynamic products: the path
+/// a batch outside [`fft_batch_sound`] takes. For the tests and the probes.
+#[doc(hidden)]
+pub fn batch_mul_terms_dyn<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+) -> [bool; O] {
+    let inputs = batch_trimmed(inputs, forms, &outputs);
+    batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], &[0; O])
+}
+
+/// [`batch_mul_terms_dyn`] from a floor: output k is computed only from its limb `floor[k]` up,
+/// its limbs under that left alone, a product read as its high product from the lowest limb an
+/// output reads. What the dispatcher runs on the cut inputs of a call with windows, alone: off
+/// by under a limb of its two lowest, in a buffer of [`batch_out_lens`] limbs. For the tests
+/// and the tuner.
+#[doc(hidden)]
+pub fn batch_mul_terms_from_dyn<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    floor: &[usize; O],
+) -> [bool; O] {
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], floor)
+}
+
+// The NTT batch engines: the same batch on the three primes' transforms, exact inside
+// ntt_batch_sound. A digit is a whole limb, so a term's shift splits as on the FFT with 64 for
+// 16 (BatchShape), and what is left is the constant 2^rho mod p. An output's coefficients are
+// signed sums, which a bias keeps inside what the primes' product tells apart
+// (ntt_batch_accumulate).
+
+// NTT_COEF_ROOM's claim on the primes: their product is past 2^187.
+const _: () = assert!(
+    ((<P1 as NTTPrime>::P as u128 * <P2 as NTTPrime>::P as u128) >> 125) != 0
+        && (<P3 as NTTPrime>::P >> 62) != 0
+);
+
+// The most limbs a batch's coefficients span on the NTT: the largest transform all three primes
+// have, so find_ntt_size has an answer for each up to it.
+pub(crate) const NTT_BATCH_MAX_SIZE: u64 = {
+    let (a, b, c) = (
+        <P1 as NTTPrime>::MAX_SIZE,
+        <P2 as NTTPrime>::MAX_SIZE,
+        <P3 as NTTPrime>::MAX_SIZE,
+    );
+    let least = if a < b { a } else { b };
+    if least < c {
+        least
+    } else {
+        c
+    }
+};
+
+// A prime's transform size for a static batch that spans these limbs: its size for the span where
+// that is inside N, and otherwise its largest inside N, which is short of the span, so that the
+// batch wraps there (ntt_batch_unwrap).
+fn ntt_batch_static_size<const N: usize, P: NTTPrime>(span: usize) -> usize {
+    match find_ntt_size::<P>(span) {
+        n if n <= N => n,
+        _ => find_ntt_size_for_split::<N, P>(),
+    }
+}
+
+// A batch's shape on the NTT under a given split of its shifts: `digits` is the limbs its
+// coefficients span.
+#[doc(hidden)]
+pub fn ntt_batch_shape_at<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    split: BatchSplit<I>,
+) -> BatchShape<I, O> {
+    ntt_shape(inputs, &BatchLive::of_inputs(inputs, forms), split)
+}
+
+// ntt_batch_shape_at on a batch's live terms.
+fn ntt_shape<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    split: BatchSplit<I>,
+) -> BatchShape<I, O> {
+    batch_shape_for(&NTT_DIGITS, inputs, live, split, NTT_BATCH_MAX_SIZE)
+}
+
+// The shape of a batch on the NTT, under the pre-shifts that leave its terms the least to scale.
+#[doc(hidden)]
+pub fn ntt_batch_shape<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+) -> BatchShape<I, O> {
+    ntt_batch_shape_at(inputs, forms, BatchSplit::Solved)
+}
+
+/// Whether the NTT engines run a batch on shared transforms: every output's coefficients stay
+/// under 2^186 either side of zero, counting a term's limb products (the limbs of the shorter of
+/// its operands) 2^rho times for the rho bits of shift its inputs' pre-shifts couldn't take
+/// (`NTT_COEF_ROOM`). A soundness limit, never a knob. A batch outside it goes term by term.
+#[doc(hidden)]
+pub fn ntt_batch_sound<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+) -> bool {
+    ntt_batch_shape(inputs, forms).sound
+}
+
+// A term as a prime's transform fuses it: (a, b, negative, d limbs of twiddle, rho bits of scale).
+type NttTerm = (usize, usize, bool, usize, u32);
+
+// Output k's live terms as the NTT fuses them.
+fn ntt_batch_fused<'a, const I: usize, const O: usize>(
+    shape: &'a BatchShape<I, O>,
+    live: &'a BatchLive<I, O>,
+    k: usize,
+) -> impl Iterator<Item = NttTerm> + 'a {
+    batch_fused(shape, live, k).map(|(a, b, neg, rest)| {
+        let (d, rho) = split_sh(rest);
+        (a, b, neg, d, rho as u32)
+    })
+}
+
+// Each operand a live term reads, forward once at n points into its slot of spectra.
+fn ntt_batch_spectra<P: NTTPrime, const I: usize>(
+    tw: &impl NTTTwidles<P>,
+    n: usize,
+    ys: &[&[u64]; I],
+    slot: &[usize; I],
+    spectra: &mut [u64],
+    scratch: &mut [u64],
+) {
+    for (i, x) in batch_read(slot).zip(spectra.chunks_exact_mut(n)) {
+        ntt_batch_spectrum(tw, ys[i], x, scratch);
+    }
+}
+
+// One operand forward at x's points, into x. An operand longer than that wraps onto itself, as
+// its coefficients do in a cyclic product of that length.
+fn ntt_batch_spectrum<P: NTTPrime>(
+    tw: &impl NTTTwidles<P>,
+    y: &[u64],
+    x: &mut [u64],
+    scratch: &mut [u64],
+) {
+    let x: &mut [Montgomery<P>] = unsafe { std::mem::transmute(x) };
+    let scratch: &mut [Montgomery<P>] = unsafe { std::mem::transmute(scratch) };
+    let mut chunks = y.chunks(x.len());
+    let first = chunks.next().unwrap_or(&[]);
+    for (x, &limb) in x.iter_mut().zip(first) {
+        *x = Montgomery::to(limb);
+    }
+    x[first.len()..].fill(Montgomery::ZERO);
+    for chunk in chunks {
+        for (x, &limb) in x.iter_mut().zip(chunk) {
+            *x += Montgomery::to(limb);
+        }
+    }
+    ntt::<P, NTTForward>(x, 1, tw, scratch);
+}
+
+// One output's n cyclic coefficients mod P, into res[..n]: its terms' products summed in the
+// spectrum, A_a[j] A_b[j] w^(d j) (±2^rho), and one inverse. The spectrum is in natural order and
+// the table holds every power of w, so the twiddle is the table read at a stride of d. The
+// coefficients are left times n, in Montgomery form, as a product's convolution leaves them.
+fn ntt_batch_output<P: NTTPrime, const I: usize>(
+    tw: &impl NTTTwidles<P>,
+    n: usize,
+    slot: &[usize; I],
+    spectra: &[u64],
+    terms: impl Iterator<Item = NttTerm>,
+    res: &mut [u64],
+    scratch: &mut [u64],
+) {
+    let spectra: &[Montgomery<P>] = unsafe { std::mem::transmute(spectra) };
+    let scratch: &mut [Montgomery<P>] = unsafe { std::mem::transmute(scratch) };
+    let y: &mut [Montgomery<P>] = unsafe { std::mem::transmute(&mut res[..n]) };
+    y.fill(Montgomery::ZERO);
+    let mut any = false;
+    for (a, b, neg, d, rho) in terms {
+        any = true;
+        let (sa, sb) = (&spectra[slot[a] * n..][..n], &spectra[slot[b] * n..][..n]);
+        let pairs = y.iter_mut().zip(sa.iter().zip(sb));
+        let scale = Montgomery::<P>::to(1 << rho);
+        let scale = if neg { -scale } else { scale };
+        match (d % n, rho) {
+            (0, 0) if neg => pairs.for_each(|(y, (&a, &b))| *y -= a * b),
+            (0, 0) => pairs.for_each(|(y, (&a, &b))| *y += a * b),
+            (0, _) => pairs.for_each(|(y, (&a, &b))| *y += a * b * scale),
+            (d, _) => {
+                let [turn] = tw.twidles_iter::<1, NTTForward>(d);
+                let turned = pairs.zip(turn);
+                match (rho, neg) {
+                    (0, false) => turned.for_each(|((y, (&a, &b)), w)| *y += a * b * w),
+                    (0, true) => turned.for_each(|((y, (&a, &b)), w)| *y -= a * b * w),
+                    _ => turned.for_each(|((y, (&a, &b)), w)| *y += a * b * (w * scale)),
+                }
+            }
+        }
+    }
+    if any {
+        ntt::<P, NTTBackward>(y, 1, tw, scratch);
+    }
+}
+
+// An output's residues, each prime's times the size its transform declares, to the output's
+// working sum (batch_finish's acc), in two's complement mod B^acc.len(). A coefficient is a
+// signed sum, which the CRT can't return, so each gets 2^186 = NTT_COEF_ROOM B^2 first (it is
+// under that either side of zero), the limbs are summed as a product's are, and the 2^186s come
+// off together.
+fn ntt_batch_accumulate(res: [&mut [u64]; 3], sizes: [usize; 3], span: usize, acc: &mut [u64]) {
+    // 2^186 as a prime's residue carries it: times the transform's size, in Montgomery form.
+    fn bias<P: NTTPrime>(n: usize) -> u64 {
+        (Montgomery::<P>::to(2).pow(186) * Montgomery::to(n as u64)).val
+    }
+    // A coefficient at or past acc's top adds nothing to it. What a lower one carries past the
+    // top is dropped, with its share of the bias.
+    let live = span.min(acc.len());
+    let [r1, r2, r3] = res;
+    let (r1, r2, r3) = (&mut r1[..live], &mut r2[..live], &mut r3[..live]);
+    // The bias goes on as each coefficient is read for the CRT, in the same pass.
+    let crt = CRT.scaled(sizes[0], sizes[1], sizes[2]);
+    let (b1, b2, b3) = (bias::<P1>(sizes[0]), bias::<P2>(sizes[1]), bias::<P3>(sizes[2]));
+    for ((r1, r2), r3) in r1.iter_mut().zip(&mut *r2).zip(&mut *r3) {
+        [*r1, *r2, *r3] = crt.limbs(
+            add_mod(*r1, b1, P1::P),
+            add_mod(*r2, b2, P2::P),
+            add_mod(*r3, b3, P3::P),
+        );
+    }
+    acc[live..].fill(0);
+    ntt_sum_limbs(r1, r2, r3, acc);
+    let mut borrow = false;
+    for (j, limb) in acc.iter_mut().enumerate().skip(2) {
+        let bias = if j < live + 2 { NTT_COEF_ROOM } else { 0 };
+        let (d, b1) = limb.overflowing_sub(bias);
+        let (d, b2) = d.overflowing_sub(borrow as u64);
+        (*limb, borrow) = (d, b1 | b2);
+    }
+}
+
+// One prime's share of a dynamic batch at n points: each output's coefficients mod P into its n
+// limbs of res, an output after another, on this thread's table. Past `ntt_par` points
+// (`mul.ntt_par`, the gate of a product's two forward transforms) each operand's transform is a
+// task on the pool, and then each output's sum and inverse.
+fn ntt_batch_dyn_prime<P: NTTPrime, It, const I: usize>(
+    cache: &'static LocalKey<DynNTTCache<P>>,
+    n: usize,
+    ys: &[&[u64]; I],
+    slot: &[usize; I],
+    used: usize,
+    terms: &(impl Fn(usize) -> It + Sync),
+    res: &mut [u64],
+    ntt_par: usize,
+) where
+    It: Iterator<Item = NttTerm>,
+{
+    let tw = &dyn_ntt_table(cache, n);
+    let par = n > ntt_par;
+    let mut guard = DynScratch::acquire();
+    let spectra = guard.get(used * n);
+    let helpers = |tasks: usize| if par { tasks.saturating_sub(1) } else { 0 };
+    each_task(helpers(used), spectra.chunks_exact_mut(n).zip(batch_read(slot)), |(x, i), guard| {
+        ntt_batch_spectrum(tw, ys[i], x, guard.get(ntt_scratch_len(n)))
+    });
+    let spectra = &*spectra;
+    let outs = res.chunks_exact_mut(n).enumerate();
+    each_task(helpers(outs.len()), outs, |(k, res), guard| {
+        ntt_batch_output(tw, n, slot, spectra, terms(k), res, guard.get(ntt_scratch_len(n)))
+    });
+}
+
+// The batch on shared NTTs, for trimmed inputs and a sound shape with a live term: each output's
+// sign. Each prime's transform is its own size for the span, as a product's is. `ntt_par` is
+// `mul.ntt_par`: past it a prime's transforms are tasks on the pool (ntt_batch_dyn_prime), and
+// past it in limbs of span each output's CRT, working sum and write is one.
+fn ntt_batch_dyn<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    outputs: &mut [&mut [u64]; O],
+    shape: &BatchShape<I, O>,
+    ntt_par: usize,
+) -> [bool; O] {
+    let (slot, used) = batch_slots(live);
+    let mut copies = DynScratch::acquire();
+    let bufs = copies.get_splits(batch_copy_lens(inputs, &slot, shape));
+    let ys = batch_operands(inputs, bufs, &shape.pre);
+
+    let span = shape.digits as usize;
+    let ns = ntt_sizes(span);
+    let terms = |k: usize| ntt_batch_fused(shape, live, k);
+    // Each prime's residues, an output after another.
+    let mut res_guard = DynScratch::acquire();
+    let [r1, r2, r3] = res_guard.get_splits(ns.map(|n| O * n));
+    join3(
+        span > k::mul::ntt_par_conv(),
+        || ntt_batch_dyn_prime(&DYN_NTT_CACHE_P1, ns[0], &ys, &slot, used, &terms, r1, ntt_par),
+        || ntt_batch_dyn_prime(&DYN_NTT_CACHE_P2, ns[1], &ys, &slot, used, &terms, r2, ntt_par),
+        || ntt_batch_dyn_prime(&DYN_NTT_CACHE_P3, ns[2], &ys, &slot, used, &terms, r3, ntt_par),
+    );
+
+    let mut negs = [false; O];
+    let tasks = outputs
+        .iter_mut()
+        .zip(&mut negs)
+        .zip(r1.chunks_exact_mut(ns[0]))
+        .zip(r2.chunks_exact_mut(ns[1]))
+        .zip(r3.chunks_exact_mut(ns[2]))
+        .zip(shape.base)
+        .enumerate()
+        .filter_map(|(k, (((((out, neg), c1), c2), c3), base))| {
+            base.map(|base| (k, base, &mut **out, neg, [c1, c2, c3]))
+        });
+    let helpers = if span > ntt_par { shape.outs().saturating_sub(1) } else { 0 };
+    // Each output's residues to its limbs: the CRT, the working sum and the write.
+    each_task(helpers, tasks, |(k, base, out, neg, res), guard| {
+        let moves = (base, shape.down[k]);
+        let acc = guard.get(batch_acc_len(out, moves));
+        ntt_batch_accumulate(res, ns, span, acc);
+        *neg = batch_finish(acc, out, moves);
+    });
+    // Debug builds check each output by its residues mod the NTT primes, as mul_dyn checks an NTT
+    // product.
+    #[cfg(debug_assertions)]
+    {
+        let residues = inputs.map(Residues::of);
+        for k in (0..O).filter(|&k| shape.base[k].is_some()) {
+            assert!(
+                batch_residues_agree(&residues, live.of(k), outputs[k], negs[k]),
+                "the NTT batch's output {k} fails its residue check"
+            );
+        }
+    }
+    negs
+}
+
+// An output with no live term is zero. The cores leave such an output alone, as it may be another
+// component's, so an entry that runs one core over a whole call clears them.
+fn batch_clear_empty<const I: usize, const O: usize>(
+    outputs: &mut [&mut [u64]; O],
+    shape: &BatchShape<I, O>,
+) {
+    for (out, base) in outputs.iter_mut().zip(&shape.base) {
+        if base.is_none() {
+            out.fill(0);
+        }
+    }
+}
+
+/// The dynamic NTT batch engine: [`fft_batch_mul`]'s contract on the three primes' transforms,
+/// exact, with nothing to redo. It runs on the NTT while [`ntt_batch_sound`] holds, and term by
+/// term otherwise (`mul_dyn`, `sqr_dyn`). Debug builds assert each NTT output against the residue
+/// verifier, as `mul_dyn` does an NTT product.
+pub fn ntt_batch_mul_dyn<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+) -> [bool; O] {
+    let ntt_par = k::mul::ntt_par();
+    ntt_batch_mul_dyn_at(inputs, forms, outputs, BatchSplit::Solved, ntt_par).map(|(neg, _)| neg)
+}
+
+// ntt_batch_mul_dyn under a given split of the shifts (ntt_batch_shape_at) and at an explicit
+// `mul.ntt_par` (0: every transform and output a task on the pool; usize::MAX: none), with each
+// output's route beside its sign, for the tests.
+pub(crate) fn ntt_batch_mul_dyn_at<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    split: BatchSplit<I>,
+    ntt_par: usize,
+) -> [(bool, BatchRoute); O] {
+    let inputs = batch_trimmed(inputs, forms, &outputs);
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let shape = ntt_shape(&inputs, &live, split);
+    if shape.digits == 0 || !shape.sound {
+        let signs = batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], &[0; O]);
+        return signs.map(|neg| (neg, BatchRoute::Terms));
+    }
+    batch_clear_empty(&mut outputs, &shape);
+    ntt_batch_dyn(&inputs, &live, &mut outputs, &shape, ntt_par).map(|neg| (neg, BatchRoute::Ntt))
+}
+
+// What a transform wrapped at m, short of its span, lost: res[k][i] holds c_i + c_(i+m) for the
+// true coefficients c. Those from m up depend only on the operands' top limbs (a term spanning s
+// reaches them through the top s - m of each), so a small batch on those top slices, each term
+// twiddled to bring its own cut to one index `cut`, gives c_m, c_(m+1), ... from there up. Each
+// goes in at its place and comes off the wrapped one, leaving res[k][..span] the true
+// coefficients times m.
+fn ntt_batch_unwrap<const N: usize, P: NTTPrime, It, const I: usize, const O: usize>(
+    m: usize,
+    span: usize,
+    ys: &[&[u64]; I],
+    terms: &impl Fn(usize) -> It,
+    spectra: &mut [u64],
+    res: &mut [&mut [u64]; O],
+    scratch: &mut [u64],
+) where
+    It: Iterator<Item = NttTerm>,
+{
+    // A term's limbs past m, where it has any.
+    let past = |&(a, b, _, d, _): &NttTerm| {
+        (ys[a].len() + ys[b].len() - 1 + d)
+            .checked_sub(m)
+            .filter(|&h| h != 0)
+    };
+    let mut top = [0usize; I];
+    for term @ (a, b, ..) in (0..O).flat_map(terms) {
+        if let Some(h) = past(&term) {
+            for i in [a, b] {
+                top[i] = top[i].max(h.min(ys[i].len()));
+            }
+        }
+    }
+    let tops: [&[u64]; I] = std::array::from_fn(|i| &ys[i][ys[i].len() - top[i]..]);
+    let mut used = 0;
+    let slot = top.map(|limbs| match limbs {
+        0 => usize::MAX,
+        _ => {
+            used += 1;
+            used - 1
+        }
+    });
+    // A term's own cut. Negative where the whole term lies past m.
+    let own = |&(a, b, ..): &NttTerm, h: usize| (top[a] + top[b]) as i64 - 1 - h as i64;
+    let cut = (0..O)
+        .flat_map(terms)
+        .filter_map(|t| past(&t).map(|h| own(&t, h)))
+        .fold(0, i64::max);
+    let n = find_ntt_size::<P>(cut as usize + span - m);
+    // Every prime's sizes are close enough together for this at every N (docs/mul.md).
+    assert!(n <= N, "the unwrapping batch fits a static transform");
+    let mut work = StaticScratch::<N, 2>::new();
+    // SAFETY: the table is written by its build, and an output's coefficients before they are
+    // read.
+    let [tw, high] = unsafe { work.get_splits([n, n]) };
+    let tw = SliceNTTTwidles::<P>::build(tw);
+    ntt_batch_spectra(&tw, n, &tops, &slot, spectra, scratch);
+    let scale = Montgomery::<P>::to(m as u64) * Montgomery::<P>::to(n as u64).pow(P::P - 2);
+    for (k, res) in res.iter_mut().enumerate() {
+        let mut moved = terms(k)
+            .filter_map(|term @ (a, b, neg, _, rho)| {
+                past(&term).map(|h| (a, b, neg, (cut - own(&term, h)) as usize, rho))
+            })
+            .peekable();
+        // No term of it passes m: its coefficients from there up are zero.
+        if moved.peek().is_none() {
+            res[m..span].fill(0);
+            continue;
+        }
+        ntt_batch_output(&tw, n, &slot, spectra, moved, high, scratch);
+        let high: &[Montgomery<P>] =
+            unsafe { std::mem::transmute(&high[cut as usize..][..span - m]) };
+        let res: &mut [Montgomery<P>] = unsafe { std::mem::transmute(&mut res[..span]) };
+        let (low, over) = res.split_at_mut(m);
+        for ((low, over), &high) in low.iter_mut().zip(over).zip(high) {
+            let high = high * scale;
+            *over = high;
+            *low -= high;
+        }
+    }
+}
+
+// One prime's share of a static batch at m points (ntt_batch_static_size): each output's true
+// coefficients mod P into res[k][..span], times m. At a size for the span it runs the batch as
+// the dynamic engine does. At one short of the span the coefficients past it wrap, and are
+// unwrapped (ntt_batch_unwrap). On stack scratch, in a frame of its own, so three in a row don't
+// hold three sets of guards: a spectrum an input in N limbs each, and the table with the
+// transforms' scratch (at most 4/5 of a size) in two more.
+#[inline(never)]
+fn ntt_batch_static_prime<const N: usize, P: NTTPrime, It, const I: usize, const O: usize>(
+    m: usize,
+    span: usize,
+    ys: &[&[u64]; I],
+    slot: &[usize; I],
+    terms: &impl Fn(usize) -> It,
+    res: &mut [&mut [u64]; O],
+) where
+    It: Iterator<Item = NttTerm>,
+{
+    let (mut spectra, mut work) = (StaticScratch::<N, I>::new(), StaticScratch::<N, 2>::new());
+    // SAFETY: a spectrum is written whole before a term reads it, the table by its build, and the
+    // transforms write their scratch before reading it, as the pooled scratch needs too.
+    let spectra = unsafe { spectra.get(I * N) };
+    let [tw, scratch] = unsafe { work.get_splits([m, N]) };
+    let tw = SliceNTTTwidles::<P>::build(tw);
+    ntt_batch_spectra(&tw, m, ys, slot, spectra, scratch);
+    for (k, res) in res.iter_mut().enumerate() {
+        ntt_batch_output(&tw, m, slot, spectra, terms(k), res, scratch);
+    }
+    if m < span {
+        ntt_batch_unwrap::<N, P, It, I, O>(m, span, ys, terms, spectra, res, scratch);
+    }
+}
+
+// The batch on shared NTTs in buffers of N limbs, for N of 4 or more, trimmed inputs, outputs
+// within N and a sound shape with a live term whose span is within N: each output's sign and
+// route.
+fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    outputs: &mut [&mut [u64]; O],
+    shape: &BatchShape<I, O>,
+    out_lens: &[usize; O],
+) -> [(bool, BatchRoute); O] {
+    let (slot, _) = batch_slots(live);
+    // A copy is within N: an input a term reads is no longer than the span, which is.
+    let mut copies = StaticScratch::<N, I>::new();
+    // SAFETY: batch_operands writes a copy whole; a prime writes an output's residues to its
+    // span before they are read; and the working sum is written by ntt_batch_accumulate.
+    let mut left = unsafe { copies.rows() }.into_iter();
+    let bufs = batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
+    let ys = batch_operands(inputs, bufs, &shape.pre);
+
+    // Each prime's size: one short of the span is one its batch wraps at.
+    let span = shape.digits as usize;
+    let sizes = [
+        ntt_batch_static_size::<N, P1>(span),
+        ntt_batch_static_size::<N, P2>(span),
+        ntt_batch_static_size::<N, P3>(span),
+    ];
+    let route = match sizes.iter().any(|&m| m < span) {
+        true => BatchRoute::NttWrapped,
+        false => BatchRoute::Ntt,
+    };
+    let terms = |k: usize| ntt_batch_fused(shape, live, k);
+    type Rows<const N: usize, const O: usize> = StaticScratch<N, O>;
+    let (mut res1, mut res2, mut res3) = (Rows::<N, O>::new(), Rows::<N, O>::new(), Rows::<N, O>::new());
+    let (mut res1, mut res2, mut res3) = unsafe { (res1.rows(), res2.rows(), res3.rows()) };
+    let (r1, r2, r3) = (&mut res1, &mut res2, &mut res3);
+    join3(
+        span > k::mul::ntt_par_conv(),
+        || ntt_batch_static_prime::<N, P1, _, I, O>(sizes[0], span, &ys, &slot, &terms, r1),
+        || ntt_batch_static_prime::<N, P2, _, I, O>(sizes[1], span, &ys, &slot, &terms, r2),
+        || ntt_batch_static_prime::<N, P3, _, I, O>(sizes[2], span, &ys, &slot, &terms, r3),
+    );
+    // The working sum is up to four limbs longer than an output, which two buffers hold from
+    // N = 4.
+    let mut acc = StaticScratch::<N, 2>::new();
+    std::array::from_fn(|k| {
+        let Some(base) = shape.base[k] else {
+            return (false, route);
+        };
+        // Past what its form can reach, an output is zero.
+        let (out, tail) = outputs[k].split_at_mut(out_lens[k]);
+        tail.fill(0);
+        let acc = unsafe { acc.get(batch_acc_len(out, (base, shape.down[k]))) };
+        let res = [&mut *res1[k], &mut *res2[k], &mut *res3[k]];
+        ntt_batch_accumulate(res, sizes, span, acc);
+        let neg = batch_finish(acc, out, (base, shape.down[k]));
+        (neg, route)
+    })
+}
+
+/// The static NTT batch engine: [`ntt_batch_mul_dyn`] in buffers of N limbs on the stack.
+/// Returns `CapacityError { min_n }` before touching an output when one's [`batch_out_lens`]
+/// limbs are more than N. A prime whose transform doesn't fit N runs wrapped and is unwrapped
+/// (docs/mul.md). A batch outside [`ntt_batch_sound`], or spanning more than N limbs, goes term
+/// by term (`mul_static`, `sqr_static`).
+pub fn ntt_batch_mul_static<const N: usize, const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+) -> Result<[bool; O], CapacityError> {
+    let done = ntt_batch_mul_static_at::<N, I, O>(inputs, forms, outputs, BatchSplit::Solved)?;
+    Ok(done.map(|(neg, _)| neg))
+}
+
+// ntt_batch_mul_static under a given split of the shifts, with each output's route beside its
+// sign, for the tests.
+pub(crate) fn ntt_batch_mul_static_at<const N: usize, const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    split: BatchSplit<I>,
+) -> Result<[(bool, BatchRoute); O], CapacityError> {
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    let out_lens = batch_tight_lens(&inputs, forms);
+    let longest = out_lens.into_iter().max().unwrap_or(0);
+    if longest > N {
+        return Err(CapacityError { min_n: longest });
+    }
+    debug_assert!(
+        batch_outs_fit(&inputs, forms, &outputs),
+        "outputs are not sized correctly"
+    );
+    // Sound only with a span inside N, the limbs the pre-shifts carry into counted. The working
+    // sum's spare limbs sit with an output's in two buffers of N.
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let shape = batch_shape_for(&NTT_DIGITS, &inputs, &live, split, N as u64);
+    let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;
+    let on_ntt = shape.digits != 0 && shape.sound && N >= spare;
+    if !on_ntt {
+        let signs = batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &[true; O]);
+        return Ok(signs.map(|neg| (neg, BatchRoute::Terms)));
+    }
+    batch_clear_empty(&mut outputs, &shape);
+    Ok(ntt_batch_static::<N, I, O>(
+        &inputs,
+        &live,
+        &mut outputs,
+        &shape,
+        &out_lens,
+    ))
+}
+
+// Whether the batch ntt_batch_unwrap runs fits a transform of `cap` points, for every prime and
+// every span a wrapped batch can have under that cap. Its cut is under twice the limbs past m (a
+// slice has at most those limbs, and a term past m at least one), so it takes under three times
+// them, the most at the longest span.
+#[cfg(test)]
+pub(crate) fn ntt_batch_unwrap_fits(cap: usize) -> bool {
+    fn fits<P: NTTPrime>(cap: usize) -> bool {
+        let m = ntt_size_search::<true>(1, cap, &NTT_RADIX, &P::EXP).unwrap();
+        cap == m || find_ntt_size::<P>(3 * (cap - m) - 2) <= cap
+    }
+    fits::<P1>(cap) && fits::<P2>(cap) && fits::<P3>(cap)
+}
+
+/// The static batch entry: [`batch_mul_dyn`] in buffers of N limbs, for inputs and outputs of at
+/// most N limbs. Returns `CapacityError { min_n }` before touching an output when one's
+/// [`batch_out_lens`] limbs are more than N. A single product goes to `mul_static` or
+/// `sqr_static`; any other group to [`ntt_batch_mul_static`]'s transforms from a span of
+/// `batch.static_ntt` limbs, and term by term below it.
+pub fn batch_mul_static<const N: usize, const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+) -> Result<[bool; O], CapacityError> {
+    let done = batch_mul_static_at::<N, I, O>(inputs, forms, outputs, k::batch::static_ntt())?;
+    Ok(done.map(|(neg, _)| neg))
+}
+
+// Whether a static component that spans `span` limbs takes the NTT batch at an explicit
+// `batch.static_ntt` (invariant 6).
+pub(crate) fn batch_static_ntt_at(span: u64, static_ntt: usize) -> bool {
+    span >= static_ntt as u64
+}
+
+// batch_mul_static at an explicit `batch.static_ntt`, with each output's route beside its sign.
+pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    mut outputs: [&mut [u64]; O],
+    static_ntt: usize,
+) -> Result<[(bool, BatchRoute); O], CapacityError> {
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    let out_lens = batch_tight_lens(&inputs, forms);
+    let longest = out_lens.into_iter().max().unwrap_or(0);
+    if longest > N {
+        return Err(CapacityError { min_n: longest });
+    }
+    debug_assert!(
+        batch_outs_fit(&inputs, forms, &outputs),
+        "outputs are not sized correctly"
+    );
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let group = batch_components(&live);
+    let mut done = [(false, BatchRoute::Terms); O];
+    for k in (0..O).filter(|&k| group[k].is_none()) {
+        outputs[k].fill(0);
+    }
+    for c in 0..I {
+        let Some((member, first, single)) = batch_group(&live, &group, c) else {
+            continue;
+        };
+        if single {
+            let (term, mul, sqr) = (live.of(first)[0], mul_static::<N>, sqr_static::<N>);
+            let neg = batch_single(&inputs, term, outputs[first], mul, sqr);
+            done[first] = (neg, BatchRoute::Single);
+            continue;
+        }
+        let part = &*live.only(&member);
+        let shape = batch_shape_for(&NTT_DIGITS, &inputs, part, BatchSplit::Solved, N as u64);
+        let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;
+        let on_ntt = shape.sound && N >= spare && batch_static_ntt_at(shape.digits, static_ntt);
+        let ran = match on_ntt {
+            true => ntt_batch_static::<N, I, O>(&inputs, part, &mut outputs, &shape, &out_lens),
+            false => batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &member)
+                .map(|neg| (neg, BatchRoute::Terms)),
+        };
+        for k in (0..O).filter(|&k| member[k]) {
+            done[k] = ran[k];
+        }
+    }
+    Ok(done)
+}
+
+/// The fitted runtime equations the dynamic batch dispatcher compares (knobs `batch.*`): each
+/// path's time in ns, in its own form, with constants fitted to its own timings by `cargo tune`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchEq {
+    /// sqr_buf: scale n^2 + row n + shift.
+    pub sqr_school: [f64; 3],
+    /// karatsuba_sqr_entry_dyn: scale n^log2(3) + school n^2.
+    pub sqr_kara: [f64; 2],
+    /// fft_sqr_entry: ns per unit of fft_transform_work at its transform size.
+    pub sqr_fft: f64,
+    /// hi_sqr_buf by rows, then by columns: scale W + row r + shift and scale W + col l + shift,
+    /// for W its multiplications (`hi_sqr_products`), r the rows that reach the window and l the
+    /// window's limbs.
+    pub hi_sqr: [[f64; 3]; 2],
+    /// ntt_entry_dyn and ntt_sqr_entry_dyn: ns a point a stage, as ntt_stages counts them (radix
+    /// 2, 3 and 5, and radix 2 in a power-of-two size).
+    pub ntt: [[f64; 4]; 2],
+    /// Term by term, past its products: ns a limb of a product used at a whole-limb shift, and at
+    /// one with bits; a distinct product; and a call.
+    pub terms: [f64; 4],
+    /// The FFT batch on one thread: ns per unit of a transform's n log2 n at each odd part of its
+    /// size (FFT_ODD_PARTS, in order), a point of an input's transform and of an output's
+    /// outside the transform, a point more a shifted term, a term, and a call.
+    pub fft: [f64; 10],
+    /// The FFT batch with its stages side by side: ns per unit of work of a stage's first
+    /// transform, a point of an input's transform handed to the pool, a point a term, a task
+    /// handed over, and a call.
+    pub fft_pool: [f64; 5],
+    /// What the pool adds to a batch it doesn't speed up: ns over the one-thread price
+    /// (batch_fft_pool_ns).
+    pub fft_pool_wait: f64,
+    /// The NTT batch: ns a point a stage of a transform the call waits for in turn, as ntt_stages
+    /// counts them, and of one that runs beside another; a point a term, a point more a shifted
+    /// term, a coefficient an output, and a call.
+    pub ntt_batch: [f64; 12],
+}
+
+/// Everything the dynamic batch dispatcher reads, once a call: its own equations, the products'
+/// (`MulEq`, `mul.kara`, and `HiEq` for a product read as a window), the square's cutoffs
+/// (`mul.karatsuba_sqr`, `mul.fft_sqr`), the high products' (`hi_alg`'s), and its engines' pool
+/// gates.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchKnobs<'a> {
+    pub eq: BatchEq,
+    pub mul: MulEq,
+    pub kara: &'a crate::tuning::table::Table2,
+    pub sqr: (usize, usize),
+    /// hi_mul_buf's equation.
+    pub hi: HiEq,
+    /// `mul.hi_sqr_row`: hi_sqr_buf's windows of up to this many limbs go by columns.
+    pub hi_sqr_row: usize,
+    /// `mul.dyn_partial_mul` and `mul.dyn_partial_sqr`: a window past it is a guarded product.
+    pub partial: (usize, usize),
+    /// The engines' pool gates: `batch.fft_par` (points handed to the pool) and `mul.ntt_par`.
+    pub par: (usize, usize),
+    /// `batch.terms_to`: the floor under which a component goes term by term unpriced
+    /// (batch_terms_at).
+    pub terms_to: usize,
+    /// `batch.sparse_to`: that floor for a component with at most half as many terms as
+    /// transforms.
+    pub sparse_to: usize,
+}
+
+/// The three primes' transforms for n coefficients as points times stages: of radix 2, 3 and 5,
+/// and last of radix 2 in a power-of-two size, priced apart: `ntt` has no odd split to hand
+/// such a size's parts to the pool, and `ntt_2` runs every stage over the whole buffer.
+pub fn ntt_stages(n: usize) -> [f64; 4] {
+    let mut stages = [0.0; 4];
+    for size in ntt_sizes(n) {
+        let mut rest = size;
+        for (i, radix) in NTT_RADIX.iter().enumerate() {
+            let sum = &mut stages[if size.is_power_of_two() { 3 } else { i }];
+            while rest % radix == 0 {
+                rest /= radix;
+                *sum += size as f64;
+            }
+        }
+    }
+    stages
+}
+
+/// What a component's shape gives its transform equations: the inputs transformed, the outputs,
+/// the terms, and the terms shifted by whole digits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchCounts {
+    pub used: usize,
+    pub outs: usize,
+    pub terms: usize,
+    pub shifted: usize,
+}
+
+impl BatchCounts {
+    fn of<const I: usize, const O: usize>(
+        shape: &BatchShape<I, O>,
+        live: &BatchLive<I, O>,
+        used: usize,
+        e: &BatchDigits,
+    ) -> Self {
+        let (mut terms, mut shifted) = (0, 0);
+        for k in 0..O {
+            for (_, _, _, rest) in batch_fused(shape, live, k) {
+                terms += 1;
+                shifted += (e.split(rest).0 != 0) as usize;
+            }
+        }
+        BatchCounts {
+            used,
+            outs: shape.outs(),
+            terms,
+            shifted,
+        }
+    }
+
+    /// The transforms: one an input, one an output.
+    pub fn transforms(&self) -> usize {
+        self.used + self.outs
+    }
+
+    /// The transforms handed to the pool when the stages run side by side ([`batch_handed`]).
+    pub fn handed(&self) -> usize {
+        batch_handed(self.used, self.outs)
+    }
+}
+
+fn dot<const K: usize>(prices: &[f64; K], work: [f64; K]) -> f64 {
+    prices.iter().zip(work).map(|(c, w)| c * w).sum()
+}
+
+impl BatchKnobs<'static> {
+    pub fn read() -> Self {
+        use k::batch as b;
+        BatchKnobs {
+            eq: BatchEq {
+                sqr_school: [
+                    b::sqr_school_scale(),
+                    b::sqr_school_row(),
+                    b::sqr_school_shift(),
+                ],
+                sqr_kara: [b::sqr_kara_scale(), b::sqr_kara_school()],
+                sqr_fft: b::sqr_fft_scale(),
+                hi_sqr: [
+                    [b::hi_sqr_rows_scale(), b::hi_sqr_rows_row(), b::hi_sqr_rows_shift()],
+                    [b::hi_sqr_cols_scale(), b::hi_sqr_cols_col(), b::hi_sqr_cols_shift()],
+                ],
+                ntt: [
+                    [b::ntt_mul_r2(), b::ntt_mul_r3(), b::ntt_mul_r5(), b::ntt_mul_pow2()],
+                    [b::ntt_sqr_r2(), b::ntt_sqr_r3(), b::ntt_sqr_r5(), b::ntt_sqr_pow2()],
+                ],
+                terms: [b::terms_add(), b::terms_add_mul(), b::terms_product(), b::terms_call()],
+                fft: [
+                    b::fft_transform_o1(),
+                    b::fft_transform_o3(),
+                    b::fft_transform_o5(),
+                    b::fft_transform_o7(),
+                    b::fft_transform_o9(),
+                    b::fft_point_in(),
+                    b::fft_point_out(),
+                    b::fft_shifted(),
+                    b::fft_term(),
+                    b::fft_call(),
+                ],
+                fft_pool: [
+                    b::fft_pool_lead(),
+                    b::fft_pool_in(),
+                    b::fft_pool_term(),
+                    b::fft_pool_handed(),
+                    b::fft_pool_call(),
+                ],
+                fft_pool_wait: b::fft_pool_wait(),
+                ntt_batch: [
+                    b::ntt_transform_r2(),
+                    b::ntt_transform_r3(),
+                    b::ntt_transform_r5(),
+                    b::ntt_transform_pow2(),
+                    b::ntt_side_r2(),
+                    b::ntt_side_r3(),
+                    b::ntt_side_r5(),
+                    b::ntt_side_pow2(),
+                    b::ntt_term(),
+                    b::ntt_shifted(),
+                    b::ntt_coef(),
+                    b::ntt_call(),
+                ],
+            },
+            mul: MulEq::read(),
+            kara: k::mul::kara(),
+            sqr: (k::mul::karatsuba_sqr(), k::mul::fft_sqr()),
+            hi: HiEq::read(),
+            hi_sqr_row: k::mul::hi_sqr_row(),
+            partial: (k::mul::dyn_partial_mul(), k::mul::dyn_partial_sqr()),
+            par: (b::fft_par(), k::mul::ntt_par()),
+            terms_to: b::terms_to(),
+            sparse_to: b::sparse_to(),
+        }
+    }
+}
+
+impl BatchKnobs<'_> {
+    /// sqr_dyn's predicted ns for n limbs: the equation of the tier it takes.
+    pub fn sqr_ns(&self, n: usize) -> f64 {
+        let (nf, eq) = (n as f64, &self.eq);
+        match dyn_sqr_dispatch_at(n, self.sqr.0, self.sqr.1) {
+            DynSqrDispatch::School => dot(&eq.sqr_school, [nf * nf, nf, 1.0]),
+            DynSqrDispatch::Karatsuba => {
+                eq.sqr_kara[0] * karatsuba_cost(n, n) + eq.sqr_kara[1] * nf * nf
+            }
+            DynSqrDispatch::FFT => eq.sqr_fft * fft_transform_work(fft_sqr_size(n)),
+            DynSqrDispatch::NTT => dot(&eq.ntt[1], ntt_stages(2 * n - 1)),
+        }
+    }
+
+    /// mul_dyn's predicted ns for l x s, either order: the equation of the algorithm it takes,
+    /// which is the NTT's past the FFT's limit, where `MulEq` has no price.
+    pub fn mul_ns(&self, l: usize, s: usize) -> f64 {
+        let (l, s) = if l >= s { (l, s) } else { (s, l) };
+        if s == 0 {
+            return 0.0;
+        }
+        // (`MulEq::mul_ns` by mul_dyn's own tiers, each equation read once.)
+        match dyn_small_dispatch(l, s, self.kara) {
+            Some(_) => self.mul.school_ns(l, s),
+            None => match dyn_large_priced(l, s, &self.mul) {
+                (MulDynDispatch::NTT, _) => dot(&self.eq.ntt[0], ntt_stages(l + s - 1)),
+                (_, ns) => ns,
+            },
+        }
+    }
+
+    /// hi_mul_dyn's predicted ns for l x s read from the product's limb `from` up (0: the whole
+    /// product, mul_dyn's): the equation of the algorithm it takes (`hi_alg`). hi_mul_buf's is
+    /// its own, at the limb products it makes for this window (`hi_products`); the guarded
+    /// product's is mul_dyn's for the operands' top limbs, and a pass for each guard limb.
+    pub fn hi_mul_ns(&self, l: usize, s: usize, from: usize) -> f64 {
+        let (ns, guards) = self.hi_mul_parts(l, s, from);
+        ns + self.eq.terms[1] * guards
+    }
+
+    // hi_mul_ns as term by term's equation takes it: its ns but for the guard limbs' passes, and
+    // the limbs those passes cover, which are priced with the passes that have bits.
+    fn hi_mul_parts(&self, l: usize, s: usize, from: usize) -> (f64, f64) {
+        let (l, s) = if l >= s { (l, s) } else { (s, l) };
+        let window = (l + s - 1).saturating_sub(from);
+        match hi_alg(l + s - 1, window, self.partial.0) {
+            HiAlg::Full => (self.mul_ns(l, s), 0.0),
+            HiAlg::School => {
+                let rows = self.hi.by_rows(window as f64);
+                let [scale, each, shift] = if rows { self.hi.rows } else { self.hi.cols };
+                let count = if rows { s.min(window) } else { window };
+                (scale * hi_products(l, s, from) + each * count as f64 + shift, 0.0)
+            }
+            HiAlg::Guarded => {
+                let (lc, sc) = (l.min(window), s.min(window));
+                let guards = (l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc;
+                (self.mul_ns(lc, sc), guards as f64)
+            }
+        }
+    }
+
+    /// hi_sqr_dyn's predicted ns for an n-limb square read from its limb `from` up, as
+    /// [`BatchKnobs::hi_mul_ns`] for a product.
+    pub fn hi_sqr_ns(&self, n: usize, from: usize) -> f64 {
+        let (ns, guards) = self.hi_sqr_parts(n, from);
+        ns + self.eq.terms[1] * guards
+    }
+
+    // hi_sqr_ns in hi_mul_parts' two parts.
+    fn hi_sqr_parts(&self, n: usize, from: usize) -> (f64, f64) {
+        let window = (2 * n - 1).saturating_sub(from);
+        match hi_alg(2 * n - 1, window, self.partial.1) {
+            HiAlg::Full => (self.sqr_ns(n), 0.0),
+            HiAlg::School => {
+                let rows = window > self.hi_sqr_row;
+                let [scale, each, shift] = self.eq.hi_sqr[!rows as usize];
+                let count = if rows { n.min(window) } else { window };
+                (scale * hi_sqr_products(n, from) + each * count as f64 + shift, 0.0)
+            }
+            HiAlg::Guarded => {
+                let core = n.min(window);
+                let guards = 2 * (n - core).min(HI_MUL_GUARD_LIMBS) * core;
+                (self.sqr_ns(core), guards as f64)
+            }
+        }
+    }
+
+    // Term by term as its equation counts it, for the outputs `which` selects, each computed from
+    // its limb `floor` up (batch_terms): the ns of its distinct products, each once at its high
+    // product's price, and what `BatchEq::terms` prices: the limbs of the passes at whole-limb
+    // shifts and at shifts with bits, the products, and the call. A pass covers the limbs its
+    // output reads; the output a product is made in (batch_direct) has none. A guarded high
+    // product's guard limbs are counted with the passes that have bits.
+    pub(crate) fn terms_parts_of<const I: usize, const O: usize>(
+        &self,
+        forms: &[Form<I>; O],
+        lens: &[usize; I],
+        which: &[bool; O],
+        floor: &[usize; O],
+    ) -> (f64, [f64; 4]) {
+        let (mut products, mut passes, mut fresh) = (0.0, [0.0; 4], *which);
+        for a in (0..I).filter(|&a| lens[a] != 0) {
+            for b in (a..I).filter(|&b| lens[b] != 0) {
+                let full = lens[a] + lens[b];
+                let Some((uses, from)) = batch_uses(forms, (a, b), full, which, floor) else {
+                    continue;
+                };
+                let (ns, guards) = match (a == b, from) {
+                    (true, 0) => (self.sqr_ns(lens[a]), 0.0),
+                    (false, 0) => (self.mul_ns(lens[a], lens[b]), 0.0),
+                    (true, _) => self.hi_sqr_parts(lens[a], from),
+                    (false, _) => self.hi_mul_parts(lens[a], lens[b], from),
+                };
+                products += ns;
+                passes[1] += guards;
+                (passes[2], passes[3]) = (passes[2] + 1.0, 1.0);
+                let direct = batch_direct(&uses, &fresh, from);
+                for k in 0..O {
+                    let Some((c, at)) = uses[k] else {
+                        continue;
+                    };
+                    fresh[k] = false;
+                    if direct != Some(k) {
+                        passes[(c.sh % 64 != 0) as usize] += (full - at) as f64;
+                    }
+                }
+            }
+        }
+        (products, passes)
+    }
+
+    /// Term by term's predicted ns for a batch in full.
+    pub fn terms_ns<const I: usize, const O: usize>(
+        &self,
+        forms: &[Form<I>; O],
+        lens: &[usize; I],
+    ) -> f64 {
+        self.terms_ns_of(forms, lens, &[true; O], &[0; O])
+    }
+
+    // terms_ns for the outputs `which` selects, from their floors: terms_parts_of at the
+    // equation's prices.
+    fn terms_ns_of<const I: usize, const O: usize>(
+        &self,
+        forms: &[Form<I>; O],
+        lens: &[usize; I],
+        which: &[bool; O],
+        floor: &[usize; O],
+    ) -> f64 {
+        let (products, passes) = self.terms_parts_of(forms, lens, which, floor);
+        products + dot(&self.eq.terms, passes)
+    }
+}
+
+/// A shape's transform on the FFT: its points (m, half its digits) and the batch's counts.
+pub fn batch_fft_counts<const I: usize, const O: usize>(
+    shape: &BatchShape<I, O>,
+    forms: &[Form<I>; O],
+    lens: &[usize; I],
+) -> (usize, BatchCounts) {
+    let (m, live) = (find_fft_size(shape.digits as usize) / 2, BatchLive::new(forms, lens));
+    (m, BatchCounts::of(shape, &live, batch_slots(&live).1, &FFT_DIGITS))
+}
+
+/// The FFT batch's work on one thread, as `BatchEq::fft` prices it: its transforms' n log2 n
+/// under the price of their size's odd part (not FFT_ODD_COST's ratios: a batch's transforms
+/// under its gate are small, where an odd factor costs more); the points of the inputs'
+/// transforms and of the outputs'; a point a shifted term; its terms; and the call.
+pub fn batch_fft_parts(m: usize, c: &BatchCounts) -> [f64; 10] {
+    let points = m as f64;
+    let odd = m >> m.trailing_zeros();
+    let mut parts = [0.0; 10];
+    // (A size of another odd part is not one find_fft_size gives.)
+    parts[FFT_ODD_PARTS.iter().position(|&o| o == odd).unwrap_or(0)] =
+        c.transforms() as f64 * points * points.log2();
+    parts[5] = c.used as f64 * points;
+    parts[6] = c.outs as f64 * points;
+    parts[7] = c.shifted as f64 * points;
+    parts[8] = c.terms as f64;
+    parts[9] = 1.0;
+    parts
+}
+
+/// The FFT batch's work with its stages side by side, as `BatchEq::fft_pool` prices it: the two
+/// stages' first transforms (a stage lasts as long as its first), a point of each input's
+/// transform handed to the pool (its spectrum is read on other cores), a point a term, the tasks
+/// handed over, and the call.
+pub fn batch_fft_pool_parts(m: usize, c: &BatchCounts) -> [f64; 5] {
+    let (points, work) = (m as f64, fft_transform_work(m));
+    [
+        2.0 * work,
+        c.used.saturating_sub(1) as f64 * points,
+        c.terms as f64 * points,
+        c.handed() as f64,
+        1.0,
+    ]
+}
+
+/// The FFT batch's predicted ns past its pool gate: the lesser of its one-thread price and
+/// `fft_pool_wait`, and its side-by-side price. The calling thread takes tasks until none is
+/// left (each_task), so a batch its helpers wake too late for runs as on one thread and then
+/// waits for them to have run; the side-by-side equation alone prices such a batch high.
+pub fn batch_fft_pool_ns(eq: &BatchEq, m: usize, c: &BatchCounts) -> f64 {
+    let alone = dot(&eq.fft, batch_fft_parts(m, c)) + eq.fft_pool_wait;
+    alone.min(dot(&eq.fft_pool, batch_fft_pool_parts(m, c)))
+}
+
+/// A shape's batch on the NTT: its counts.
+pub fn batch_ntt_counts<const I: usize, const O: usize>(
+    shape: &BatchShape<I, O>,
+    forms: &[Form<I>; O],
+    lens: &[usize; I],
+) -> BatchCounts {
+    let live = BatchLive::new(forms, lens);
+    BatchCounts::of(shape, &live, batch_slots(&live).1, &NTT_DIGITS)
+}
+
+/// The NTT batch's work over `span` limbs, as `BatchEq::ntt_batch` prices it: the stages
+/// (ntt_stages) of the transforms the call waits for in turn and of those beside them (past
+/// `ntt_par` it waits for one a stage; under it, for every one), a point a term, a point a
+/// shifted term, a coefficient an output, and the call.
+pub fn batch_ntt_parts(span: usize, c: &BatchCounts, ntt_par: usize) -> [f64; 12] {
+    let points = ntt_sizes(span).into_iter().sum::<usize>() as f64;
+    let (path, side) = match span > ntt_par {
+        true => (2, c.handed()),
+        false => (c.transforms(), 0),
+    };
+    let stages = ntt_stages(span);
+    let [p2, p3, p5, pp] = stages.map(|s| path as f64 * s);
+    let [s2, s3, s5, sp] = stages.map(|s| side as f64 * s);
+    [
+        p2,
+        p3,
+        p5,
+        pp,
+        s2,
+        s3,
+        s5,
+        sp,
+        c.terms as f64 * points,
+        c.shifted as f64 * points,
+        (c.outs * span) as f64,
+        1.0,
+    ]
+}
+
+/// What the dynamic dispatcher does with a component that isn't one product, and the shape its
+/// transform runs under.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BatchPick<const I: usize, const O: usize> {
+    Terms,
+    Fft(BatchShape<I, O>),
+    Ntt(BatchShape<I, O>),
+}
+
+/// The dynamic dispatcher's choice for a component at explicit knobs (invariant 6): the FFT
+/// batch against term by term while the FFT's shape is sound, else the NTT batch against term by
+/// term while the NTT's is, whichever its equation prices lower; else term by term. An output
+/// buffer (`out_lens`) under its [`batch_out_lens`] is a window: the pick is then the cut
+/// inputs' batch's, against term by term through their high products.
+pub fn batch_pick_at<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    out_lens: &[usize; O],
+    kn: &BatchKnobs,
+) -> BatchPick<I, O> {
+    let given = inputs.map(|x| x.len());
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let cut = batch_call_cuts(&given, &live, forms, out_lens);
+    if cut == [0; O] {
+        return batch_pick(&inputs, forms, &[true; O], &live, kn, &[0; O]);
+    }
+    let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
+    batch_pick(&cut_inputs, &win.forms, &[true; O], &cut_live, kn, &win.floor)
+}
+
+/// Whether a component goes term by term with no shape worked out and no price read, at an
+/// explicit `batch.terms_to` and `batch.sparse_to` (invariant 6): its longest input is within
+/// the first floor and it has no more terms than transforms (the inputs it reads, and its
+/// outputs), or within the second and it has at most half as many (sharing then spares a third
+/// of a product's transforms at most). Under its floor a transform loses on every such batch,
+/// and deciding so costs over 5% of the call. A denser batch can win lower: it is priced.
+pub fn batch_terms_at(
+    longest: usize,
+    terms: usize,
+    transforms: usize,
+    (terms_to, sparse_to): (usize, usize),
+) -> bool {
+    (terms <= transforms && longest <= terms_to) || (2 * terms <= transforms && longest <= sparse_to)
+}
+
+// batch_pick_at for the outputs `which` selects of a batch whose inputs are trimmed, `live`
+// holding their live terms and no others': a component's. `floor` is the limb each output is
+// computed from, term by term (BatchWindows).
+fn batch_pick<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    which: &[bool; O],
+    live: &BatchLive<I, O>,
+    kn: &BatchKnobs,
+    floor: &[usize; O],
+) -> BatchPick<I, O> {
+    batch_decide(&batch_tops(inputs, &live.lens), forms, which, live, kn, false, floor).0
+}
+
+// batch_pick from the inputs' lengths and top limbs, with the predicted ns of what it picks.
+// Under the floor nothing is priced unless `priced` asks: the floor is there to spare that.
+fn batch_decide<const I: usize, const O: usize>(
+    tops: &[u64; I],
+    forms: &[Form<I>; O],
+    which: &[bool; O],
+    live: &BatchLive<I, O>,
+    kn: &BatchKnobs,
+    priced: bool,
+    floor: &[usize; O],
+) -> (BatchPick<I, O>, f64) {
+    let terms = || kn.terms_ns_of(forms, &live.lens, which, floor);
+    // The component as its floors read it: its longest input in use, its terms and its transforms.
+    let (mut read, mut count, mut outs) = ([false; I], 0, 0);
+    for k in 0..O {
+        let of = live.of(k);
+        (count, outs) = (count + of.len(), outs + !of.is_empty() as usize);
+        for &(a, b, _) in of {
+            (read[a], read[b]) = (true, true);
+        }
+    }
+    let longest = (0..I).filter(|&i| read[i]).map(|i| live.lens[i]).max().unwrap_or(0);
+    let used = read.iter().filter(|&&read| read).count();
+    if batch_terms_at(longest, count, used + outs, (kn.terms_to, kn.sparse_to)) {
+        return (BatchPick::Terms, if priced { terms() } else { 0.0 });
+    }
+    let terms = terms();
+    let fft = batch_shape_tops(&FFT_DIGITS, tops, live, BatchSplit::Solved, FFT_BATCH_MAX_SIZE as u64);
+    if fft.sound {
+        // The equation of the way the engine will run it: on one thread, or side by side.
+        let m = find_fft_size(fft.digits as usize) / 2;
+        let counts = BatchCounts::of(&fft, live, used, &FFT_DIGITS);
+        let ns = match fft_batch_par_at(counts.handed() * m, kn.par.0) {
+            true => batch_fft_pool_ns(&kn.eq, m, &counts),
+            false => dot(&kn.eq.fft, batch_fft_parts(m, &counts)),
+        };
+        return match ns < terms {
+            true => (BatchPick::Fft(fft), ns),
+            false => (BatchPick::Terms, terms),
+        };
+    }
+    let ntt = batch_shape_tops(&NTT_DIGITS, tops, live, BatchSplit::Solved, NTT_BATCH_MAX_SIZE);
+    let ns = match ntt.sound {
+        true => {
+            let counts = BatchCounts::of(&ntt, live, used, &NTT_DIGITS);
+            dot(&kn.eq.ntt_batch, batch_ntt_parts(ntt.digits as usize, &counts, kn.par.1))
+        }
+        false => f64::INFINITY,
+    };
+    match ns < terms {
+        true => (BatchPick::Ntt(ntt), ns),
+        false => (BatchPick::Terms, terms),
     }
 }

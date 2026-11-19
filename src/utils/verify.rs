@@ -135,6 +135,12 @@ impl Residues {
         Residues([0, 1, 2].map(|i| mont_mul(self.0[i], bk[i], i)))
     }
 
+    /// self·2^bits.
+    pub fn shl_bits(self, bits: u64) -> Self {
+        self.mul(Self::of_limb(1 << (bits % 64)))
+            .shl_limbs((bits / 64) as usize)
+    }
+
     // x's limbs, then `top` above them. After n limbs a fold holds their value·B^-(n-1).
     fn fold_limbs(x: &[u64], top: Option<u64>) -> Self {
         let n = x.len() + top.is_some() as usize;

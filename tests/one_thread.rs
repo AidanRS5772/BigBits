@@ -3,7 +3,9 @@
 //! pool is fixed once a process.
 
 use big_bits::utils::consts::consts::{ln2_dyn, pi_dyn};
-use big_bits::utils::mul::{mul_buf, ntt_entry_dyn};
+use big_bits::utils::mul::{
+    batch_mul_dyn, fft_batch_mul, mul_buf, ntt_batch_mul_dyn, ntt_entry_dyn, Coef, Form,
+};
 use big_bits::utils::series::{bin_split_tree_at, Node, SplitCutoffs};
 use big_bits::utils::trans::exp_dyn_entry;
 use big_bits::utils::{in_section, set_threads, ThreadsError};
@@ -76,6 +78,28 @@ fn one_thread_stays_on_the_caller() {
         mul_buf(&a, &b, &mut want);
         ntt_entry_dyn(&a, &b, &mut got);
         assert_eq!(got, want, "ntt_entry_dyn {l}x{s}");
+    }
+    // The batch engines' stages, which are tasks on the pool past their gates and run in turn
+    // here: a^2, a b and b^2 on shared transforms, against schoolbook.
+    let triple = [
+        Form::<2>::zero().with::<0, 0>(Coef::ONE),
+        Form::zero().with::<0, 1>(Coef::ONE),
+        Form::zero().with::<1, 1>(Coef::ONE),
+    ];
+    let engines: [(&str, fn([&[u64]; 2], &[Form<2>; 3], [&mut [u64]; 3]) -> [bool; 3]); 3] =
+        [("batch_mul_dyn", batch_mul_dyn), ("fft_batch_mul", fft_batch_mul), ("ntt_batch_mul_dyn", ntt_batch_mul_dyn)];
+    for l in [300, 2500] {
+        let (a, b) = (rand_vec(l, 5), rand_vec(l, 6));
+        let mut want = [vec![0; 2 * l], vec![0; 2 * l], vec![0; 2 * l]];
+        mul_buf(&a, &a, &mut want[0]);
+        mul_buf(&a, &b, &mut want[1]);
+        mul_buf(&b, &b, &mut want[2]);
+        for (name, engine) in engines {
+            let mut got = [vec![1; 2 * l], vec![1; 2 * l], vec![1; 2 * l]];
+            let [x, y, z] = &mut got;
+            assert_eq!(engine([&a, &b], &triple, [x, y, z]), [false; 3], "{name} {l}");
+            assert_eq!(got, want, "{name} {l}");
+        }
     }
     // The constants past their 1024-limb tables, where every build passes its parallel gate:
     // the series' top limbs are the table's.
