@@ -58,8 +58,9 @@ None of it blocking.
 15. **Deferred by the user:** the `cargo-bigbits` driver (Phase 3), `runtime-tuning` (Phase 4).
     Cosmetic and left: clippy's style notes in `src/tuning`, the preset's repeated evidence comments.
 16. **The batch dispatcher's section** (`mul.md`, "The dispatchers"; built 2026-11-16, the
-    user's design). Section `batch` (version 7, after `mul`) holds five kernel prices (`sqr_dyn`'s
-    three tiers, the NTT product and square), the paths' equations (term by term, the FFT batch
+    user's design). Section `batch` (version 8, after `mul`) holds its kernel prices (`sqr_dyn`'s
+    three tiers, the NTT product and square, and since version 8 `hi_sqr_buf`'s two kernels, not
+    yet measured), the paths' equations (term by term, the FFT batch
     on one thread and past its pool gate, the NTT batch), the FFT batch's pool gate, the
     dispatcher's floor and the static side's one cutoff, with a tuner
     (`tuner/sections/batch.rs`), gate items and a random-knob check. **Its values are the
@@ -274,8 +275,26 @@ None of it blocking.
       out of the transform where it changed the size, and put back in passes as the output was
       written. Of the family's six form sets one pre-shifts (shifts with bits). Its batches at
       lengths that just fill a transform now take the next size, which the equations price
-      from the shape as before. The fits have not been run again, and `batch` is still
-      version 7.
+      from the shape as before. The fits have not been run again.
+    - *Windows* (2026-11-18, the user's design; `mul.md`, "Windows"). `batch_mul_dyn` takes an
+      output shorter than `batch_out_lens` as a high product, cuts each input once to what the
+      windows need, and picks between the cut inputs' batch and term by term through
+      `hi_mul_dyn` and `hi_sqr_dyn`. `batch` is version 8 with six prices for `hi_sqr_buf`'s
+      kernels and their fits (`fit_hi_square`). **Left, the user's to start: the tune.** Until
+      it runs the six hold `hi_mul_buf`'s defaults, and no fit has seen a window: term by term's
+      passes, both FFT batch equations, the NTT batch's and the floor's sweep are fitted on
+      outputs in full, and their designs get windowed shapes with the tune's own step.
+      `HiEq`, mul's, is read here at windows that aren't the long operand's length, where its
+      fit has one shape (a window of l limbs of l × s); the count it is read with,
+      `hi_products`, is exact for any shape. The guarded product's price adds a pass a guard
+      limb at term by term's `terms_add_mul`: my choice of form, not fitted alone. The preset's
+      `bin_split`, `series`, `exp` and `ln` now warn of other upstream values at every build
+      (`tuning_system.md`): their retune follows the batch's.
+    - *The pool's side waits* (2026-11-18, the user's say). The batch is to be put on the
+      parallel engine that is on master before it goes into the rest of the crate, so its pool
+      gates (`batch.fft_par`, and `mul.ntt_par` as the NTT batch reads it) and its pooled
+      equations (`fft_pool_*`, `fft_pool_wait`, `ntt_side_*`) are not to be tuned, or their
+      fits' designs reworked, on this branch.
 
 ## The x86 handoff
 
@@ -753,5 +772,13 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   under 64 to 96 limbs and that a table would leave the entry's fixed work: "it seems that
   adding a simple if statment of the size where it is always faster to send the multiplies to
   individual algorithms is the better approach."
+- Windows (2026-11-18): "I want the batch multiplier to function ineherently as a high product
+  ... I want each out buffers length to determine how many limbs of the high product should be
+  in that output"; "The batcher would then decide for every individual product is this a full
+  product or a hi product, and then whether to batch or to do the algebra individually". Asked:
+  the window anchored by lengths alone; static windows in the same plan; `hi_sqr_buf` its own
+  fitted equation; no more threading than the stages already have. And: "you don't need to tune
+  the parallelism yet I'm gonna integrate this with a new parallel engine that I have on the
+  main branch before it's integrated into the rest of the crate."
 - The carried limb (2026-11-18): "I think the addition of the carried limb is adds to much
   complexity simply just bumb it into a new transform size so theres no after the fact fixing."

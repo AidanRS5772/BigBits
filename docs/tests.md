@@ -160,6 +160,36 @@ leaves every output untouched.
   the wait past any price it takes the transform at a gate that keeps the batch on one thread
   and refuses it at a gate one point lower, and with the wait free takes it there too. A refused FFT output is
   redone on the NTT (`NttRedo`). Route assertions pin the equations, never read the preset's.
+- *Windows* (outputs shorter than `batch_out_lens`; `check_windows` runs the dispatcher under
+  the build's knobs, with transforms free on the pool and off it, which must agree to the bit,
+  and with them past any price, and `assert_window` holds each window to the oracle's top limbs
+  within a unit, an output in full beside it exactly, and a window whose sign differs from the
+  oracle's to zero). `test_batch_windows_match_the_oracle`: sums and differences, limb shifts
+  and bits, a term far above the rest, on random, sparse, all-ones, lone-top-bit and worst-digit
+  operands from 1 to 130 limbs, every output at 0, 1, 2, 3, half, the last three under full,
+  full and past it, and each output in full beside the other's window; both the cut batch and
+  term by term must have run over a thousand outputs. Singles
+  (`test_batch_single_windows_are_high_products`): products and squares with shifts, schoolbook
+  windows and guarded ones past `mul.dyn_partial_mul` and `mul.dyn_partial_sqr` (read live), all
+  `Single`. The anchor (`test_batch_window_is_placed_by_lengths`): 5 × 7 in one limb is zero;
+  inputs full to the top, with a top limb of 1 and with zero limbs on top have one
+  `batch_out_lens` and the oracle's windows. The cut
+  (`test_batch_windows_cut_each_input_once`): `BatchWindows`' floors, cuts and bases written
+  out for a complex product, an input two windows read cut once to the wider, an output in full
+  keeping its inputs whole, a term under the floor dropped with its inputs, shifts moved by
+  whole limbs. A cancelled sum (`test_batch_windows_of_a_cancelled_sum`): a c − b d equal to −a
+  and to zero. The pick (`test_batch_pick_reads_the_cut_inputs`): the transform's digits are the
+  cut inputs', the floor reads their lengths, the route is the pick, and term by term is priced
+  at its high products (a transform priced a part in a thousand either side of that flips the
+  pick). The NTT (`test_batch_windows_on_the_ntt`): a form that leaves a term eight bits to
+  scale, on the NTT at windows of 500 of its 1201 limbs and back on the FFT at 100. A wrong FFT
+  (`test_batch_window_redone_after_a_wrong_fft`): `NttRedo` into a window's scratch. The prices'
+  counts (`test_batch_window_prices_count_the_kernels`): `hi_products` and `hi_sqr_products`
+  by counting, and `hi_mul_ns` / `hi_sqr_ns` at each of `hi_alg`'s three.
+  Twelve bugs planted in the windows' code (2026-11-18: the guard, a cut a limb too far, a
+  term's sign and bits, the window's copy, base against floor, a use's skip, a high square's top
+  limb, the anchor, a shift's limbs, term by term's price, the cut batch's base) each fail a
+  test here.
 - *Deliberate bugs (2026-11-16):* 29 planted in a scratch copy, in the twiddle, the scale, the
   signs, the bias, the unwrap (sign, cut, scale, slices), the capacity checks, the weights, the
   working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one

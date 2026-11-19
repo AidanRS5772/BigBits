@@ -239,6 +239,31 @@ fn fit_square(level: Level, out: &mut Vec<Tuned>, keys: &[&'static str], what: (
     });
 }
 
+// One of hi_sqr_buf's kernels, forced, on windows of w limbs of a square of len limbs: len from
+// just over half the window (under that the square is whole) to half as long again (past the
+// window an operand's low limbs aren't read). Its multiplications, a term a row or a column
+// (`each`), and a shift.
+fn fit_hi_square(level: Level, out: &mut Vec<Tuned>, keys: &[&'static str], what: &str, n: usize, windows: (f64, f64), f: fn(&[u64], &mut [u64]) -> u64, each: impl Fn(usize, usize) -> usize) {
+    let d: Design<(usize, usize)> = Design::of(0, n, windows, (1.0, 2.0), |w, y| {
+        let w = w.round() as usize;
+        Some((w, ((w as f64 * (0.55 + 0.95 * (y - 1.0))).round() as usize).max(w / 2 + 2)))
+    });
+    let rows = d.shapes.iter().map(|&(w, len)| vec![hi_sqr_products(len, 2 * len - 1 - w), each(w, len) as f64, 1.0]).collect::<Vec<_>>();
+    let zero = vec![0.0; rows.len()];
+    let labels = d.shapes.iter().map(|(w, len)| format!("{len}^2 to {w}")).collect();
+    fit(level, out, keys, (what, false), (&d.held, labels), rows, zero, |pass| {
+        d.shapes
+            .iter()
+            .map(|&(w, len)| {
+                let (a, mut o) = (pad(len, len as u64 * 41, pass), pad(w, 11, pass));
+                Probe::new(format!("{} {len}^2 to {w}", keys[0]), move || {
+                    black_box(f(black_box(&a), &mut o));
+                })
+            })
+            .collect()
+    });
+}
+
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     let n = level.fit_shapes(24);
@@ -256,6 +281,13 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     fit_square(level, &mut out, &["sqr_fft_scale"], ("fft_sqr_entry, 200-60000 limbs; W = fft_transform_work", false), n, (200.0, 60_000.0), &[], fft_sqr_entry, |l| {
         vec![fft_transform_work(fft_sqr_size(l))]
     });
+    // hi_sqr_buf's two kernels, which term by term's windowed squares are priced at: by rows to a
+    // tenth past `mul.dyn_partial_sqr`, where the guarded square takes over, and by columns to a
+    // third past `mul.hi_sqr_row`, as mul fits hi_mul_buf's.
+    let rows_to = 11 * crate::tuning::k::mul::dyn_partial_sqr() / 10;
+    let cols_to = (4 * crate::tuning::k::mul::hi_sqr_row() / 3).clamp(16, 256);
+    fit_hi_square(level, &mut out, &["hi_sqr_rows_scale", "hi_sqr_rows_row", "hi_sqr_rows_shift"], &format!("hi_sqr_buf_by_rows, windows of 12-{rows_to} limbs of squares 0.55-1.5 times as long; W = its multiplications, rows, 1"), n, (12.0, rows_to as f64), hi_sqr_buf_by_rows, |w, len| len.min(w));
+    fit_hi_square(level, &mut out, &["hi_sqr_cols_scale", "hi_sqr_cols_col", "hi_sqr_cols_shift"], &format!("hi_sqr_buf_cols, windows of 2-{cols_to} limbs of squares 0.55-1.5 times as long; W = its multiplications, columns, 1"), n, (2.0, cols_to as f64), hi_sqr_buf_cols, |w, _| w);
     live(&out);
 
     // Term by term: past its products, a pass a use. Its products here are under the FFT's limit.

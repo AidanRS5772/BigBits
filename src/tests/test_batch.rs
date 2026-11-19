@@ -180,6 +180,15 @@ fn check<const I: usize, const O: usize>(
 // The dispatcher's knobs with its transforms' prices pinned: free, so that a component takes a
 // transform wherever one is sound, or past any price, so that none does. Either way the pick is
 // one the preset has no say in.
+// batch_pick_at for outputs in full.
+fn pick_full<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    kn: &BatchKnobs,
+) -> BatchPick<I, O> {
+    batch_pick_at(inputs, forms, &[usize::MAX; O], kn)
+}
+
 fn knobs(transform: f64) -> BatchKnobs<'static> {
     let mut kn = BatchKnobs::read();
     (kn.eq.fft, kn.eq.fft_pool, kn.eq.ntt_batch) = ([transform; 10], [transform; 5], [transform; 12]);
@@ -2123,7 +2132,7 @@ fn wrapped_case<const N: usize>(
             .with::<0, 2>(c(if r == 0 { 64 } else { 0 }, false)),
     ];
     let what = format!("N={N} span={span} short={short} r={r} +{extra}");
-    assert_eq!(batch_out_lens(&inputs, &forms)[0], span, "{what}");
+    assert_eq!(batch_tight_lens(&inputs, &forms)[0], span, "{what}");
     // The bits as scale, which leaves the span as it is.
     let split = BatchSplit::Scaled;
     assert_eq!(
@@ -2170,7 +2179,7 @@ fn test_ntt_batch_static_wraps() {
     let a = [vec![u64::MAX; 10], vec![2]].concat();
     let b = [structured_vec(10, &mut rng), vec![3]].concat();
     let inputs = [&a[..], &b];
-    assert_eq!(batch_out_lens(&inputs, &product()), [21]);
+    assert_eq!(batch_tight_lens(&inputs, &product()), [21]);
     let split = BatchSplit::Pre([63, 63]);
     let shape = ntt_batch_shape_at(&inputs, &product(), split);
     assert!(shape.digits == 23 && shape.down == [126], "{shape:?}");
@@ -2212,7 +2221,7 @@ fn test_ntt_batch_static_capacity() {
     );
     let exact = [&topped[..], &topped];
     for (forms, what) in [(triple(), "triple"), (apart_exact(), "apart")] {
-        assert_eq!(batch_out_lens(&exact, &forms).into_iter().max(), Some(23));
+        assert_eq!(batch_tight_lens(&exact, &forms).into_iter().max(), Some(23));
         let (got, routes) = run_static_at::<23, 2, 3>(exact, &forms, 0, split).unwrap();
         assert_outputs(&got, &exact, &forms, what);
         assert_eq!(routes, [BatchRoute::NttWrapped; 3], "{what}");
@@ -2226,7 +2235,7 @@ fn test_ntt_batch_static_capacity() {
         .with::<0, 1>(Coef::ONE)
         .with::<2, 2>(Coef::ONE)];
     let far = BatchSplit::Pre([32, 32, 0]);
-    assert_eq!(batch_out_lens(&low, &sum), [23]);
+    assert_eq!(batch_tight_lens(&low, &sum), [23]);
     let shape = ntt_batch_shape_at(&low, &sum, far);
     assert!(
         shape.sound && shape.digits == 24 && shape.down == [64],
@@ -2411,7 +2420,7 @@ fn test_batch_floor_is_its_predicate() {
     let at = |terms_to: usize| BatchKnobs { terms_to, ..knobs(0.0) };
     let fft = BatchPick::Fft(fft_batch_shape(&inputs, &complex()));
     for (terms_to, pick) in [(l, BatchPick::Terms), (l - 1, fft), (usize::MAX, BatchPick::Terms), (0, fft)] {
-        assert_eq!(batch_pick_at(&inputs, &complex(), &at(terms_to)), pick, "floor {terms_to}");
+        assert_eq!(pick_full(&inputs, &complex(), &at(terms_to)), pick, "floor {terms_to}");
     }
     // A long input no term reads is not the batch's size: a^2, a b, b^2 beside an idle input.
     let long = rand_nonzero_vec(5 * l, 0xba7e);
@@ -2421,15 +2430,15 @@ fn test_batch_floor_is_its_predicate() {
         Form::zero().with::<0, 1>(Coef::ONE),
         Form::zero().with::<1, 1>(Coef::ONE),
     ];
-    assert_eq!(batch_pick_at(&idle, &triple, &at(l)), BatchPick::Terms);
+    assert_eq!(pick_full(&idle, &triple, &at(l)), BatchPick::Terms);
     assert_eq!(
-        batch_pick_at(&idle, &triple, &at(l - 1)),
+        pick_full(&idle, &triple, &at(l - 1)),
         BatchPick::Fft(fft_batch_shape(&idle, &triple))
     );
     // Ten terms on six transforms share them among more products than the floor is swept for:
     // priced under any floor.
     let dense = BatchPick::Fft(fft_batch_shape(&inputs, &wide()));
-    assert_eq!(batch_pick_at(&inputs, &wide(), &at(usize::MAX)), dense);
+    assert_eq!(pick_full(&inputs, &wide(), &at(usize::MAX)), dense);
     // The outputs are the oracle's under the floor and past it, and the routes say which.
     for (terms_to, route) in [(usize::MAX, BatchRoute::Terms), (0, BatchRoute::Fft)] {
         let (got, routes) = run_dispatch(inputs, &complex(), 0, None, &at(terms_to));
@@ -2459,9 +2468,9 @@ fn test_batch_pick_is_the_equations() {
             true => BatchPick::Fft(fft_batch_shape(&inputs, &sum)),
             false => BatchPick::Ntt(ntt_batch_shape(&inputs, &sum)),
         };
-        assert_eq!(batch_pick_at(&inputs, &sum, &free), want, "l={l}");
+        assert_eq!(pick_full(&inputs, &sum, &free), want, "l={l}");
         assert_eq!(
-            batch_pick_at(&inputs, &sum, &dear),
+            pick_full(&inputs, &sum, &dear),
             BatchPick::Terms,
             "l={l}"
         );
@@ -2532,10 +2541,10 @@ fn test_batch_pick_is_the_equations() {
     (kn.eq.fft_pool, kn.eq.fft_pool_wait) = ([f64::MAX; 5], f64::MAX);
     for (fft_par, pick) in [(4 * m, BatchPick::Fft(shape)), (4 * m - 1, BatchPick::Terms)] {
         kn.par.0 = fft_par;
-        assert_eq!(batch_pick_at(&inputs, &complex(), &kn), pick, "gate {fft_par}");
+        assert_eq!(pick_full(&inputs, &complex(), &kn), pick, "gate {fft_par}");
     }
     kn.eq.fft_pool_wait = 0.0;
-    assert_eq!(batch_pick_at(&inputs, &complex(), &kn), BatchPick::Fft(shape));
+    assert_eq!(pick_full(&inputs, &complex(), &kn), BatchPick::Fft(shape));
     // The NTT batch's counts: under `mul.ntt_par` the call waits for all six transforms in turn;
     // past it for one a stage, with four beside them.
     let stages = ntt_stages(1000);
@@ -2608,4 +2617,488 @@ pub(super) fn random_knob_check(rng: &mut StdRng) {
             .with::<1, 1>(c(9, false))];
         check_dispatch(two, &sum, 1, &format!("knobs sum {l}"));
     }
+}
+
+// WINDOWS: an output shorter than its batch_out_lens is its top limbs, a high product.
+
+// batch_mul_dyn_at on poisoned outputs of the given lengths: the outputs, and each one's route.
+fn run_lens<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    lens: [usize; O],
+    forced: Option<BatchSplit<I>>,
+    kn: &BatchKnobs,
+) -> ([(bool, Vec<u64>); O], [BatchRoute; O]) {
+    let mut bufs: [Vec<u64>; O] = lens.map(|n| vec![POISON; n]);
+    let mut left = bufs.iter_mut();
+    let outs: [&mut [u64]; O] = std::array::from_fn(|_| left.next().unwrap().as_mut_slice());
+    let done = batch_mul_dyn_at(inputs, forms, outs, forced, kn);
+    let mut k = 0;
+    let got = bufs.map(|buf| {
+        k += 1;
+        (done[k - 1].0, buf)
+    });
+    (got, done.map(|(_, route)| route))
+}
+
+// An output against the oracle's (negative, magnitude). In full (`full` limbs or more) it is the
+// value, zero above it. As a window it is the top limbs of the output's `full`, the floor of the
+// magnitude, within a unit; a window whose sign isn't the oracle's is zero, as the oracle's then
+// is, the value being within a unit of zero.
+fn assert_window(got: &(bool, Vec<u64>), oracle: &(bool, Vec<u64>), full: usize, what: &str) {
+    let (neg, got) = (got.0, &got.1);
+    let mut want = oracle.1.clone();
+    assert!(want.len() <= full, "{what}: the oracle passes batch_out_lens");
+    want.resize(full.max(got.len()), 0);
+    let cut = full.saturating_sub(got.len());
+    let want = &want[cut..cut + got.len()];
+    if cut == 0 {
+        assert_eq!((neg, &got[..]), (oracle.0, want), "{what}: in full");
+        return;
+    }
+    let off = match cmp(got, want) {
+        Ordering::Less => sub(want, got),
+        _ => sub(got, want),
+    };
+    assert!(
+        off.is_empty() || off == [1],
+        "{what}: a window of {} limbs of {full} is off by {off:x?}",
+        got.len()
+    );
+    if neg != oracle.0 {
+        let zero = trimmed(got).is_empty() && trimmed(want).is_empty();
+        assert!(zero, "{what}: a window's sign");
+    }
+}
+
+// The dynamic dispatcher on outputs of these lengths against the oracle: under the build's knobs,
+// with its transforms free (every one on the pool, and none, which must agree to the bit), and
+// with them past any price. Returns the routes with transforms free and with them dear.
+fn check_windows<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    lens: [usize; O],
+    what: &str,
+) -> ([BatchRoute; O], [BatchRoute; O]) {
+    let full = batch_out_lens(&inputs, forms);
+    let oracle: [(bool, Vec<u64>); O] = std::array::from_fn(|k| form_ref(&inputs, &forms[k]));
+    let check = |kn: &BatchKnobs, name: &str| {
+        let (got, routes) = run_lens(inputs, forms, lens, None, kn);
+        for k in 0..O {
+            let what = format!("{what} ({name}) output {k}");
+            assert_window(&got[k], &oracle[k], full[k], &what);
+        }
+        (got, routes)
+    };
+    check(&BatchKnobs::read(), "the build's knobs");
+    let (free, routes) = check(&knobs(0.0), "transforms free");
+    for par in [(0, 0), (usize::MAX, usize::MAX)] {
+        let pooled = check(&BatchKnobs { par, ..knobs(0.0) }, "pool gates");
+        assert_eq!(pooled, (free.clone(), routes), "{what}: pool gates {par:?}");
+    }
+    let (_, dear) = check(&knobs(f64::MAX), "transforms dear");
+    (routes, dear)
+}
+
+// The operands the windows are tested on: random, sparse and topped as structured_vec makes
+// them, all ones, a lone top bit, and the FFT's worst digits.
+fn window_operand(kind: usize, l: usize, seed: u64, rng: &mut StdRng) -> Vec<u64> {
+    match kind {
+        0 => rand_nonzero_vec(l, seed),
+        1 => structured_vec(l, rng),
+        2 => vec![u64::MAX; l],
+        3 => {
+            let mut v = vec![0; l];
+            v[l - 1] = 1 << 63;
+            v
+        }
+        _ => fft_worst_operand(seed as usize, l, rng),
+    }
+}
+
+// The lengths a window is tested at for an output of `full` limbs: one limb, a few, half, the
+// last three under full (where the guard limbs reach the output's own lowest limb, and nothing is
+// cut), full, and past it.
+fn window_lens(full: usize) -> Vec<usize> {
+    let mut lens = vec![0, 1, 2, 3, full / 2, full.saturating_sub(3), full.saturating_sub(2)];
+    lens.extend([full.saturating_sub(1), full, full + 2]);
+    lens.sort();
+    lens.dedup();
+    lens
+}
+
+// Windows by the oracle, through every way the dispatcher has: sums and differences of products,
+// shifts of whole limbs and with bits, a term far above the others, on each kind of operand, at
+// sizes either side of the floor and of schoolbook, with every output a window of each length and
+// with one output in full beside a window. Each window is within a unit, and an output in full is
+// exact beside one.
+#[test]
+fn test_batch_windows_match_the_oracle() {
+    let mut rng = StdRng::seed_from_u64(0xba90);
+    let shifted = [
+        Form::<4>::zero()
+            .with::<0, 1>(c(7, false))
+            .with::<2, 2>(c(71, true)),
+        Form::zero()
+            .with::<1, 3>(c(128, false))
+            .with::<0, 2>(Coef::ONE)
+            .with::<3, 3>(c(64, true)),
+    ];
+    let (mut transforms, mut by_terms) = (0, 0);
+    for (round, l) in [1usize, 2, 3, 5, 9, 24, 40, 97, 130].into_iter().enumerate() {
+        for kind in 0..5 {
+            let ins: [Vec<u64>; 4] = std::array::from_fn(|i| {
+                window_operand(kind, l + i * l / 5, (17 * round + 3 * i) as u64, &mut rng)
+            });
+            let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
+            for (name, forms) in [("complex", complex()), ("wide", wide()), ("shifted", shifted)] {
+                let full = batch_out_lens(&inputs, &forms);
+                let what = format!("{name} l={l} kind {kind}");
+                let (first, second) = (window_lens(full[0]), window_lens(full[1]));
+                // Both outputs a window of each length, and each in full beside the other's.
+                let mut cases: Vec<[usize; 2]> = Vec::new();
+                for i in 0..first.len().max(second.len()) {
+                    let (a, b) = (first[i.min(first.len() - 1)], second[i.min(second.len() - 1)]);
+                    cases.extend([[a, b], [full[0], b], [a, full[1]]]);
+                }
+                for lens in cases {
+                    let (free, dear) = check_windows(inputs, &forms, lens, &format!("{what} {lens:?}"));
+                    transforms += free.iter().filter(|r| **r == BatchRoute::Fft).count();
+                    by_terms += dear.iter().filter(|r| **r == BatchRoute::Terms).count();
+                }
+            }
+        }
+    }
+    // Both ways ran: the cut inputs' batch on its transforms, and term by term's high products.
+    assert!(transforms > 1000 && by_terms > 1000, "{transforms} {by_terms}");
+}
+
+// One product as a window is its high product: hi_mul_dyn's or hi_sqr_dyn's, by the schoolbook
+// window, and by the guarded product past the partial cutoffs, which the lengths here are taken
+// from. With a shift of whole limbs, and of bits, the window is the shifted product's.
+#[test]
+fn test_batch_single_windows_are_high_products() {
+    let mut rng = StdRng::seed_from_u64(0xba91);
+    let cutoffs = (
+        crate::tuning::k::mul::dyn_partial_mul(),
+        crate::tuning::k::mul::dyn_partial_sqr(),
+    );
+    for (l, s) in [(1usize, 1usize), (2, 1), (7, 3), (30, 30), (64, 9), (cutoffs.0 + 40, cutoffs.0 + 25)] {
+        for kind in 0..5 {
+            let (x, y) = (window_operand(kind, l, 5, &mut rng), window_operand(kind, s, 6, &mut rng));
+            for sh in [0u64, 64, 5, 197] {
+                let forms = [Form::<2>::zero().with::<0, 1>(c(sh, kind % 2 == 1))];
+                let inputs = [&x[..], &y];
+                let full = batch_out_lens(&inputs, &forms)[0];
+                for len in window_lens(full) {
+                    let what = format!("{l}x{s} << {sh} kind {kind}");
+                    let (free, dear) = check_windows(inputs, &forms, [len], &what);
+                    assert_eq!((free, dear), ([BatchRoute::Single], [BatchRoute::Single]), "{what}");
+                }
+            }
+        }
+    }
+    for n in [1usize, 2, 9, 40, 100, cutoffs.1 + 30] {
+        for kind in 0..5 {
+            let x = window_operand(kind, n, 7, &mut rng);
+            for sh in [0u64, 128, 33] {
+                let forms = [Form::<1>::zero().with::<0, 0>(c(sh, false))];
+                let full = batch_out_lens(&[&x[..]], &forms)[0];
+                for len in window_lens(full) {
+                    let what = format!("{n}^2 << {sh} kind {kind}");
+                    let (free, _) = check_windows([&x[..]], &forms, [len], &what);
+                    assert_eq!(free, [BatchRoute::Single], "{what}");
+                }
+            }
+        }
+    }
+    // The windows past the cutoffs are guarded products, the others schoolbook windows.
+    let window = |l: usize, s: usize, len: usize| l + s - 1 - (l + s - len);
+    assert_eq!(
+        hi_alg(2 * cutoffs.0 + 64, window(cutoffs.0 + 40, cutoffs.0 + 25, cutoffs.0 + 30), cutoffs.0),
+        HiAlg::Guarded
+    );
+    assert_eq!(hi_alg(59, window(30, 30, 20), cutoffs.0), HiAlg::School);
+}
+
+// A window's place is set by its inputs' lengths as they are given, and by nothing in them: the
+// same limbs of the output for inputs that fill their top limbs, that barely reach them, and that
+// have zero limbs above their value. batch_out_lens reads no limb.
+#[test]
+fn test_batch_window_is_placed_by_lengths() {
+    // 5 x 7 in two limbs is [35, 0]: a window of one limb is the top one, which is zero.
+    let (five, seven) = ([5u64], [7u64]);
+    let forms = product();
+    assert_eq!(batch_out_lens(&[&five[..], &seven], &forms), [2]);
+    assert_eq!(batch_tight_lens(&[&five[..], &seven], &forms), [1]);
+    let (got, _) = run_lens([&five[..], &seven], &forms, [1], None, &BatchKnobs::read());
+    assert_eq!(got, [(false, vec![0])]);
+    let (got, _) = run_lens([&five[..], &seven], &forms, [2], None, &BatchKnobs::read());
+    assert_eq!(got, [(false, vec![35, 0])]);
+
+    let mut rng = StdRng::seed_from_u64(0xba92);
+    for l in [3usize, 20, 120] {
+        // The same lengths as given: full to the top, a top limb of 1, and two zero limbs on top.
+        let values: [[Vec<u64>; 4]; 3] = std::array::from_fn(|fill| {
+            std::array::from_fn(|i| {
+                let mut v = window_operand(1, l + i, 9 + i as u64, &mut rng);
+                match fill {
+                    0 => v[l + i - 1] = u64::MAX,
+                    1 => v[l + i - 1] = 1,
+                    _ => v[l + i - 2..].fill(0),
+                }
+                v
+            })
+        });
+        let lens = values.each_ref().map(|ins| {
+            batch_out_lens(&[&ins[0][..], &ins[1], &ins[2], &ins[3]], &complex())
+        });
+        assert!(lens[0] == lens[1] && lens[1] == lens[2], "{lens:?}");
+        for ins in &values {
+            let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
+            for len in window_lens(lens[0][0]) {
+                check_windows(inputs, &complex(), [len, len + 1], &format!("l={l} given lengths"));
+            }
+        }
+    }
+}
+
+// What a call with windows cuts (BatchWindows). An output in full keeps its inputs whole. An
+// input two windows read is cut once, to what the wider needs. A term under its output's floor
+// is dropped, and an input only it read is dropped with it. Shifts move by whole limbs, so every
+// term keeps its bits.
+#[test]
+fn test_batch_windows_cut_each_input_once() {
+    let lens = [100usize, 100, 100, 100];
+    // a c - b d and a d + b c, each of 201 limbs in full.
+    let cuts = |cut: [usize; 2]| BatchWindows::new(&lens, &complex(), &cut);
+    let whole = cuts([0, 0]);
+    assert_eq!((whole.floor, whole.drop, whole.base), ([0; 2], [0; 4], [0; 2]));
+    // A window of 51 limbs: computed from limb 148, each input from its limb 48.
+    let both = cuts([150, 150]);
+    assert_eq!((both.floor, both.drop), ([148; 2], [48; 4]));
+    assert_eq!(both.base, [96; 2]);
+    // One output in full keeps every input it reads whole, whatever the other asks.
+    let one = cuts([150, 0]);
+    assert_eq!((one.floor, one.drop, one.base), ([148, 0], [0; 4], [0; 2]));
+    // Two windows on the same inputs: the wider one's cut.
+    let two = cuts([150, 120]);
+    assert_eq!((two.floor, two.drop), ([148, 118], [18; 4]));
+    assert_eq!(two.base, [36; 2]);
+
+    // 2^6400 a b + c d: under a window of 60 of its 301 limbs, c d (200 limbs) is dropped, and
+    // c and d with it; a and b keep what reaches limb 239.
+    let far = [Form::<4>::zero()
+        .with::<0, 1>(c(6400 + 5, true))
+        .with::<2, 3>(c(9, false))];
+    let win = BatchWindows::new(&lens, &far, &[241]);
+    assert_eq!((win.floor, win.drop), ([239], [39, 39, 100, 100]));
+    let kept: Vec<_> = win.forms[0].terms().collect();
+    assert_eq!(kept.len(), 1);
+    let (a, b, coef) = kept[0];
+    assert_eq!((a, b, coef.neg, coef.sh % 64), (0, 1, true, 5));
+    // Its limb 0 is the output's limb 100 + 39 + 39: the shift's limbs and the two cuts.
+    assert_eq!((win.base, coef.sh / 64), ([178], 0));
+    // By the oracle, with the term dropped and with it kept (a window a limb longer than c d's
+    // reach).
+    let mut rng = StdRng::seed_from_u64(0xba93);
+    let ins: [Vec<u64>; 4] = std::array::from_fn(|i| window_operand(i % 3, 100, i as u64, &mut rng));
+    let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
+    assert_eq!(batch_out_lens(&inputs, &far), [301]);
+    for len in [1, 60, 99, 100, 101, 102, 103, 104, 300] {
+        check_windows(inputs, &far, [len], &format!("a far term, {len} limbs"));
+    }
+}
+
+// A difference that cancels: a c - b d with b = a and d = c + 1 is -a, a hundred limbs under its
+// terms. Its windows are zero down to where -a begins, either sign, and -a's own limbs within a
+// unit below. With d = c the value is zero at every length.
+#[test]
+fn test_batch_windows_of_a_cancelled_sum() {
+    let mut rng = StdRng::seed_from_u64(0xba94);
+    for l in [4usize, 60, 150] {
+        let a = window_operand(0, l, 21, &mut rng);
+        let low = window_operand(0, l, 22, &mut rng);
+        let mut next = low.clone();
+        assert!(!inc_limbs(&mut next), "c + 1 keeps its length");
+        for (d, what) in [(&next, "-a"), (&low, "zero")] {
+            let inputs = [&a[..], &a, &low, d];
+            let full = batch_out_lens(&inputs, &complex());
+            for len in window_lens(full[0]).into_iter().chain([l, l + 1, l + 2, l + 3]) {
+                check_windows(inputs, &complex(), [len, full[1]], &format!("{what} l={l}"));
+            }
+        }
+    }
+}
+
+fn inc_limbs(x: &mut [u64]) -> bool {
+    for limb in x.iter_mut() {
+        *limb = limb.wrapping_add(1);
+        if *limb != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+// The pick under windows (batch_pick_at): the floor and the transform read the cut inputs. A
+// complex product of 300-limb inputs takes the FFT in full and for a window of half, on a
+// transform of under half the digits; a window short enough to bring the cut inputs under the
+// floor goes term by term unpriced, where the call in full is priced. And the route is the pick.
+#[test]
+fn test_batch_pick_reads_the_cut_inputs() {
+    let x: [Vec<u64>; 4] = std::array::from_fn(|i| rand_nonzero_vec(300, 0xba95 + i as u64));
+    let inputs = [&x[0][..], &x[1], &x[2], &x[3]];
+    let full = batch_out_lens(&inputs, &complex());
+    assert_eq!(full, [601; 2]);
+    let free = knobs(0.0);
+    let digits = |lens: [usize; 2]| match batch_pick_at(&inputs, &complex(), &lens, &free) {
+        BatchPick::Fft(shape) => shape.digits,
+        pick => panic!("{lens:?}: {pick:?}"),
+    };
+    let (whole, half) = (digits(full), digits([300; 2]));
+    // Half the output reaches down to limb 301, and its guard to 299: under what an input's
+    // lowest limb gives with the other's 300, so nothing is cut.
+    assert_eq!((whole, half), (8 * 300 - 1, 8 * 300 - 1), "nothing is cut for half");
+    // A window of 120 limbs is computed from limb 479: the products' top 121 limbs, which the
+    // top 121 of each input reach.
+    let fifth = digits([120; 2]);
+    assert_eq!(fifth, 8 * 121 - 1);
+    // One output in full keeps the whole transform.
+    assert_eq!(digits([120, 601]), whole);
+
+    // A floor of 150 limbs: the call in full is past it, a window of 120 limbs under it.
+    let floored = BatchKnobs { terms_to: 150, ..free };
+    assert!(matches!(batch_pick_at(&inputs, &complex(), &full, &floored), BatchPick::Fft(_)));
+    assert_eq!(batch_pick_at(&inputs, &complex(), &[120; 2], &floored), BatchPick::Terms);
+    assert!(matches!(batch_pick_at(&inputs, &complex(), &[160; 2], &floored), BatchPick::Fft(_)));
+    for (lens, want) in [([120; 2], BatchRoute::Terms), ([160; 2], BatchRoute::Fft)] {
+        let (_, routes) = run_lens(inputs, &complex(), lens, None, &floored);
+        assert_eq!(routes, [want; 2], "{lens:?}");
+    }
+    // Transforms past any price: term by term, through its high products.
+    assert_eq!(batch_pick_at(&inputs, &complex(), &[120; 2], &knobs(f64::MAX)), BatchPick::Terms);
+
+    // Term by term is priced at what it will run: each of the four products read from limb 479
+    // up, at its high product's price, and a pass over the 121 limbs each use reads. With the
+    // transform priced a part in a thousand over that it loses, and under it it wins; at the
+    // products' prices in full it would win both.
+    let from = 479;
+    let one = BatchKnobs { par: (usize::MAX, usize::MAX), ..free };
+    let by_terms = 4.0 * one.hi_mul_ns(300, 300, from) + one.eq.terms[0] * (4 * 121) as f64;
+    assert!(by_terms < 0.9 * one.terms_ns(&complex(), &[300; 4]));
+    let BatchPick::Fft(shape) = batch_pick_at(&inputs, &complex(), &[120; 2], &one) else {
+        panic!("the transform is free");
+    };
+    let win = BatchWindows::new(&[300; 4], &complex(), &[481; 2]);
+    let (m, counts) = batch_fft_counts(&shape, &win.forms, &[121; 4]);
+    let work: f64 = batch_fft_parts(m, &counts).iter().sum();
+    for (over, want) in [(1.001, BatchPick::Terms), (0.999, BatchPick::Fft(shape))] {
+        let mut kn = one;
+        kn.eq.fft = [over * by_terms / work; 10];
+        assert_eq!(batch_pick_at(&inputs, &complex(), &[120; 2], &kn), want, "priced {over}");
+    }
+}
+
+// Windows where only the NTT batch is sound: a b + 2^8 c d beside a b - c d leaves a term eight
+// bits to scale whatever the pre-shifts (half a digit either way), past the FFT's bound from 254
+// limbs of the cut inputs. At 600 limbs a window of 500 is on the NTT and one of 100 back on the
+// FFT.
+#[test]
+fn test_batch_windows_on_the_ntt() {
+    let x: [Vec<u64>; 4] = std::array::from_fn(|i| rand_nonzero_vec(600, 0xba96 + i as u64));
+    let inputs = [&x[0][..], &x[1], &x[2], &x[3]];
+    let odds = [
+        Form::<4>::zero().with::<0, 1>(Coef::ONE).with::<2, 3>(c(8, false)),
+        Form::zero().with::<0, 1>(Coef::ONE).with::<2, 3>(c(0, true)),
+    ];
+    assert!(!fft_batch_shape(&inputs, &odds).sound && ntt_batch_shape(&inputs, &odds).sound);
+    let full = batch_out_lens(&inputs, &odds);
+    for (lens, want) in [
+        (full, BatchRoute::Ntt),
+        ([500, 500], BatchRoute::Ntt),
+        ([500, full[1]], BatchRoute::Ntt),
+        ([100, 100], BatchRoute::Fft),
+    ] {
+        let (free, dear) = check_windows(inputs, &odds, lens, &format!("odds {lens:?}"));
+        assert_eq!((free, dear), ([want; 2], [BatchRoute::Terms; 2]), "{lens:?}");
+    }
+}
+
+// A window whose FFT output is wrong is redone as an output in full is: the cut inputs' batch
+// with its bits left as scale walks past the bound (test_batch_checks_catch_wrong_outputs' form),
+// the fold check refuses what is wrong, and the NTT batch redoes it, into the window's scratch.
+#[test]
+fn test_batch_window_redone_after_a_wrong_fft() {
+    let mut rng = StdRng::seed_from_u64(0xba97);
+    let mut redone = 0;
+    for kind in 0..FFT_WORST_KINDS {
+        for r in 8..=12 {
+            let ins = [fft_worst_operand(kind, 256, &mut rng), fft_worst_operand(kind, 256, &mut rng)];
+            let forms = [Form::zero().with::<0, 0>(Coef::ONE).with::<1, 1>(c(r, true))];
+            let inputs = [&ins[0][..], &ins[1]];
+            let full = batch_out_lens(&inputs, &forms)[0];
+            let oracle = form_ref(&inputs, &forms[0]);
+            for len in [full - 3, full - 40] {
+                let (got, routes) = run_lens(inputs, &forms, [len], Some(SCALED), &knobs(0.0));
+                let what = format!("kind {kind} r={r} {len} limbs");
+                assert_window(&got[0], &oracle, full, &what);
+                assert!(matches!(routes[0], BatchRoute::Fft | BatchRoute::NttRedo), "{what}: {routes:?}");
+                redone += (routes[0] == BatchRoute::NttRedo) as usize;
+            }
+        }
+    }
+    // The shapes were picked by their M1 rounding; another FPU path may round them otherwise.
+    #[cfg(target_arch = "aarch64")]
+    assert!(redone > 0, "no window was redone: pick shapes that fail");
+    let _ = redone;
+}
+
+// The work counts the windows' prices read. hi_products and hi_sqr_products by counting: a
+// product's limb products in the columns from two under `from`, and a square's multiplications
+// there (the pairs off the diagonal once, the diagonal's squares). hi_window_products is the
+// first at an l x s product's window of l limbs.
+#[test]
+fn test_batch_window_prices_count_the_kernels() {
+    for (la, lb) in [(1usize, 1usize), (2, 5), (7, 7), (9, 4), (30, 12)] {
+        for from in 0..la + lb + 2 {
+            let low = from.saturating_sub(2);
+            let count = (0..la).flat_map(|i| (0..lb).map(move |j| i + j)).filter(|&col| col >= low).count();
+            assert_eq!(hi_products(la, lb, from), count as f64, "{la}x{lb} from {from}");
+        }
+        if lb >= 3 && la >= lb {
+            assert_eq!(hi_products(la, lb, lb - 1), hi_window_products(la as f64, lb as f64));
+        }
+    }
+    for n in [1usize, 2, 3, 8, 21] {
+        for from in 0..2 * n + 2 {
+            let low = from.saturating_sub(2);
+            let count = (0..n).flat_map(|i| (i..n).map(move |j| i + j)).filter(|&col| col >= low).count();
+            assert_eq!(hi_sqr_products(n, from), count as f64, "{n}^2 from {from}");
+        }
+    }
+    // A product read from limb 0 is the whole product's price. A guarded window whose cores are
+    // the operands whole is that product again; one that cuts them is the cut product, and a pass
+    // for each guard limb.
+    let mut kn = BatchKnobs::read();
+    kn.partial = (100, 100);
+    assert_eq!(kn.hi_mul_ns(200, 150, 0), kn.mul_ns(200, 150));
+    assert_eq!(kn.hi_sqr_ns(200, 0), kn.sqr_ns(200));
+    assert_eq!(kn.hi_mul_ns(200, 150, 50), kn.mul_ns(200, 150));
+    assert_eq!(kn.hi_sqr_ns(200, 50), kn.sqr_ns(200));
+    let pass = kn.eq.terms[1];
+    assert_eq!(kn.hi_mul_ns(200, 150, 229), kn.mul_ns(120, 120) + pass * (2 * 120 + 2 * 120) as f64);
+    assert_eq!(kn.hi_mul_ns(200, 119, 198), kn.mul_ns(120, 119) + pass * (2 * 119) as f64);
+    assert_eq!(kn.hi_sqr_ns(200, 279), kn.sqr_ns(120) + pass * (2 * 2 * 120) as f64);
+    // A schoolbook window is its kernel's equation at the window's own count: by columns up to
+    // the row cutoffs, by rows past them.
+    kn.partial = (1000, 1000);
+    (kn.hi.row, kn.hi_sqr_row) = (40.0, 40);
+    let line = |[scale, each, shift]: [f64; 3], work: f64, count: usize| scale * work + each * count as f64 + shift;
+    assert_eq!(kn.hi_mul_ns(200, 150, 319), line(kn.hi.cols, hi_products(200, 150, 319), 30));
+    assert_eq!(kn.hi_mul_ns(200, 150, 229), line(kn.hi.rows, hi_products(200, 150, 229), 120));
+    assert_eq!(kn.hi_mul_ns(200, 50, 149), line(kn.hi.rows, hi_products(200, 50, 149), 50));
+    assert_eq!(kn.hi_sqr_ns(200, 369), line(kn.eq.hi_sqr[1], hi_sqr_products(200, 369), 30));
+    assert_eq!(kn.hi_sqr_ns(200, 279), line(kn.eq.hi_sqr[0], hi_sqr_products(200, 279), 120));
+    assert_eq!(kn.hi_sqr_ns(60, 19), line(kn.eq.hi_sqr[0], hi_sqr_products(60, 19), 60));
 }

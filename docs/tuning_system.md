@@ -151,7 +151,13 @@ swept `static_ntt` included, and the M1 runs on them as well: its preset has no 
 (`fft_pool_*`, `ntt_side_*`) came later the same day (version 4), from the M1's thorough tune of
 the section with them; the FFT batch's five prices by odd part (`fft_transform_o*`), its two
 prices a point (`fft_point_in`, `fft_point_out`) and its price past the gate as the lesser of
-two (`fft_pool_wait`) are versions 5 and 6, from the M1's thorough tune of 2026-11-17.
+two (`fft_pool_wait`) are versions 5 and 6, from the M1's thorough tune of 2026-11-17. Version 8
+(2026-11-18) adds `hi_sqr_buf`'s two kernels' prices (`hi_sqr_rows_*`, `hi_sqr_cols_*`), which
+term by term's windowed squares are priced at (`mul.md`, "Windows"). **Those six are not
+measured**: they hold `hi_mul_buf`'s defaults until the section is next tuned, which is the
+user's to start. Adding them changed the hash the preset's `bin_split`, `series`, `exp` and `ln`
+record for `batch`, so every build warns that those four were tuned on other upstream values;
+their values are kept, and nothing they read of `batch` (`batch_products`' pick) has changed.
 
 ### Accessors and their two backings
 

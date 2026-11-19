@@ -224,7 +224,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "batch",
-        version: 7,
+        version: 8,
         derive: 1,
         after: &["mul"],
         doc: "The batch dispatcher: the prices of the kernels mul's equations don't cover (squares, \
@@ -249,6 +249,24 @@ pub const SCHEMA: &[Section] = &[
             Knob::f64("sqr_fft_scale", "", 0.381)
                 .kind(Kind::Model { work: "fft_sqr_entry: fft_transform_work at fft_sqr_size(n)" })
                 .doc("fft_sqr_entry's ns per unit of transform work."),
+            Knob::f64("hi_sqr_rows_scale", "", 0.3819)
+                .kind(Kind::Model { work: "hi_sqr_buf_by_rows: the window's multiplications" })
+                .doc("hi_sqr_buf by rows: ns a multiplication of the window (hi_sqr_products). Untuned: these six are hi_mul_buf's defaults until the section is next tuned."),
+            Knob::f64("hi_sqr_rows_row", "", 2.867)
+                .kind(Kind::Model { work: "hi_sqr_buf_by_rows: rows that reach the window" })
+                .doc("Its ns a row. Untuned."),
+            Knob::f64("hi_sqr_rows_shift", "", 5.599)
+                .kind(Kind::Model { work: "hi_sqr_buf_by_rows: a call" })
+                .doc("Its ns a call. Untuned."),
+            Knob::f64("hi_sqr_cols_scale", "", 0.4562)
+                .kind(Kind::Model { work: "hi_sqr_buf_cols: the window's multiplications" })
+                .doc("hi_sqr_buf by columns: ns a multiplication of the window. Untuned."),
+            Knob::f64("hi_sqr_cols_col", "", 1.54)
+                .kind(Kind::Model { work: "hi_sqr_buf_cols: the window's limbs" })
+                .doc("Its ns a column. Untuned."),
+            Knob::f64("hi_sqr_cols_shift", "", 5.874)
+                .kind(Kind::Model { work: "hi_sqr_buf_cols: a call" })
+                .doc("Its ns a call. Untuned."),
             Knob::f64("ntt_mul_r2", "", 1.039)
                 .kind(Kind::Model { work: "ntt_entry_dyn: points x stages of radix 2" })
                 .doc("ntt_entry_dyn's ns a point a stage of radix 2."),
