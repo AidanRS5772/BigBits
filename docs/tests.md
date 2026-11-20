@@ -66,10 +66,11 @@ schoolbook at 300 and 2,500 limbs, under their pool gates and past them, and a m
 at its top level after each (`in_section` false).
 
 **`test_static_scratch.rs`** — `StaticScratch` and what rests on it (`scratch.md`).
-- *The guard:* its size and alignment, disjoint buffers in order, the panic past capacity, the debug
-  fill.
+- *The guard:* its size and alignment, disjoint buffers in order (across the copies of its rows
+  too, for a count that is a parameter), the panic past capacity, the debug fill.
 - *Guard sizes:* no prime's transform size passes 15/13 of its target (walked just past every size
-  to 2^33); a product or square that fits N always fits the static NTT's guards, down to N = 1;
+  to 2^33); a product or square that fits N always fits the static NTT's guards, down to N = 1,
+  and every span within N the static batch's (`test_static_batch_guards_hold_every_span`);
   Newton's middle products fit and a short operand near N doesn't; `find_karatsuba_scratch` stays
   within 2N at the live table.
 - *The entries the guards changed*, against schoolbook with random, structured and all-ones
@@ -81,10 +82,9 @@ at its top level after each (`in_section` false).
   Removing any of the eight fills listed in `scratch.md` fails it; `powi_static_entry`'s fails
   nothing else in the suite. The static batch is among them
   (`test_static_batches_ignore_scratch_contents`): its dispatcher sent to the NTT batch from any
-  span and term by term, and the engine alone, on shapes that fit their transforms (N = 600,
-  256) and ones a prime wraps (N = 23, 407; the route is asserted), where an output of exactly
-  the wrap's limbs takes its zeros from `ntt_batch_unwrap`'s fill. Removing that fill fails it,
-  and three of `test_batch`'s static tests by the oracle.
+  span and term by term, and the engine alone, on shapes whose transforms are within N
+  (N = 600, 256) and ones where a prime's passes it (N = 23, 407; asserted), which run in the
+  limbs a guard has past its first rows.
 
 **`test_verify.rs`** — `Residues::of`/`of_with_top` against u128 Horner (every length to 40, and
 around the four-lane path's 128-limb threshold with every leftover count); that
@@ -162,13 +162,13 @@ leaves every output untouched.
   outside at 50, exact both sides and both signs, with coefficients within a part in 500 of 2^186:
   the one case a bias of the wrong size fails. A term weighs its shorter operand's limbs, and an
   output's terms add up.
-- *Wrap and unwrap (static):* N = 23, 70, 127 and 4200 with spans from one past the largest size to
-  N, on `NttWrapped` (at 127 with a span up to 125, two primes wrap and the third doesn't): a term
-  shifted wholly past the wrap, one wholly below it, an input longer than the transform, an input
-  whose top is needed at two lengths, bits of scale. Carried limbs that take a span of 21 to 23,
-  with the output moved down 126 bits: wrapped at N = 23, and term by term at N = 22, where the
-  span is past N. The unwrapping batch's
-  size fits N at every N to 40,000 (`ntt_batch_unwrap_fits`).
+- *Transforms past N (static):* N = 23, 70, 127 and 4200 with spans from one past the largest
+  size inside N to N, where a prime's transform passes N and runs whole in the guards (`Ntt`;
+  wrapped and unwrapped until 2026-11-19): a term at the transform's last points, one at its
+  first, an input used twice, with and without bits. And each operand's carried limb in its
+  transform with the output moved down 126 bits: on the transforms at N = 23, and term by term
+  at N = 22, where the span is past N. With the spectra's guard cut to one row an input the
+  test panics in the guard (3 inputs at 24 points against 69 limbs).
 - *The NTT's largest batch:* `NTT_BATCH_MAX_SIZE` is the least of the primes' largest transforms
   (the third's, 2^46·3^4·5^2): a span of exactly that is sound, one limb more is not, and past it
   the size search has no answer for that prime.
@@ -261,7 +261,7 @@ leaves every output untouched.
   limb, the anchor, a shift's limbs, term by term's price, the cut batch's base) each fail a
   test here.
 - *Deliberate bugs (2026-11-16):* 29 planted in a scratch copy, in the twiddle, the scale, the
-  signs, the bias, the unwrap (sign, cut, scale, slices), the capacity checks, the weights, the
+  signs, the bias, the unwrap (sign, cut, scale, slices; code removed 2026-11-19), the capacity checks, the weights, the
   working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one
   fails a test here.
 

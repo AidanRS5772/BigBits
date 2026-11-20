@@ -340,22 +340,23 @@ pub fn static_scratch_poison(pattern: u64) -> u64 {
     STATIC_SCRATCH_POISON.swap(pattern, Ordering::Relaxed)
 }
 
-// Scratch for the static path: K N + E limbs in the frame that declares the guard, never
+// Scratch for the static path: C K N + E limbs in the frame that declares the guard, never
 // initialised, so a call pays for the limbs it writes and not for N. K and E give the multiples and
 // the few limbs past N that `[u64; N]` can't: `[[u64; N]; K]` is contiguous, and repr(C) puts the
-// tail straight after it. K and E must be literals, constants or bare parameters (stable Rust has
-// no `{ 2 * N }`).
+// tail straight after it. K, E and C must be literals, constants or bare parameters (stable Rust
+// has no `{ 2 * N }`), so a product of two of them is C copies of the K rows: `<N, I, 0, 2>` is
+// 2 I N limbs for a function generic over I.
 //
 // The guard is the storage, so a slice it hands out lives no longer than the guard does: declare
 // it in the function whose frame should hold the limbs. Nothing is freed, so there's no Drop.
 #[repr(C)]
-pub struct StaticScratch<const N: usize, const K: usize = 1, const E: usize = 0> {
-    body: [[MaybeUninit<u64>; N]; K],
+pub struct StaticScratch<const N: usize, const K: usize = 1, const E: usize = 0, const C: usize = 1> {
+    body: [[[MaybeUninit<u64>; N]; K]; C],
     tail: [MaybeUninit<u64>; E],
 }
 
-impl<const N: usize, const K: usize, const E: usize> StaticScratch<N, K, E> {
-    pub const LEN: usize = N * K + E;
+impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScratch<N, K, E, C> {
+    pub const LEN: usize = N * K * C + E;
 
     // A constant rather than an array-repeat expression: unoptimized builds write a repeat's
     // elements one at a time, which costs more than the zeroing this replaces.
@@ -405,7 +406,7 @@ impl<const N: usize, const K: usize, const E: usize> StaticScratch<N, K, E> {
         })
     }
 
-    /// K buffers of N limbs each (the tail isn't handed out).
+    /// K buffers of N limbs each (the tail isn't handed out, nor the rows past the first K).
     ///
     /// # Safety
     /// As [`Self::get`].

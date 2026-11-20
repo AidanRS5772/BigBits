@@ -207,7 +207,7 @@ dispatchers choose between them and the term-by-term path:
 |---|---|---|---|
 | `fft_batch_mul` | the 16-bit FFT, checked as `fft_entry` is | `fft_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
 | `ntt_batch_mul_dyn` | the three primes' NTTs, exact | `ntt_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
-| `ntt_batch_mul_static<N>` | the same in `[u64; N]`, wrapped where a size doesn't fit | `ntt_batch_sound`, and a span within N | term by term (`mul_static`, `sqr_static`) |
+| `ntt_batch_mul_static<N>` | the same on stack scratch (`StaticScratch`) | `ntt_batch_sound`, and a span within N | term by term (`mul_static`, `sqr_static`) |
 
 They share the forms, the split of a term's shift, the pre-shift solver, the write of an output and
 the term-by-term path. What differs is the digit a transform works in (`BatchDigits`: 16 bits on the
@@ -284,8 +284,9 @@ kernels' prices on their forced entries:
 They are kept in `batch` so that `mul` needn't be retuned; a kernel's price belongs with its
 kernel, and they can move at `mul`'s next version bump. The section's defaults are the M1's
 thorough fits: the dynamic dispatcher's one-thread side of 2026-11-18, and the pool's side and
-`batch.static_ntt` (3074, swept at N = 8192) of 2026-11-17 (`tuning_system.md`); no preset
-carries the section, so every target runs on them.
+`batch.static_ntt` (3074, swept at N = 8192) of 2026-11-17 (`tuning_system.md`). The aarch64
+preset has carried the section since the retune of 2026-11-20 (`tuning_implementation.md`,
+"The retune"); every other target runs on the defaults.
 
 **The pool in the equations** (2026-11-16). A stage whose transforms run side by side lasts as
 long as its first, which the calling thread runs, and what the ones beside it add: a wake-up
@@ -885,44 +886,39 @@ pre-shifts can span a limb or two more than it holds, the limbs they carry into 
 under 4 goes term by term too (the working sum, up to N + 4 limbs, sits on
 two buffers).
 
-Each prime decides for itself, as their sizes differ. One with a size for the span inside N runs
-as the dynamic engine does. One without **wraps, then unwraps**, in its own residues
-(`ntt_batch_unwrap`). A product at such an N runs its transforms whole, in guards of 4N + 8 limbs;
-a batch's I spectra and O residues a prime are rows by a count that is a parameter, which holds
-them only inside N (`scratch.md`, "Guard sizes"). With M that prime's largest size inside N (`find_ntt_size_for_split`; the span S is
-under 2M, as powers of two are sizes):
+Each prime runs at its own `find_ntt_size` of the span, as in the dynamic engine, whether or not
+that size is inside N: a size is at most 15/13 of its target, and the guards hold it
+(`ntt_batch_static_fits`, always true for a span within N and checked all the same). The buffers
+number the batch's inputs and outputs, and a guard's row count has to be a literal or a bare
+const parameter, so I spectra at 15/13 of N are asked for as two copies of I rows
+(`StaticScratch<N, I, 0, 2>`: the layout does the product that `{ 2 * I }` can't; `scratch.md`).
 
-1. **Wrap.** The whole batch at cyclic length M: an input longer than M folds onto itself, limb
-   shifts are twiddles of the M-th root. With c_j the true coefficients it gives
-   w_i = c_i + c_(i+M) mod p. Every input is transformed once.
-2. **Unwrap.** The coefficients at M and above depend only on each operand's top limbs: a term
-   spanning s limbs reaches them through the top s − M of each operand. A second, small batch runs
-   on those top slices (each input's is the longest a term needs of it, transformed once), each
-   term twiddled so that its own cut, where index M falls in the product of its slices, lands on one
-   index. Its coefficients from there up are c_M, c_(M+1), … mod p, exactly; those below are
-   discarded.
-3. **Fix.** c_(M+u) is written at M + u and taken off w_u, rescaled from the small batch's size
-   to M's. The residues are then the true ones at a declared size M, so the bound, the bias and
-   `ntt_accumulate` are as in the fitting case. An output none of whose terms pass M has zeros
-   written from M to the span, which the working sum reads a few limbs of.
+Until 2026-11-19 the buffers stopped at N, and a prime with no size between the span and N ran
+the batch **wrapped** at its largest size M inside N and unwrapped it: the coefficients from M
+up, which depend only on the operands' top limbs, came from a second small batch on those
+slices and were taken off the wrapped ones (`ntt_batch_unwrap`, `BatchRoute::NttWrapped`; in
+git at `3ddf9bb`). Running whole took out about 130 lines and a route. Timed on a², a b, b²
+through the engine alone (M1 in use, two runs each way): 0.57 to 0.84 of the wrapped time at
+N = 127 (spans 121 to 127) and 0.70 at N = 407 (span 407), where the wrap's own size had odd
+factors and its repair was a large share; 1.14 to 1.24 at N = 4200 from a span of 4097, where
+the wrap ran at 4096, a power of two, and repaired a few limbs. The dynamic engine steps the
+same way there (353 µs at a span of 4095, 427 to 443 from 4097), so the static one now follows
+it. Spans a size inside N covers are unchanged.
 
-The small batch takes between 2 and 3 times S − M points. It always fits N: checked for all three
-primes at every N to 40,000 (`test_ntt_batch_unwrap_fits_every_n`; computed to 200,000), where it is
-40% of the main transform at worst (N = 23) and a fifth at most past 4096 limbs, a prime's sizes
-there being at most 6.7% apart. The engine asserts it.
-
-Stack, in rows of N limbs, none of them cleared: 3·O residues, I shifted inputs, two for the
-working sum, and for each prime, in a frame of its own (`#[inline(never)]`), I spectra and two for
-its table and scratch, with two more when it wraps: 3·O + 2·I + 6 on one thread with the primes in
-turn, which is 0.8 MB at N = 4200 with four inputs and three outputs. With the primes joined each
-one's share is on its worker's stack. Not reduced, and the tests run it on a thread with room.
+Stack, in rows of N limbs, none of them cleared, the engine in a frame of its own
+(`#[inline(never)]`, so the dispatcher's term-by-term calls don't hold it): I shifted inputs,
+4·O for the three primes' residues, two for the working sum, and for each prime, in a frame of
+its own again, 2·I for its spectra and three for its table and scratch: 3·I + 4·O + 5 on
+one thread with the primes in turn, which is 1.0 MB at N = 4200 with four inputs and three
+outputs. With the primes joined each one's share is on its worker's stack. The tests run it on
+a thread with room.
 
 | Entry | Role |
 |---|---|
 | `ntt_batch_mul_dyn` | the dynamic engine |
 | `ntt_batch_mul_dyn_at(.., split, ntt_par)` (crate) | a forced split, an explicit `mul.ntt_par` (0: every transform and output a task; `usize::MAX`: none), and each output's `BatchRoute` (`Ntt`, `Terms`) |
 | `ntt_batch_mul_static<N>` | the static engine |
-| `ntt_batch_mul_static_at<N>(.., split)` (crate) | a forced split, and each output's `BatchRoute` (`Ntt`, `NttWrapped` when any prime wrapped, `Terms`) |
+| `ntt_batch_mul_static_at<N>(.., split)` (crate) | a forced split, and each output's `BatchRoute` (`Ntt`, `Terms`) |
 | `ntt_batch_shape`, `ntt_batch_shape_at(.., split)`, `ntt_batch_sound` (doc-hidden) | the span in limbs, the split of the shifts, and the bound |
 
 ## The NTT
@@ -939,9 +935,8 @@ transforms' internal splits are `utils::join`s on rayon (in turn on one thread) 
 `mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par_radix3` and `mul.ntt_par_radix5`, swept through
 the NTT entries. In debug builds
 `mul_dyn`, `sqr_dyn` and `ntt_batch_mul_dyn` assert every NTT result against the residue
-verifier. A static batch keeps its transforms within N: its spectra and residues are N-limb rows
-of its guards, so a prime whose size for the span passes N wraps and is unwrapped
-([The NTT engines](#the-ntt-engines)).
+verifier. A static batch runs each prime's transform whole too, in guards whose rows are its
+own counts of inputs and outputs ([The NTT engines](#the-ntt-engines)).
 
 **The CRT** (`ScaledCrt`, built once a call by `CRT::scaled`; every NTT entry ends in it, one
 coefficient at a time, on one thread). A convolution leaves prime i's residue as the coefficient

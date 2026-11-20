@@ -67,7 +67,7 @@ harnesses still run in a worktree at `faa9971`.
 
 - Buffers are little-endian `u64` limbs. Operands are trimmed; divisors nonzero.
 - **Dynamic** entries (`*_dyn`) take pooled scratch from `DynScratch` (`utils/mod.rs`, a
-  thread-local RAII pool). **Static** entries (`*_static<N>`) take `StaticScratch<N, K, E>` (K·N + E
+  thread-local RAII pool). **Static** entries (`*_static<N>`) take `StaticScratch<N, K, E, C>` (C·K·N + E
   uninitialised limbs in the caller's frame) and assume every input and output has at most N limbs:
   behaviour past that is out of contract, not a bug. A static entry whose N is too small returns
   `CapacityError { min_n }` before touching its output.
@@ -247,7 +247,9 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   sparse batch goes unpriced to `batch.sparse_to` (181 limbs in the preset, 129 by default), and
   past it the pick still takes a transform at a few (three products in a chain, unequal
   operands) where term by term is 10-20% faster. `batch_mul_static` and the engines called
-  alone take no window. A thorough tune of the section heats this fanless machine, which the
+  alone take no window. `batch.static_ntt` (3074) was swept on the static batch while it
+  still wrapped its transforms inside N; it runs them whole since the merge of 2026-11-20 and
+  the cutoff was not swept again. A thorough tune of the section heats this fanless machine, which the
   NTT batch's fit, its last, reads; how to tune around that is the user's open decision
   (`docs/tuning_implementation.md`, "What is left", 16).
 - Two fits are marked NOISY and written: the FFT batch's price past its pool gate (5.6%) and

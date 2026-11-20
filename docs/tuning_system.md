@@ -146,7 +146,8 @@ Plain `const` data, so people and agents can read, grep and edit it without a ma
 The defaults are the values a target with no preset runs on: mostly the i7's hand-tuned values of
 2026-10, and the M1's fit for the equations (with `mul.fft_scale` set so Karatsuba meets the FFT
 where the old x86 ratio put it). Section `batch`'s are all the M1's (thorough, 2026-11-16), its
-swept `static_ntt` included, and the M1 runs on them as well: its preset has no `batch` section.
+swept `static_ntt` included; the M1 ran on them as well until its preset took a `batch` section
+on 2026-11-20.
 `batch.fft_par`, the FFT batch's pool gate, and the equations of the engines on the pool
 (`fft_pool_*`, `ntt_side_*`) came later the same day (version 4), from the M1's thorough tune of
 the section with them; the FFT batch's five prices by odd part (`fft_transform_o*`), its two

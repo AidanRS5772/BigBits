@@ -4303,45 +4303,46 @@ fn ntt_sum_limbs(res1: &[u64], res2: &[u64], res3: &[u64], out: &mut [u64]) -> u
     res2_carry + res3_carry + of1 + of2
 }
 
-// The transform size init times powers of the primes, each within its exponent, nearest target:
-// the least at or over it, or with UNDER the greatest at or under it.
-fn ntt_size_search<const UNDER: bool>(
+fn ntt_log_prime_search(
     init: usize,
     target: usize,
     primes: &[usize],
     max_exps: &[usize],
 ) -> Option<usize> {
-    if UNDER && init > target {
-        return None;
-    }
-    if !UNDER && init >= target {
+    debug_assert_eq!(primes.len(), max_exps.len());
+    if init >= target {
         return Some(init);
     }
+
     let Some((&p, rest_primes)) = primes.split_first() else {
-        return UNDER.then_some(init);
+        return None;
     };
+
     let (&max_exp, rest_exps) = max_exps.split_first().unwrap();
-    let (mut best, mut val) = (None::<usize>, init);
+    let mut best: Option<usize> = None;
+    let mut val = init;
     for exp in 0..=max_exp {
-        let cur = ntt_size_search::<UNDER>(val, target, rest_primes, rest_exps);
+        let cur = ntt_log_prime_search(val, target, rest_primes, rest_exps);
         best = match (best, cur) {
-            (Some(b), Some(c)) => Some(if UNDER { b.max(c) } else { b.min(c) }),
+            (Some(b), Some(c)) => Some(b.min(c)),
             (b, c) => b.or(c),
         };
-        if best == Some(target) || exp == max_exp {
-            break;
+        if best == Some(target) {
+            return best;
         }
-        match val.checked_mul(p) {
-            Some(next) if UNDER && next <= target => val = next,
-            Some(next) if !UNDER && best.map_or(true, |b| next < b) => val = next,
-            _ => break,
+        if exp < max_exp {
+            match val.checked_mul(p) {
+                Some(next) if best.map_or(true, |b| next < b) => val = next,
+                _ => break,
+            }
         }
     }
+
     best
 }
 
 pub(crate) fn find_ntt_size<P: NTTPrime>(n: usize) -> usize {
-    ntt_size_search::<false>(1, n, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
+    ntt_log_prime_search(1, n, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
 }
 
 // The three primes' transform sizes for n coefficients.
@@ -4381,10 +4382,6 @@ pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (out_core, out_tail) = out.split_at_mut(out_len);
     let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
     absorb_overflow(out_tail, overflow)
-}
-
-pub(crate) fn find_ntt_size_for_split<const N: usize, P: NTTPrime>() -> usize {
-    ntt_size_search::<true>(1, N, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
 }
 
 pub(crate) fn acc_convolution<P: NTTPrime, F>(a_buf: &[u64], b_buf: &[u64], res: &mut [u64], op: F)
@@ -8776,17 +8773,15 @@ pub fn fft_batch_mul<const I: usize, const O: usize>(
 }
 
 // How an output was come by: a single product's own entry; a shared transform's own (the FFT's;
-// the FFT's with each product on its own inverse, Apart; the NTT's; the NTT's with a prime's
-// transform wrapped at the size its static buffers hold); term by term from the start; or redone
-// after the fold check or the residue check refused the FFT's, term by term, or on the NTT
-// (NttRedo).
+// the FFT's with each product on its own inverse, Apart; the NTT's); term by term from the
+// start; or redone after the fold check or the residue check refused the FFT's, term by term,
+// or on the NTT (NttRedo).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BatchRoute {
     Single,
     Fft,
     Apart,
     Ntt,
-    NttWrapped,
     Terms,
     FoldRedo,
     ResidueRedo,
@@ -9005,16 +9000,6 @@ pub(crate) const NTT_BATCH_MAX_SIZE: u64 = {
     }
 };
 
-// A prime's transform size for a static batch that spans these limbs: its size for the span where
-// that is inside N, and otherwise its largest inside N, which is short of the span, so that the
-// batch wraps there (ntt_batch_unwrap).
-fn ntt_batch_static_size<const N: usize, P: NTTPrime>(span: usize) -> usize {
-    match find_ntt_size::<P>(span) {
-        n if n <= N => n,
-        _ => find_ntt_size_for_split::<N, P>(),
-    }
-}
-
 // A batch's shape on the NTT under a given split of its shifts: `digits` is the limbs its
 // coefficients span.
 #[doc(hidden)]
@@ -9071,22 +9056,8 @@ fn ntt_batch_fused<'a, const I: usize, const O: usize>(
     })
 }
 
-// Each operand a live term reads, forward once at n points into its slot of spectra.
-fn ntt_batch_spectra<P: NTTPrime, const I: usize>(
-    tw: &impl NTTTwidles<P>,
-    n: usize,
-    ys: &[&[u64]; I],
-    slot: &[usize; I],
-    spectra: &mut [u64],
-    scratch: &mut [u64],
-) {
-    for (i, x) in batch_read(slot).zip(spectra.chunks_exact_mut(n)) {
-        ntt_batch_spectrum(tw, ys[i], x, scratch);
-    }
-}
-
-// One operand forward at x's points, into x. An operand longer than that wraps onto itself, as
-// its coefficients do in a cyclic product of that length.
+// One operand forward at x's points, into x: its limbs, and zeros past them. A transform holds
+// the batch's span, which no operand passes.
 fn ntt_batch_spectrum<P: NTTPrime>(
     tw: &impl NTTTwidles<P>,
     y: &[u64],
@@ -9095,17 +9066,10 @@ fn ntt_batch_spectrum<P: NTTPrime>(
 ) {
     let x: &mut [Montgomery<P>] = unsafe { std::mem::transmute(x) };
     let scratch: &mut [Montgomery<P>] = unsafe { std::mem::transmute(scratch) };
-    let mut chunks = y.chunks(x.len());
-    let first = chunks.next().unwrap_or(&[]);
-    for (x, &limb) in x.iter_mut().zip(first) {
+    for (x, &limb) in x.iter_mut().zip(y) {
         *x = Montgomery::to(limb);
     }
-    x[first.len()..].fill(Montgomery::ZERO);
-    for chunk in chunks {
-        for (x, &limb) in x.iter_mut().zip(chunk) {
-            *x += Montgomery::to(limb);
-        }
-    }
+    x[y.len()..].fill(Montgomery::ZERO);
     ntt::<P, NTTForward>(x, 1, tw, scratch);
 }
 
@@ -9133,7 +9097,8 @@ fn ntt_batch_output<P: NTTPrime, const I: usize>(
         let pairs = y.iter_mut().zip(sa.iter().zip(sb));
         let scale = Montgomery::<P>::to(1 << rho);
         let scale = if neg { -scale } else { scale };
-        match (d % n, rho) {
+        debug_assert!(d < n, "a term's shift is inside the batch's span");
+        match (d, rho) {
             (0, 0) if neg => pairs.for_each(|(y, (&a, &b))| *y -= a * b),
             (0, 0) => pairs.for_each(|(y, (&a, &b))| *y += a * b),
             (0, _) => pairs.for_each(|(y, (&a, &b))| *y += a * b * scale),
@@ -9331,182 +9296,109 @@ pub(crate) fn ntt_batch_mul_dyn_at<const I: usize, const O: usize>(
     ntt_batch_dyn(&inputs, &live, &mut outputs, &shape, ntt_par).map(|neg| (neg, BatchRoute::Ntt))
 }
 
-// What a transform wrapped at m, short of its span, lost: res[k][i] holds c_i + c_(i+m) for the
-// true coefficients c. Those from m up depend only on the operands' top limbs (a term spanning s
-// reaches them through the top s - m of each), so a small batch on those top slices, each term
-// twiddled to bring its own cut to one index `cut`, gives c_m, c_(m+1), ... from there up. Each
-// goes in at its place and comes off the wrapped one, leaving res[k][..span] the true
-// coefficients times m.
-fn ntt_batch_unwrap<const N: usize, P: NTTPrime, It, const I: usize, const O: usize>(
-    m: usize,
-    span: usize,
-    ys: &[&[u64]; I],
-    terms: &impl Fn(usize) -> It,
-    spectra: &mut [u64],
-    res: &mut [&mut [u64]; O],
-    scratch: &mut [u64],
-) where
-    It: Iterator<Item = NttTerm>,
-{
-    // A term's limbs past m, where it has any.
-    let past = |&(a, b, _, d, _): &NttTerm| {
-        (ys[a].len() + ys[b].len() - 1 + d)
-            .checked_sub(m)
-            .filter(|&h| h != 0)
-    };
-    let mut top = [0usize; I];
-    for term @ (a, b, ..) in (0..O).flat_map(terms) {
-        if let Some(h) = past(&term) {
-            for i in [a, b] {
-                top[i] = top[i].max(h.min(ys[i].len()));
-            }
-        }
-    }
-    let tops: [&[u64]; I] = std::array::from_fn(|i| &ys[i][ys[i].len() - top[i]..]);
-    let mut used = 0;
-    let slot = top.map(|limbs| match limbs {
-        0 => usize::MAX,
-        _ => {
-            used += 1;
-            used - 1
-        }
-    });
-    // A term's own cut. Negative where the whole term lies past m.
-    let own = |&(a, b, ..): &NttTerm, h: usize| (top[a] + top[b]) as i64 - 1 - h as i64;
-    let cut = (0..O)
-        .flat_map(terms)
-        .filter_map(|t| past(&t).map(|h| own(&t, h)))
-        .fold(0, i64::max);
-    let n = find_ntt_size::<P>(cut as usize + span - m);
-    // Every prime's sizes are close enough together for this at every N (docs/mul.md).
-    assert!(n <= N, "the unwrapping batch fits a static transform");
-    let mut work = StaticScratch::<N, 2>::new();
-    // SAFETY: the table is written by its build, and an output's coefficients before they are
-    // read.
-    let [tw, high] = unsafe { work.get_splits([n, n]) };
-    let tw = SliceNTTTwidles::<P>::build(tw);
-    ntt_batch_spectra(&tw, n, &tops, &slot, spectra, scratch);
-    let scale = Montgomery::<P>::to(m as u64) * Montgomery::<P>::to(n as u64).pow(P::P - 2);
-    for (k, res) in res.iter_mut().enumerate() {
-        let mut moved = terms(k)
-            .filter_map(|term @ (a, b, neg, _, rho)| {
-                past(&term).map(|h| (a, b, neg, (cut - own(&term, h)) as usize, rho))
-            })
-            .peekable();
-        // No term of it passes m: its coefficients from there up are zero.
-        if moved.peek().is_none() {
-            res[m..span].fill(0);
-            continue;
-        }
-        ntt_batch_output(&tw, n, &slot, spectra, moved, high, scratch);
-        let high: &[Montgomery<P>] =
-            unsafe { std::mem::transmute(&high[cut as usize..][..span - m]) };
-        let res: &mut [Montgomery<P>] = unsafe { std::mem::transmute(&mut res[..span]) };
-        let (low, over) = res.split_at_mut(m);
-        for ((low, over), &high) in low.iter_mut().zip(over).zip(high) {
-            let high = high * scale;
-            *over = high;
-            *low -= high;
-        }
-    }
+// Whether the static NTT batch's guards hold these three transform sizes: the three primes'
+// residues an output in 4 N limbs, a spectrum in 2 N, and a table with its transforms' scratch
+// (at most 4/5 of a size) in 3 N. A size is at most 15/13 of its target, so they do for any span
+// within N; checked all the same, as the static products check theirs (static_ntt_fits).
+pub(crate) fn ntt_batch_static_fits<const N: usize>(sizes: [usize; 3]) -> bool {
+    let held = |&n: &usize| n <= 2 * N && n + ntt_scratch_len(n) <= 3 * N;
+    sizes.iter().sum::<usize>() <= 4 * N && sizes.iter().all(held)
 }
 
-// One prime's share of a static batch at m points (ntt_batch_static_size): each output's true
-// coefficients mod P into res[k][..span], times m. At a size for the span it runs the batch as
-// the dynamic engine does. At one short of the span the coefficients past it wrap, and are
-// unwrapped (ntt_batch_unwrap). On stack scratch, in a frame of its own, so three in a row don't
-// hold three sets of guards: a spectrum an input in N limbs each, and the table with the
-// transforms' scratch (at most 4/5 of a size) in two more.
+// The primes' sizes for a static batch's shape where the NTT batch runs it, None where it goes
+// term by term: sound with a live term (its span is then within N), an N that holds the working
+// sum's spare limbs, and sizes its guards hold.
+fn ntt_batch_static_sizes<const N: usize, const I: usize, const O: usize>(
+    shape: &BatchShape<I, O>,
+) -> Option<[usize; 3]> {
+    let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;
+    if shape.digits == 0 || !shape.sound || N < spare {
+        return None;
+    }
+    Some(ntt_sizes(shape.digits as usize)).filter(|&sizes| ntt_batch_static_fits::<N>(sizes))
+}
+
+// One prime's share of a static batch at n points, its size for the span: each output's
+// coefficients mod P into its n limbs of res, an output after another, as ntt_batch_dyn_prime's
+// on one thread. On stack scratch, in a frame of its own, so three in a row don't hold three
+// sets of guards: the spectra in 2 I N limbs, and the table with the transforms' scratch in 3 N.
 #[inline(never)]
-fn ntt_batch_static_prime<const N: usize, P: NTTPrime, It, const I: usize, const O: usize>(
-    m: usize,
-    span: usize,
+fn ntt_batch_static_prime<const N: usize, P: NTTPrime, It, const I: usize>(
+    n: usize,
     ys: &[&[u64]; I],
     slot: &[usize; I],
     terms: &impl Fn(usize) -> It,
-    res: &mut [&mut [u64]; O],
+    res: &mut [u64],
 ) where
     It: Iterator<Item = NttTerm>,
 {
-    let (mut spectra, mut work) = (StaticScratch::<N, I>::new(), StaticScratch::<N, 2>::new());
+    let (mut spectra, mut work) = (StaticScratch::<N, I, 0, 2>::new(), StaticScratch::<N, 3>::new());
     // SAFETY: a spectrum is written whole before a term reads it, the table by its build, and the
     // transforms write their scratch before reading it, as the pooled scratch needs too.
-    let spectra = unsafe { spectra.get(I * N) };
-    let [tw, scratch] = unsafe { work.get_splits([m, N]) };
+    let spectra = unsafe { spectra.get(I * n) };
+    let [tw, scratch] = unsafe { work.get_splits([n, ntt_scratch_len(n)]) };
     let tw = SliceNTTTwidles::<P>::build(tw);
-    ntt_batch_spectra(&tw, m, ys, slot, spectra, scratch);
-    for (k, res) in res.iter_mut().enumerate() {
-        ntt_batch_output(&tw, m, slot, spectra, terms(k), res, scratch);
+    for (i, x) in batch_read(slot).zip(spectra.chunks_exact_mut(n)) {
+        ntt_batch_spectrum(&tw, ys[i], x, scratch);
     }
-    if m < span {
-        ntt_batch_unwrap::<N, P, It, I, O>(m, span, ys, terms, spectra, res, scratch);
+    for (k, res) in res.chunks_exact_mut(n).enumerate() {
+        ntt_batch_output(&tw, n, slot, spectra, terms(k), res, scratch);
     }
 }
 
-// The batch on shared NTTs in buffers of N limbs, for N of 4 or more, trimmed inputs, outputs
-// within N and a sound shape with a live term whose span is within N: each output's sign and
-// route.
+// The batch on shared NTTs on stack scratch, for trimmed inputs, outputs within N and a shape
+// the guards hold at `sizes` (ntt_batch_static_sizes): each output's sign. ntt_batch_dyn with
+// its stages in turn; the three primes are joined. A frame of its own, so a dispatcher that
+// goes term by term doesn't hold, or probe, these guards.
+#[inline(never)]
 fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     live: &BatchLive<I, O>,
     outputs: &mut [&mut [u64]; O],
     shape: &BatchShape<I, O>,
     out_lens: &[usize; O],
-) -> [(bool, BatchRoute); O] {
+    sizes: [usize; 3],
+) -> [bool; O] {
     let (slot, _) = batch_slots(live);
     // A copy is within N: an input a term reads is no longer than the span, which is.
-    let mut copies = StaticScratch::<N, I>::new();
-    // SAFETY: batch_operands writes a copy whole; a prime writes an output's residues to its
-    // span before they are read; and the working sum is written by ntt_batch_accumulate.
+    let (mut copies, mut res) = (StaticScratch::<N, I>::new(), StaticScratch::<N, O, 0, 4>::new());
+    // SAFETY: batch_operands writes a copy whole; a prime writes all of its residues; and the
+    // working sum is written by ntt_batch_accumulate.
     let mut left = unsafe { copies.rows() }.into_iter();
     let bufs = batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
     let ys = batch_operands(inputs, bufs, &shape.pre);
 
-    // Each prime's size: one short of the span is one its batch wraps at.
     let span = shape.digits as usize;
-    let sizes = [
-        ntt_batch_static_size::<N, P1>(span),
-        ntt_batch_static_size::<N, P2>(span),
-        ntt_batch_static_size::<N, P3>(span),
-    ];
-    let route = match sizes.iter().any(|&m| m < span) {
-        true => BatchRoute::NttWrapped,
-        false => BatchRoute::Ntt,
-    };
     let terms = |k: usize| ntt_batch_fused(shape, live, k);
-    type Rows<const N: usize, const O: usize> = StaticScratch<N, O>;
-    let (mut res1, mut res2, mut res3) = (Rows::<N, O>::new(), Rows::<N, O>::new(), Rows::<N, O>::new());
-    let (mut res1, mut res2, mut res3) = unsafe { (res1.rows(), res2.rows(), res3.rows()) };
-    let (r1, r2, r3) = (&mut res1, &mut res2, &mut res3);
+    // Each prime's residues, an output after another.
+    let [r1, r2, r3] = unsafe { res.get_splits(sizes.map(|n| O * n)) };
     join3(
         span > k::mul::ntt_par_conv(),
-        || ntt_batch_static_prime::<N, P1, _, I, O>(sizes[0], span, &ys, &slot, &terms, r1),
-        || ntt_batch_static_prime::<N, P2, _, I, O>(sizes[1], span, &ys, &slot, &terms, r2),
-        || ntt_batch_static_prime::<N, P3, _, I, O>(sizes[2], span, &ys, &slot, &terms, r3),
+        || ntt_batch_static_prime::<N, P1, _, I>(sizes[0], &ys, &slot, &terms, r1),
+        || ntt_batch_static_prime::<N, P2, _, I>(sizes[1], &ys, &slot, &terms, r2),
+        || ntt_batch_static_prime::<N, P3, _, I>(sizes[2], &ys, &slot, &terms, r3),
     );
-    // The working sum is up to four limbs longer than an output, which two buffers hold from
-    // N = 4.
+    // The working sum is up to four limbs longer than an output, which two rows hold from N = 4.
     let mut acc = StaticScratch::<N, 2>::new();
     std::array::from_fn(|k| {
         let Some(base) = shape.base[k] else {
-            return (false, route);
+            return false;
         };
         // Past what its form can reach, an output is zero.
         let (out, tail) = outputs[k].split_at_mut(out_lens[k]);
         tail.fill(0);
         let acc = unsafe { acc.get(batch_acc_len(out, (base, shape.down[k]))) };
-        let res = [&mut *res1[k], &mut *res2[k], &mut *res3[k]];
+        let [n1, n2, n3] = sizes;
+        let res = [&mut r1[k * n1..][..n1], &mut r2[k * n2..][..n2], &mut r3[k * n3..][..n3]];
         ntt_batch_accumulate(res, sizes, span, acc);
-        let neg = batch_finish(acc, out, (base, shape.down[k]));
-        (neg, route)
+        batch_finish(acc, out, (base, shape.down[k]))
     })
 }
 
-/// The static NTT batch engine: [`ntt_batch_mul_dyn`] in buffers of N limbs on the stack.
-/// Returns `CapacityError { min_n }` before touching an output when one's [`batch_out_lens`]
-/// limbs are more than N. A prime whose transform doesn't fit N runs wrapped and is unwrapped
-/// (docs/mul.md). A batch outside [`ntt_batch_sound`], or spanning more than N limbs, goes term
-/// by term (`mul_static`, `sqr_static`).
+/// The static NTT batch engine: [`ntt_batch_mul_dyn`] on stack scratch, for inputs and outputs
+/// of at most N limbs. Returns `CapacityError { min_n }` before touching an output when one's
+/// [`batch_out_lens`] limbs are more than N. A batch outside [`ntt_batch_sound`], or spanning
+/// more than N limbs, goes term by term (`mul_static`, `sqr_static`).
 pub fn ntt_batch_mul_static<const N: usize, const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
@@ -9534,37 +9426,16 @@ pub(crate) fn ntt_batch_mul_static_at<const N: usize, const I: usize, const O: u
         batch_outs_fit(&inputs, forms, &outputs),
         "outputs are not sized correctly"
     );
-    // Sound only with a span inside N, the limbs the pre-shifts carry into counted. The working
-    // sum's spare limbs sit with an output's in two buffers of N.
+    // Sound only with a span inside N, the limbs the pre-shifts carry into counted.
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
     let shape = batch_shape_for(&NTT_DIGITS, &inputs, &live, split, N as u64);
-    let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;
-    let on_ntt = shape.digits != 0 && shape.sound && N >= spare;
-    if !on_ntt {
+    let Some(sizes) = ntt_batch_static_sizes::<N, I, O>(&shape) else {
         let signs = batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &[true; O]);
         return Ok(signs.map(|neg| (neg, BatchRoute::Terms)));
-    }
+    };
     batch_clear_empty(&mut outputs, &shape);
-    Ok(ntt_batch_static::<N, I, O>(
-        &inputs,
-        &live,
-        &mut outputs,
-        &shape,
-        &out_lens,
-    ))
-}
-
-// Whether the batch ntt_batch_unwrap runs fits a transform of `cap` points, for every prime and
-// every span a wrapped batch can have under that cap. Its cut is under twice the limbs past m (a
-// slice has at most those limbs, and a term past m at least one), so it takes under three times
-// them, the most at the longest span.
-#[cfg(test)]
-pub(crate) fn ntt_batch_unwrap_fits(cap: usize) -> bool {
-    fn fits<P: NTTPrime>(cap: usize) -> bool {
-        let m = ntt_size_search::<true>(1, cap, &NTT_RADIX, &P::EXP).unwrap();
-        cap == m || find_ntt_size::<P>(3 * (cap - m) - 2) <= cap
-    }
-    fits::<P1>(cap) && fits::<P2>(cap) && fits::<P3>(cap)
+    let signs = ntt_batch_static::<N, I, O>(&inputs, &live, &mut outputs, &shape, &out_lens, sizes);
+    Ok(signs.map(|neg| (neg, BatchRoute::Ntt)))
 }
 
 /// The static batch entry: [`batch_mul_dyn`] in buffers of N limbs, for inputs and outputs of at
@@ -9622,11 +9493,15 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
         }
         let part = &*live.only(&member);
         let shape = batch_shape_for(&NTT_DIGITS, &inputs, part, BatchSplit::Solved, N as u64);
-        let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;
-        let on_ntt = shape.sound && N >= spare && batch_static_ntt_at(shape.digits, static_ntt);
-        let ran = match on_ntt {
-            true => ntt_batch_static::<N, I, O>(&inputs, part, &mut outputs, &shape, &out_lens),
-            false => batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &member)
+        // The cutoff first: under it no size is looked up.
+        let sizes = match batch_static_ntt_at(shape.digits, static_ntt) {
+            true => ntt_batch_static_sizes::<N, I, O>(&shape),
+            false => None,
+        };
+        let ran = match sizes {
+            Some(sizes) => ntt_batch_static::<N, I, O>(&inputs, part, &mut outputs, &shape, &out_lens, sizes)
+                .map(|neg| (neg, BatchRoute::Ntt)),
+            None => batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &member)
                 .map(|neg| (neg, BatchRoute::Terms)),
         };
         for k in (0..O).filter(|&k| member[k]) {

@@ -286,7 +286,7 @@ fn check_dispatch<const I: usize, const O: usize>(
                 );
                 assert_eq!(single.0, single.1, "{what}: output {k}");
                 let transform =
-                    matches!(static_routes[k], BatchRoute::Ntt | BatchRoute::NttWrapped);
+                    static_routes[k] == BatchRoute::Ntt;
                 assert!(
                     static_ntt == 0 || !transform,
                     "{what}: output {k} {static_routes:?}"
@@ -2075,12 +2075,11 @@ fn test_ntt_batch_sound_is_the_coefficient_bound() {
 // A static batch at N whose coefficients span exactly `span` limbs, a·b being that long with b of
 // `short` limbs (3 or more), against the oracle: its routes. Top limbs of 1 keep each output as
 // long as its span and no longer, so that the span can reach N.
-//   a b - 2^(64 d + r) c², with c² put where its top is the span's: wholly past a wrap from 3
-//     limbs past it, and
-//   c² + 2^64 a c, or c² + a c where r is set: a term wholly below the wrap, and a second use of
-//     a. Without the limb's shift that one reaches a limb less past the wrap than a b does, so a's
-//     top is needed at two lengths, the shorter by the later term.
-fn wrapped_case<const N: usize>(
+//   a b - 2^(64 d + r) c², with c² put where its top is the span's, at the transform's last
+//     points, and
+//   c² + 2^64 a c, or c² + a c where r is set: a term at the transform's first points, and a
+//     second use of a.
+fn spanning_case<const N: usize>(
     span: usize,
     short: usize,
     r: u64,
@@ -2117,24 +2116,19 @@ fn wrapped_case<const N: usize>(
     routes
 }
 
-// The static engine where a prime has no transform size between the batch's span and N: it runs
-// the batch wrapped at its largest size inside N and unwraps it. N sits just above a size (20,
-// 64, 120 and 125, 4096), with spans from one past it to N: every prime wraps, or at 127 with a
-// span up to 125 two of the three, the third having 125 for a size.
+// The static engine where a prime has no transform size between the batch's span and N: the
+// transform passes N, and runs whole in the guards (until 2026-11-19 it was wrapped at the
+// largest size inside N and unwrapped). N sits just above a size (20, 64, 120 and 125, 4096),
+// with spans from one past it to N.
 #[test]
-fn test_ntt_batch_static_wraps() {
+fn test_ntt_batch_static_transforms_past_n() {
     let mut rng = StdRng::seed_from_u64(0xba82);
     fn sweep<const N: usize>(spans: &[usize], rng: &mut StdRng) {
         for &span in spans {
-            let wraps = find_max_ntt_size(span) > N;
             for short in [3, (span + 1) / 2] {
                 for (r, extra) in [(0, 0), (5, 1)] {
-                    let routes = wrapped_case::<N>(span, short, r, extra, rng);
-                    let want = match wraps {
-                        true => BatchRoute::NttWrapped,
-                        false => BatchRoute::Ntt,
-                    };
-                    assert_eq!(routes, [want; 2], "N={N} span={span} short={short}");
+                    let routes = spanning_case::<N>(span, short, r, extra, rng);
+                    assert_eq!(routes, [BatchRoute::Ntt; 2], "N={N} span={span} short={short}");
                 }
             }
         }
@@ -2143,12 +2137,13 @@ fn test_ntt_batch_static_wraps() {
     sweep::<70>(&[64, 65, 66, 67, 68, 69, 70], &mut rng);
     sweep::<127>(&[120, 121, 122, 123, 124, 125, 126, 127], &mut rng);
     sweep::<4200>(&[4096, 4097, 4099, 4160, 4200], &mut rng);
+    // The sizes those spans take: past N at the top of each sweep, and inside it at its start.
     assert!(find_max_ntt_size(23) > 23 && find_max_ntt_size(4200) > 4200);
     assert!(find_max_ntt_size(125) > 127 && find_max_ntt_size(20) == 20);
 
     // Each operand's carried limb in its transform, and the output moved down 126 bits. The
-    // carried limbs take the span from 21 to 23. At N = 23 that fits and the batch runs wrapped;
-    // at N = 22 it is past N, so the batch isn't sound there and goes term by term.
+    // carried limbs take the span from 21 to 23. At N = 23 that fits and the batch runs on its
+    // transforms; at N = 22 it is past N, so the batch isn't sound there and goes term by term.
     let a = [vec![u64::MAX; 10], vec![2]].concat();
     let b = [structured_vec(10, &mut rng), vec![3]].concat();
     let inputs = [&a[..], &b];
@@ -2162,16 +2157,7 @@ fn test_ntt_batch_static_wraps() {
         assert_eq!(routes, [BatchRoute::Terms]);
         let (got, routes) = run_static_at::<23, 2, 1>(inputs, &product(), extra, split).unwrap();
         assert_outputs(&got, &inputs, &product(), "within N");
-        assert_eq!(routes, [BatchRoute::NttWrapped]);
-    }
-}
-
-// The small batch that unwraps a wrapped one has to fit N itself. It does at every N, for every
-// prime, at the longest span, which needs the most.
-#[test]
-fn test_ntt_batch_unwrap_fits_every_n() {
-    for cap in 1..=40_000 {
-        assert!(ntt_batch_unwrap_fits(cap), "N = {cap}");
+        assert_eq!(routes, [BatchRoute::Ntt]);
     }
 }
 
@@ -2197,7 +2183,7 @@ fn test_ntt_batch_static_capacity() {
         assert_eq!(batch_tight_lens(&exact, &forms).into_iter().max(), Some(23));
         let (got, routes) = run_static_at::<23, 2, 3>(exact, &forms, 0, split).unwrap();
         assert_outputs(&got, &exact, &forms, what);
-        assert_eq!(routes, [BatchRoute::NttWrapped; 3], "{what}");
+        assert_eq!(routes, [BatchRoute::Ntt; 3], "{what}");
     }
     // x y + z² with x and y pre-shifted 32 bits each moves the output down a limb, which puts z²
     // a limb up in the working sum: 24 limbs of coefficients for an output of 23, with nothing
