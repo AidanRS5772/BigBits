@@ -2,6 +2,8 @@
 // makes value v = a b from two earlier values, a square when a == b. PARALLEL takes the shortest
 // dependency path (earliest finish, squares 2 and products 3), and SERIAL the least work, each op
 // weighted by the window of the first term it feeds: a greedy plan, or PARALLEL where that's less.
+// Either plan also reads by levels, a level's ops being those whose operands are all of earlier
+// levels: what one batch of products can hold (`level`, `by_level`).
 
 pub(crate) const THETA_MAX_TERMS: usize = 16;
 pub(crate) const MAX_VALUES: usize = 64;
@@ -30,6 +32,11 @@ pub(crate) struct ThetaPlan {
     pub slots: usize,
     // The most ops sharing a start time, which caps useful workers.
     pub width: usize,
+    // Each value's level: 0 for q, else one past the later of its operands'. `by_level` is the
+    // values in level order, the ops of a level by their operands, so that two that read one
+    // value sit together.
+    pub level: [u8; MAX_VALUES],
+    pub by_level: [u8; MAX_VALUES],
 }
 
 pub(crate) struct ThetaPlans<const T: usize>;
@@ -41,7 +48,7 @@ impl<const T: usize> ThetaPlans<T> {
 }
 
 const fn plans(t: usize) -> (ThetaPlan, ThetaPlan) {
-    let (g, p) = (color(serial_plan(t)), color(parallel_plan(t)));
+    let (g, p) = (levels(color(serial_plan(t))), levels(color(parallel_plan(t))));
     (if work(&p, t) < work(&g, t) { p } else { g }, p)
 }
 
@@ -121,6 +128,8 @@ impl Builder {
                 slot: [0; MAX_VALUES],
                 slots: 0,
                 width: 1,
+                level: [0; MAX_VALUES],
+                by_level: [0; MAX_VALUES],
             },
             at: [NONE; MAX_EXP + 1],
             sorted: [0; MAX_VALUES],
@@ -311,6 +320,33 @@ const fn parallel_plan(t: usize) -> ThetaPlan {
         i += 1;
     }
     b.p
+}
+
+// Where a value sorts in by_level: its level, then its operands.
+const fn level_key(p: &ThetaPlan, v: usize) -> u32 {
+    ((p.level[v] as u32) << 16) | ((p.op[v].a as u32) << 8) | p.op[v].b as u32
+}
+
+// Each value's level, and the values in level order (ThetaPlan::by_level): a stable insertion by
+// level, then by the operands.
+const fn levels(mut p: ThetaPlan) -> ThetaPlan {
+    let mut v = 1;
+    while v < p.values {
+        let (a, b) = (p.level[p.op[v].a as usize], p.level[p.op[v].b as usize]);
+        p.level[v] = 1 + if a > b { a } else { b };
+        v += 1;
+    }
+    v = 1;
+    while v < p.values {
+        let mut i = v;
+        while i > 1 && level_key(&p, p.by_level[i - 1] as usize) > level_key(&p, v) {
+            p.by_level[i] = p.by_level[i - 1];
+            i -= 1;
+        }
+        p.by_level[i] = v as u8;
+        v += 1;
+    }
+    p
 }
 
 // In-order slots: each value takes a free slot (its operands still hold theirs), then frees the

@@ -70,42 +70,135 @@ threads. A split started at a caller's top level (`utils::in_section` false; fro
 pool it has to wake it) also needs `bin_split.dyn_par_work` of limbs × terms
 (`SplitCutoffs::splits`): a 2-term tree at 1024 limbs took 15.8 µs split against 2.1 serial.
 Nested in a section the limb gate alone decides. A `set_threads` member pays no wake at its top
-level and is held to the same rule (`parallel.md`). A
-merge's two products run in parallel from `bin_split.dyn_merge_par` limbs.
+level and is held to the same rule (`parallel.md`). Inside a merge the pool is the batch
+engine's: its transforms run side by side behind its own gates (`mul.md`, "What runs side by
+side"), and a merge it sends term by term makes its products in turn. (Until 2026-11-19 a
+merge's two products ran side by side from a knob of the merge's own, `bin_split.dyn_merge_par`,
+which went with `bin_split` version 4 in the retune of 2026-11-20.)
 
-**Shared transforms in a dynamic merge** (2026-11-17, the batch engine: `mul.md`, "The
-dispatchers"). A merge's exact products read some parts twice: BBP's lp·rq, lq·rp and lq·rq read
-lq and rq twice each; Engel's lp·rq and lq·rq read rq; Hyper's are two such pairs, lp·rq with
-lq·rq on rq and rp·lr with lr·rr on lr, that share nothing between them. Each group is put to
-`batch_products`, which answers with a plan only where the batch dispatcher prices the group
-lower on shared transforms (a part two products read is then transformed once, and their
-transforms run on the pool past the engine's gate). With no plan the merge multiplies exactly as
-it did, its two products side by side from `bin_split.dyn_merge_par` (`dyn_merge_own`), and
-under the dispatcher's floor (parts of at most `batch.terms_to` limbs) nothing but the parts'
-lengths is read. A merge's groups have at most half as many products as transforms, so from
-there to `batch.sparse_to` limbs (129 on the M1) a group is refused by that floor too, once
-the groups are found and with no shape worked out or price read. The sums and shifts stay where they were (`dyn_p`): only the plain products go
-to the batch, so a node's bits are what they were. Static merges are as before: their products
-are truncated, which the batch engine doesn't do.
+**A dynamic merge is one batch** (2026-11-19, the user's say: "Fuse always"; the batch
+engine: `mul.md`, "Batched products"). Past the batch dispatcher's floor a merge is one call of
+`batch_mul_dyn` (`merge_batch`), P's two products fused in one output beside Q and Hyper's R:
 
-On the M1 (one call a fresh process, the machine in use): ln 2 through `ln2_dyn` takes 0.75-0.88
-of its time from 1,500 to 100,000 limbs, and π through `pi_dyn` 0.82-0.91 from 6,000 to 100,000
-and 0.96-1.04 under that. The series the gate times, which mostly merge little, read 1.005 on
-the geometric mean: four with a handful of merges the dispatcher declines are 2% slower, each
-decline costing its decision (0.3-0.5 µs) on a series of some 100 µs. The series' equation
-for binary splitting prices a merge's products the same way (`SeriesEnv::shared` over
-`batch_products_ns`, the batch dispatcher's pick and price from the parts' lengths alone;
-section `series` version 9), and sections `bin_split`, `series`, `exp` and `ln` were tuned
-again on it into the preset (2026-11-17, thorough, mains, the machine quiet). Held out:
-Horner 3.1%, rect 3.2%, binary splitting 4.1% (3.4%, 2.7% and 3.6% before), and
-`bin_split_par_gain` 0.45 (0.5); every swept knob of the four kept its value, and `series.small`
-has 254 change points (232). No output of the 237 `tuning_bias` items changed, and timed
-against the commit before the retune they read 1.001 (series), 1.001 (exp, ln, theta, the AGM)
-and 0.997 (the constants), against 1.001 for the build with itself. **The decision is dearer:**
-a merge past the batch's floor is priced through its pick, a shape worked out at each tree level
-the walk reaches, and `cargo tune dispatch` reads the series' decision at 3.6% of a call on
-average, 2.4% before, past 5% at 13 indices (11 before), worst 24% on 16 terms of a 600-limb
-BBP frame; all of them indices `series.small` hands to the equations as its kinds' choice.
+| Family | Inputs | Outputs | Transforms (each product alone) |
+|---|---|---|---|
+| BBP (`bbp_forms`) | lp, lq, rp, rq | P = ±lp·rq·2^sh ± lq·rp, Q = lq·rq | 6 (9) |
+| Hyper (`hyper_forms`) | lp, lq, lr, rp, rq, rr | P = ±lp·rq·2^sh ± rp·lr, Q = lq·rq, R = lr·rr | 9 (12) |
+| Hyper, a right child with no R (`hyper_last_forms`) | lp, lq, lr, rp, rq | P, Q | 7 (9) |
+| Engel (`engel_forms`) | lp, lq, rq | lp·rq·2^sh, Q = lq·rq; the merge adds rp | 5 (6) |
+
+- *The engine decides.* The dispatcher takes the fused batch on shared transforms, the
+  merge's products apart on the transforms they share, or term by term, by its own equations,
+  and its engines run on the pool behind their own gates (`mul.md`, "The pick", "Products
+  apart"). The merge has no choice of its own past the floor and no sum of its own for BBP
+  and Hyper: P comes back whole with its sign. Engel's rp is no product, so its merge still
+  adds it (`p_sum`).
+- *One transform size a fused merge.* A fused component's transforms are all sized for its
+  longest shifted term, which is P. So fusing trades an inverse transform for size: by
+  transform points it gains where the shift is small beside Q's bits a term and loses where
+  it is wide (a bit-burst chunk, π's series), and on a pool it loses at any shift, as the
+  inverse it saves would have run beside another. There the dispatcher takes the products
+  apart, each on an inverse of its own at the longest product's length ("Measured", below).
+- *Under the floor* (`merge_floored`: `batch_floored` on the parts' longest, the forms' terms
+  and transforms, which reads two knobs and no limb) a merge multiplies each product on its own
+  and sums P itself (`dyn_merge_own`, `dyn_p`), as every merge did before the batch. The
+  dispatcher's entry costs 0.13 µs, which is a third of a merge of 16-limb parts. A merge's
+  forms all have at most half as many terms as transforms, so the floor is `batch.sparse_to`
+  (129 limbs on the M1).
+- *A node's bits are what they were:* each part is exact on every route.
+
+**Measured** (M1, 2026-11-19, against master `3ddf9bb`, whose merges shared their plain
+products; a fresh process a reading, six to ten paired rounds, the machine in use: one
+thread's ranges are within ±1%, the pool's ±10%). No output of the 251 `tuning_bias` items
+changed, in any thread mode. New ÷ master, at three or four sizes (limbs of the output for the
+entries, of P for the trees), with the dispatcher's three ways and its pick priced as the pool
+will run it (`mul.md`, "Products apart"):
+
+| | Sizes | One thread | Eight threads |
+|---|---|---|---|
+| `ln2_dyn` | 1,500, 6,000, 25,000, 100,000 | 0.98, 0.92, 0.97, 0.97 | 0.98, 0.97, 0.99, 0.96 |
+| `pi_dyn` | the same | 1.07, 1.00, 0.98, 1.00 | 0.96, 0.91, 0.92, 0.98 |
+| `exp_dyn` | 2,000, 8,000, 30,000 | 1.01, 0.99, 0.96 | 0.99, 1.08, 1.15 |
+| `ln_dyn` | the same | 1.00, 1.00, 1.00 (the AGM: no merge) | 1.00, 1.05, 1.12 |
+| BBP tree, q of 40 bits, shift 4 | 2,000, 8,000, 30,000 | 0.91, 0.90, 0.88 | 0.94, 0.93, 0.95 |
+| BBP tree, q = 4n + 3, shift 6 | the same | 0.97, 0.90, 0.91 | 1.00, 0.94, 0.95 |
+| BBP tree, q = 4n + 3, shift 64 | the same | 0.96, 0.95, 0.96 | 0.97, 0.96, 1.04 |
+| Engel tree, q = n, shift 8 | the same | 1.00, 1.00, 0.99 | 1.00, 1.01, 1.00 |
+| Hyper tree, q and r of 32 bits, x = 1 | the same | 0.95, 0.93, 0.92 | 0.87, 0.78, 0.84 |
+| Hyper tree, q = n, r = 1, a 4-limb x at shift 512 | the same | 1.01, 1.00, 0.91 | 1.02, 1.14, 0.95 |
+
+What is over master's time:
+
+- *`exp_dyn` and pooled `ln_dyn` from 8,000 limbs on a pool*, 5 to 15%. Not broken down. Their
+  chunks' trees merge inside a pool the chunks already fill, where the pick prices a pool with
+  threads to spare; that is a guess, and untested.
+- *π at 1,500 limbs on one thread* (1.07, where the fused batch alone read 0.94): the pick's
+  equations, read on forms no fit takes.
+- *The gate's series* (frames to 1,000 limbs) read 1.006 on the geometric mean, three of them
+  3.5 to 5% slower, each timed as dispatched and with every algorithm forced. The series'
+  decision is dearer where it reads the equations: `den32 w120 t100 x2000` takes rect, whose
+  time is the same, and decides in 4.7 µs where it took 1.9 (5% of the call), as the walk
+  prices a merge at each tree level through the batch's three ways. And a merge just past the
+  floor is slower: `geo56 w700 t100 x300` takes binary splitting at 140.1 µs for 137.0, and
+  decides in 4.9 µs for 1.5. `exp_dyn` reads 1.04 at 300 limbs and `ln_dyn` 1.03 to 1.04 from
+  300 to 1,040. Nothing under 64 limbs moves (the floor).
+
+**The fused batch alone**, before the dispatcher had its third way, read worse than the plain
+products it replaced wherever a merge was shifted or large: `ln2_dyn` 1.32 at 25,000 limbs on
+one thread and 1.11 on eight, `pi_dyn` 1.10 and 1.09 at 100,000, `exp_dyn` 1.22 and 1.21 at
+30,000, pooled `ln_dyn` 1.22, the BBP tree at shift 64 1.23 and 1.33, the bit-burst-shaped
+Hyper tree 1.31 on one thread. The root merge of each kind, every route timed on its own
+parts (ms; "apart" was then the plain products as a batch of their own, less the merge's sum):
+
+| Root merge | Thread(s) | Fused, as picked | Fused, term by term | Apart |
+|---|---|---|---|---|
+| BBP shift 6, P of 30,000 limbs | 1 | 2.73 (FFT) | 3.60 | 3.13 |
+| | 8 | 1.31 (FFT) | 3.85 | 1.18 |
+| BBP shift 64, P of 30,000 | 1 | 2.67 (FFT) | 1.85 | 1.95 |
+| | 8 | 1.23 (FFT) | 1.85 | 0.76 |
+| Hyper, a 4-limb x at shift 512, P of 30,000 | 1 | 3.97 (FFT) | 2.14 | 2.69 |
+| | 8 | 1.62 (FFT) | 2.16 | 1.30 |
+| BBP shift 6, P of 112,000 | 1 | 51.4 (NTT) | 16.3 | 14.3 |
+| | 8 | 13.0 (NTT) | 16.7 | 9.2 |
+
+Three causes, and what answered each:
+
+- *On a pool the time follows a transform's size, not the transforms' number.* A merge's input
+  transforms run side by side and then its outputs, so the inverse transform fusing saves
+  would have run beside another, and what fusing adds is P's length on every transform. Apart
+  beat fused on every root merge above, by 11 to 62%. **The dispatcher's third way**
+  (`BatchPick::Apart`, the user's say on seeing these: "add an unfused route to the
+  dispatcher") runs a component's products apart on the transforms they share.
+- *A fused P halves the FFT's reach.* Its coefficient sums two terms' digit products, so it
+  passes the FFT's bound (`fft_batch_sound`) at about half the operand length a product alone
+  does. Apart, each product meets the bound alone, as it did before the merges were fused.
+- *The pick was read as a pool would run it, on one thread too.* On one thread it took the
+  fused FFT on the two wide-shift merges where term by term is 1.4 and 1.9 times as fast, and
+  the NTT batch on the last at three times term by term's time. It now prices each engine as
+  the pool it is on will run it (`parallel.md`, "One thread"), and on one thread takes term by
+  term on the two (1.88 and 2.19 ms) and the products apart on the last (14.8). What is left
+  of this cause was the fits, none of which took a form as sparse as a merge's or with a
+  far-shifted term: since the retune of 2026-11-20 each takes a BBP and a Hyper merge's own
+  forms, where a merge hands them over (`tuning_implementation.md`, "The retune").
+
+Before this (2026-11-17, `c6f73aa`) a merge put only its plain products to the dispatcher,
+through a plan (`batch_products`) that answered where sharing a transform was priced lower,
+and summed P itself. That took `ln2_dyn` to 0.75-0.88 of its time from 1,500 to 100,000 limbs
+and `pi_dyn` to 0.82-0.91 from 6,000, against each product on its own.
+
+The series' equation for binary splitting prices a merge the same two ways
+(`Shape::merge_parts`): under the floor each product's own price and the merge's sum; past it
+the dispatcher's price of the merge's forms (`SeriesEnv::fused` over `batch_forms_ns`, the
+pick and its price from the parts' lengths alone, each part full to its top limb). The merge
+and its price read one predicate and one set of forms. **The decision is dearer** for it: a
+merge past the floor is priced through the batch's pick at each tree level the walk reaches,
+which works out the fused shape (the pre-shift solver, about 0.5 µs on the FFT's digits,
+where a merge's shift disagrees with zero mod a digit) and the products apart. `cargo tune
+dispatch` reads it at 3.7% of a call on average (3.6% with the plain products), past 5% at 16
+of the 78 indices that read the equations (13), worst 22% on 16 terms of a 600-limb BBP
+frame. (4.0% and 21 since rect's powers are priced through the batch's pick too, 2026-11-20:
+a round's price at each of rect's three candidate block lengths.) The `series` retune's table is where an index whose decision is dear gets a pick of
+its own.
 
 **Merges and finalize.** `Family::products` lists a merge's products (Hyper: P = lp·rq·2^(…) +
 rp·lr, with Q and R). The Hyper x-leaf multiplies by x before each term, so a node sums
@@ -158,6 +251,100 @@ shift. Grouping made Horner 3× faster at 16 limbs and 6–12× from 64 to 1024.
 len + 3 limbs and records each power's zero low limbs (`low_zeros`), which its products and term
 adds skip. Per block of m terms: one high product by a power, then Horner's scalar steps adding
 p(n)·x'^(i+1). Static rect keeps at most `RECT_MAX_M` = 16 powers on its stack.
+
+### Rect's powers
+
+A power of j x-lengths short of the frame of p = len + 3 limbs has the rest of the frame as zero
+low limbs, and every product that makes a power is on its operands' limbs past them (since
+2026-11-20, the user's say: "skip zeros and fully use the batch multiplier"; before, each power
+was a copy of the last and a high product of all p of its limbs by x').
+
+- **A step of the chain** (`rect_step`): x'^(j+1) from x'^j by x'. While the product fits the
+  frame it is whole and exact, written above the limbs it leaves zero; past that it is a high
+  product a limb lower in `tmp`, that limb dropped. Every power of the static kernel
+  (`rect_powers`), and of the dynamic one under the batch dispatcher's floor.
+- **A round on the batch** (`rect_powers_dyn`, `rect_round`; dynamic only): from x'^1..x'^j the
+  next n = min(j, `RECT_ROUND` = 4, what is left) powers are x'^j by each of x'^1..x'^n, n
+  products with x'^j in common. That is one `batch_mul_dyn` of n + 1 inputs and n outputs
+  (`rect_forms`; x'^j's own square where n = j): 2n + 1 transforms where n steps take 3n, and on
+  a pool side by side. An output longer than the frame is a window of the frame's limbs and one
+  under them, in pooled scratch, its low limb dropped as a step drops its own; a shorter one is
+  exact, in the power's row. A round of one is a step, and so is a round whose x'^j has no more
+  limbs than the floor (`batch_floored(limbs, n, 2n + 1)`: the caller keeps its own products
+  where the batch would go term by term unpriced).
+
+**The bound.** A step loses under a unit of the frame, so the chain's power k is at most k − 1
+units under x'^k. A round's power j + i is under by its operands' losses, a unit for the cut, and
+a unit of the window's guard limb: at most k units, and never above. A power short of the frame
+is exact either way (`test_rect_powers_match_exact_powers`). The frame has two limbs under the
+output's last, so rect's promise (within a unit of out's last limb) is where it was.
+
+**Bits.** A window is within a unit, and its low bits are the engine's the dispatcher picks,
+which follows the thread count. So on a frame past the floor rect's last bits can differ
+between one thread and a pool, as theta's have since it went by levels (`trans.md`). Every
+`tuning_bias` hash (251) is the tree's before in each thread mode.
+
+**Measured** (M1, 2026-11-20; fresh processes in turn, six rounds; time over the tree's before;
+"chain" is the same tree built with `RECT_ROUND` = 1, the steps alone). `rect_dyn_m` on a narrow
+Hyper series (q = 2n + 3), 64 bits a term past x's:
+
+| Out limbs, x limbs, m | Chain, 1 thread | Rounds, 1 thread | Chain, pool | Rounds, pool |
+|---|---:|---:|---:|---:|
+| 150, 38, 16 | 0.95 | 1.35 | 0.95 | 1.35 |
+| 300, 18, 16 | 0.91 | 0.98 | 0.91 | 0.97 |
+| 300, 75, 16 | 0.96 | 1.18 | 0.98 | 1.20 |
+| 300, 150, 16 | 0.97 | 1.16 | 0.98 | 1.16 |
+| 300, 300, 8 | 1.00 | 0.96 | 1.00 | 0.95 |
+| 600, 150, 16 | 0.97 | 1.13 | 0.97 | 1.09 |
+| 600, 600, 8 | 1.00 | 0.89 | 1.00 | 0.88 |
+| 1,000, 62, 16 | 0.93 | 0.96 | 0.93 | 0.95 |
+| 1,000, 250, 16 | 0.95 | 0.97 | 0.95 | 0.90 |
+| 1,000, 1,000, 8 | 0.99 | 0.90 | 1.00 | 0.84 |
+| 3,000, 187, 16 | 0.88 | 0.87 | 0.88 | 0.85 |
+| 3,000, 750, 16 | 0.97 | 1.03 | 0.97 | 0.86 |
+| 3,000, 3,000, 8 | 1.00 | 0.90 | 1.00 | 0.76 |
+| 10,000, 625, 16 | 0.86 | 0.84 | 0.85 | 0.77 |
+| 10,000, 2,500, 16 | 0.97 | 1.02 | 0.96 | 0.79 |
+| 10,000, 10,000, 8 | 1.00 | 0.87 | 1.00 | 0.71 |
+
+The same series as `series_eval_dyn` takes it (rect at each, the block length its own):
+
+| Out limbs, x limbs | Chain, 1 thread | Rounds, 1 thread | Chain, pool | Rounds, pool |
+|---|---:|---:|---:|---:|
+| 150, 38 | 0.96 | 1.16 | 0.95 | 1.14 |
+| 300, 18 | 0.89 | 1.07 | 0.90 | 1.09 |
+| 300, 75 | 0.96 | 1.13 | 0.96 | 1.12 |
+| 300, 300 | 1.00 | 0.98 | 1.00 | 0.98 |
+| 600, 150 | 0.98 | 1.11 | 0.98 | 1.08 |
+| 1,000, 62 | 0.93 | 1.04 | 0.93 | 1.03 |
+| 1,000, 250 | 0.97 | 0.98 | 0.97 | 0.95 |
+| 1,000, 1,000 | 1.00 | 0.98 | 1.00 | 0.97 |
+| 3,000, 187 | 0.94 | 0.91 | 0.94 | 0.87 |
+| 3,000, 750 | 0.99 | 1.02 | 0.99 | 0.96 |
+| 3,000, 3,000 | 1.00 | 0.99 | 1.00 | 0.98 |
+| 10,000, 625 | 0.98 | 0.98 | 0.98 | 0.92 |
+| 10,000, 2,500 | 1.00 | 1.01 | 1.00 | 0.97 |
+
+- *Skipping the zero limbs never loses*: 0.85 to 1.00, most where x is short and the block long
+  (the powers were then mostly zeros).
+- *The rounds win where x is long* (a third of the frame or more: x'^2..x'^4 are then no longer
+  than x') and, on a pool, from about 1,000 limbs whatever x is.
+- *The rounds lose where x is short on a frame up to about 1,000 limbs*, 3 to 16% of the series
+  as dispatched and up to 35% at a forced block length, on one thread and on a pool; and 1 to 3%
+  on one thread at an x of a quarter of a larger frame. A round multiplies x'^j by x'^1..x'^4
+  where the chain multiplies by x' four times: term by term that is 2.5 times the limbs, and a
+  shared transform makes it up only where x' itself is long. The floor asked is the batch's, a
+  transform against the batch's own term by term; it does not know the caller's chain is
+  cheaper than either. The same shape of loss as the AGM's first step (`trans.md`), larger.
+- *The gate* (`tuning_bias --compare` against the tree before): the series' 26 items read 0.986
+  on the geometric mean from outside the pool and 0.990 on one thread, seven of them 3 to 15%
+  faster; two are slower in both, `geo56 w256 t256 x4096` (1.10, 1.11) and `fact w500 t2000
+  x512` (1.05, 1.06). exp's and ln's 48 read 0.998, none 2% slower.
+
+Whether a round should be taken only where it is priced under its steps (both prices exist:
+the high product's and the batch's) is the user's decision: `tuning_implementation.md`, "What
+is left", 18. Nothing was tuned for this: `series` is still version 9, its prices fitted to
+the powers before, and its bump waits for the retune.
 
 **Eligibility** (`SeriesNode::eligible`, one O(t) pass → `Eligible { horner, rect }`; binary
 splitting always can): both need Hyper's r(n) ≤ q(n) and k ≥ bits(x). Static nodes need
@@ -216,8 +403,15 @@ plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`
   `hi_mul_buf`'s (`Shape::school_products`). Fixed costs are three: a term, a group (`step`), and
   the calls a term's own step makes besides (`call`: three for a step by a one-limb x, one
   otherwise).
-- **Rect.** m − 1 powers, each a high product of the whole accumulator by x', a copy and a scan;
-  per block but the deepest a high product by the block's power at that power's significant limbs,
+- **Rect.** m − 1 powers as the dynamic kernel makes them (`Shape::rect_powers_parts`; "Rect's
+  powers", above): the chain's steps as high products of a power's own limbs by x' (those short
+  of the frame at their mean length, the rest at the frame) and, past the batch dispatcher's
+  floor, rounds at the dispatcher's own price of the round's forms and windows
+  (`batch_forms_ns`: a round of two or three as it is, the full rounds short of the frame read
+  off the first and the last, those at the frame off one), with a copy and a scan a power. The
+  static model (`Shape::rect`, the shared `Work` prices) still counts a whole accumulator a
+  power, though its kernel skips the zero limbs too: approximate, like every static decision.
+  Per block but the deepest a high product by the block's power at that power's significant limbs,
   ceil(j·bits(x)/64) for power j (`power_step`, `power_limbs`); per group a division and a product
   by R at the group's own frame; per term its weight times its power over the lesser of the power's
   limbs and the limbs under the term's bit, once plus `spill` of a second pass. Rect takes Horner's
@@ -225,9 +419,9 @@ plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`
   (`group_of`). Its block length is the fastest predicted of three candidates (`Shape::rect_len`:
   the a/m + b·m balance, 1, and the length whose power fills the accumulator).
 - **Binary splitting.** The parts walk the tree `bin_split_tree_at` builds, level by level: each
-  merge's products at its children's part sizes, in the groups the merge puts to the batch
-  dispatcher (`SeriesEnv::shared`: the batch's price where it would share a transform, each
-  product's own otherwise; since version 9), each leaf's passes over parts that grow, and
+  merge at its children's part sizes, as the merge runs it (`SeriesEnv::fused`: the batch
+  dispatcher's price of the merge's forms past its floor, each product's own and the merge's
+  sum under it; "A dynamic merge is one batch"), each leaf's passes over parts that grow, and
   finalize (division's equations, or `div1`/`div2` a quotient limb by a Q of one or two limbs:
   Knuth's equation reads 27% high at two). An x-leaf's terms are `step`s. A tree wide enough to
   split has each level's work divided by 1 + gain·(threads − 1) and pays one wake
@@ -236,7 +430,10 @@ plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`
   `group_count`.
 
 Held out in the preset: Horner 3.4%, rect 2.7%, binary splitting 3.6%. On 960 unseen series the
-equations' picks lose 0.07% and 0.02% on the mean (worst 12.4%), the entry 2.9% and 2.3%.
+equations' picks lose 0.07% and 0.02% on the mean (worst 12.4%), the entry 2.9% and 2.3%. In
+the retune of 2026-11-20 (`series` version 10, in the preset since: the merges one batch
+and rect's powers rounds): Horner 3.2%, binary splitting 4.4%, and rect 6.3%, marked NOISY
+(`tuning_implementation.md`, "What is left", 19, l); the unseen series were not timed again.
 
 **What a decision costs.** 40–60 ns for a BBP or Engel range, 55–230 for a Hyper one up to 64
 limbs, more where rect is predicted or binary splitting's tree is walked (200–570 ns at a high

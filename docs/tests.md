@@ -183,15 +183,30 @@ leaves every output untouched.
   large one keeps its own transform size. The pick at explicit equations (`batch_pick_at`), at
   sizes nothing is multiplied at: the FFT while sound, the NTT where only that is, term by term
   when transforms are dear; and what the term-by-term equation counts (a product once, no pass
-  for the output it is made in, a pass for each other use). `batch_products`
-  (`test_batch_products_plans_only_a_shared_transform`): no plan under the floor, with transforms
-  dear, or for products that share nothing; a plan's products by the schoolbook oracle, zero
-  above them, an empty operand's product zero. The floor
+  for the output it is made in, a pass for each other use). A merge of binary splitting as
+  the batch takes it (`test_batch_merge_forms_match_the_oracle`: the series' own forms, P's two
+  products fused and one shifted far past the other, beside Q and R): every engine and both
+  dispatchers by the schoolbook oracle, at each sign of P's terms, shifts on each side of a
+  digit and of a limb and far past the products, parts that are zero, all ones or a power of
+  two, and a P that cancels to nothing or to one part's length. A batch's price from lengths
+  (`test_batch_forms_ns_is_the_picks_price`): products that share nothing at their entries'
+  prices, a component at a transform's price with transforms free and at term by term's with
+  them dear or under a floor, a zero input's terms gone, a window under the batch in full and
+  one product as a window under the product; and `batch_floored` against
+  `batch_terms_at` at the build's floors. The products apart (`BatchPick::Apart`): the
+  engine alone runs beside the others in every case the file's `check` helper takes (the same
+  outputs as the fused FFT's, by its own route, with no transform on the pool and with every
+  one there); `test_batch_pick_takes_products_apart_where_they_are_shorter` has the pick, with
+  the transforms nearly free and the passes free so that sizes and counts decide: apart for
+  a merge's P with a term 300 limbs past the other, on one thread and past the gate, with the
+  route and the oracle's outputs through the dispatcher; fused for the same terms together and
+  for a batch with no sum; never under a window; and apart where three equal terms pass the
+  FFT's bound in one output and each is within it alone. The floor
   (`test_batch_floor_is_its_predicate`): `batch_terms_at`, the pick at floors on either side of
   a batch's own length, the longest input a term reads and not an idle one, a batch of more
   terms than transforms priced under any floor, and the oracle's outputs under the floor and
   past it; and the second floor (`batch.sparse_to`), which two products with an operand in
-  common go by, pick and plan, and a complex product doesn't. Term by term's direct write
+  common go by, and a complex product doesn't. Term by term's direct write
   (`test_batch_terms_make_a_product_in_its_output`, on poisoned buffers by the oracle): a first
   term under a minus sign with the sum positive, negative and zero; a product two and three
   outputs have, at limb shifts and with bits; a first term with bits; buffers of
@@ -308,19 +323,39 @@ narrow series do, by cross-multiplication; a Chudnovsky-shaped wide series again
 constant caches; `Node::limbs` within 2× of real node sizes; the constants' series paths match the
 tables. `test_split_work_gate_keeps_trees_exact` builds one tree under every setting of the off-pool
 gate, from off the pool and from a worker.
+`test_dyn_merges_are_exact_on_each_side_of_the_batch_floor` merges two leaves at the last range
+under the batch dispatcher's floor and the first past it, found with `batch_floored`, and three
+ranges beyond: every part the single leaf's, for BBP, signed BBP and Engel at shifts with bits and
+of whole limbs, and signed Hyper with a one-limb and a two-limb x, with an R and without.
 
 **`test_series.rs`** — every algorithm `series_eval_at` can force, and the dispatcher's own pick,
 within one ulp of the exact sum, over BBP, Engel and Hyper with x = 1, a one-limb x and a multi-limb
 x, zeros > 0, signed series, every rect block length, static N = 4–64 up to both capacity bounds,
 u128 coefficient boundaries, exact cancellation, zero multipliers, and the eligibility edges.
+- *Rect's powers:* `test_rect_powers_match_exact_powers` (x'^1..x'^m from the chain on the
+  dynamic high product, the chain on the static one, and the rounds on the batch, each against
+  schoolbook powers at the frame: never above, at most k units under power k, exact while short
+  of the frame, the zero counts right; x short, a third of the frame, the frame's length and
+  longer, all ones and a lone top bit; block lengths whose last round is of one, three and four;
+  frames on each side of the batch dispatcher's floor, found with `batch_floored`);
+  `test_rect_rounds_match_exact` (rect end to end against the exact sum on a frame past the
+  floor, at block lengths whose rounds are of two, three and four powers: an x of the frame's
+  length, a third of it and longer, with zero low limbs and a zero limb inside, all ones, a
+  lone top bit; signed and not); `test_rect_zero_limb_powers` (an x with zero limbs, every
+  block length, both kernels).
 - *Contexts:* each in-crate tail bound (`Exp`, `ATanh`, `Ln2S`, `Pi`) against the exact tail,
   `zeros()`, `Hyper::new`'s errors, the 2^40-term cap.
-- *The model's counts by hand:* `test_bin_split_parts_count_the_tree`;
+- *The model's counts by hand:* `test_bin_split_parts_count_the_tree` (a BBP merge's cross
+  product is a buffer of its own only under the batch dispatcher's floor, so the tree is built
+  and its merges counted on each side of it);
   `test_horner_products_closed_form`; `test_horner_groups_are_whole` and
   `test_horner_groups_of_a_growing_q` (the kernel's grouping rule walked term by term, the model
   within one group of it); `test_horner_products_by_r_run_over_what_the_group_below_left`;
   `test_rect_groups_divide_at_their_own_frames`, `test_rect_powers_are_as_wide_as_x_bits`,
-  `test_rect_adds_closed_form`; `test_bin_split_finalize_and_x_leaf_terms` (counts serial, with the
+  `test_rect_adds_closed_form`; `test_rect_powers_are_priced_as_the_kernel_makes_them` (one
+  block, so the products are the powers': the chain's steps at their mean length under the
+  batch dispatcher's floor, and past it a step, a round of two and three of four at
+  `batch_forms_ns` of the kernel's own forms and windows); `test_bin_split_finalize_and_x_leaf_terms` (counts serial, with the
   parallel gain pinned to 0); `test_series_equations_share_horners_kernel_prices`.
 - *Dispatch:* every prediction finite and positive with an eligible pick over edge shapes;
   `test_small_series_table_layout` (buckets, kinds, a lookup at a table made by hand);
@@ -338,15 +373,29 @@ so the static entries and the theta–AGM logarithm run all of them.
   errors leaving `out` untouched. `test_exp_scale_is_the_top_limbs` pins what m scales.
 - ln: X = 2^e, X = 1, X within 2^-64t of 1 from either side, X in [1/2, 1), m = ±2^60, X = 0,
   every square-root scale, sparse and tiny δ, parallel against serial.
+- ln's chain: `test_ln_pair_is_two_floored_products` checks a chain step's two products by one
+  chunk (`pair_shr_dyn`) against the exact floor(a·b·2^-sh) from schoolbook, never above it and
+  at most a few units under, on each side of the batch dispatcher's floor (found with
+  `batch_floored`), for chunks of a limb up to the residuals' length, shifts of whole limbs and
+  with bits, and all-ones operands.
+- The theta–AGM logarithm's first step: `test_agm_first_step_is_two_floored_outputs` checks
+  `agm_first_dyn`'s b1 = θ2·θ3 and a1 = (θ2² + θ3²)/2 against both from schoolbook products:
+  past the batch dispatcher's floor (found with `batch_floored`) each never above its value and
+  within a unit under it, under the floor within a few units either side; θ3 = 1 exactly, θ2
+  all ones, of one limb and below zero limbs.
 - `test_agm_wins_shape` and `test_ln_takes_agm_reads_the_bound_for_its_threads` check the dispatch
   rule at explicit cutoffs; `test_ln_dyn_dispatch_by_threads` on 1, 2 and 8 threads.
 
 **`test_theta.rs`, `test_theta_plan.rs`** — theta within one unit of `theta_oracle` (every power by
 binary powering with schoolbook products, not theta's plans), in each `ThetaMode`, with the two
-`PARALLEL` runs bit-identical; l at and around limb boundaries; very unequal output lengths;
+`PARALLEL` runs bit-identical and each plan a level a batch (`Levels`) held to the oracle alone,
+exactly where q is a power of two; l at and around limb boundaries; very unequal output lengths;
 `test_theta_agm_identity` checks π/(4·AGM(θ2², θ3²)) = ln(1/q) in f64. The plan tests check both
 plans for every T from 0 to 16 (values are their operands' sums, every q^(n²) appears once, no slot
 is overwritten while it has a reader, `slots` is the live peak); T = 3's sequences are golden.
+`test_theta_plan_levels`: a value's level is one past the later of its operands', `by_level` is
+every value once in level order, and a plan by levels takes no more transforms than op by op
+(T = 3's serial plan: 24 and 21).
 
 **`test_agm.rs`** — `agm_dyn_at`/`agm_static_at` at tail caps 0–40 against `agm_oracle` (exact floor
 means two limbs past the frame, roots checked by schoolbook), with a first-order tolerance carried

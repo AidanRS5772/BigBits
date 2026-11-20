@@ -944,6 +944,62 @@ fn test_ln_dyn_entry_large_m() {
     }
 }
 
+// A chain step's two products by one chunk (`pair_shr_dyn`): each is floor(a b 2^-sh), never
+// above the exact one and at most a few units under it (one as the batch's windows give it, a
+// few through mul_shr's high products). On each side of the batch dispatcher's floor, found with
+// its predicate: chunks of a limb up to the residuals' own length, shifts of whole limbs and
+// with bits, and all-ones operands.
+#[test]
+fn test_ln_pair_is_two_floored_products() {
+    use crate::utils::mul::batch_floored;
+    use crate::utils::trans::pair_shr_dyn;
+    // floor(a b 2^-sh), exactly.
+    let exact = |a: &[u64], b: &[u64], sh: u64| {
+        let mut p = vec![0; a.len() + b.len()];
+        mul_buf(a, b, &mut p);
+        let (limbs, bits) = split_sh(sh);
+        let mut p = p.split_off(limbs.min(p.len()));
+        shr_buf(&mut p, bits);
+        trim_lz(&mut p);
+        p
+    };
+    let check = |a: &[u64], b: [&[u64]; 2], sh: [u64; 2], what: &str| {
+        let want = [exact(a, b[0], sh[0]), exact(a, b[1], sh[1])];
+        // Each output holds the product's limbs from its shift's whole limbs up.
+        let kept = |i: usize| (a.len() + b[i].len()).saturating_sub(split_sh(sh[i]).0).max(1);
+        let (mut o0, mut o1) = (vec![u64::MAX; kept(0)], vec![u64::MAX; kept(1)]);
+        let lens = pair_shr_dyn(a, b, sh, [&mut o0, &mut o1]);
+        for (i, (got, want)) in [o0, o1].iter().zip(&want).enumerate() {
+            assert_eq!(lens[i], buf_len(got), "{what}: length {i}");
+            let mut under = want.clone();
+            under.resize(got.len().max(want.len()), 0);
+            let borrow = sub_buf(&mut under, got);
+            assert!(!borrow, "{what}: product {i} is above the exact one");
+            assert!(buf_len(&under) <= 1 && under.first().map_or(0, |&u| u) <= 4, "{what}: product {i} is {under:?} under");
+        }
+    };
+    // The first length past the floor, where the pair is one batch (none under a huge floor).
+    let past = (2..=4096).find(|&l| !batch_floored(l, 2, 5));
+    let mut sizes = vec![3, 40];
+    if let Some(l) = past {
+        sizes.extend([l - 1, l, l + 37, 3 * l]);
+    }
+    let mut seed = 77_000;
+    for &l in &sizes {
+        for la in [1, 2, 9, l / 3 + 1, l] {
+            for (i, sh) in [0, 1, 64 * la as u64, 64 * la as u64 + 63, 128 * la as u64 + 13].into_iter().enumerate() {
+                seed += 3;
+                let (a, n, d) = (rand_vec(la, seed), rand_vec(l, seed + 1), rand_vec(l - l / 5, seed + 2));
+                let what = format!("l {l}, chunk {la}, shift {sh}");
+                // The chain's own pair: the same chunk at two shifts, a zone apart.
+                check(&a, [&d, &n], [sh, sh + 64 * (i as u64 % 2)], &what);
+            }
+        }
+        let (ones, a) = (vec![u64::MAX; l], vec![u64::MAX; l / 2 + 1]);
+        check(&a, [&ones, &ones[..l - 1]], [64 * a.len() as u64 - 1, 7], &format!("all ones, l {l}"));
+    }
+}
+
 #[test]
 fn test_ln_dyn_entry_large() {
     let ln: LnEntryFn = &|x, m, neg, out| ln_dyn_entry(x, m, neg, out);
@@ -1118,6 +1174,84 @@ fn test_ln_static_past_ln2_table() {
 // The theta–AGM logarithm, forced at every size through the ln_dyn cases, at T from 0 (one θ2
 // term, Brent–Salamin's pair) through the default to 16, where q's lead is its floor of 2 at small
 // sizes and theta stops at its frame.
+// The AGM's first step from θ2 and θ3 (`agm_first_dyn`): b1 = θ2 θ3 and a1 = (θ2² + θ3²) / 2
+// at the frame's g limbs, against both from schoolbook products. Past the batch dispatcher's
+// floor, found with its predicate, the two are one batch of two windows, each never above its
+// value and within a unit under it; under the floor they are two high products, a few units
+// either side (a1 is a difference of two of them). θ3 is 1 and a fraction under 2^-7, θ2 under
+// 1/2 below z zero limbs, as theta gives them; with θ3 = 1 exactly, an all-ones θ2 and a θ2 of
+// one limb.
+#[test]
+fn test_agm_first_step_is_two_floored_outputs() {
+    use crate::utils::mul::batch_floored;
+    use crate::utils::trans::agm_first_dyn;
+    // exact - got as (magnitude, got is above).
+    let gap = |exact: &[u64], got: &[u64]| {
+        let (hi, lo, above) = match cmp_buf(exact, got) {
+            Ordering::Less => (got, exact, true),
+            _ => (exact, got, false),
+        };
+        let mut d = hi.to_vec();
+        sub_buf(&mut d, lo);
+        trim_lz(&mut d);
+        assert!(d.len() <= 1, "off by {d:?}");
+        (d.first().copied().unwrap_or(0), above)
+    };
+    let check = |th2: &[u64], th3: &[u64], what: &str| {
+        let g = th3.len() - 1;
+        let th2 = &th2[..buf_len(th2)];
+        // θ2 θ3 and (θ2² + θ3²) / 2, each floored at limb g.
+        let mut p = vec![0; th2.len() + g + 1];
+        mul_buf(th2, th3, &mut p);
+        let mut b1 = p.split_off(g.min(p.len()));
+        trim_lz(&mut b1);
+        let (mut q2, mut q3) = (vec![0; 2 * g + 3], vec![0; 2 * g + 2]);
+        if !th2.is_empty() {
+            mul_buf(th2, th2, &mut q2[..2 * th2.len()]);
+        }
+        mul_buf(th3, th3, &mut q3);
+        crate::utils::utils::add_buf(&mut q2, &q3);
+        let mut a1 = q2.split_off(g);
+        shr_buf(&mut a1, 1);
+        trim_lz(&mut a1);
+        let (mut got_b, mut got_a, mut scratch) = (vec![u64::MAX; g], vec![u64::MAX; g + 1], th3.to_vec());
+        agm_first_dyn(th2, &mut scratch, &mut got_b, &mut got_a);
+        let batched = !th2.is_empty() && !batch_floored(g + 1, 3, 4);
+        for (name, exact, got) in [("b1", &b1, &got_b), ("a1", &a1, &got_a)] {
+            let (by, above) = gap(exact, &got[..buf_len(got)]);
+            match batched {
+                true => assert!(!above && by <= 1, "{what}: {name} is {by} off, above: {above}"),
+                false => assert!(by <= 4, "{what}: {name} is {by} off"),
+            }
+        }
+    };
+    let past = (2..=4096).find(|&l| !batch_floored(l, 3, 4));
+    let mut sizes = vec![2, 9, 40];
+    if let Some(l) = past {
+        sizes.extend([l - 2, l - 1, l, l + 50, 2 * l + 1]);
+    }
+    let mut seed = 88_000;
+    for &g in &sizes {
+        for z in [0, 1, g / 3] {
+            seed += 2;
+            let mut th2 = rand_vec(g - z, seed);
+            *th2.last_mut().unwrap() >>= 1;
+            let mut th3 = rand_vec(g + 1, seed + 1);
+            (th3[g], th3[g - 1]) = (1, th3[g - 1] >> 7);
+            let what = format!("g {g}, z {z}");
+            check(&th2, &th3, &what);
+            // θ3 = 1 exactly, and θ2 all ones under its top bit.
+            let mut one = vec![0; g + 1];
+            one[g] = 1;
+            check(&th2, &one, &format!("{what}, θ3 = 1"));
+            let mut ones = vec![u64::MAX; g - z];
+            *ones.last_mut().unwrap() >>= 1;
+            check(&ones, &th3, &format!("{what}, θ2 all ones"));
+            check(&th2[..1], &th3, &format!("{what}, θ2 of a limb"));
+        }
+    }
+}
+
 #[test]
 fn test_ln_agm_dyn_random() {
     let lns: [(u64, LnFn); 5] = [

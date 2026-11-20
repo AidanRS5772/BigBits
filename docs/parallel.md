@@ -54,16 +54,17 @@ section then starts in place: the caller runs one branch and pool threads take t
 
 ## Nested, and why a member's top level isn't
 
-Three places treat a section's first split differently from a nested one:
-`SplitCutoffs::splits` (the first also needs `bin_split.dyn_par_work`), `dyn_merge` (its two
-products are joined only when nested) and the series' equation (the first pays
-`bin_split.dyn_wake_ns`). They used to ask `rayon::current_thread_index().is_some()`, which for a
+Two places treat a section's first split differently from a nested one:
+`SplitCutoffs::splits` (the first also needs `bin_split.dyn_par_work`) and the series' equation
+(the first pays `bin_split.dyn_wake_ns`). (Until 2026-11-19 a third: a merge joined its two
+products only when nested. A merge is the batch engine's now, behind that engine's gates:
+`series.md`.) They used to ask `rayon::current_thread_index().is_some()`, which for a
 caller outside the pool is true exactly inside a section, as that is the only time its code runs
 on a pool thread.
 
 A member is on a pool thread at its top level too. Under that test it would have taken the
-nested rules everywhere: trees split by the limb gate alone, merges joined, no wake in the
-equation, so other picks. And the nested rules were tuned where the other threads are busy: with
+nested rules everywhere: trees split by the limb gate alone, no wake in the equation, so
+other picks. And the nested rules were tuned where the other threads are busy: with
 them idle every offered branch is taken by a thief, at about 3.5 µs each ("Measured").
 
 So `in_section()` is the mark `section` sets, or any pool thread that isn't the member. A
@@ -86,9 +87,13 @@ The batch engines' stages (merged 2026-11-19) were an `in_place_scope` that read
 under `RAYON_NUM_THREADS=1` the caller worked beside the lone worker, two threads in a mode that
 is to have one (CPU time 1.2 times the wall time over the batch's `tuning_bias` items). They run
 in turn now (0.99), which takes a batch past its pool gate 1.3 to 1.6 times as long as it took
-on those two threads. The dispatcher's pick still prices such a batch by its pooled equation on
-one thread, as the products' equations do theirs: open (`tuning_implementation.md`, "What is
-left", 16).
+on those two threads. The dispatcher's pick priced such a batch by its pooled equation on one
+thread until 2026-11-19. It now prices each engine as it will run: past a gate by the pooled
+equation only on a pool with a second thread, which it asks once a decision and only when a
+shape is past a gate, as the engines do before they run side by side (`batch_decide`; a batch
+under the gates never starts the pool). It came with the batch's third way, whose short
+transforms the pooled equation priced far under their time in turn (`mul.md`, "Products
+apart"). The products' own equations still read no thread count.
 
 ## Measured, 2026-11-17 (M1, 8 threads)
 

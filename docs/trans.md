@@ -81,7 +81,13 @@ already sits near 1; each is one `sqrt_approx_*` of 4y·B shifted right 33 bits.
 **The core** `ln_dyn_entry(x, m: u64, neg, out)` is |ln(1 ± δ)| = 2 atanh(z), z = δ/(2 ± δ), for
 δ < 1 (δ ≤ 1/2 when neg). Chunks split z, not z², because atanh has an addition rule:
 atanh(z) = atanh(a) + atanh((z − a)/(1 − za)). `ln_chain` keeps the residual as a fraction n/d
-updated by n −= a·d, d −= a·n (two short × long high products), so nothing is ever divided out. A
+updated by n −= a·d, d −= a·n (two short × long high products by one chunk: the chain's `pair`
+op), so nothing is ever divided out. The static chain makes the two through `hi_mul_static`.
+The dynamic one (`pair_shr_dyn`, 2026-11-19) asks the batch dispatcher's floor with the three
+lengths: under it, `mul_shr` twice as before; past it, one batch of the two on one transform of
+a (five transforms where two products take six), each output a window, the product's limbs
+from its shift's whole limbs up, which is all `mul_shr` read of it. A window is never above the
+product's own limbs and within a unit under them, where `hi_mul_dyn`'s is a few units under. A
 chunk's bits come from one short division of n's and d's top limbs (`chunk_quotient`), d rounded up
 so a ≤ z. The first chunk is the residual's top bit, a `Bbp::<ATanh>` at shift 2k; later chunks
 span [s, ~2s) (`ln.<dyn|static>_chunk_min_bits`) as a Hyper `ATanh` over A² (BBP when A = 1). Each
@@ -119,7 +125,26 @@ const generic up to `THETA_MAX_TERMS` = 16.
   backward pass (`Theta::new`) gives each value the widest window among the terms it feeds; a value
   feeding only terms below the frame never runs.
 - The gate picks the plan from the frame alone: `PARALLEL` from `theta.<dyn|static>_par_limbs`,
-  else `SERIAL`, threaded when there are two or more workers. Threads never change the bits.
+  else `SERIAL`, threaded when there are two or more workers. Run op by op, a plan gives the
+  same bits threaded or in order.
+- **A level a batch** (dynamic only, 2026-11-20; `Theta::levels`). Where the dynamic entry
+  would run its plan in order (one worker) and q's width is past the batch dispatcher's floor,
+  it runs the plan by levels (below, "Plans"): a level's ops read earlier levels' values
+  alone, so those that read a value in common are one batch of products, each output a window
+  of its value's width, and the dispatcher shares that value's transform where it pays. Only
+  ops that share go to the batch, in a batch no wider than the group (two ops on four inputs,
+  three on six, four on eight: the dispatcher's entry walks its forms' grid); an op alone, and
+  a group whose widest window is under the dispatcher's floor, is made as `value` makes it.
+  Each value has a buffer of its own. **Its bits are the batch's**: a window is within a unit
+  under its product where a high product is a few units under, so on such a frame an output
+  can differ from the op-by-op one in its last limb, and theta's bits there depend on whether
+  the pool has a second thread. Both are held to the same bound.
+  At T = 5 on one thread, by levels against op by op: 1.02 to 1.07 of the time from 150 to 420
+  limbs, where a group past the floor is priced and still goes term by term; 0.97 at 500,
+  0.94 at 600, 0.92 to 0.94 from 2,000 to 32,000. The logarithm reads 1.006 to 1.022 from 150
+  to 300 limbs and 0.990 to 0.996 from 600 on one thread. The floors of section `batch` are to
+  be swept with a theta level among their forms at the retune (`tuning_implementation.md`,
+  "What is left", 16), which is where that band belongs.
 - Threaded `PARALLEL` is a dataflow with one join (`Flow`): ops dispatch in plan order once their
   operands are done and a slot is free, from a pool of `slots + workers − 1` slots (`SlotPool`, a
   small `unsafe impl Sync` table whose safety rests on that scheduling), under one mutex. Dynamic
@@ -127,7 +152,9 @@ const generic up to `THETA_MAX_TERMS` = 16.
 - `theta_static` needs N ≥ max(th2.len() + 2, th3.len() + 1) and T's `SERIAL` plan to fit
   `THETA_STATIC_SLOTS` = 8 (to T = 9; a compile-time assert); it runs `PARALLEL` only if that fits
   too (to T = 6). Dynamic and static agree within a unit.
-- `theta_dyn_at`/`theta_static_at` take a `ThetaMode` (`Auto`, `Serial`, `Parallel { threads }`).
+- `theta_dyn_at`/`theta_static_at` take a `ThetaMode` (`Auto`, `Serial`, `Parallel { threads }`,
+  `Levels { parallel }`: either plan a level a batch whatever the frame; the static entry has no
+  batch and runs that plan op by op).
 
 ### Plans (`theta_plan.rs`)
 
@@ -140,9 +167,31 @@ whichever of the two does less work. `color` assigns in-order slots, `slots` is 
 0.59× the old recurrence's work. Evaluating a plan costs about 0.1 s of compile time at T = 3 and
 6 s for all of T = 0..16.
 
+A plan also reads by levels (`levels`): `level[v]` is 0 for q and one past the later of its
+operands' otherwise, and `by_level` is the values in level order, a level's ops by their
+operands. The planners don't know of levels: they cost a square 2 and a product 3, where a level
+as one batch takes a transform for each value it reads and one for each op. Counted so (and
+unweighted by the values' windows), op by op against by levels:
+
+| T | `SERIAL`: ops, levels, transforms | `PARALLEL`: ops, levels, transforms |
+|---|---|---|
+| 3 | 10, 7, 24 → 21 | 10, 6, 25 → 21 |
+| 5 | 15, 8, 39 → 32 | the same plan |
+| 6 | 18, 9, 44 → 36 | 19, 8, 50 → 40 |
+| 8 | 24, 10, 58 → 47 | 26, 9, 70 → 54 |
+| 10 | 29, 11, 72 → 59 | 33, 9, 91 → 68 |
+| 12 | 36, 11, 89 → 73 | 40, 10, 111 → 83 |
+| 16 | 46, 13, 116 → 95 | 59, 11, 167 → 122 |
+
+So the plans as they are share about 18% of their transforms by levels (27% for `PARALLEL` at
+T = 16). A planner costed in transforms, which would choose ops for what a level can share, is
+not built.
+
 ln's theta term count is a const generic, so `ln_dyn`/`ln_static` call `ln_agm_*_at::<T>` through
 `knob_generic!`: a const argument in a normal build, a `match` over the knob's valid values in a
-tune build (0..=16 dynamic, 0..=9 static).
+tune build (0..=16 dynamic, 0..=9 static). `ln_dyn` has two counts and reads one by the pool
+it is on: `ln.dyn_agm_terms` on one thread, `ln.dyn_agm_par_terms` on two or more (the user's
+say, 2026-11-20; `ln_agm.md`, "The term count again").
 
 ## The AGM
 
@@ -175,10 +224,22 @@ few units and stop on their own. A zero input gives 0; a = b gives a.
 contract. q = X·2^-shift, so no reciprocal of X: ln X = c·ln 2 − π/(4·AGM(θ2², θ3²)),
 c = e + 1 + l in i128. `agm_frame` sets the frames (`ln_agm.md` derives them): f = o + 1 fraction
 limbs, more when X in [1/2, 2) makes the two terms cancel; l = max(2, ⌈(p + 3)/(4(T + 1)²)⌉);
-g = f + 2 + ⌈l/64⌉ limbs for the AGM. The first AGM step is free (b1 = θ2θ3,
-a1 = (θ2 + θ3)²/2 − b1). X = 2^e skips the AGM. The static entry needs N ≥ g + 2, which depends on
-X, so it is checked after reading X but before touching `out`. Theta terms: `ln.dyn_agm_terms` = 5,
-`ln.static_agm_terms` = 6.
+g = f + 2 + ⌈l/64⌉ limbs for the AGM. The first AGM step takes no root: b1 = θ2θ3 and
+a1 = (θ2² + θ3²)/2 (the core's `first` op). The static entry, and the dynamic one under the
+batch dispatcher's floor, make them by two high products, θ2θ3 and (θ2 + θ3)²/2 less it
+(`agm_first_by`). Past the floor the dynamic one makes both as one batch of the two inputs
+(`agm_first_dyn`, 2026-11-20): four transforms where the two products take six, each output a
+window from limb g up, θ2² + θ3² fused in one and halved, each within a unit under its value.
+The step takes 0.93 of the two products' time at 300 limbs, 0.75 from 600 to 3,000 and 0.70
+from 10,000 on one thread, and 0.52 at 3,000 and 0.39 from 10,000 on eight. **From the floor
+(92 limbs) to about 220 it takes 1.04 to 1.32** (0.93 at 190, one size a transform already
+wins): the dispatcher mostly goes term by term there, which for this form is a product and
+two squares where the step's own way is two products. From 250 it takes 0.78. The whole
+logarithm reads 0.986 to 0.994 of its time from 300 to 3,000 limbs and 1.004 to 1.014 from 100
+to 200 (one thread; the same within noise on eight). A cutoff of its own for the step, swept,
+would take the band out: proposed for the retune, not built. X = 2^e skips the AGM. The static entry needs N ≥ g + 2, which depends on
+X, so it is checked after reading X but before touching `out`. Theta terms: `ln.dyn_agm_terms` = 5
+and `ln.dyn_agm_par_terms` = 5 (one thread and a pool), `ln.static_agm_terms` = 6.
 
 ## Constant caches (`consts/`)
 

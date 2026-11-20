@@ -88,11 +88,13 @@ fn assert_within_unit(got: &[u64], want: &[u64], what: &str) {
 
 type ThetaFn<'a> = &'a dyn Fn(&[u64], u64, usize, &mut [u64], &mut [u64], ThetaMode) -> usize;
 
-const MODES: [ThetaMode; 4] = [
+const MODES: [ThetaMode; 6] = [
     ThetaMode::Auto,
     ThetaMode::Serial,
     ThetaMode::Parallel { threads: false },
     ThetaMode::Parallel { threads: true },
+    ThetaMode::Levels { parallel: false },
+    ThetaMode::Levels { parallel: true },
 ];
 
 // theta_dyn_at at T = terms, for the T these tests use.
@@ -136,7 +138,9 @@ fn theta_static_terms<const N: usize>(
 }
 
 // theta at q = x 2^-(bits(x) + l) against the oracle in every mode; exact demands bit-identical
-// outputs. The parallel plan must give the same bits threaded or in order.
+// outputs. The parallel plan must give the same bits threaded or in order. Either plan a level
+// a batch (dynamic; the static entry runs it op by op) is held to the oracle alone: its products
+// are the batch's windows.
 fn check(theta: ThetaFn, x: &[u64], l: u64, terms: usize, w2: usize, w3: usize, exact: bool) {
     let shift = bits(x) + l;
     let (want2, want3, wz) = theta_oracle(x, shift, terms, w2, w3);

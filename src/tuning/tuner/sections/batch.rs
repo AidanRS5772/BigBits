@@ -1,7 +1,9 @@
 //! The batch dispatcher's section: the prices of the kernels mul's equations don't cover, each
-//! path's equation on a family of synthetic batches, and the static side's one cutoff.
+//! path's equation on a family of synthetic batches and on its callers' own, and the static
+//! side's one cutoff.
 
 use std::hint::black_box;
+use std::rc::Rc;
 
 use crate::tuning::tuner::design::{scatter, scatter3, Design};
 use crate::tuning::tuner::fit::{fit_named, fit_rel, rel_rms, Fit};
@@ -9,29 +11,20 @@ use crate::tuning::tuner::measure::{dump, pad, time_fit, verbose, Level, PadBuf,
 use crate::tuning::tuner::out::{push_fit, Tuned};
 use crate::tuning::tuner::sweep::{cutoff_sweep, cutoff_sweep_whole, floor_sweep_whole, ints, keep, key_of, with_knob};
 use crate::utils::mul::*;
+use crate::utils::series::{bbp_forms, hyper_forms, rect_forms};
+use crate::utils::trans::{AGM_FIRST, PAIR};
 use crate::utils::FFT_16BIT_CUTOFF;
-
-type Forms = [Form<4>; 3];
 
 // The FFT batch's one-thread equation is fitted from transforms of more points than this (the
 // user's say, 2026-11-17). Up to it the batch takes 3 to 10 times term by term's time, and its
 // own time follows the exact size, which no smooth form does.
 const FFT_FIT_FROM: usize = 128;
 
-// Whether a tune measures the pool's side of the section: the FFT batch's gate and its price
-// past it, the NTT's kernels and the NTT batch. Off until the user asks for that tune: those
-// knobs keep the values of 2026-11-17, from before the batch ran on utils::join and section.
-const POOL: bool = false;
-
-// Whether a tune sweeps the static side's cutoff. Off with POOL: its value is from before the
-// static batch ran on StaticScratch, which spares it the zeroing of its buffers.
-const STATIC: bool = false;
-
 // The family's form sets. They differ in what the paths' equations count: inputs transformed,
 // outputs, terms, terms shifted by whole limbs, and passes with bits.
 const FAMILIES: usize = 6;
 
-fn family(which: usize) -> Forms {
+fn family(which: usize) -> [Form<4>; 3] {
     let (one, neg) = (Coef::ONE, Coef::NEG_ONE);
     let c = |sh: u64, neg: bool| Coef { sh, neg };
     let z = Form::<4>::zero;
@@ -58,22 +51,37 @@ fn family(which: usize) -> Forms {
         // Six products of four inputs in two outputs.
         7 => [z().with::<0, 0>(one).with::<1, 1>(one).with::<0, 1>(one), z().with::<2, 2>(one).with::<3, 3>(one).with::<1, 2>(one), z()],
         // And for the sparse floor's sweep alone (`batch.sparse_to`), at most half as many terms
-        // as transforms. Two products with an operand in common, as a merge of binary splitting
-        // has them: a b, a c.
+        // as transforms. Two products with an operand in common: a b, a c.
         8 => [z().with::<0, 1>(one), z().with::<0, 2>(one), z()],
-        // Three in a chain, a BBP merge's: a d, b c, b d.
+        // Three in a chain: a d, b c, b d.
         9 => [z().with::<0, 3>(one), z().with::<1, 2>(one), z().with::<1, 3>(one)],
         // Two that share no operand, in one output: a b + c d.
         _ => [z().with::<0, 1>(one).with::<2, 3>(one), z(), z()],
     }
 }
 
+// The callers' form sets, each as its kernel hands it to the dispatcher: the kernel's own forms
+// at its own counts of inputs and outputs (the dispatcher's entry walks the forms' grid), and its
+// own windows. A BBP merge and a Hyper merge, P's two products fused; ln's chain pair; the AGM's
+// first step; a round of rect's powers; a group of a theta level. A fit that left them out would
+// be read on shapes it never took (rule 7).
+const MERGE4: usize = 11;
+const MERGE6: usize = 12;
+const CHAIN_PAIR: usize = 13;
+const AGM_STEP: usize = 14;
+const RECT_ROUND: usize = 15;
+const THETA_GROUP: usize = 16;
+const CALLERS: [usize; 6] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP];
+
+// The merges: the callers whose outputs are in full, so the ones a batch past the FFT's reach has.
+const MERGES: [usize; 2] = [MERGE4, MERGE6];
+
 // The form sets the floor's sweep takes: every one that isn't one product and has more than
 // half as many terms as transforms.
-const FLOOR_SETS: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
+const FLOOR_SETS: [usize; 8] = [0, 1, 2, 3, 5, 6, 7, AGM_STEP];
 
 // The sparse floor's: those with at most half as many.
-const SPARSE_SETS: [usize; 3] = [8, 9, 10];
+const SPARSE_SETS: [usize; 8] = [8, 9, 10, MERGE4, MERGE6, CHAIN_PAIR, RECT_ROUND, THETA_GROUP];
 
 // The form sets a fit takes with a window: every one of the family's but the one product, whose
 // window is its high product with nothing priced.
@@ -83,29 +91,249 @@ const WINDOW_SETS: [usize; 5] = [0, 1, 2, 3, 5];
 // all but a twentieth.
 const TOPS: (f64, f64) = (100.0, 950.0);
 
-// A shape's `top` with every output in full.
+// A batch's `top` with every output in full.
 const FULL: usize = 1000;
 
-// A batch of the family: its form set, its inputs' limbs, and the top thousandths of each
-// output's limbs its buffers hold (FULL: every output in full; under it, every one a window).
-#[derive(Clone, Copy, PartialEq)]
-struct Shape {
-    family: usize,
-    lens: [usize; 4],
+// An engine alone, and the name its probes go by.
+#[derive(Clone, Copy)]
+enum Engine {
+    Terms,
+    Fft(&'static str),
+    Ntt,
+}
+
+// A batch a fit or a sweep takes, of any counts of inputs and outputs: what the section reads of
+// one.
+trait Case {
+    fn set(&self) -> usize;
+    fn windowed(&self) -> bool;
+    // Its first input's limbs: what a set's batches are held out alternately by.
+    fn size(&self) -> usize;
+    fn label(&self) -> String;
+    // The longest input of the batch as it is run (its own in full, the cut inputs' under
+    // windows): what `batch.terms_to` and `batch.sparse_to` are compared with.
+    fn cut_longest(&self) -> usize;
+    // Whether its windows leave every term of its forms in the cut batch, which is then one
+    // component as its forms are: one shape for its transforms, and no product left on its own.
+    fn keeps_terms(&self) -> bool;
+    // Whether a caller keeps its own products at these floors (batch_floored's rule, by its
+    // longest input in full) and never hands the batch over.
+    fn floored(&self, floors: (usize, usize)) -> bool;
+    // Term by term's products' price and its equation's counts.
+    fn terms_parts(&self, kn: &BatchKnobs) -> (f64, [f64; 4]);
+    // What the dispatcher's FFT equations read of it, and whether the FFT batch is sound.
+    fn fft_counts(&self) -> (usize, BatchCounts);
+    fn fft_sound(&self) -> bool;
+    // Whether the NTT batch's equation is read for it in full, and what it reads.
+    fn ntt_read(&self) -> bool;
+    fn ntt_parts(&self, ntt_par: usize) -> [f64; 12];
+    // An engine alone, as a pick would run it: on the batch in full, and under windows on the
+    // cut inputs' batch, in the buffers the dispatcher has its outputs made in (term by term
+    // from each output's floor). What the dispatcher does around the engine for a window is the
+    // same whichever it picks, so it is in neither price.
+    fn probe(&self, engine: Engine, pass: usize) -> Probe<'static>;
+    // The dispatcher at explicit knobs, on the batch's own buffers.
+    fn dispatch_probe(&self, name: &str, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static>;
+}
+
+type Shape = Rc<dyn Case>;
+
+// A batch: its form set, its inputs' limbs, its forms, and the limbs its output buffers hold
+// (`top`: FULL where that is every output in full, the thousandths of each a family's windows
+// take, 0 for a caller's own windows).
+struct Batch<const I: usize, const O: usize> {
+    set: usize,
+    lens: [usize; I],
+    forms: [Form<I>; O],
+    outs: [usize; O],
     top: usize,
 }
 
-fn label(s: &Shape) -> String {
-    match s.top {
-        FULL => format!("{}:{:?}", s.family, s.lens),
-        top => format!("{}:{:?} top {top}", s.family, s.lens),
+impl<const I: usize, const O: usize> Batch<I, O> {
+    // Each output's limbs in full (batch_out_lens).
+    fn full(lens: &[usize; I], forms: &[Form<I>; O]) -> [usize; O] {
+        let ins = lens.map(|l| vec![u64::MAX; l]);
+        batch_out_lens(&std::array::from_fn(|i| &ins[i][..]), forms)
+    }
+
+    // A family's batch: buffers of all of each output's limbs (one limb where it has none), or
+    // of the top thousandths of them.
+    fn top(set: usize, lens: [usize; I], forms: [Form<I>; O], top: usize) -> Shape {
+        let outs = Self::full(&lens, &forms).map(|l| if top == FULL { l.max(1) } else { (l * top / FULL).clamp(1, l.max(1)) });
+        Rc::new(Batch { set, lens, forms, outs, top })
+    }
+
+    // A caller's batch: buffers of `outs` limbs, none longer than its output (None: in full).
+    fn of(set: usize, lens: [usize; I], forms: [Form<I>; O], outs: Option<[usize; O]>) -> Shape {
+        let full = Self::full(&lens, &forms).map(|l| l.max(1));
+        let outs = outs.map_or(full, |o| std::array::from_fn(|k| o[k].clamp(1, full[k])));
+        Rc::new(Batch { set, lens, forms, outs, top: if outs == full { FULL } else { 0 } })
+    }
+
+    // Its inputs as the shapes and the equations read them: only the lengths matter.
+    fn with_inputs<R>(&self, f: impl FnOnce(&[&[u64]; I], &[Form<I>; O], &[usize; I]) -> R) -> R {
+        let ins = self.lens.map(|l| vec![u64::MAX; l]);
+        f(&std::array::from_fn(|i| &ins[i][..]), &self.forms, &self.lens)
+    }
+
+    // What the dispatcher makes of its windows: the limbs each input loses, the cut inputs'
+    // forms, and each output's floor in their batch (0 for a batch in full).
+    fn windows(&self) -> BatchWindows<I, O> {
+        BatchWindows::new(&self.lens, &self.forms, &batch_cuts(&self.lens, &self.forms, &self.outs))
+    }
+
+    // The batch as it is run: its own in full, and under windows the cut inputs', which is the
+    // batch the pick prices and the floors read.
+    fn with_cut<R>(&self, f: impl FnOnce(&[&[u64]; I], &[Form<I>; O], &[usize; I]) -> R) -> R {
+        if self.top == FULL {
+            return self.with_inputs(f);
+        }
+        let win = self.windows();
+        let lens: [usize; I] = std::array::from_fn(|i| self.lens[i] - win.drop[i]);
+        let ins = lens.map(|l| vec![u64::MAX; l]);
+        f(&std::array::from_fn(|i| &ins[i][..]), &win.forms, &lens)
     }
 }
 
-// A batch's inputs from a scatter's point: two of l limbs, and two of r times as many.
+impl<const I: usize, const O: usize> Case for Batch<I, O> {
+    fn set(&self) -> usize {
+        self.set
+    }
+
+    fn windowed(&self) -> bool {
+        self.top != FULL
+    }
+
+    fn size(&self) -> usize {
+        self.lens[0]
+    }
+
+    fn label(&self) -> String {
+        match self.top {
+            FULL => format!("{}:{:?}", self.set, self.lens),
+            0 => format!("{}:{:?} to {:?}", self.set, self.lens, self.outs),
+            top => format!("{}:{:?} top {top}", self.set, self.lens),
+        }
+    }
+
+    fn cut_longest(&self) -> usize {
+        self.with_cut(|_, _, lens| lens.iter().copied().max().unwrap_or(0))
+    }
+
+    fn keeps_terms(&self) -> bool {
+        let terms = |forms: &[Form<I>; O]| forms.iter().map(|f| f.terms().count()).sum::<usize>();
+        self.top == FULL || terms(&self.windows().forms) == terms(&self.forms)
+    }
+
+    fn floored(&self, floors: (usize, usize)) -> bool {
+        let live = |f: &Form<I>| f.terms().filter(|&(a, b, _)| self.lens[a] != 0 && self.lens[b] != 0).collect::<Vec<_>>();
+        let terms: Vec<_> = self.forms.iter().flat_map(live).collect();
+        let used = (0..I).filter(|&i| terms.iter().any(|&(a, b, _)| a == i || b == i)).count();
+        let outs = self.forms.iter().filter(|f| !live(f).is_empty()).count();
+        batch_terms_at(self.lens.iter().copied().max().unwrap_or(0), terms.len(), used + outs, floors)
+    }
+
+    fn terms_parts(&self, kn: &BatchKnobs) -> (f64, [f64; 4]) {
+        let floor = self.windows().floor;
+        self.with_cut(|_, forms, lens| kn.terms_parts_of(forms, lens, &[true; O], &floor))
+    }
+
+    fn fft_counts(&self) -> (usize, BatchCounts) {
+        self.with_cut(|ins, forms, lens| batch_fft_counts(&fft_batch_shape(ins, forms), forms, lens))
+    }
+
+    fn fft_sound(&self) -> bool {
+        self.with_cut(|ins, forms, _| fft_batch_sound(ins, forms))
+    }
+
+    fn ntt_read(&self) -> bool {
+        self.with_inputs(|ins, forms, _| !fft_batch_sound(ins, forms) && ntt_batch_sound(ins, forms))
+    }
+
+    fn ntt_parts(&self, ntt_par: usize) -> [f64; 12] {
+        self.with_inputs(|ins, forms, lens| {
+            let shape = ntt_batch_shape(ins, forms);
+            batch_ntt_parts(shape.digits as usize, &batch_ntt_counts(&shape, forms, lens), ntt_par)
+        })
+    }
+
+    fn probe(&self, engine: Engine, pass: usize) -> Probe<'static> {
+        let (forms, lens, outs) = self.with_cut(|ins, forms, lens| (*forms, *lens, batch_out_lens(ins, forms).map(|l| l.max(1))));
+        let floor = self.windows().floor;
+        let name = |engine: &str| format!("{engine} {}", self.label());
+        match engine {
+            Engine::Terms => buffers_probe(name("terms"), lens, outs, pass, move |ins, outs| {
+                black_box(batch_mul_terms_from_dyn(ins, &forms, outs, &floor));
+            }),
+            Engine::Fft(what) => buffers_probe(name(what), lens, outs, pass, move |ins, outs| {
+                black_box(fft_batch_mul(ins, &forms, outs));
+            }),
+            Engine::Ntt => buffers_probe(name("ntt"), lens, outs, pass, move |ins, outs| {
+                black_box(ntt_batch_mul_dyn(ins, &forms, outs));
+            }),
+        }
+    }
+
+    fn dispatch_probe(&self, name: &str, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static> {
+        let forms = self.forms;
+        buffers_probe(format!("{name} {}", self.label()), self.lens, self.outs, pass, move |ins, outs| {
+            black_box(batch_mul_dyn_at(ins, &forms, outs, None, &kn));
+        })
+    }
+}
+
+// A probe on buffers of these limbs, seeded by their place and size: `call` on the inputs and
+// the outputs.
+fn buffers_probe<const I: usize, const O: usize>(name: String, lens: [usize; I], outs: [usize; O], pass: usize, mut call: impl FnMut([&[u64]; I], [&mut [u64]; O]) + 'static) -> Probe<'static> {
+    let ins: [PadBuf; I] = std::array::from_fn(|i| pad(lens[i], 31 * (i as u64 + 1) + lens[i] as u64, pass));
+    let mut outs: [PadBuf; O] = std::array::from_fn(|k| pad(outs[k], 7 + k as u64, pass));
+    Probe::new(name, move || {
+        let mut bufs = outs.iter_mut();
+        let outs: [&mut [u64]; O] = std::array::from_fn(|_| &mut bufs.next().expect("a buffer an output")[..]);
+        call(black_box(std::array::from_fn(|i| &ins[i][..])), outs);
+    })
+}
+
+// A family's inputs from a scatter's point: two of l limbs, and two of r times as many.
 fn lens_of(l: f64, r: f64) -> [usize; 4] {
     let (l, s) = (l.round() as usize, ((l * r).round() as usize).max(1));
     [l, s, l, s]
+}
+
+// A form set's batch from a scatter's point, a of l limbs and b of r times as many (r <= 1). A
+// family's takes the top thousandths `top` of each output; a caller's has its kernel's shape:
+//
+// - a merge's parts are [P, Q] a child (and Hyper's R between them), P the longer by the
+//   child's shift, which is the shift of P's first product, with bits a digit doesn't hold;
+// - the chain pair is a by two shorter, unequal operands, each product from its shift's limbs up;
+// - the AGM's first step is two inputs a limb apart, each output from the limb its frame starts at;
+// - a round is a power of the frame's limbs by x'^1..x'^4, each a window of the frame and a limb;
+// - a theta group is a square and two products of one value, each as wide as its other operand.
+fn case(set: usize, l: f64, r: f64, top: usize) -> Shape {
+    let lens @ [a, b, ..] = lens_of(l, r);
+    let one = Coef::ONE;
+    match set {
+        MERGE4 => Batch::of(set, lens, bbp_forms(64 * (a - b) as u64 + 21, (a % 2 == 1, false)), None),
+        MERGE6 => {
+            let c = (a + b) / 2;
+            Batch::of(set, [a, b, c, a, b, c], hyper_forms(64 * (a - b) as u64 + 37, (a % 2 == 1, false)), None)
+        }
+        CHAIN_PAIR => Batch::of(set, [a, b, (4 * b / 5).max(1)], PAIR, Some([a + 1; 2])),
+        AGM_STEP => {
+            let full = Batch::full(&[a, a + 1], &AGM_FIRST);
+            Batch::of(set, [a, a + 1], AGM_FIRST, Some(full.map(|n| n - a)))
+        }
+        RECT_ROUND => {
+            let x = (b / 4).max(1);
+            Batch::of(set, [a, x, (2 * x).min(a), (3 * x).min(a), (4 * x).min(a)], rect_forms::<5, 4>(5), Some([a + 1; 4]))
+        }
+        THETA_GROUP => {
+            let c = (a + b) / 2;
+            let forms = [Form::<6>::zero().with::<0, 0>(one), Form::zero().with::<0, 1>(one), Form::zero().with::<0, 2>(one)];
+            Batch::of(set, [a, c, b, 0, 0, 0], forms, Some([a, c, b]))
+        }
+        _ => Batch::top(set, lens, family(set), top),
+    }
 }
 
 // `most` of these batches, each with what it is ordered by: evenly through those that differ in it.
@@ -117,14 +345,9 @@ fn spread(mut of: Vec<(usize, Shape)>, most: usize) -> Vec<(usize, Shape)> {
 }
 
 // `n` batches in full with inputs of `sizes` limbs, two of them a quarter to all of the others'
-// length, the form sets in turn.
+// length, the family's form sets in turn.
 fn full_shapes(n: usize, sizes: (f64, f64), keep: impl Fn(&Shape) -> bool) -> Vec<Shape> {
-    scatter(0, n, sizes, (0.25, 1.0))
-        .into_iter()
-        .enumerate()
-        .map(|(i, (l, r))| Shape { family: i % FAMILIES, lens: lens_of(l, r), top: FULL })
-        .filter(keep)
-        .collect()
+    scatter(0, n, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| case(i % FAMILIES, l, r, FULL)).filter(keep).collect()
 }
 
 // As many with windows, over TOPS: the shapes a call with short outputs is priced on.
@@ -132,111 +355,29 @@ fn window_shapes(n: usize, sizes: (f64, f64), keep: impl Fn(&Shape) -> bool) -> 
     scatter3(0, n, sizes, (0.25, 1.0), TOPS)
         .into_iter()
         .enumerate()
-        .map(|(i, (l, r, top))| Shape { family: WINDOW_SETS[i % WINDOW_SETS.len()], lens: lens_of(l, r), top: top.round() as usize })
+        .map(|(i, (l, r, top))| case(WINDOW_SETS[i % WINDOW_SETS.len()], l, r, top.round() as usize))
         .filter(keep)
         .collect()
+}
+
+// And of the callers' form sets `sets` in turn, each with its kernel's own outputs.
+fn caller_shapes(n: usize, sizes: (f64, f64), sets: &[usize], keep: impl Fn(&Shape) -> bool) -> Vec<Shape> {
+    scatter(2000, n, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| case(sets[i % sets.len()], l, r, FULL)).filter(keep).collect()
 }
 
 // A design of `shapes`. A set's batches are held out alternately by size, those in full and those
 // with windows apart: six steps of the scatter move the size half its range, so a split by rounds
 // of the sets puts the two halves at different sizes.
 fn held_by_size(shapes: Vec<Shape>) -> Design<Shape> {
-    let mut held = vec![false; shapes.len()];
-    for family in 0..FAMILIES {
-        for windows in [false, true] {
-            let mut set: Vec<usize> = (0..shapes.len()).filter(|&i| shapes[i].family == family && (shapes[i].top != FULL) == windows).collect();
-            set.sort_by_key(|&i| shapes[i].lens[0]);
-            for (rank, i) in set.into_iter().enumerate() {
-                held[i] = rank % 2 == 1;
-            }
-        }
+    let group = |i: usize| (shapes[i].set(), shapes[i].windowed());
+    let mut order: Vec<usize> = (0..shapes.len()).collect();
+    order.sort_by_key(|&i| (group(i), shapes[i].size()));
+    let (mut held, mut rank) = (vec![false; shapes.len()], 0);
+    for (at, &i) in order.iter().enumerate() {
+        rank = if at > 0 && group(order[at - 1]) == group(i) { rank + 1 } else { 0 };
+        held[i] = rank % 2 == 1;
     }
     Design { shapes, held }
-}
-
-fn design(n: usize, sizes: (f64, f64), keep: impl Fn(&Shape) -> bool) -> Design<Shape> {
-    held_by_size(full_shapes(n, sizes, keep))
-}
-
-// A shape's inputs as the shapes and the equations read them: only the lengths matter.
-fn with_inputs<R>(s: Shape, f: impl FnOnce(&[&[u64]; 4], &Forms, &[usize; 4]) -> R) -> R {
-    let ins = s.lens.map(|l| vec![u64::MAX; l]);
-    f(&[&ins[0], &ins[1], &ins[2], &ins[3]], &family(s.family), &s.lens)
-}
-
-// A shape's outputs: each one's limbs in full (batch_out_lens), and its buffer's, which hold all
-// of them (one limb where it has none) or the top thousandths of them the shape asks for.
-fn out_lens(s: Shape) -> ([usize; 3], [usize; 3]) {
-    let full = with_inputs(s, |ins, forms, _| batch_out_lens(ins, forms));
-    (full, full.map(|l| if s.top == FULL { l.max(1) } else { (l * s.top / FULL).clamp(1, l.max(1)) }))
-}
-
-// What the dispatcher makes of a shape's windows: the limbs each input loses, the cut inputs'
-// forms, and each output's floor in their batch (0 for a shape in full).
-fn windows(s: Shape) -> BatchWindows<4, 3> {
-    let forms = family(s.family);
-    BatchWindows::new(&s.lens, &forms, &batch_cuts(&s.lens, &forms, &out_lens(s).1))
-}
-
-// A shape's batch as it is run: its own in full, and under windows the cut inputs', which is the
-// batch the pick prices and the floors read.
-fn with_cut<R>(s: Shape, f: impl FnOnce(&[&[u64]; 4], &Forms, &[usize; 4]) -> R) -> R {
-    if s.top == FULL {
-        return with_inputs(s, f);
-    }
-    let win = windows(s);
-    let lens: [usize; 4] = std::array::from_fn(|i| s.lens[i] - win.drop[i]);
-    let ins = lens.map(|l| vec![u64::MAX; l]);
-    f(&[&ins[0], &ins[1], &ins[2], &ins[3]], &win.forms, &lens)
-}
-
-// The longest input of that batch: what `batch.terms_to` and `batch.sparse_to` are compared with.
-fn cut_longest(s: Shape) -> usize {
-    with_cut(s, |_, _, lens| lens.iter().copied().max().unwrap_or(0))
-}
-
-// Whether a shape's windows leave every term of its forms in the cut batch, which is then one
-// component as its forms are: one shape for its transforms, and no product left on its own.
-fn keeps_terms(s: Shape) -> bool {
-    let terms = |forms: &Forms| forms.iter().map(|f| f.terms().count()).sum::<usize>();
-    s.top == FULL || terms(&windows(s).forms) == terms(&family(s.family))
-}
-
-// A probe on buffers of these limbs, seeded by their place and size: `call` on the inputs and
-// the outputs.
-fn buffers_probe(name: String, lens: [usize; 4], outs: [usize; 3], pass: usize, mut call: impl FnMut([&[u64]; 4], [&mut [u64]; 3]) + 'static) -> Probe<'static> {
-    let ins: [PadBuf; 4] = std::array::from_fn(|i| pad(lens[i], 31 * (i as u64 + 1) + lens[i] as u64, pass));
-    let mut outs: [PadBuf; 3] = std::array::from_fn(|k| pad(outs[k], 7 + k as u64, pass));
-    Probe::new(name, move || {
-        let [a, b, c] = &mut outs;
-        call(black_box([&ins[0], &ins[1], &ins[2], &ins[3]]), [a, b, c]);
-    })
-}
-
-// An engine alone, as a pick would run it for a shape: on its batch in full, and under windows
-// on the cut inputs' batch (`with_cut`'s), in the buffers the dispatcher has its outputs made
-// in. What the dispatcher does around the engine for a window is the same whichever it picks,
-// so it is in neither price.
-fn probe(name: &str, f: impl Fn([&[u64]; 4], &Forms, [&mut [u64]; 3]) -> [bool; 3] + 'static, s: Shape, pass: usize) -> Probe<'static> {
-    let (forms, lens, outs) = with_cut(s, |ins, forms, lens| (*forms, *lens, batch_out_lens(ins, forms)));
-    buffers_probe(format!("{name} {}", label(&s)), lens, outs.map(|l| l.max(1)), pass, move |ins, outs| {
-        black_box(f(ins, &forms, outs));
-    })
-}
-
-// Term by term alone, from each output's floor (batch_mul_terms_from_dyn): limb 0 for a shape
-// in full, and under windows the cut batch's floors, its products there high products.
-fn terms_probe(s: Shape, pass: usize) -> Probe<'static> {
-    let floor = windows(s).floor;
-    probe("terms", move |ins, forms, outs| batch_mul_terms_from_dyn(ins, forms, outs, &floor), s, pass)
-}
-
-// The dispatcher at explicit knobs, on a shape's buffers.
-fn dispatch_probe(name: &str, kn: BatchKnobs<'static>, s: Shape, pass: usize) -> Probe<'static> {
-    let forms = family(s.family);
-    buffers_probe(format!("{name} {}", label(&s)), s.lens, out_lens(s).1, pass, move |ins, outs| {
-        black_box(batch_mul_dyn_at(ins, &forms, outs, None, &kn));
-    })
 }
 
 // Fits t = fixed + b . w to `build`'s probes, judged on those held out, and records the knobs.
@@ -391,12 +532,6 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     let n = level.fit_shapes(24);
     let live = |out: &[Tuned]| out.iter().for_each(|t| t.set_live("batch").expect("a valid value"));
-    if !POOL {
-        eprintln!("  batch: the pool's side is left as it is (batch.fft_par, the FFT batch's price past it, the NTT's kernels and the NTT batch)");
-    }
-    if !STATIC {
-        eprintln!("  batch: the static side is left as it is (batch.static_ntt)");
-    }
 
     // The light fits come first and the NTT's last: nothing before them reads an NTT price, and
     // their transforms are what loads an 8 GB machine.
@@ -423,50 +558,51 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     // products are all made in their outputs had no term, and small ones read 13% low). Its
     // products here are under the FFT's limit. In full, and as many batches with windows, on
     // their cut inputs, where a product is its high product and a pass covers what its output
-    // reads: those past the floor, where a pick reads this price.
+    // reads: those past the floor, where a pick reads this price. And as many of the callers',
+    // where a caller hands its batch over.
     let kn = BatchKnobs::read();
+    let floors = (kn.terms_to, kn.sparse_to);
     let mut shapes = full_shapes(2 * n, (16.0, 20_000.0), |_| true);
-    shapes.extend(window_shapes(2 * n, (64.0, 20_000.0), |s| cut_longest(*s) > kn.terms_to));
+    shapes.extend(window_shapes(2 * n, (64.0, 20_000.0), |s| s.cut_longest() > kn.terms_to));
+    shapes.extend(caller_shapes(2 * n, (16.0, 20_000.0), &CALLERS, |s| !s.floored(floors)));
     let d = held_by_size(shapes);
-    let parts: Vec<(f64, [f64; 4])> = d.shapes.iter().map(|&s| with_cut(s, |_, forms, lens| kn.terms_parts_of(forms, lens, &[true; 3], &windows(s).floor))).collect();
+    let parts: Vec<(f64, [f64; 4])> = d.shapes.iter().map(|s| s.terms_parts(&kn)).collect();
     fit(
         level,
         &mut out,
         &["terms_add", "terms_add_mul", "terms_product", "terms_call"],
         ("batch_mul_terms_from_dyn, in full and on windows' cut batches from their floors, past its products' prices; W = limbs added whole, with bits (and a guarded high product's guard limbs), the output a product is made in apart, products, 1", true),
-        (&d.held, d.shapes.iter().map(label).collect()),
+        (&d.held, d.shapes.iter().map(|s| s.label()).collect()),
         parts.iter().map(|p| p.1.to_vec()).collect(),
         parts.iter().map(|p| p.0).collect(),
-        |pass| d.shapes.iter().map(|&s| terms_probe(s, pass)).collect(),
+        |pass| d.shapes.iter().map(|s| s.probe(Engine::Terms, pass)).collect(),
     );
 
     // The FFT batch has a pool gate and an equation for each side of it. The gate first: it reads
     // no equation, and each equation is fitted on the shapes it is read for.
     // `batch.fft_par`'s two ends: no batch handed to the pool, and every one.
     let ends = ints(&[1 << 40, 0]);
-    // (A shape with windows by its cut batch, which is what the engine is handed.)
-    let fft_counts = |s: Shape| with_cut(s, |ins, forms, lens| batch_fft_counts(&fft_batch_shape(ins, forms), forms, lens));
-    let sound = |s: &Shape| with_cut(*s, |ins, forms, _| fft_batch_sound(ins, forms));
-    // Batches of every count of tasks, in order of the points each would hand to the pool, each
-    // on one thread and side by side. One cut for all of them.
-    let handed = |s: Shape| { let (m, c) = fft_counts(s); c.handed() * m };
-    if POOL {
-        let gated: Vec<(usize, Shape)> = scatter(1000, 6 * n, (150.0, 6000.0), (0.5, 1.0))
-            .into_iter()
-            .enumerate()
-            .map(|(i, (l, r))| Shape { family: i % FAMILIES, lens: lens_of(l, r), top: FULL })
-            .map(|s| (handed(s), s))
-            .filter(|&(h, _)| (2000..=60_000).contains(&h))
-            .collect();
-        // As many batches as a fit takes shapes, evenly through them.
-        let gated = spread(gated, 2 * n);
-        let cuts: Vec<usize> = gated.iter().map(|g| g.0).collect();
-        let gate = cutoff_sweep_whole(level, "batch.fft_par", &cuts, 0, &|h, pass| {
-            let s = gated[cuts.binary_search(&h).expect("one of the sweep's own sizes")].1;
-            [0, 1].map(|side| with_knob("batch.fft_par", &ends[side], probe("fft_par", fft_batch_mul, s, pass)))
-        });
-        keep("batch", &mut out, gate);
-    }
+    // Batches of every count of tasks, in order of the points each would hand to the pool (a
+    // batch with windows by its cut batch, which is what the engine is handed), each on one
+    // thread and side by side. One cut for all of them, the family's and the callers'.
+    let handed = |s: &Shape| { let (m, c) = s.fft_counts(); c.handed() * m };
+    let sets: Vec<usize> = (0..FAMILIES).chain(CALLERS).collect();
+    let gated: Vec<(usize, Shape)> = scatter(1000, 6 * n, (150.0, 6000.0), (0.5, 1.0))
+        .into_iter()
+        .enumerate()
+        .map(|(i, (l, r))| case(sets[i % sets.len()], l, r, FULL))
+        .filter(|s| s.fft_sound())
+        .map(|s| (handed(&s), s))
+        .filter(|g| (2000..=60_000).contains(&g.0))
+        .collect();
+    // As many batches as a fit takes shapes, evenly through them.
+    let gated = spread(gated, 2 * n);
+    let cuts: Vec<usize> = gated.iter().map(|g| g.0).collect();
+    let gate = cutoff_sweep_whole(level, "batch.fft_par", &cuts, 0, &|h, pass| {
+        let s = &gated[cuts.binary_search(&h).expect("one of the sweep's own sizes")].1;
+        [0, 1].map(|side| with_knob("batch.fft_par", &ends[side], s.probe(Engine::Fft("fft_par"), pass)))
+    });
+    keep("batch", &mut out, gate);
     let gate = crate::tuning::k::batch::fft_par();
 
     // On one thread: the shapes under the gate just swept, which are the ones the pick reads this
@@ -474,45 +610,51 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     // longest input a batch of one product has there (two points a limb of the product, one
     // transform handed over).
     let longest = (0.4 * gate as f64).clamp(64.0, 14_000.0);
-    let under = |s: &Shape| sound(s) && !fft_batch_par_at(handed(*s), gate) && fft_counts(*s).0 > FFT_FIT_FROM;
+    let under = |s: &Shape| s.fft_sound() && !fft_batch_par_at(handed(s), gate) && s.fft_counts().0 > FFT_FIT_FROM;
     // Half as many batches again with windows, whose cut batch is the one priced and run: inputs
     // up to three times as long, as a window cuts them, and those whose windows keep every term,
-    // so that the cut batch is one component, as the dispatcher would hand it over.
+    // so that the cut batch is one component, as the dispatcher would hand it over. And as many
+    // of the callers', by the same rule, where a caller hands its batch over.
+    let handed_over = |s: &Shape| s.keeps_terms() && !s.floored(floors);
     let mut shapes = full_shapes(4 * n, (16.0, longest), under);
-    shapes.extend(window_shapes(2 * n, (32.0, 3.0 * longest), |s| keeps_terms(*s) && under(s)));
+    shapes.extend(window_shapes(2 * n, (32.0, 3.0 * longest), |s| s.keeps_terms() && under(s)));
+    shapes.extend(caller_shapes(2 * n, (32.0, 3.0 * longest), &CALLERS, |s| handed_over(s) && under(s)));
     let d = held_by_size(shapes);
     if !d.shapes.is_empty() {
-        let rows = d.shapes.iter().map(|&s| { let (m, c) = fft_counts(s); batch_fft_parts(m, &c).to_vec() }).collect::<Vec<_>>();
+        let rows = d.shapes.iter().map(|s| { let (m, c) = s.fft_counts(); batch_fft_parts(m, &c).to_vec() }).collect::<Vec<_>>();
         let zero = vec![0.0; rows.len()];
         fit(
             level,
             &mut out,
             &["fft_transform_o1", "fft_transform_o3", "fft_transform_o5", "fft_transform_o7", "fft_transform_o9", "fft_point_in", "fft_point_out", "fft_shifted", "fft_term", "fft_call"],
             ("fft_batch_mul on one thread, under its pool gate, from transforms of 129 points, on batches in full and on windows' cut batches; W = transforms' n log2 n at a size of odd part 1, 3, 5, 7, 9, inputs m, outputs m, shifted terms m, terms, 1", true),
-            (&d.held, d.shapes.iter().map(label).collect()),
+            (&d.held, d.shapes.iter().map(|s| s.label()).collect()),
             rows,
             zero,
-            |pass| d.shapes.iter().map(|&s| with_knob("batch.fft_par", &ends[0], probe("fft", fft_batch_mul, s, pass))).collect(),
+            |pass| d.shapes.iter().map(|s| with_knob("batch.fft_par", &ends[0], s.probe(Engine::Fft("fft"), pass))).collect(),
         );
         live(&out);
     }
 
     // And past the gate, as it ships: the lesser of the one-thread price just fitted, a wait
-    // more, and the side-by-side equation.
-    let d = design(4 * n, (150.0, 14_000.0), |s| sound(s) && fft_batch_par_at(handed(*s), gate));
-    if POOL && !d.shapes.is_empty() {
+    // more, and the side-by-side equation. Half as many of the callers' beside the family's.
+    let past = |s: &Shape| s.fft_sound() && fft_batch_par_at(handed(s), gate);
+    let mut shapes = full_shapes(4 * n, (150.0, 14_000.0), past);
+    shapes.extend(caller_shapes(2 * n, (150.0, 14_000.0), &CALLERS, |s| handed_over(s) && past(s)));
+    let d = held_by_size(shapes);
+    if !d.shapes.is_empty() {
         let eq = BatchKnobs::read().eq;
-        let counts: Vec<(usize, BatchCounts)> = d.shapes.iter().map(|&s| fft_counts(s)).collect();
+        let counts: Vec<(usize, BatchCounts)> = d.shapes.iter().map(|s| s.fft_counts()).collect();
         let alone = counts.iter().map(|(m, c)| batch_fft_parts(*m, c).iter().zip(&eq.fft).map(|(w, price)| w * price).sum()).collect();
         fit_lesser(
             level,
             &mut out,
             &["fft_pool_lead", "fft_pool_in", "fft_pool_term", "fft_pool_handed", "fft_pool_call", "fft_pool_wait"],
             "fft_batch_mul past its pool gate: the lesser of its one-thread price and a wait, and W = work of a stage's first transform, points of the inputs' transforms handed over, terms m, tasks handed over, 1",
-            (&d.held, d.shapes.iter().map(label).collect()),
+            (&d.held, d.shapes.iter().map(|s| s.label()).collect()),
             counts.iter().map(|(m, c)| batch_fft_pool_parts(*m, c).to_vec()).collect(),
             alone,
-            |pass| d.shapes.iter().map(|&s| probe("fft pool", fft_batch_mul, s, pass)).collect(),
+            |pass| d.shapes.iter().map(|s| s.probe(Engine::Fft("fft pool"), pass)).collect(),
         );
     }
     live(&out);
@@ -522,38 +664,42 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     // equations just fitted, by the longest input. One cut for every form set a floor is for, and
     // the largest under which term by term never loses (the user's say): a floor decides without
     // looking. `at` gives the dispatcher's knobs with the floor swept at a value and the other
-    // floor out of the way.
+    // floor out of the way. `each` batches in full a form set and half as many with windows: a
+    // floor is the first loss among the batches taken, so fewer a set would read it later.
     let kn = BatchKnobs::read();
-    let mut sweep_floor = |path: &'static str, sets: &[usize], to: f64, at: &dyn Fn(usize) -> BatchKnobs<'static>| {
-        // (By the longest input: `spread` takes them evenly through its sizes.)
-        let in_full = scatter(3000, 6 * n, (24.0, to), (0.5, 1.0))
+    let mut sweep_floor = |path: &'static str, sets: &[usize], each: usize, to: f64, at: &dyn Fn(usize) -> BatchKnobs<'static>| {
+        let whole = each * sets.len();
+        // (By the longest input of the batch as it is run, which is what a floor reads: `spread`
+        // takes them evenly through its sizes. A caller's set has its own windows either way.)
+        let sized = |s: Shape| (s.cut_longest(), s);
+        let in_full = scatter(3000, 3 * whole, (24.0, to), (0.5, 1.0))
             .into_iter()
             .enumerate()
-            .map(|(i, (l, r))| (l.round() as usize, Shape { family: sets[i % sets.len()], lens: lens_of(l, r), top: FULL }))
+            .map(|(i, (l, r))| sized(case(sets[i % sets.len()], l, r, FULL)))
+            .filter(|f| (24..=to as usize).contains(&f.0))
             .collect();
-        // Half as many again with windows, by the longest input of the cut batch, which is what
-        // a floor reads: inputs up to three times the sweep's sizes, as a window cuts them.
-        let cut = scatter3(3000, 6 * n, (24.0, 3.0 * to), (0.5, 1.0), TOPS)
+        // Half as many again with windows: inputs up to three times the sweep's sizes, as a
+        // window cuts them.
+        let cut = scatter3(3000, 3 * whole, (24.0, 3.0 * to), (0.5, 1.0), TOPS)
             .into_iter()
             .enumerate()
-            .map(|(i, (l, r, top))| Shape { family: sets[i % sets.len()], lens: lens_of(l, r), top: top.round() as usize })
-            .map(|s| (cut_longest(s), s))
+            .map(|(i, (l, r, top))| sized(case(sets[i % sets.len()], l, r, top.round() as usize)))
             .filter(|f| (24..=to as usize).contains(&f.0))
             .collect();
         // (Where the two meet at a size, the batch in full is the one kept: it comes first.)
-        let mut floored = spread(in_full, 2 * n);
-        floored.extend(spread(cut, n));
+        let mut floored = spread(in_full, whole);
+        floored.extend(spread(cut, whole / 2));
         let floored = spread(floored, usize::MAX);
         let longest: Vec<usize> = floored.iter().map(|f| f.0).collect();
         let floor = floor_sweep_whole(level, path, &longest, &|l, pass| {
-            let s = floored[longest.binary_search(&l).expect("one of the sweep's own sizes")].1;
-            [usize::MAX, 0].map(|floor| dispatch_probe(key_of(path), at(floor), s, pass))
+            let s = &floored[longest.binary_search(&l).expect("one of the sweep's own sizes")].1;
+            [usize::MAX, 0].map(|floor| s.dispatch_probe(key_of(path), at(floor), pass))
         });
         keep("batch", &mut out, floor);
     };
-    sweep_floor("batch.terms_to", &FLOOR_SETS, 320.0, &|terms_to| BatchKnobs { terms_to, sparse_to: 0, ..kn });
+    sweep_floor("batch.terms_to", &FLOOR_SETS, 2 * n / 7, 320.0, &|terms_to| BatchKnobs { terms_to, sparse_to: 0, ..kn });
     // The sparse floor, on its own form sets and to sizes where a transform has won on each.
-    sweep_floor("batch.sparse_to", &SPARSE_SETS, 1200.0, &|sparse_to| BatchKnobs { terms_to: 0, sparse_to, ..kn });
+    sweep_floor("batch.sparse_to", &SPARSE_SETS, 2 * n / 3, 1200.0, &|sparse_to| BatchKnobs { terms_to: 0, sparse_to, ..kn });
 
     // The static side's cutoff: a^2, a b, b^2 at N = 8192, term by term against the NTT batch,
     // over the span 2 n - 1.
@@ -571,13 +717,8 @@ pub fn tune(level: Level) -> Vec<Tuned> {
             })
         })
     });
-    if STATIC {
-        out.push(static_cutoff(level));
-    }
+    out.push(static_cutoff(level));
 
-    if !POOL {
-        return out;
-    }
     // The NTT's kernels, past the FFT's limits, with power-of-two sizes pinned: a few to a power,
     // as the level's shapes go.
     let per = (n / 24).max(1);
@@ -611,28 +752,27 @@ pub fn tune(level: Level) -> Vec<Tuned> {
 
     // The NTT batch, on the shapes its equation is read for: where the FFT isn't sound. Its
     // probes' buffers are all held at once, so the shapes are kept to what 8 GB takes easily.
-    let read = |s: &Shape| with_inputs(*s, |ins, forms, _| !fft_batch_sound(ins, forms) && ntt_batch_sound(ins, forms));
+    // A sixth as many of the merges beside the family's: the callers that reach these sizes.
+    let read = |s: &Shape| s.ntt_read();
     let ntt_par = crate::tuning::k::mul::ntt_par();
-    let parts = |s: Shape| with_inputs(s, |ins, forms, lens| {
-        let shape = ntt_batch_shape(ins, forms);
-        batch_ntt_parts(shape.digits as usize, &batch_ntt_counts(&shape, forms, lens), ntt_par)
-    });
-    let mut d = design(3 * n, (16_000.0, 130_000.0), read);
+    let mut shapes = full_shapes(3 * n, (16_000.0, 130_000.0), read);
+    shapes.extend(caller_shapes(n / 2, (16_000.0, 130_000.0), &MERGES, read));
+    let mut d = held_by_size(shapes);
     // Each form set just under each power of two of span, where a transform is one.
-    let pinned = (16..=18).flat_map(|e| (0..FAMILIES).map(move |family| Shape { family, lens: [(1 << (e - 1)) - 8; 4], top: FULL }));
-    pin(&mut d, pinned.step_by(4 / per.min(4)).filter(|s| read(s) && parts(*s)[3] > 0.0));
+    let pinned = (16..=18).flat_map(|e| (0..FAMILIES).map(move |set| Batch::top(set, [(1 << (e - 1)) - 8; 4], family(set), FULL)));
+    pin(&mut d, pinned.step_by(4 / per.min(4)).filter(|s| read(s) && s.ntt_parts(ntt_par)[3] > 0.0));
     // (parts[3]: the stages of a power-of-two size that the call waits for in turn.)
-    let rows = d.shapes.iter().map(|&s| parts(s).to_vec()).collect::<Vec<_>>();
+    let rows = d.shapes.iter().map(|s| s.ntt_parts(ntt_par).to_vec()).collect::<Vec<_>>();
     let zero = vec![0.0; rows.len()];
     fit(
         level,
         &mut out,
         &["ntt_transform_r2", "ntt_transform_r3", "ntt_transform_r5", "ntt_transform_pow2", "ntt_side_r2", "ntt_side_r3", "ntt_side_r5", "ntt_side_pow2", "ntt_term", "ntt_shifted", "ntt_coef", "ntt_call"],
         ("ntt_batch_mul_dyn where the FFT isn't sound; W = points x stages of radix 2, 3, 5, and of 2 in a power of two, of the transforms waited for in turn and of those beside them, terms points, shifted terms points, outputs span, 1", true),
-        (&d.held, d.shapes.iter().map(label).collect()),
+        (&d.held, d.shapes.iter().map(|s| s.label()).collect()),
         rows,
         zero,
-        |pass| d.shapes.iter().map(|&s| probe("ntt", ntt_batch_mul_dyn, s, pass)).collect(),
+        |pass| d.shapes.iter().map(|s| s.probe(Engine::Ntt, pass)).collect(),
     );
     out
 }

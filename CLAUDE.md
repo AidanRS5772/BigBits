@@ -102,7 +102,9 @@ harnesses still run in a worktree at `faa9971`.
   never knobs. `batch_mul_dyn` and `batch_mul_static<N>` compute several quadratic forms of
   several inputs (signed sums of shifted products): they split a call into components that share
   no input, send a single product to the product or square entry, and any other component to
-  shared transforms (one an input, one an output) or term by term. In `batch_mul_dyn` an output's
+  shared transforms (one an input, one an output) or term by term; the dynamic one can also put
+  each product of a component on an inverse transform of its own, where a fused sum's length
+  would cost more (`BatchPick::Apart`). In `batch_mul_dyn` an output's
   length says how much of it is wanted: `batch_out_lens` limbs or more is exact, and a shorter
   buffer is a window, its top limbs within a unit (a high product), placed by the inputs'
   lengths alone; the inputs are then cut once to what the windows need. The engines behind them,
@@ -119,8 +121,10 @@ harnesses still run in a worktree at `faa9971`.
   root and remainder, exact root only, and approximate. Large dynamic stages form their remainder
   from one square mod B^m − 1 and carry a reciprocal up the recursion.
 - **`series.rs`** — general evaluators for BBP, Engel and Hyper series: reverse Horner, rectangular
-  splitting, binary splitting (its dynamic merges put their products to the batch dispatcher,
-  which shares a transform of a part two of them read where that is cheaper). Public entries `series_eval_dyn`/`series_eval_static` take a typed
+  splitting, binary splitting (a dynamic merge past the batch dispatcher's floor is one batch, P's
+  two products fused in one output beside Q and R; under it, its own products). Rect's powers
+  skip their zero low limbs, and the dynamic ones past that floor come in rounds of up to four
+  on the batch. Public entries `series_eval_dyn`/`series_eval_static` take a typed
   context (`Bbp`, `Engel`, `Hyper`); `bin_split*` builds exact (dynamic) or truncated (static) nodes.
 - **`trans.rs`**, **`theta_plan.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
   `ln` (square roots, atanh chunks; or theta and the AGM), `theta_*`, `agm_*`, compile-time plans
@@ -226,43 +230,48 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 - Products and squares haven't been swept with worst-case operands on the 2^19-digit FFT transform;
   AVX2 is unmeasured for FFT soundness on a real CPU (the batch alone has been swept under
   Rosetta's AVX2: `docs/fft_precision.md`).
-- The batch dispatcher's section (`batch`) runs on the schema's defaults on every machine, the
-  M1 included, and the preset has no `batch` section. They are the M1's thorough tunes: the
-  dynamic dispatcher's one-thread side (the squares' and `hi_sqr_buf`'s prices, term by term,
-  the FFT batch under its gate, the two floors) of 2026-11-18, with windowed shapes in its
-  fits, on a machine in use; the pool's side (the FFT batch's gate and its price past it, the NTT's
-  kernels, the NTT batch) and the static cutoff of 2026-11-17. `batch_mul_dyn` spends about 0.13 µs a
-  call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past it: over 5% of a batch
-  under about 48 limbs, which is the entry's fixed work and no decision, and 4-6% at 96 limbs
-  (timed before the windows; a batch of 24-limb inputs has since gone to 0.96 of its time
-  then, its products now made in its outputs); `cargo tune dispatch` does not check it. Past
-  the second floor (`batch.sparse_to`, 129 limbs) the pick takes a transform at a few sparse
-  batches where term by term is 10-23% faster (three products in a chain, unequal operands
-  of 410-450 limbs): no fit takes a batch as sparse as a merge's. One of its fits is marked: the FFT batch's price past its pool gate reads at
-  the line (5.3% and 4.9%, version 6, 2026-11-17) on a machine in use, which the user has
-  taken as it is. A thorough tune of the section heats this fanless machine, so its last fit,
-  the NTT batch's, is priced 12-27% over a rested machine's time and the dispatcher leans to
-  term by term where single products are on the FFT and the batch on the NTT (one pick of 36
-  timed from 18,000 to 60,000 limbs is wrong, by 9%). How to tune around the heat is the
-  user's open decision (`docs/tuning_implementation.md`, "What is left", 16, and "Marked
-  problems").
-- A tune of `batch` is still the dynamic dispatcher's on one thread (the user's say,
-  2026-11-18). The batch has been on `utils::join` and `section` and its static side on
-  `StaticScratch` since the merge of 2026-11-19, but `POOL` and `STATIC` in
-  `src/tuning/tuner/sections/batch.rs` stay off until the user asks for that tune, so a tune
-  skips the fits that run on the pool and the static cutoff's sweep, and their knobs keep the
-  values of 2026-11-17: `batch.static_ntt` from before the static batch stopped clearing its
-  buffers, which will have moved it down. On one thread the batch's stages run in turn, and its
-  pick still reads the pooled equations past the gates (`docs/parallel.md`, "One thread"). The FFT batch's price past its gate reads the one-thread
-  equation as one of its two sides and was fitted against the one before this tune
-  (`docs/tuning_implementation.md`, "What is left", 16). Until the sections downstream are
-  retuned, every build prints four warnings that the preset's `bin_split`, `series`, `exp` and
-  `ln` were tuned on other upstream values: their values are kept. `batch_mul_static` and the
-  engines called alone take no window.
-- The series dispatcher prices binary splitting's merges through the batch dispatcher's pick
-  (`series` version 9, retuned 2026-11-17 with `bin_split`, `exp` and `ln`), which makes its own
-  decision dearer: 3.6% of a call on average, past 5% at 13 indices the small-series table
-  hands to the equations (`docs/series.md`, "Shared transforms in a dynamic merge").
+- The preset carries the retune of 2026-11-20: `batch` (its pool and static sides too, on its
+  callers' batches as well as its family; the preset's first section of that name),
+  `bin_split`, `series`, `theta`, `exp` and `ln`, each thorough, written into
+  `presets/aarch64.toml` by hand from the machine's file on the user's word. Two of
+  `bin_split`'s values were put back by hand to the M1's of 2026-11-17
+  (`dyn_hyper_leaf_terms` 32, `dyn_par_work` 524288: its version bump had started its tune from
+  the schema's defaults, which the sweeps kept). `series` was tuned under the other two, so
+  **every build prints one warning** that `[series]` was tuned on other upstream values; its
+  values are kept, and there is to be no full retune before the fits are replaced (the user,
+  2026-11-20; `docs/tuning_implementation.md`, "The retune").
+- The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
+  x86 runs on. `batch_mul_dyn`
+  spends about 0.13 µs a call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past
+  it, over 5% of a batch under about 48 limbs (`cargo tune dispatch` does not check it). A
+  sparse batch goes unpriced to `batch.sparse_to` (181 limbs in the preset, 129 by default), and
+  past it the pick still takes a transform at a few (three products in a chain, unequal
+  operands) where term by term is 10-20% faster. `batch_mul_static` and the engines called
+  alone take no window. A thorough tune of the section heats this fanless machine, which the
+  NTT batch's fit, its last, reads; how to tune around that is the user's open decision
+  (`docs/tuning_implementation.md`, "What is left", 16).
+- Two fits are marked NOISY and written: the FFT batch's price past its pool gate (5.6%) and
+  rect's equation (6.3% since its powers are rounds on the batch). The user plans to replace
+  the fitted equations with small neural networks and has said to leave fits and wrong picks
+  as they are until then (2026-11-20).
+- The batch in its callers (2026-11-19/20: a dynamic merge with P fused, a route with a
+  component's products apart, ln's chain pair, the AGM's first step, theta a level a batch,
+  rect's powers in rounds), tuned, against master: the gate's series 0.98, `exp_dyn` 0.88 to
+  0.93 on one thread, BBP and balanced Hyper trees 0.76 to 0.96, `ln2_dyn` 0.92 to 1.01,
+  nothing changed in any output. **What is slower is listed with its cause and a proposed
+  fix in `docs/tuning_implementation.md`, "What is left", 19**: rect with a short x on a
+  frame to 1,000 limbs (1.04 to 1.16, its rounds), `pi_dyn` at 1,500 limbs on one thread
+  (1.10), and the AGM's first step and theta's levels at 100 to 300 limbs (1 to 3% of `ln`).
+  None of it is being built (the user, 2026-11-20).
+- On a frame past the batch's floor dynamic theta's and rect's last bits follow the pool: a
+  window's low bits are the engine's the dispatcher picks, which reads the thread count
+  (`docs/trans.md`, `docs/series.md`).
+- The series dispatcher prices a merge and a round of rect's powers through the batch
+  dispatcher's pick, which makes its own decision dearer: 3.4% of a call on average with the
+  retuned table, past 5% at 14 indices the table hands to the equations (`docs/series.md`).
+- `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;
+  the user's say, 2026-11-20). Both read 5: on a pool `ln_dyn` takes the AGM only under 129
+  limbs, where theta is not threaded (`docs/ln_agm.md`).
 - No x86 preset yet: x86 builds run on the schema's defaults until the i7 is tuned.
 
 ## Features and build

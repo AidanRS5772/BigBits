@@ -105,7 +105,10 @@ the steps from b2 on need about l/2 fewer.
 **Free and replaced iterations.**
 
 - The first pair is formed directly: a1 = (θ2² + θ3²)/2 = (θ2 + θ3)²/2 − θ2θ3 and b1 = θ2θ3, one
-  square and one product in place of two squares, a product and a root.
+  square and one product in place of two squares, a product and a root. (Past the batch
+  dispatcher's floor the dynamic logarithm takes the left-hand form instead: θ2θ3 and θ2² + θ3²
+  are one batch of two inputs and two outputs, four transforms. `trans.md`, "The theta–AGM
+  logarithm".)
 - The AGM ends in the closed-form series of its limit,
   AGM(m + D, m − D) = m·(1 − u/4 − 5u²/64 − 11u³/256 − …), u = (D/m)², whose zeroth term is the old
   final (a_n + b_n)/2. Each step before it doubles the gap, so ending j steps early takes about
@@ -156,7 +159,71 @@ the AGM is a chain of means (1.02–1.05× wherever its products stay on the FFT
 limbs, where they run on the pooled NTT). On one thread the FFT limit costs the AGM its lead at
 65536 limbs. Both methods returned bit-identical results at every size.
 
-This table predates the tuner, which found the AGM ahead from about 32 limbs on one thread on the
-M1. Dispatch reads two measured bounds, not a model of the speedup: `ln.<dyn|static>_agm_limbs` on
+**The term count again** (M1, 2026-11-20, the user's word: "take another look at the optimal
+number of Theta terms to use in parallel mode and sequential"; `ln_agm_dyn_at::<T>` on a generic
+X in [1/4, 1/2), the least of three fresh processes a count, with theta a level a batch on the
+in-order path; each count's time over the best's, and the series' (`ln_dyn_at`) over the best's):
+
+| Limbs, 1 thread | Best | T = 3 | 4 | 5 | 6 | 8 | 10 | 12 | Series |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 4 | 1.047 | 1.000 | 1.006 | 1.006 | 1.031 | 1.064 | 1.097 | 0.99 |
+| 128 | 5 | 1.023 | 1.009 | 1.000 | 1.024 | 1.054 | 1.092 | 1.144 | 0.89 |
+| 256 | 5 | 1.004 | 1.007 | 1.000 | 1.021 | 1.057 | 1.078 | 1.125 | 0.89 |
+| 512 | 3 | 1.000 | 1.009 | 1.005 | 1.016 | 1.060 | 1.108 | 1.172 | 1.05 |
+| 1,024 | 5 | 1.005 | 1.008 | 1.000 | 1.011 | 1.043 | 1.066 | 1.114 | 1.07 |
+| 4,096 | 5 | 1.011 | 1.008 | 1.000 | 1.007 | 1.020 | 1.041 | 1.068 | 1.34 |
+| 16,384 | 5 | 1.012 | 1.006 | 1.000 | 1.004 | 1.017 | 1.032 | 1.054 | 1.40 |
+| 32,768 | 5 | 1.016 | 1.005 | 1.000 | 1.002 | 1.012 | 1.028 | 1.044 | 1.67 |
+
+| Limbs, 8 threads | Best | T = 3 | 4 | 5 | 6 | 8 | 10 | 12 | Series |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 4 | 1.023 | 1.000 | 1.012 | 1.007 | 1.034 | 1.065 | 1.096 | 0.99 |
+| 128 | 5 | 1.022 | 1.007 | 1.000 | 1.025 | 1.054 | 1.095 | 1.146 | 0.89 |
+| 256 | 5 | 1.005 | 1.006 | 1.000 | 1.021 | 1.053 | 1.074 | 1.125 | 0.38 |
+| 512 | 10 | 1.029 | 1.024 | 1.003 | 1.019 | 1.025 | 1.000 | 1.017 | 0.41 |
+| 1,024 | 10 | 1.056 | 1.049 | 1.028 | 1.018 | 1.007 | 1.000 | 1.004 | 0.39 |
+| 4,096 | 12 | 1.074 | 1.064 | 1.051 | 1.030 | 1.014 | 1.004 | 1.000 | 0.49 |
+| 16,384 | 12 | 1.067 | 1.054 | 1.047 | 1.030 | 1.013 | 1.005 | 1.000 | 0.47 |
+| 32,768 | 10 | 1.042 | 1.032 | 1.026 | 1.014 | 1.004 | 1.000 | 1.000 | 0.69 |
+
+- *One thread: 5 still.* Counts 3 to 6 are within 1 to 2% of each other from 256 limbs; 8 is 1 to
+  6% over, 12 4 to 17%. Theta a level a batch did not move it.
+- *A tie goes to the higher count* (the user's rule on seeing this table), which the sweep of
+  `ln.dyn_agm_terms` now takes (`param_sweep_highest`). On this table, at the sweep's two sizes
+  (1,024 and 4,096 limbs), 6 is 0.9% over 5 on the mean: a tie under the normal level's band
+  (1%), and not under the thorough level's (0.5%), which is the level a preset is tuned at. From
+  8,192 limbs 6 is within 0.5%. **The sweep's sizes are the large ones only**: at 64 to 512
+  limbs, where the AGM is ln's path on one thread from 32, 8 is 3 to 6% over 5 and 10 6 to 11%,
+  so a count that ties at 1,024 and 4,096 can still lose where most calls are.
+- *Eight threads: 10 to 12 where theta is threaded* (frames from `theta.dyn_par_limbs`), worth 2.6
+  to 5% of the logarithm over 5 from 1,024 limbs, as on 2026-11-07. Under that gate it is one
+  thread's answer. But the series takes 0.38 to 0.49 of the AGM's time on a pool from 256 to
+  16,384 limbs and 0.69 at 32,768, and `ln_dyn` takes the AGM on a pool only under
+  `ln.dyn_agm_par_until` (129 limbs), where 5 is best. So a count for the pool would be read by
+  no `ln_dyn` call as it dispatches, and no second knob was proposed: it would serve a caller of
+  `ln_agm_dyn_at` itself. **The user's decision, the same day: the count is to depend on the
+  thread count** ("The T shold be thread dependenent"), and to be swept last ("it relies on
+  well tuned underlying algoirthms"). So the retune adds a pool count beside
+  `ln.dyn_agm_terms` and sweeps both after every other knob is in force, the highest count
+  within the tie band, then theta's plan gate and ln's two cutoffs again under them. **Built
+  and swept in the retune of 2026-11-20:** `ln.dyn_agm_par_terms`, read by `ln_dyn` on a pool
+  of two or more threads, swept on the pool at the sizes `ln_dyn` takes the AGM at there
+  (64, 96 and 128 limbs, under `ln.dyn_agm_par_until` = 129), where theta is not threaded.
+  Both counts read **5**: the one-thread one alone within the band at 1,024 and 4,096 limbs,
+  the pool's the highest of the counts within 0.16% of the best. A pool's 10 to 12 would be
+  read only by a caller of `ln_agm_dyn_at`, which names its own count.
+- *One thread past theta's plan gate runs the `PARALLEL` plan in order*, which the gate takes
+  from the frame alone so that an op-by-op run gives the same bits threaded or not. At 5 the two
+  plans are one. Past 5 the least-work plan is the cheaper in order: by levels at 4,000 limbs
+  theta takes 0.96 of the parallel plan's time at T = 6, 0.85 at 8, 0.82 at 10 and 0.80 at 12.
+  With it, 8 would read about 0.997 of 5's logarithm at 4,096 limbs and 10 about 1.005 (the two
+  measurements put together, not run): the count is flat from 5 to 10 on one thread. Now that the
+  in-order path's bits are the batch's anyway, it could take `SERIAL`: proposed, not built, and
+  worth nothing while the count is 5.
+- *The series is ahead at 128 and 256 limbs on one thread* (0.89 of the AGM's time on this X),
+  where `ln.dyn_agm_limbs` = 32 sends the call to the AGM: section `ln`'s cutoff, for its retune.
+
+The table of 2026-11-07 above predates the tuner, which found the AGM ahead from about 32 limbs
+on one thread on the M1. Dispatch reads two measured bounds, not a model of the speedup: `ln.<dyn|static>_agm_limbs` on
 one thread and `ln.<dyn|static>_agm_par_until` on a pool (`trans.md`). An Amdahl fraction
 (p = 0.85) scaling the one-thread cutoff was tried first and replaced.
