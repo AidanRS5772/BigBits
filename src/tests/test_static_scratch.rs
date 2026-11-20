@@ -26,7 +26,10 @@ fn test_static_scratch_layout() {
     assert_eq!(StaticScratch::<7, 2, 5>::LEN, 19);
     assert_eq!(StaticScratch::<0, 4, 3>::LEN, 3);
     assert_eq!(StaticScratch::<7, 0, 0>::LEN, 0);
-    // The guard is exactly its limbs: K N + E of them, contiguous, with a limb's alignment.
+    assert_eq!(StaticScratch::<7, 3, 5, 2>::LEN, 47);
+    assert_eq!(StaticScratch::<7, 3, 0, 0>::LEN, 0);
+    // The guard is exactly its limbs: C K N + E of them, contiguous, with a limb's alignment.
+    assert_eq!(size_of::<StaticScratch<7, 3, 5, 2>>(), 8 * 47);
     assert_eq!(size_of::<StaticScratch<7, 2, 5>>(), 8 * 19);
     assert_eq!(size_of::<StaticScratch<7>>(), 8 * 7);
     assert_eq!(align_of::<StaticScratch<7, 2, 5>>(), align_of::<u64>());
@@ -57,6 +60,25 @@ fn test_static_scratch_buffers_are_disjoint_and_in_order() {
     r0.fill(3);
     r1.fill(4);
     assert!(r0.iter().all(|&l| l == 3) && r1.iter().all(|&l| l == 4));
+
+    // With copies of the rows (a count that is a product of two parameters) the limbs are still
+    // one block: the copies after one another, then the tail.
+    fn copies<const I: usize>() {
+        let mut g = StaticScratch::<5, I, 3, 2>::new();
+        let base = &g as *const _ as usize;
+        let [low, high, tail] = unsafe { g.get_splits([5 * I, 5 * I, 3]) };
+        assert_eq!(low.as_ptr() as usize, base);
+        assert_eq!(high.as_ptr() as usize, base + 8 * 5 * I);
+        assert_eq!(tail.as_ptr() as usize, base + 8 * 10 * I);
+        low.fill(1);
+        high.fill(2);
+        tail.fill(3);
+        assert!(low.iter().all(|&l| l == 1) && high.iter().all(|&l| l == 2) && tail.iter().all(|&l| l == 3));
+        // One buffer across both copies, which neither holds alone.
+        assert_eq!(unsafe { g.get(7 * I) }.len(), 7 * I);
+    }
+    copies::<1>();
+    copies::<4>();
 }
 
 #[test]
@@ -146,6 +168,32 @@ fn test_static_ntt_guards_hold_every_product() {
     run::<14>();
     run::<23>();
     run::<64>();
+    run::<407>();
+    run::<2043>();
+    run::<4200>();
+    run::<16600>();
+}
+
+// The static batch's guards, which take their rows by the batch's own counts, hold every span a
+// sound shape has (it is within N), at every N: each prime's transform runs whole.
+#[test]
+fn test_static_batch_guards_hold_every_span() {
+    fn run<const N: usize>() {
+        for span in 1..=N {
+            let sizes = ntt_sizes(span);
+            assert!(ntt_batch_static_fits::<N>(sizes), "N = {N}, span = {span}: {sizes:?}");
+        }
+    }
+    run::<1>();
+    run::<2>();
+    run::<3>();
+    run::<4>();
+    run::<7>();
+    run::<13>();
+    run::<14>();
+    run::<23>();
+    run::<64>();
+    run::<127>();
     run::<407>();
     run::<2043>();
     run::<4200>();
@@ -509,12 +557,11 @@ mod poison {
     }
 
     // The static batch on each of its ways: the dispatcher sent to the NTT batch from any span
-    // and term by term, and the engine alone. With N not 5-smooth a prime's transform wraps
-    // short of the span: there an output none of whose terms pass the wrap, but long enough to
-    // be read past it (c d of m limbs), takes its zeros from the unwrap's fill.
+    // and term by term, and the engine alone. With N not 5-smooth a prime's transform passes N,
+    // and runs in limbs past a row of N in each guard.
     #[test]
     fn test_static_batches_ignore_scratch_contents() {
-        fn run<const N: usize>(lens: [usize; 4], seed: u64, wraps: bool) {
+        fn run<const N: usize>(lens: [usize; 4], seed: u64, past_n: bool) {
             let z = Form::<4>::zero;
             let forms = [
                 z().with::<0, 1>(Coef::ONE),
@@ -527,8 +574,9 @@ mod poison {
                 let ins: [&[u64]; 4] = std::array::from_fn(|i| &kinds[i][(round + i) % kinds[i].len()][..]);
                 let what = format!("N = {N}, {lens:?}, round {round}");
                 let route = ntt_batch_mul_static_at::<N, 4, 3>(ins, &forms, [&mut [0; N], &mut [0; N], &mut [0; N]], BatchSplit::Solved);
-                let wrapped = route.unwrap()[0].1 == BatchRoute::NttWrapped;
-                assert_eq!(wrapped, wraps, "{what}: the batch's route");
+                assert_eq!(route.unwrap().map(|(_, route)| route), [BatchRoute::Ntt; 3], "{what}");
+                let span = ntt_batch_shape(&ins, &forms).digits as usize;
+                assert_eq!(find_max_ntt_size(span) > N, past_n, "{what}: a transform past N");
                 for (name, static_ntt) in [("the NTT batch", 0), ("term by term", usize::MAX)] {
                     same_under_every_fill(&format!("batch_mul_static, {name}, {what}"), || {
                         let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
@@ -545,8 +593,8 @@ mod poison {
                 });
             }
         }
-        // 5-smooth N, where every transform fits; and N = 23 and 407, where a b spans past the
-        // largest size inside N (20 and 405) and c d spans exactly that size.
+        // 5-smooth N, where every transform is within N; and N = 23 and 407, where a b spans
+        // past the largest size inside N (20 and 405), so its transforms take 24 and 432 points.
         run::<600>([300, 290, 150, 140], 30, false);
         run::<256>([100, 60, 90, 80], 31, false);
         run::<23>([11, 11, 10, 10], 32, true);

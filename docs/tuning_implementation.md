@@ -451,9 +451,10 @@ None of it blocking.
       are `StaticScratch` rows where they were zeroed arrays: the operands' copies, the
       residues, the working sum, a prime's spectra, table and scratch, and term by term's
       product. Its one reliance on zeros, an output's residues past the wrap when none of its
-      terms pass it, is a fill in `ntt_batch_unwrap` (`scratch.md`). The batch keeps its
-      transforms inside N and its wrap, where master's static products now run a transform
-      past N whole: rows by a count that is a parameter hold I spectra only inside N.
+      terms pass it, was a fill in `ntt_batch_unwrap`. At the merge the batch kept its
+      transforms inside N and its wrap, where master's static products run a transform past N
+      whole: rows by a count that is a parameter held I spectra only inside N (the next
+      bullet takes the wrap out).
       master's rebuilt static NTT (`static_convolution`, `SliceNTTTwidles`) replaces the
       branch's macro over the chunked convolution; the branch's `join3`, `ntt_sizes`,
       `ntt_size_search` and `CRT::scaled` stay.
@@ -474,6 +475,25 @@ None of it blocking.
       the user's word. And on one thread the pick prices a batch past its gate by the pooled
       equation, where the one-thread one is its time: reading the thread count into
       `BatchKnobs` would settle it, at the cost that `BatchKnobs::read` starts the pool.
+    - *The static batch's transforms run whole* (2026-11-19, the user's say, on the rule that
+      no const expression can be a const argument: "implement that"). `StaticScratch` takes a
+      fourth parameter, C copies of its K rows, so 2·I rows is `<N, I, 0, 2>`: the product is
+      done by the layout. Each prime runs at its own size for the span, past N or not, as
+      the dynamic engine does; `ntt_batch_unwrap`, the wrapped size, the route `NttWrapped`,
+      the unwrap's fit test and the fill it needed are gone (about 130 lines), and the size
+      search is master's again (`ntt_log_prime_search`: the largest size under a target is no
+      longer asked for). Timed on a², a b, b² through the engine alone, two runs each way
+      (`mul.md`, "The NTT engines"): 0.57 to 0.84 of the wrapped time at N = 127 and 0.70 at
+      N = 407; 1.14 to 1.24 at N = 4200 from a span of 4097, where the wrap had run at 4096
+      and repaired a few limbs; unchanged where a size inside N covers the span. One thread's
+      stack is 3·I + 4·O + 5 rows of N limbs where it was 2·I + 3·O + 6.
+      Against the merge (`tuning_bias`, the M1 at a load of 3 to 7): all 251 hashes the same
+      outside the pool, as a member and on one thread; the batch's 24 items 0.992, with
+      `batch_mul_static<4200> triple 40` 0.89 [0.81, 0.98] and `triple 600` 0.97. Two things
+      that A/B found on the way: the static dispatcher had come to look up the three primes'
+      sizes before its cutoff (`triple 40` 1.46 until the cutoff went first), and the NTT
+      batch's guards sat in the dispatcher's frame, probed by every term-by-term call, until
+      `ntt_batch_static` was kept out of line.
 17. **The pool gates for a member caller.** `set_threads` (2026-11-17, `parallel.md`) makes the
     caller a pool thread, which starts a section in 0.5 µs where a caller outside pays 12.9. Every
     pool value was tuned from outside, and a member is held to the same gates on purpose
