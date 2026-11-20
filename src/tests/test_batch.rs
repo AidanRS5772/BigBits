@@ -193,7 +193,7 @@ fn check<const I: usize, const O: usize>(
     check_dispatch(inputs, forms, extra, what);
 }
 
-// fft_batch_apart_mul_at with its guards on: the outputs, and each one's route. With no transform
+// fft_batch_apart_mul_at: the outputs, and each one's route. With no transform
 // on the pool and with every one there, which must agree.
 fn run_apart<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
@@ -202,7 +202,7 @@ fn run_apart<const I: usize, const O: usize>(
 ) -> ([(bool, Vec<u64>); O], [BatchRoute; O]) {
     let lens = full_lens(&inputs, forms, extra);
     let at = |fft_par: usize| {
-        run_on(lens, |outs| routed(fft_batch_apart_mul_at(inputs, forms, outs, true, true, fft_par)))
+        run_on(lens, |outs| routed(fft_batch_apart_mul_at(inputs, forms, outs, fft_par)))
     };
     let (alone, pooled) = (at(usize::MAX), at(0));
     assert_eq!(alone, pooled, "the products apart on the pool differ from the loop");

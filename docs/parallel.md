@@ -89,8 +89,8 @@ is to have one (CPU time 1.2 times the wall time over the batch's `tuning_bias` 
 in turn now (0.99), which takes a batch past its pool gate 1.3 to 1.6 times as long as it took
 on those two threads. The dispatcher's pick priced such a batch by its pooled equation on one
 thread until 2026-11-19. It now prices each engine as it will run: past a gate by the pooled
-equation only on a pool with a second thread, which it asks once a decision and only when a
-shape is past a gate, as the engines do before they run side by side (`batch_decide`; a batch
+equation only on a pool with a second thread, which it asks only when a shape is past a gate,
+as the engines do before they run side by side (`batch_decide`; a batch
 under the gates never starts the pool). It came with the batch's third way, whose short
 transforms the pooled equation priced far under their time in turn (`mul.md`, "Products
 apart"). The products' own equations still read no thread count.

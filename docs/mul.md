@@ -482,8 +482,9 @@ before it was fused):
 had been left open at the merge onto master). Past a gate an engine runs its stages side by
 side only on a pool with a thread to hand a task to, so `batch_decide` reads the pooled
 equation there and the one-thread one on a pool of one thread: it asks
-`rayon::current_num_threads()` once a decision, and only when a shape is past a gate, as the
-engines do, so a batch under the gates never starts the pool. Until then a one-thread pick
+`rayon::current_num_threads()` only when a shape is past a gate, as the engines do (the FFT's
+rule is one function for both, `fft_batch_runs_par`), so a batch under the gates never starts
+the pool. Until then a one-thread pick
 read the pooled prices. That cost the fused batch little, as its long transforms were seldom
 priced under term by term; the third way's short ones nearly always were, and on one thread
 it was taken on the Hyper merge above at 3.42 ms, where term by term is 2.19. The one-thread
@@ -511,7 +512,7 @@ and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static
 | `batch_mul_dyn`, `batch_mul_static<N>` | the dispatchers |
 | `batch_mul_dyn_at(.., forced, kn)` (crate) | explicit knobs, each output's `BatchRoute`, and for the tests the FFT forced under a split |
 | `batch_mul_static_at<N>(.., static_ntt)` (crate) | an explicit cutoff, and each output's route |
-| `fft_batch_apart_mul_at(.., gate, fold, fft_par)` (crate) | the FFT with each product on its own inverse, alone, with its guards optional: for the tests |
+| `fft_batch_apart_mul_at(.., fft_par)` (crate) | the FFT with each product on its own inverse, alone, with its checks and redo: for the tests |
 | `batch_pick_at(inputs, forms, out_lens, kn)`, `batch_static_ntt_at`, `batch_terms_at(longest, terms, transforms, (terms_to, sparse_to))` | the predicates |
 | `batch_forms_ns(lens, forms, out_lens, kn)` | the dispatcher's predicted ns of a batch from its inputs' lengths alone, each full to its top limb, into outputs of `out_lens` limbs (`usize::MAX`: in full; under an output's `batch_out_lens`, a window, priced on the cut inputs as the call would run): a single product at its entry's price, or its high product's as a window; any other component at its pick's. For a cost model with no operands yet (the series' equation prices a merge and a round of rect's powers with it: `series.md`) |
 | `batch_floored(longest, terms, transforms)` | `batch_terms_at` at the build's two floors, for a caller with products of its own under the floor: the entry's fixed work (below) is then never paid. A merge of binary splitting asks it before it builds its forms |
