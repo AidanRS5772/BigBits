@@ -1284,14 +1284,6 @@ pub fn chunking_karatsuba(
     return overflow;
 }
 
-enum KDispatch {
-    Prim,
-    Prim2,
-    School,
-    Chunking,
-    Recurse,
-}
-
 // is_school's boundary for any cutoffs. For s > half it is the parabola
 // s <= 1.125 c - (l - 1.5 c)^2 / (2 c), computed as its exact expansion 1.5 l - l^2 / (2 c): the
 // old form cancelled two terms of size c, which read a large c (1e30 and up) as "never schoolbook"
@@ -1323,72 +1315,50 @@ pub fn school_at(kara: &crate::tuning::table::Table2, l: usize, s: usize) -> boo
     kara.pick(s, l) == 0
 }
 
-fn kdispatch(l: usize, s: usize) -> KDispatch {
-    if s == 1 {
-        KDispatch::Prim
-    } else if s == 2 {
-        KDispatch::Prim2
-    } else if is_school(l, s) {
-        KDispatch::School
-    } else if s <= (l + 1) / 2 {
-        KDispatch::Chunking
-    } else {
-        KDispatch::Recurse
-    }
-}
-
 fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
-    match kdispatch(long.len(), short.len()) {
-        KDispatch::Prim => {
-            // mul_prim processes exactly the slice it's given, so out must be
-            // truncated to long.len() before the call — any wider out (a
-            // legitimate case: a scratch-backed buffer sized beyond the
-            // strict a.len()+b.len()-1 convention) would otherwise feed
-            // whatever garbage is beyond long.len() into the multiply as if
-            // it were part of the multiplicand.
-            out[..long.len()].copy_from_slice(long);
-            let of = mul_prim(&mut out[..long.len()], short[0]);
-            if out.len() > long.len() {
-                out[long.len()] = of;
-                out[long.len() + 1..].fill(0);
+    let (l, s) = (long.len(), short.len());
+    if s == 1 {
+        // mul_prim takes exactly its slice, so out is cut to l first: a wider out (a scratch
+        // buffer sized past l + s - 1) would feed what lies past l into the product.
+        out[..l].copy_from_slice(long);
+        let of = mul_prim(&mut out[..l], short[0]);
+        if out.len() > l {
+            out[l] = of;
+            out[l + 1..].fill(0);
+            return 0;
+        }
+        return of;
+    }
+    if s == 2 {
+        // As for one limb; the u128 it returns is the two limbs past l.
+        out[..l].copy_from_slice(long);
+        let of = mul_prim2(&mut out[..l], combine_u64(short[0], short[1]));
+        let (of_lo, of_hi) = (of as u64, (of >> 64) as u64);
+        if out.len() > l {
+            out[l] = of_lo;
+            if out.len() > l + 1 {
+                out[l + 1] = of_hi;
+                out[l + 2..].fill(0);
                 return 0;
             }
-            return of;
+            return of_hi;
         }
-        KDispatch::Prim2 => {
-            // Same reasoning as Prim: mul_prim2 walks the full slice it's
-            // given, so out must be truncated to long.len() first; its u128
-            // return is the (up to) 2 legitimate overflow limbs beyond that.
-            out[..long.len()].copy_from_slice(long);
-            let of = mul_prim2(&mut out[..long.len()], combine_u64(short[0], short[1]));
-            let (of_lo, of_hi) = (of as u64, (of >> 64) as u64);
-            if out.len() > long.len() {
-                out[long.len()] = of_lo;
-                if out.len() > long.len() + 1 {
-                    out[long.len() + 1] = of_hi;
-                    out[long.len() + 2..].fill(0);
-                    return 0;
-                }
-                return of_hi;
-            }
-            return of_lo;
-        }
-        KDispatch::School => {
+        return of_lo;
+    }
+    if is_school(l, s) {
+        return mul_buf(long, short, out);
+    }
+    if s <= (l + 1) / 2 {
+        // Chunks of s limbs. Its buffers: a chunk's value and cross term, then the last chunk's
+        // product.
+        let last = l - (l - s + 1) / s * s;
+        if scratch.len() < (2 * s + 2 * ((s + 1) / 2) + 1).max(last + s - 1) {
             return mul_buf(long, short, out);
         }
-        KDispatch::Chunking => {
-            // Its buffers: a chunk's value and cross term, then the last chunk's product.
-            let (l, s) = (long.len(), short.len());
-            let last = l - (l - s + 1) / s * s;
-            if scratch.len() < (2 * s + 2 * ((s + 1) / 2) + 1).max(last + s - 1) {
-                return mul_buf(long, short, out);
-            }
-            return chunking_karatsuba(long, short, out, scratch);
-        }
-        KDispatch::Recurse => {}
+        return chunking_karatsuba(long, short, out, scratch);
     }
-    let half = (long.len() + 1) / 2;
+    let half = (l + 1) / 2;
     if scratch.len() < 2 * half + 1 {
         // See find_karatsuba_scratch: only a non-monotone `mul.kara` table gets here.
         return mul_buf(long, short, out);
@@ -2800,8 +2770,6 @@ pub(crate) trait NTTPrime: Send + Sync {
     const P_INV: u64 = neg_inv_mod_2_64(Self::P);
     const R_SQR: u64 = mod_mul(Self::R, Self::R, Self::P);
     const R_CUB: u64 = mod_mul(Self::R, Self::R_SQR, Self::P);
-    const P_LO: u64 = Self::P & 0xFFFFFFFF;
-    const P_HI: u64 = Self::P >> 32;
 }
 
 // MIN_EXP = [46, 3, 2]
@@ -2821,6 +2789,24 @@ pub(crate) struct P3;
 impl NTTPrime for P3 {
     const P: u64 = 7552325468867788801;
     // 53 * 2^46 * 3^4 * 5^2 + 1
+}
+
+// A kernel on this architecture: its asm on x86-64 and AArch64, the portable form elsewhere.
+macro_rules! by_arch {
+    ($x86:ident, $aarch:ident, $plain:ident($($arg:expr),*)) => {{
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            $x86($($arg),*)
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            $aarch($($arg),*)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            $plain($($arg),*)
+        }
+    }};
 }
 
 #[repr(transparent)]
@@ -2933,20 +2919,7 @@ pub fn reduce_no_asm(t: u128, p: u64, p_inv: u64) -> u64 {
 
 #[inline]
 pub(crate) fn reduce_mont(t: u128, p: u64, p_inv: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        return reduce_x86(t, p, p_inv);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        return reduce_aarch(t, p, p_inv);
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        return reduce_no_asm(t, p, p_inv);
-    }
+    by_arch!(reduce_x86, reduce_aarch, reduce_no_asm(t, p, p_inv))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3044,35 +3017,12 @@ unsafe fn mul_reduce_aarch(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
 
 #[inline(always)]
 pub fn mul_reduce_no_asm(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
-    let t = (a as u128) * (b as u128);
-
-    let t_lo = t as u64;
-    let m = t_lo.wrapping_mul(p_inv);
-    let mp = (m as u128) * (p as u128);
-
-    let mut val = ((t + mp) >> 64) as u64;
-
-    if val >= p {
-        val -= p;
-    }
-
-    val
+    reduce_no_asm((a as u128) * (b as u128), p, p_inv)
 }
 
 #[inline]
 fn mul_reduce_mont(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        return mul_reduce_x86(a, b, p, p_inv);
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        return mul_reduce_aarch(a, b, p, p_inv);
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        return mul_reduce_no_asm(a, b, p, p_inv);
-    }
+    by_arch!(mul_reduce_x86, mul_reduce_aarch, mul_reduce_no_asm(a, b, p, p_inv))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3119,18 +3069,7 @@ pub fn add_mod_no_asm(mut a: u64, b: u64, p: u64) -> u64 {
 
 #[inline]
 fn add_mod(a: u64, b: u64, p: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        add_mod_x86(a, b, p)
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        add_mod_aarch(a, b, p)
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        add_mod_no_asm(a, b, p)
-    }
+    by_arch!(add_mod_x86, add_mod_aarch, add_mod_no_asm(a, b, p))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3175,20 +3114,7 @@ pub fn sub_mod_no_asm(a: u64, b: u64, p: u64) -> u64 {
 
 #[inline(always)]
 fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        return sub_mod_x86(a, b, p);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        return sub_mod_aarch(a, b, p);
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        return sub_mod_no_asm(a, b, p);
-    }
+    by_arch!(sub_mod_x86, sub_mod_aarch, sub_mod_no_asm(a, b, p))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3230,18 +3156,7 @@ pub fn neg_mod_no_asm(a: u64, p: u64) -> u64 {
 
 #[inline]
 fn neg_mod(a: u64, p: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        return neg_mod_x86(a, p);
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        return neg_mod_aarch(a, p);
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        return neg_mod_no_asm(a, p);
-    }
+    by_arch!(neg_mod_x86, neg_mod_aarch, neg_mod_no_asm(a, p))
 }
 
 impl<P: NTTPrime> Montgomery<P> {
@@ -3269,7 +3184,6 @@ impl<P: NTTPrime> Montgomery<P> {
 
     #[inline(always)]
     const fn const_reduce(t_hi: u64, t_lo: u64) -> u64 {
-        const MASK32: u64 = (1 << 32) - 1;
         let m = t_lo.wrapping_mul(P::P_INV);
         let (mp_hi, mp_lo) = split_mul(m, P::P);
         let (_, c) = mp_lo.overflowing_add(t_lo);
@@ -3328,13 +3242,6 @@ impl<P: NTTPrime> Montgomery<P> {
             }
         }
         return g;
-    }
-
-    const fn cast(x: u64) -> Self {
-        Montgomery {
-            val: x,
-            _phantom: PhantomData,
-        }
     }
 
     pub(crate) fn to(a: u64) -> Self {
@@ -3725,17 +3632,6 @@ fn dyn_convolutions(a: &[u64], b: Option<&[u64]>, [r1, r2, r3]: [&mut [u64]; 3],
 // 3.5 N + 8 only for a target past N.
 type NttScratch<const N: usize> = StaticScratch<N, 4, 8>;
 
-// The transform scratch static_convolution takes at size n: enough for ntt_convolution to run its
-// two forward transforms side by side when that fits beside the twiddles and the second operand.
-fn static_ntt_scratch_len<const N: usize>(n: usize) -> usize {
-    let par = ntt_convolution_scratch_len(n);
-    if 2 * n + par <= NttScratch::<N>::LEN {
-        par
-    } else {
-        ntt_scratch_len(n)
-    }
-}
-
 // Whether the static NTT can run these three transform sizes on its guards. Always for a product
 // or square that fits N limbs; a middle product's sizes follow 2 s + 1 and fit to about s = N / 2.
 // Entries take schoolbook otherwise.
@@ -3753,7 +3649,11 @@ fn static_convolution<const N: usize, P: NTTPrime>(a: &[u64], b: Option<&[u64]>,
     // SAFETY: build writes every twiddle, and the convolutions write their buffers before reading
     // them, as the pooled scratch needs too.
     let bn = if b.is_some() { n } else { 0 };
-    let [tw, bs, ns] = unsafe { g.get_splits([n, bn, static_ntt_scratch_len::<N>(n)]) };
+    // Enough transform scratch for ntt_convolution's two forward transforms side by side, when
+    // that fits beside the twiddles and the second operand.
+    let par = ntt_convolution_scratch_len(n);
+    let ns = if 2 * n + par <= NttScratch::<N>::LEN { par } else { ntt_scratch_len(n) };
+    let [tw, bs, ns] = unsafe { g.get_splits([n, bn, ns]) };
     let tw = SliceNTTTwidles::<P>::build(tw);
     match b {
         Some(b) => ntt_convolution::<P>(a, b, res, &tw, bs, ns),
@@ -4362,23 +4262,25 @@ pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if a.is_empty() || b.is_empty() {
         return 0;
     }
-    let out_len = a.len() + b.len() - 1;
+    ntt_dyn(a, Some(b), out)
+}
+
+// a b, or a's square with no b, on the three primes, for nonempty operands.
+fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> u64 {
+    let out_len = a.len() + b.unwrap_or(a).len() - 1;
     assert!(
         out.len() >= out_len,
         "out is not large enough for multiplication"
     );
     let [n1, n2, n3] = ntt_sizes(out_len);
-
-    let mut res_guard = DynScratch::acquire();
-    let [res1, res2, res3] = res_guard.get_splits([n1, n2, n3]);
-
+    let mut guard = DynScratch::acquire();
+    let [res1, res2, res3] = guard.get_splits([n1, n2, n3]);
     dyn_convolutions(
         a,
-        Some(b),
+        b,
         [&mut *res1, &mut *res2, &mut *res3],
         out_len > k::mul::ntt_par_conv(),
     );
-
     let (out_core, out_tail) = out.split_at_mut(out_len);
     let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
     absorb_overflow(out_tail, overflow)
@@ -4401,27 +4303,31 @@ pub fn ntt_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [
     if long.is_empty() || short.is_empty() {
         return 0;
     }
-    let out_len = long.len() + short.len() - 1;
+    ntt_static::<N>(long, Some(short), out)
+}
+
+// ntt_dyn on stack scratch, schoolbook where its guards don't hold the transforms.
+fn ntt_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> u64 {
+    let out_len = a.len() + b.unwrap_or(a).len() - 1;
     assert!(
         out_len <= N && out.len() >= out_len,
         "inputs exceed static capacity"
     );
-    let sizes @ [n1, n2, n3] = [
-        find_ntt_size::<P1>(out_len),
-        find_ntt_size::<P2>(out_len),
-        find_ntt_size::<P3>(out_len),
-    ];
+    let sizes @ [n1, n2, n3] = ntt_sizes(out_len);
     let (out_core, out_tail) = out.split_at_mut(out_len);
     if !static_ntt_fits::<N>(sizes) {
-        return absorb_overflow(out_tail, mul_buf(long, short, out_core));
+        let top = match b {
+            Some(b) => mul_buf(a, b, out_core),
+            None => sqr_buf(a, out_core),
+        };
+        return absorb_overflow(out_tail, top);
     }
-
     let mut res = NttScratch::<N>::new();
     // SAFETY: each convolution writes all of its residue buffer.
     let [res1, res2, res3] = unsafe { res.get_splits(sizes) };
     static_convolutions::<N>(
-        long,
-        Some(short),
+        a,
+        b,
         [&mut *res1, &mut *res2, &mut *res3],
         out_len > k::mul::ntt_par_conv(),
     );
@@ -4534,9 +4440,8 @@ pub struct MulEq {
     pub school: [f64; 2],
     /// karatsuba_entry_dyn with s above half of l: scale karatsuba_cost(l, s) + school l s, as
     /// [scale, school]. The first term is Karatsuba's theoretical work, l^e - (l - s)^e at
-    /// e = log2 3, and the second schoolbook's, which the recursion's leaves still do: its weight
-    /// stands where a fitted exponent stood until 2026-11-11, so the equation is linear in its
-    /// constants like every other.
+    /// e = log2 3, and the second schoolbook's, which the recursion's leaves still do: a weight
+    /// and not a fitted exponent, so the equation is linear in its constants like every other.
     pub kara: [f64; 2],
     /// karatsuba_entry_dyn with s at most half of l (chunking): scale chunking_karatsuba_cost(l, s)
     /// + school l s, the first term l s^(e - 1) at e = log2 3.
@@ -4545,10 +4450,9 @@ pub struct MulEq {
     pub fft: f64,
 }
 
-// The forms above are what the timings need (the form analysis of 2026-11-11, `cargo tune tune
-// --analyze`, on the M1): schoolbook's term a row, recursive Karatsuba's terms a limb and their
-// shifts, and the FFT's term a point and its shift either solved negative or didn't lower the
-// error on shapes held out, so the equations no longer carry them.
+// The forms above are what the timings need (`cargo tune tune --analyze`): schoolbook's term a
+// row, recursive Karatsuba's a limb and the FFT's a point, and their shifts, either solved
+// negative or didn't lower the error on shapes held out.
 
 impl MulEq {
     pub fn read() -> Self {
@@ -4633,9 +4537,8 @@ pub fn hi_sqr_products(n: usize, from: usize) -> f64 {
 }
 
 /// The fitted runtime equation of `hi_mul_buf`, the high product of windows within
-/// `mul.dyn_partial_mul` limbs (knobs `mul.hi_rows_*` and `mul.hi_cols_*`, since 2026-11-12, the
-/// user's decision: the price of a kernel belongs to the kernel, where the series' equations
-/// had read mul's full-product schoolbook equation for it, 15% and 31% off). Its two kernels do
+/// `mul.dyn_partial_mul` limbs (knobs `mul.hi_rows_*` and `mul.hi_cols_*`: a kernel's price
+/// belongs to the kernel). Its two kernels do
 /// the same `hi_window_products` and differ in what their fixed cost attaches to: the rows
 /// kernel takes a pass a limb of the shorter operand, the columns kernel a column a limb of the
 /// window. Read once per decision by what prices a high product (the series' equations).
@@ -5451,25 +5354,7 @@ pub fn ntt_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
-    let out_len = 2 * buf.len() - 1;
-    assert!(
-        out.len() >= out_len,
-        "out is not large enough for multiplication"
-    );
-    let [n1, n2, n3] = ntt_sizes(out_len);
-
-    let mut scratch_gaurd = DynScratch::acquire();
-    let [res1, res2, res3] = scratch_gaurd.get_splits([n1, n2, n3]);
-
-    dyn_convolutions(
-        buf,
-        None,
-        [&mut *res1, &mut *res2, &mut *res3],
-        out_len > k::mul::ntt_par_conv(),
-    );
-    let (out_core, out_tail) = out.split_at_mut(out_len);
-    let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
-    absorb_overflow(out_tail, overflow)
+    ntt_dyn(buf, None, out)
 }
 
 // ntt_sqr_entry_dyn on stack scratch.
@@ -5477,32 +5362,7 @@ pub fn ntt_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64
     if buf.is_empty() {
         return 0;
     }
-    let out_len = 2 * buf.len() - 1;
-    assert!(
-        out_len <= N && out.len() >= out_len,
-        "inputs exceed static capacity"
-    );
-    let sizes @ [n1, n2, n3] = [
-        find_ntt_size::<P1>(out_len),
-        find_ntt_size::<P2>(out_len),
-        find_ntt_size::<P3>(out_len),
-    ];
-    let (out_core, out_tail) = out.split_at_mut(out_len);
-    if !static_ntt_fits::<N>(sizes) {
-        return absorb_overflow(out_tail, sqr_buf(buf, out_core));
-    }
-
-    let mut res = NttScratch::<N>::new();
-    // SAFETY: each convolution writes all of its residue buffer.
-    let [res1, res2, res3] = unsafe { res.get_splits(sizes) };
-    static_convolutions::<N>(
-        buf,
-        None,
-        [&mut *res1, &mut *res2, &mut *res3],
-        out_len > k::mul::ntt_par_conv(),
-    );
-    let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
-    absorb_overflow(out_tail, overflow)
+    ntt_static::<N>(buf, None, out)
 }
 
 //END NTT SQUARE

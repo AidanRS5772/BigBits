@@ -13,8 +13,8 @@ pub mod trans;
 pub mod utils;
 pub mod verify;
 
-// A static entry's request needs more limbs than its N provides. This is a limit of
-// the stack buffers, not an arithmetic failure: the same call succeeds once N >= min_n.
+// A static entry's request needs more limbs than its N provides: a limit of the stack buffers,
+// not an arithmetic failure. The same call succeeds once N >= min_n.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapacityError {
     pub min_n: usize,
@@ -87,52 +87,35 @@ macro_rules! rows_dispatch {
 }
 pub(crate) use rows_dispatch;
 
-// The multiplication cutoffs, cost ratios and parallel gates are knobs (sections `base` and `mul`
-// in src/tuning/schema.rs) since 2026-11-08; the soundness limits below are not.
+// The soundness limits (never knobs; docs/fft_precision.md has their measurements).
 
-// When the 16-bit FFT entries check a result. A call whose largest rounding distance
-// (|x − round(x)| over every coefficient) passes this runs the fold check (mul.rs's fft_fold_agrees),
-// keeps its result if that passes, and is redone on the NTT if it fails. A wrong limb needs a
-// coefficient off by more than 0.5, which reads 1 − e, so a wrong result that reads at or below this
-// needs a coefficient off by at least 0.75 and every other one within 0.25. A high reading alone
-// proves nothing: it shows noise, and most such results are right.
+// A 16-bit FFT result whose largest rounding distance passes this runs the fold check (mul.rs's
+// fft_fold_agrees) and is redone on the NTT if that fails. A wrong limb needs a coefficient off by
+// more than 0.5, so a wrong result reading at or under this has one off by 0.75 or more and every
+// other within 0.25. A high reading alone shows noise, not an error.
 pub const FFT_FOLD_TRIGGER: f64 = 0.25;
 // Whether fft_entry and fft_sqr_entry also check every result by its residues mod the NTT primes
-// (utils::verify) in release builds, redoing a mismatch on the NTT. Debug builds always do. It
-// catches any wrong product whose error fits in 188 bits, whatever the rounding read, and costs a
-// pass over the operands and the result: see docs/fft_precision.md for its share of the FFT's
-// time. Middle products and squares mod B^m − 1 have no such check.
+// (utils::verify) in release builds, redoing a mismatch on the NTT; debug builds always do.
+// Middle products and squares mod B^m − 1 have no such check.
 pub const FFT_RESIDUE_CHECK: bool = false;
-// The 16-bit FFT entries' dispatch limits, past which the dynamic dispatchers take the NTT. The
-// product, square and middle-product limits are the largest the assert below allows, so they're set
-// by soundness, not speed: one limb more and a coefficient can reach 2^48. All three land on the
-// 2^19-digit transform (524288). There the FFT beat the NTT with random operands on the M1: about 4×
-// on one thread, and 1.3–2× against the NTT on the default 8-thread pool (docs/fft_precision.md).
-// Products and squares used to stop at 458752; worst-case operands haven't been swept on 524288 for
-// them yet (middle products were).
-// Products: output limbs l + s − 1 (was 105839).
+// The 16-bit FFT entries' limits, past which the dynamic dispatchers take the NTT. The first three
+// are the largest the assert below allows: one limb more and a coefficient can reach 2^48.
+// Products: output limbs l + s − 1.
 pub const FFT_16BIT_CUTOFF: usize = 131066;
-// Squares: operand limbs (was 55296).
+// Squares: operand limbs.
 pub const FFT_SQR_16BIT_CUTOFF: usize = 65533;
-// Middle products: short limbs n (was 64826, on the same transform).
+// Middle products: short limbs n.
 pub const FFT_MID_16BIT_CUTOFF: usize = 65533;
-// Squares mod B^m − 1: modulus limbs m, a bnm1_size. This one is still the old speed limit: the
-// largest size below the first transform where uniformly random operands, in unsigned digits,
-// tripped the old check (a reading of 0.4 or a 2^48 coefficient gate) more than 1 in 2^10 times.
-// That was 64800 (transform 259200: 11 trips in 2^14, all at the old gate; 17 in 8845 at 259308,
-// from the same gate), measured before find_fft_size's stricter sizes, and is no longer a
-// bnm1_size. This is the largest one below it, so the dispatch is the same as it would be at 64800.
-// The next one, 65536, would fail the assert below by 8.
+// Squares mod B^m − 1: modulus limbs m, a bnm1_size. Still a speed limit: the largest size under
+// 64800, where random operands tripped the fold check too often. The next, 65536, fails the
+// assert below by 8.
 pub const FFT_BNM1_16BIT_CUTOFF: usize = 57344;
-// Why no coefficient gate is needed: a balanced coefficient sums at most 4 min(l, s) digit products
-// of magnitude at most 2^30, plus a little for the operands' unsigned top digits, which is under
-// 2^48 at every limit (2^47.99 for products, squares and middle products). Below 2^48 a
-// coefficient's error is a multiple of at most 1/16, so readings stay fine enough for the fold
-// check's trigger to mean something. Raising a limit past this needs a new answer to that, not only
-// a new measurement.
-// The digit products a coefficient has room for under 2^48: each fixed limit is asserted against it
-// here, and a batch, whose terms add up in one coefficient, is held to it per call
-// (mul.rs's fft_batch_shape).
+// The digit products a coefficient has room for under 2^48. A balanced coefficient sums at most
+// 4 min(l, s) of them, each at most 2^30, plus a little for the operands' unsigned top digits;
+// under 2^48 its error is a multiple of at most 1/16, so readings stay fine enough for the fold
+// check's trigger to mean something. Raising a limit past this needs a new answer to that, not
+// only a new measurement. Each fixed limit is asserted against it here, and a batch, whose terms
+// add up in one coefficient, is held to it per call (mul.rs's fft_batch_shape).
 pub const FFT_COEF_ROOM: u64 = 1 << 18;
 const _: () = {
     assert!(4 * ((FFT_16BIT_CUTOFF as u64 + 1) / 2) + 8 < FFT_COEF_ROOM);
@@ -146,22 +129,8 @@ const _: () = {
 // primes' product is past (asserted beside the batch's NTT). A soundness limit, never a knob.
 pub const NTT_COEF_ROOM: u64 = 1 << 58;
 
-// The division and reciprocal cutoffs and cost models are knobs (section `div` in
-// src/tuning/schema.rs) since 2026-11-08.
-
-// The square-root cutoffs are knobs (section `sqrt` in src/tuning/schema.rs) since 2026-11-08.
-
-
-// The constant caches' parallel gates are knobs (section `consts` in src/tuning/schema.rs) since
-// 2026-11-08.
-
-// The binary-splitting leaf and parallel cutoffs and the series cost model's coefficients are
-// knobs (sections `bin_split` and `series` in src/tuning/schema.rs) since 2026-11-08.
-
-// exp's, ln's, the AGM's and theta's knobs are in sections `exp`, `ln`, `agm` and `theta` of
-// src/tuning/schema.rs since 2026-11-08; THETA_STATIC_SLOTS, a capacity, stays here.
-// [u64; N] slots theta_static keeps for its powers. Its least-work plan must fit (to T = 9) and
-// its parallel plan runs only if it fits too (to T = 6).
+// [u64; N] slots theta_static keeps for its powers, a capacity. Its least-work plan must fit (to
+// T = 9) and its parallel plan runs only if it fits too (to T = 6).
 pub const THETA_STATIC_SLOTS: usize = 8;
 
 // The dynamic entries' parallel sections run on rayon's global pool (docs/parallel.md). Every
@@ -287,37 +256,29 @@ impl DynScratch {
     }
 
     pub fn get_splits<const N: usize>(&mut self, sizes: [usize; N]) -> [&mut [u64]; N] {
-        let tot = sizes
-            .iter()
-            .try_fold(0usize, |sum, &size| sum.checked_add(size))
-            .expect("scratch split size overflow");
-        if self.buf.len() < tot {
-            self.buf.resize(tot, 0);
-        }
-        let base = self.buf.as_mut_ptr();
-        let mut offset = 0usize;
-        std::array::from_fn(|i| unsafe {
-            let s = std::slice::from_raw_parts_mut(base.add(offset), sizes[i]);
-            offset += sizes[i];
-            s
-        })
+        let mut rest = self.get(total(sizes.iter().copied()));
+        sizes.map(|size| split_off(&mut rest, size))
     }
 
     // get_splits for a count known only at run time.
     pub fn get_split_vec(&mut self, sizes: impl Iterator<Item = usize> + Clone) -> Vec<&mut [u64]> {
-        let tot = sizes
-            .clone()
-            .try_fold(0usize, |sum, size| sum.checked_add(size))
-            .expect("scratch split size overflow");
-        let mut rest = self.get(tot);
-        sizes
-            .map(|size| {
-                let (s, r) = std::mem::take(&mut rest).split_at_mut(size);
-                rest = r;
-                s
-            })
-            .collect()
+        let mut rest = self.get(total(sizes.clone()));
+        sizes.map(|size| split_off(&mut rest, size)).collect()
     }
+}
+
+// The limbs a split's sizes ask for together.
+#[inline(always)]
+fn total(mut sizes: impl Iterator<Item = usize>) -> usize {
+    sizes.try_fold(0usize, |sum, size| sum.checked_add(size)).expect("scratch split size overflow")
+}
+
+// The next `size` limbs of `rest`, which keeps what follows them.
+#[inline(always)]
+fn split_off<'a>(rest: &mut &'a mut [u64], size: usize) -> &'a mut [u64] {
+    let (s, r) = std::mem::take(rest).split_at_mut(size);
+    *rest = r;
+    s
 }
 
 impl Drop for DynScratch {
@@ -394,16 +355,8 @@ impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScrat
     /// As [`Self::get`].
     #[inline(always)]
     pub unsafe fn get_splits<const M: usize>(&mut self, sizes: [usize; M]) -> [&mut [u64]; M] {
-        let tot = sizes
-            .iter()
-            .try_fold(0usize, |sum, &size| sum.checked_add(size))
-            .expect("scratch split size overflow");
-        let mut rest = unsafe { self.get(tot) };
-        sizes.map(|size| {
-            let (s, r) = std::mem::take(&mut rest).split_at_mut(size);
-            rest = r;
-            s
-        })
+        let mut rest = unsafe { self.get(total(sizes.iter().copied())) };
+        sizes.map(|size| split_off(&mut rest, size))
     }
 
     /// K buffers of N limbs each (the tail isn't handed out, nor the rows past the first K).
