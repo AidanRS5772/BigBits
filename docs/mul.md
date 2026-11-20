@@ -256,6 +256,7 @@ own equation, fitted to its own timings by section `batch`:
 | FFT batch on one thread, m points | a_o·(U + O)·m·log2 m + pi·U·m + po·O·m + b·T_s·m + d·T + e, with a_o the price of m's odd part o (1, 3, 5, 7 or 9) |
 | FFT batch past its pool gate | the lesser of the one-thread price + w and a·2·`fft_transform_work(m)` + ci·(U − 1)·m + b·T·m + h·H + e |
 | NTT batch | P·(a2·S2 + a3·S3 + a5·S5 + ap·Sp) + H′·(s2·S2 + s3·S3 + s5·S5 + sp·Sp) + b·T·Σ N + c·T_s·Σ N + d·O·span + e |
+| products apart | no equation of its own: the FFT batch's, on one thread or past its gate, at an output a distinct product and no shift, + term by term's a and b on its passes, with a pass more over each product ("Products apart") |
 
 with U inputs transformed, O outputs, T terms, T_s terms shifted by whole digits and
 H = (U − 1) + (O − 1) the transforms handed to the pool (`BatchCounts`, `batch_fft_parts`,
@@ -379,11 +380,13 @@ unpriced up to `batch.sparse_to` limbs of its longest input, whatever the first 
 a batch saves a third of its products' transforms at most (two products with an operand in
 common make five transforms for six), so a transform wins later on it, and until its own floor
 it paid for the decision from 92 limbs. It is the kind the library's one caller has: a merge of
-binary splitting is two or three plain products that share operands (`series.md`). None of the
-first floor's form sets is that sparse, so its sweep never saw one.
+binary splitting was two or three plain products that share operands when the floor was
+swept, and since 2026-11-19 is two to four products on five to nine transforms, P's two fused
+in one output (`series.md`). None of the first floor's form sets is that sparse, so its sweep
+never saw one.
 
 The sweep is the first floor's on three such sets (a b and a c; a d, b c and b d, a BBP
-merge's; a b + c d in one output), to 1,200 limbs, each floor swept with the other at 0. It
+merge's products apart; a b + c d in one output), to 1,200 limbs, each floor swept with the other at 0. It
 reads **129 limbs** on the M1 (2026-11-18; 129 in both thorough runs, 129 and 121 on the two
 measurements of one), over 203 batches:
 
@@ -406,11 +409,93 @@ measurements of one), over 203 batches:
   as many terms as transforms. Left for the user: `tuning_implementation.md`, "What is left",
   16.
 
+*Since the retune of 2026-11-20 it reads **181 limbs*** (181 on each measurement of the two
+thorough runs kept, over 502 batches; the preset's value, the schema's default staying 129). Two things changed under it. The fits behind the priced
+side take the callers' batches (below), five of whose six sets are this sparse; and the sweep
+takes those five sets beside the three, as many batches a set as before (a floor is the first
+loss among the batches sampled: on the same number shared among eight sets it read 181 too).
+Term by term now first loses at 182 limbs (a BBP merge with P fused, 182 × 165, 5%), then at
+190 (a b + c d, 6%) and 206 (ln's chain pair, 2%). The batch that cut it at 129 no longer does:
+a b + c d under a window of 92% reads 1.6% faster term by term at 193 × 145 limbs. That is
+the priced side no longer taking a transform there; whether one would still win forced was
+not timed. Past the floor the priced side loses 0.5% on average and 20% at worst, the chain
+of three with unequal operands as before.
+
 **The pick** (`batch_pick_at`, a pure predicate at explicit knobs and output lengths), past the
 floors: the FFT batch against term by term while the FFT's shape is sound; otherwise the NTT batch
-against term by term while the NTT's is; otherwise term by term. The shape computed for the pick
+against term by term while the NTT's is; otherwise term by term. A component in full with an
+output of two terms or more has a third way, its products apart on the FFT, taken where it is
+priced under whichever of those won ("Products apart"). The shape computed for the pick
 is the one the engine runs under. With a window, the floors, the shapes and every price are the
 cut inputs' batch's, term by term's at its high products' ("Windows").
+
+**Products apart** (`BatchPick::Apart`, `fft_batch_apart`; 2026-11-19, the user's say: "add an
+unfused route to the dispatcher but dont attempt to tune it"). A fused output puts every
+transform of its component at the length of its longest shifted sum. That is the right trade
+on one thread while the sum is not much longer than its products, and the wrong one on a pool,
+where a stage lasts as long as its longest transform and the inverse a fused sum saves would
+have run beside another; and a sum of T terms passes the FFT's bound at about a T-th of a
+product's length (`series.md`, "A dynamic merge is one batch", has a merge's P timed each way).
+So a component can also run with **each of its distinct products on an inverse transform of
+its own**, from the inputs' spectra, which every product still shares:
+
+- *The engine* is the FFT batch's first stage (`fft_batch_forward`, the inputs side by side past
+  the gate), then a task a product (its two spectra multiplied, one inverse, the fold check,
+  the product written whole into pooled scratch), then term by term's own sums
+  (`batch_terms`), handed a closure that copies a product where term by term would have
+  multiplied it. A product two outputs read is made once.
+- *The shape* (`fft_shape_apart`) has nothing to split: a product's shift is spent where its
+  output sums it, so there are no pre-shifts, no scale and no solver. The transform holds the
+  longest product; the bound is a single product's, each one alone in its coefficients.
+- *The checks and the redo* are the fused way's (`fft_batch_checked`): an output with a
+  product the fold check refuses is left untouched and redone on the NTT batch or term by
+  term, and the residue check reads the summed outputs. Its route reads `BatchRoute::Apart`.
+- *The price* is read, not fitted: the FFT batch's equation of the way it will run (one thread
+  or past its gate) at U inputs, an output and a term a distinct product, none shifted; plus
+  term by term's two pass prices over its passes, with one pass more over each product for the
+  copy. It is taken only where that is under the fused way's price and term by term's, so a
+  sum whose terms lie together, where the fused batch is the same transforms less one, stays
+  fused.
+- *Not offered:* under a window (the cut batch has the fused way and term by term), on the
+  NTT (past the FFT's reach a component has the fused NTT batch or term by term, as before),
+  and in the static dispatcher.
+
+On the root merges of `series.md` (ms; the M1 in use, 2026-11-19; the last column is the
+products as plain forms through the dispatcher, less a merge's sum, which is what a merge ran
+before it was fused):
+
+| Root merge | Threads | Fused or term by term only | With the third way (the pick) | Plain forms |
+|---|---|---|---|---|
+| BBP shift 64, P of 30,000 limbs | 1 | 2.67 | 1.88 (term by term) | 1.99 |
+| | 8 | 1.23 | 0.74 (apart) | 0.68 |
+| Hyper, a 4-limb x at shift 512, P of 30,000 | 1 | 3.97 | 2.19 (term by term) | 2.75 |
+| | 8 | 1.62 | 1.22 (apart) | 1.40 |
+| BBP shift 6, P of 112,000 | 1 | 51.4 (the NTT batch) | 14.8 (apart) | 14.7 |
+| | 8 | 13.0 | 10.0 (apart) | 9.0 |
+| BBP shift 6, P of 30,000 | 1 | 2.73 | 2.78 (fused) | 3.20 |
+| | 8 | 1.31 | 1.19 (fused) | 1.09 |
+| BBP of a 40-bit q, shift 4, P of 30,000 | 1 | 2.73 | 2.78 (fused) | 3.21 |
+| | 8 | not timed | 1.22 (fused) | 1.18 |
+
+**The pick prices an engine as the pool will run it** (the same day, with the third way; it
+had been left open at the merge onto master). Past a gate an engine runs its stages side by
+side only on a pool with a thread to hand a task to, so `batch_decide` reads the pooled
+equation there and the one-thread one on a pool of one thread: it asks
+`rayon::current_num_threads()` once a decision, and only when a shape is past a gate, as the
+engines do, so a batch under the gates never starts the pool. Until then a one-thread pick
+read the pooled prices. That cost the fused batch little, as its long transforms were seldom
+priced under term by term; the third way's short ones nearly always were, and on one thread
+it was taken on the Hyper merge above at 3.42 ms, where term by term is 2.19. The one-thread
+column above is with the pick as it is now. (`batch_pick_at` at explicit knobs therefore
+answers for the pool it is called on: a test that wants the pooled prices runs on more than
+one thread, which every suite does.)
+
+**Left, with the third way untuned (the user's say):** its price borrows two equations fitted
+on other shapes. (Those two take the callers' sparse and far-shifted forms since the retune
+of 2026-11-20: `tuning_implementation.md`, "The retune".) On eight threads the two fused picks at the
+foot are 3 and 9% over the plain forms, and the 112,000-limb merge 11% (its sums and copies
+run in turn after transforms that ran side by side). In a pool its callers already fill, as
+under exp's and ln's chunks, a batch priced side by side may run in turn: not measured.
 
 **A failed FFT check** in the dispatcher redoes that output on the NTT batch where that is sound
 (`BatchRoute::NttRedo`), else term by term, as a product's failed FFT goes to the NTT. The FFT
@@ -425,8 +510,10 @@ and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static
 | `batch_mul_dyn`, `batch_mul_static<N>` | the dispatchers |
 | `batch_mul_dyn_at(.., forced, kn)` (crate) | explicit knobs, each output's `BatchRoute`, and for the tests the FFT forced under a split |
 | `batch_mul_static_at<N>(.., static_ntt)` (crate) | an explicit cutoff, and each output's route |
+| `fft_batch_apart_mul_at(.., gate, fold, fft_par)` (crate) | the FFT with each product on its own inverse, alone, with its guards optional: for the tests |
 | `batch_pick_at(inputs, forms, out_lens, kn)`, `batch_static_ntt_at`, `batch_terms_at(longest, terms, transforms, (terms_to, sparse_to))` | the predicates |
-| `batch_products(inputs, pairs) -> Option<BatchProducts>`, `.run(inputs, outputs)` | for a caller with plain products that share operands and its own way to multiply them: a plan only where some group of them is priced lower on shared transforms, made before the caller sets up any output (binary splitting's merges: `series.md`). Products in full only: a plan has no windows. `run` refuses operands other than the ones the plan was made for (their lengths and top limbs, which are all its shapes read) and an output shorter than its product |
+| `batch_forms_ns(lens, forms, out_lens, kn)` | the dispatcher's predicted ns of a batch from its inputs' lengths alone, each full to its top limb, into outputs of `out_lens` limbs (`usize::MAX`: in full; under an output's `batch_out_lens`, a window, priced on the cut inputs as the call would run): a single product at its entry's price, or its high product's as a window; any other component at its pick's. For a cost model with no operands yet (the series' equation prices a merge and a round of rect's powers with it: `series.md`) |
+| `batch_floored(longest, terms, transforms)` | `batch_terms_at` at the build's two floors, for a caller with products of its own under the floor: the entry's fixed work (below) is then never paid. A merge of binary splitting asks it before it builds its forms |
 
 **The dispatcher's own cost** (M1, 2026-11-17; five form sets of four inputs; the dispatcher's
 time less its path's, called directly). Under the floor it trims the inputs, reads the forms
@@ -543,9 +630,9 @@ at 15%, and 1.15 to 3.3 times at 30% and 50%. The gain is one inverse transform 
 or six the batch makes, less the window's own products, and no caller has such a batch yet.
 Left as it is (the user's say, 2026-11-18).
 
-**Not windowed:** the engines called alone, the static dispatcher (until it takes the same
-layer), and `batch_products`' plans, which are for products in full. (`batch_mul_terms_from_dyn`
-is term by term from given floors, for the tests and the tuner: it places no window.)
+**Not windowed:** the engines called alone and the static dispatcher (until it takes the same
+layer). (`batch_mul_terms_from_dyn` is term by term from given floors, for the tests and the
+tuner: it places no window.)
 
 ### Shifts
 
@@ -904,14 +991,15 @@ residue mod B^m − 1; tests compare those with the NTT.
 - **Batched products, not built (2026-11-15).** For the shifts one pre-shift an input can't fit (a
   bit of scale between squares of opposite parity, more where outputs are at odds): a second
   transform of that input, or a second inverse transform for that output, would take the scale out
-  at a transform's cost. Splitting one output's terms across inverse transforms would also keep a
-  many-term output on the shared FFT up to a single product's limit. The inputs' forward
+  at a transform's cost. (One output's terms across inverse transforms, which keeps a many-term
+  output on the shared FFT up to a single product's limit, is built: "Products apart". On the
+  NTT it is not.) The inputs' forward
   transforms on the pool, and the pre-shift solver at compile time. Components of one call run
   one after another, not on the pool, and so do term by term's products (asked on 2026-11-18,
   the user left both as they are: "What runs side by side").
 - **Transform sharing elsewhere (surveyed 2026-11-17, nothing built).** The batch engine takes
   products that one call holds together, in full or, since 2026-11-18, as windows. Its one caller
-  is binary splitting's dynamic merges (`series.md`), with products in full. What else in the
+  is binary splitting's dynamic merges (`series.md`), in full, with P fused since 2026-11-19. What else in the
   crate multiplies one operand more than once, and what each would need:
   - *Fits as it is, once written:* a rational type's a/b ± c/d (ad ± cb and bd: the BBP merge's
     shape, with the sum inside the batch); a complex product; the matrix merges of a holonomic

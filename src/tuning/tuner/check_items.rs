@@ -435,4 +435,49 @@ fn batch_items(v: &mut Vec<Item>) {
             if hs { h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)]) } else { black_box(signs[0] as u64) }
         }));
     }
+    // The library's own batches, each as its kernel hands it over (the forms and windows of
+    // `tuner/sections/batch.rs`'s caller sets): a BBP merge and a Hyper merge in full, P's two
+    // products fused and the first shifted by what P has over Q; then, with windows, ln's chain
+    // pair, the AGM's first step, a round of rect's powers and a group of a theta level. Just
+    // past the floors, and where a transform has won.
+    let (one, c) = (Coef::ONE, |sh: u64, neg: bool| Coef { sh, neg });
+    for l in [160, 1000, 6000] {
+        let (s, m) = (3 * l / 4, 7 * l / 8);
+        let merge4 = [Form::<4>::zero().with::<0, 3>(c(64 * (l - s) as u64 + 21, false)).with::<1, 2>(one), Form::zero().with::<1, 3>(one)];
+        own_batch(v, &mut r, format!("batch_mul_dyn merge of four {l}"), [l, s, l, s], merge4, None);
+        let merge6 = [
+            Form::<6>::zero().with::<0, 4>(c(64 * (l - s) as u64 + 37, true)).with::<2, 3>(one),
+            Form::zero().with::<1, 4>(one),
+            Form::zero().with::<2, 5>(one),
+        ];
+        own_batch(v, &mut r, format!("batch_mul_dyn merge of six {l}"), [l, s, m, l, s, m], merge6, None);
+    }
+    for l in [160, 1200, 6000] {
+        let (s, m) = (l / 2, 3 * l / 4);
+        let pair = [Form::<3>::zero().with::<0, 1>(one), Form::zero().with::<0, 2>(one)];
+        own_batch(v, &mut r, format!("batch window chain pair {l}"), [l, s, 4 * s / 5], pair, Some([l + 1; 2]));
+        let agm = [Form::<2>::zero().with::<0, 1>(one), Form::zero().with::<0, 0>(one).with::<1, 1>(one)];
+        own_batch(v, &mut r, format!("batch window agm step {l}"), [l, l + 1], agm, Some([l + 2, l + 3]));
+        let x = l / 8;
+        let round = [Form::<5>::zero().with::<0, 1>(one), Form::zero().with::<0, 2>(one), Form::zero().with::<0, 3>(one), Form::zero().with::<0, 4>(one)];
+        own_batch(v, &mut r, format!("batch window rect round {l}"), [l, x, 2 * x, 3 * x, 4 * x], round, Some([l + 1; 4]));
+        let group = [Form::<6>::zero().with::<0, 0>(one), Form::zero().with::<0, 1>(one), Form::zero().with::<0, 2>(one)];
+        own_batch(v, &mut r, format!("batch window theta group {l}"), [l, m, s, 0, 0, 0], group, Some([l, m, s]));
+    }
+}
+
+// A batch through batch_mul_dyn, its buffers of `outs` limbs (None: every output in full).
+fn own_batch<const I: usize, const O: usize>(v: &mut Vec<Item>, r: &mut Rng, name: String, lens: [usize; I], forms: [Form<I>; O], outs: Option<[usize; O]>) {
+    let ins = lens.map(|l| r.vec(l));
+    let full = batch_out_lens(&std::array::from_fn(|i| &ins[i][..]), &forms);
+    let mut bufs: [Vec<u64>; O] = std::array::from_fn(|k| vec![0; outs.map_or(full[k], |o| o[k].min(full[k])).max(1)]);
+    v.push(item("batch", name, move |hs| {
+        let mut each = bufs.iter_mut();
+        let signs = batch_mul_dyn(std::array::from_fn(|i| &ins[i][..]), &forms, std::array::from_fn(|_| &mut each.next().expect("a buffer an output")[..]));
+        if !hs {
+            return black_box(signs[0] as u64);
+        }
+        let signs = signs.map(|s| s as u64);
+        h(&bufs.iter().map(|b| &b[..]).chain([&signs[..]]).collect::<Vec<_>>())
+    }));
 }

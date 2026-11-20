@@ -345,6 +345,48 @@ fn test_rect_every_block_length() {
     }
 }
 
+// Rect at frames where its dynamic powers come from rounds on the batch (past the dispatcher's
+// floor, found with its predicate), against the exact sum: block lengths whose rounds are of two,
+// three and four powers and whose last is of each size, and a block that doesn't divide t. An x
+// of the frame's length (every power a window), a third of it (the first rounds' outputs exact,
+// the later ones windows), zero low limbs and zero limbs inside (the limbs a round's operands
+// leave out), all ones (the transforms' worst digits) and a lone top bit (powers of one limb).
+#[test]
+fn test_rect_rounds_match_exact() {
+    use crate::utils::mul::batch_floored;
+    let mut rng = StdRng::seed_from_u64(2026);
+    let Some(floor) = (2..=300).find(|&l| !batch_floored(l, 2, 5) && !batch_floored(l, 4, 9)) else { return };
+    let len = floor + 11;
+    let p = len + 3;
+    let rand = |n: usize, rng: &mut StdRng| -> Vec<u64> {
+        let mut x: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        x[n - 1] |= 1 << 63;
+        x
+    };
+    let mut holes = rand(p / 2, &mut rng);
+    holes[..p / 6].fill(0);
+    holes[p / 4] = 0;
+    let mut bit = vec![0; p / 3];
+    bit[p / 3 - 1] = 1 << 63;
+    let xs = [rand(p, &mut rng), rand(p / 3 + 1, &mut rng), rand(p + 7, &mut rng), holes, vec![u64::MAX; p / 2 + 1], bit];
+    for (i, x) in xs.iter().enumerate() {
+        let bits = 64 * x.len() as u64;
+        for (extra, t) in [(64, 18), (3, 13)] {
+            let ctx = DynHyperCtx::new(x, bits + extra);
+            let want = want_hyper::<Exp>(&ctx, 1, 1 + t, 0, len);
+            let swant = want_hyper::<SgHyp>(&ctx, 0, t, 0, len);
+            for m in [2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 16, 17, 18].into_iter().filter(|&m| m as u64 <= t) {
+                let what = format!("x {i} of {} limbs, extra {extra}, len {len}, t {t}, m {m}", x.len());
+                let mut out = vec![0; len];
+                let neg = rect_dyn_m::<Exp>(&ctx, 1, 1 + t, 0, &mut out, m);
+                assert_close(&out, neg, &want, &what);
+                let neg = rect_dyn_m::<SgHyp>(&ctx, 0, t, 0, &mut out, m);
+                assert_close(&out, neg, &swant, &format!("{what} signed"));
+            }
+        }
+    }
+}
+
 #[test]
 fn test_horner_signed_matches_exact() {
     let mut rng = StdRng::seed_from_u64(13);
@@ -1467,11 +1509,34 @@ fn tree_nodes<N: Node>(ctx: &N::Ctx, a: u64, b: u64) -> (u64, u64) {
     (l.0 + r.0, l.1 + r.1 + 1)
 }
 
+// tree_nodes for a BBP tree, built: its node, its leaves, and its merges under the batch
+// dispatcher's floor and past it (a merge's own products there, one batch here). The last is
+// whether the equation's estimate of some merge's longest part can fall on the other side of a
+// floor: it counts a term's shift for every term of a node, where a node's P has one fewer, so
+// it reads up to a shift's limbs over the part.
+fn bbp_tree_merges(ctx: &Shift, a: u64, b: u64) -> (DynNodeBBP<BbpLin>, u64, [u64; 2], bool) {
+    type N = DynNodeBBP<BbpLin>;
+    if b - a <= N::leaf_terms().max(1) || N::limbs(ctx, a, b) < N::leaf_limbs() {
+        return (N::leaf(ctx, a, b, true), 1, [0, 0], false);
+    }
+    let m = (a + b) / 2;
+    let ((l, ll, lm, le), (r, rl, rm, re)) = (bbp_tree_merges(ctx, a, m), bbp_tree_merges(ctx, m, b));
+    let longest = [&l.p, &l.q, &r.p, &r.q].map(|x| x.len()).into_iter().max().unwrap();
+    let past = !crate::utils::mul::batch_floored(longest, 3, 6) as usize;
+    let floors = [crate::tuning::k::batch::terms_to(), crate::tuning::k::batch::sparse_to()];
+    let over = longest + (ctx.0 / 64) as usize + 2;
+    let edge = floors.iter().any(|&f| longest + 2 >= f && longest <= f + 2 || longest <= f && over > f);
+    let mut merges = [lm[0] + rm[0], lm[1] + rm[1]];
+    merges[past] += 1;
+    (N::merge(ctx, l, r), ll + rl, merges, le || re || edge)
+}
+
 #[test]
 fn test_bin_split_parts_count_the_tree() {
     // Binary splitting's equation walks the tree the code builds: its allocations are the
-    // tree's leaves and merges (two buffers a leaf; a merge's P and Q, and BBP's cross product;
-    // finalize's scratch). The walk takes q's size at the range's midpoint for every node of a
+    // tree's leaves and merges (two buffers a leaf; a merge's P and Q, and under the batch
+    // dispatcher's floor BBP's cross product, which past it is fused into P; finalize's
+    // scratch). The walk takes q's size at the range's midpoint for every node of a
     // level, where the tree's own estimate is smaller at its left nodes than at its right ones,
     // so with a level right at the leaf cutoff the two can differ by a node or two: within a
     // fifth, or two leaves and their merges where that is more (1000 terms at shift 7 under an
@@ -1491,12 +1556,14 @@ fn test_bin_split_parts_count_the_tree() {
             let got = DynNodeEngel::<Exp>::parts(&ctx, 1, 1 + t, 8, 0, None, &env)[2].unwrap().alloc;
             let want = allocs(leaves, merges, 2);
             assert!(near(got, want, 2), "engel shift {shift} t {t}: {got} allocations, the tree makes {want}");
-            let (leaves, merges) = tree_nodes::<DynNodeBBP<BbpLin>>(&ctx, 1, 1 + t);
+            let (_, leaves, [own, fused], edge) = bbp_tree_merges(&ctx, 1, 1 + t);
+            assert_eq!((leaves, own + fused), tree_nodes::<DynNodeBBP<BbpLin>>(&ctx, 1, 1 + t));
             let got = DynNodeBBP::<BbpLin>::parts(&ctx, 1, 1 + t, 8, 0, None, &env)[2].unwrap().alloc;
-            let want = allocs(leaves, merges, 3);
+            let want = allocs(leaves, own, 3) + (2 * fused) as f64;
             assert!(near(got, want, 3), "bbp shift {shift} t {t}: {got} allocations, the tree makes {want}");
-            // A tree of one leaf, and one of one term a leaf, are counted exactly.
-            if leaves == 1 || leaves == t {
+            // A tree of one leaf, and one of one term a leaf, are counted exactly, with no merge
+            // at a floor's edge.
+            if (leaves == 1 || leaves == t) && !edge {
                 assert_eq!(got, want, "bbp shift {shift} t {t}");
             }
         }
@@ -1605,6 +1672,119 @@ fn test_rect_groups_divide_at_their_own_frames() {
     // One block: the same four groups, at the same frames.
     let r = DynNodeHyper::<Q32H>::parts(&ctx, 1, 9, len, 0, Some(8), &env)[1].unwrap();
     assert!((r.div1 - want).abs() < 0.01, "{} limbs divided in one block", r.div1);
+}
+
+// Rect's powers x'^1..x'^m at a frame of p limbs, from each kernel: the chain (`rect_powers`)
+// on the dynamic high product and on the static one, and the rounds on the batch
+// (`rect_powers_dyn`, which is the chain under the batch dispatcher's floor). Each power against x^k from schoolbook products at the frame:
+// never above it and at most k units under it (a step loses under a unit, and a power from a
+// round the sum of its two operands' losses and a unit), exact while it is short of the frame,
+// with zs its zero low limbs. x short enough that every power stays short, a third of the
+// frame, the frame's length, and longer than the frame (its top limbs are x'); all ones and a
+// lone top bit; block lengths whose last round is one, three and four powers; frames on each
+// side of the floor, found with its predicate.
+#[test]
+fn test_rect_powers_match_exact_powers() {
+    use super::rand_vec;
+    use crate::utils::mul::{batch_floored, hi_mul_dyn, hi_mul_static, mul_buf};
+    use crate::utils::series::{rect_powers, rect_powers_dyn};
+    use crate::utils::utils::trim_lz;
+    let exact = |x: &[u64], k: usize, p: usize| {
+        let mut pow = x.to_vec();
+        for _ in 1..k {
+            let mut next = vec![0; pow.len() + x.len()];
+            mul_buf(&pow, x, &mut next);
+            pow = next;
+        }
+        // x^k B^(p - x.len() k): its top p limbs, or all of it above the limbs it leaves zero.
+        let mut at = vec![0; p];
+        match pow.len() >= p {
+            true => at.copy_from_slice(&pow[pow.len() - p..]),
+            false => at[p - pow.len()..].copy_from_slice(&pow),
+        }
+        at
+    };
+    let check = |xn: &[u64], p: usize, m: usize, what: &str| {
+        let base = &xn[xn.len() - xn.len().min(p)..];
+        for kernel in ["chain", "static chain", "rounds"] {
+            let (mut rows, mut zs, mut tmp) = (vec![vec![0xAAu64; p]; m], vec![0u64; m], vec![0xAA; p]);
+            let mut pw: Vec<&mut [u64]> = rows.iter_mut().map(|r| &mut r[..]).collect();
+            match kernel {
+                "rounds" => rect_powers_dyn(xn, &mut pw, &mut zs, &mut tmp),
+                "chain" => rect_powers(xn, &mut pw, &mut zs, &mut tmp, hi_mul_dyn),
+                _ => rect_powers(xn, &mut pw, &mut zs, &mut tmp, hi_mul_static::<640>),
+            }
+            for k in 1..=m {
+                let (got, want) = (&rows[k - 1], exact(base, k, p));
+                let what = format!("{what}, power {k}, {kernel}");
+                assert_eq!(zs[k - 1] as usize, got.iter().position(|&l| l != 0).unwrap_or(0), "{what}: zeros");
+                let mut under = want.clone();
+                assert!(!sub_buf(&mut under, got), "{what}: above x^{k}");
+                trim_lz(&mut under);
+                assert!(under.len() <= 1 && under.first().map_or(0, |&u| u) <= k as u64, "{what}: {under:?} under");
+                if base.len() * k <= p {
+                    assert!(under.is_empty(), "{what}: a power short of the frame is exact");
+                }
+            }
+        }
+    };
+    let past = (2..=300).find(|&l| !batch_floored(l, 2, 5));
+    let mut frames = vec![20, 61];
+    frames.extend(past.into_iter().flat_map(|l| [l + 5, 2 * l]));
+    let mut seed = 99_000;
+    for &p in &frames {
+        for m in [1, 2, 7, 8, 9] {
+            for c in [1, 3, p / 3 + 1, p, p + 4] {
+                seed += 1;
+                let mut xn = rand_vec(c, seed);
+                xn[c - 1] |= 1 << 63;
+                check(&xn, p, m, &format!("frame {p}, x of {c}, m {m}"));
+            }
+            check(&vec![u64::MAX; p / 2 + 1], p, m, &format!("frame {p}, all ones, m {m}"));
+            let mut bit = vec![0; p / 4 + 1];
+            *bit.last_mut().unwrap() = 1 << 63;
+            check(&bit, p, m, &format!("frame {p}, a lone top bit, m {m}"));
+        }
+    }
+}
+
+// The equation's price of rect's powers is the kernel's way of making them (`rect_powers_dyn`):
+// steps of the chain under the batch dispatcher's floor, each a high product of the power's
+// limbs past its zero low ones by x', and rounds on the batch past it, at the dispatcher's own
+// price of the round's forms and windows. One block (so no product of a sum by a power) of a
+// series whose other work is passes:
+//
+// - an x of two limbs, every power far under the floor: m - 1 steps at their mean length;
+// - an x of the frame's length past the floor, every power at the frame: a step for the
+//   square, a round of two, and three rounds of four.
+#[test]
+fn test_rect_powers_are_priced_as_the_kernel_makes_them() {
+    use crate::utils::mul::{batch_floored, batch_forms_ns, BatchKnobs, HiEq};
+    let (env, kn, hi) = (SeriesEnv::read(), BatchKnobs::read(), HiEq::read());
+    let partial = crate::tuning::k::mul::dyn_partial_mul();
+    let product = |x: &[u64], bits: u64, len: usize, m: usize| {
+        let ctx = DynHyperCtx::new(x, bits + 64);
+        DynNodeHyper::<Q32H>::parts(&ctx, 1, 1 + m as u64, len, 0, Some(m), &env)[1].unwrap().product
+    };
+    // Powers of 2, 4, .., 14 limbs by x' of two: under any floor, and in hi_mul_buf's tier.
+    if 14 <= partial && batch_floored(16, 4, 9) && batch_floored(16, 2, 5) {
+        let (got, want) = (product(&x_bits(128), 128, 200, 8), 7.0 * hi.ns(8.0, 2.0));
+        assert!((got - want).abs() <= 1e-9 * want, "steps: {got} != {want}");
+    }
+    let Some(past) = (3..=4000).find(|&l| !batch_floored(l, 2, 5) && !batch_floored(l, 4, 9)) else { return };
+    let (len, m) = (past.max(partial) + 9, 16);
+    let p = len + 3;
+    let round = |j: usize| {
+        let forms = crate::utils::series::rect_forms::<5, 4>(j);
+        batch_forms_ns(&[p; 5], &forms, &[p + 1; 4], &kn)
+    };
+    let two = batch_forms_ns(&[p, p, 0], &crate::utils::series::rect_forms::<3, 2>(2), &[p + 1; 2], &kn);
+    let want = kn.mul_ns(p, p) + two + 3.0 * round(12);
+    let got = product(&x_bits(64 * p as u64), 64 * p as u64, len, m);
+    assert!((got - want).abs() <= 1e-9 * want, "rounds at a frame of {p}: {got} != {want}");
+    // The rounds are no part of the price where the kernel makes none.
+    let chain = 15.0 * kn.mul_ns(p, p);
+    assert!((want - chain).abs() > 1e-3 * chain, "a round's price is not a step's: {want} {chain}");
 }
 
 #[test]

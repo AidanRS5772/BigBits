@@ -281,6 +281,29 @@ pub fn param_sweep_lowest(
     })
 }
 
+/// `param_sweep` for a count that is to stand as high as it can: the last candidate within the
+/// tie band of the best (the user's rule for theta's terms: "I would go with a higher T if there
+/// is a tie"). `cands` ascend.
+pub fn param_sweep_highest(
+    level: Level,
+    path: &'static str,
+    sizes: &[usize],
+    cands: &[Value],
+    probe: &dyn Fn(usize, &Value, usize) -> Probe<'static>,
+) -> Tuned {
+    let (n, k) = (sizes.len(), cands.len());
+    param_sweep_by(level, path, sizes, cands, probe, |least, _| {
+        let best = best_loss(n, k, least);
+        let chosen = (0..k).rev().find(|&c| param_loss(n, k, least, c).0 - best <= level.eps()).expect("the best is within its own band");
+        let (mean, worst) = param_loss(n, k, least, chosen);
+        let evidence = format!(
+            "sweep of {k} values over {n} sizes: the highest within the tie band of the best ({:.2}%), measured time lost mean {:.2}%, worst {:.1}%",
+            100.0 * best, 100.0 * mean, 100.0 * worst
+        );
+        (chosen, evidence)
+    })
+}
+
 /// A floor between two whole-algorithm code paths over ascending `sizes`: the largest size up to
 /// which the lower side is never slower than the upper by more than the tie band, on the least
 /// of two measurements (one alone drops the floor to wherever a single sample ran long: 46 and

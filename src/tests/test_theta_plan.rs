@@ -24,6 +24,53 @@ fn check_valid(p: &ThetaPlan, t: usize, what: &str) {
     assert!(seen.iter().skip(1).all(|&s| s), "{what}: a term is missing");
 }
 
+// A value's level is one past the later of its operands' (q's is 0), so no op reads a value of
+// its own level; by_level is every value once, q first, in level order, a level's ops by their
+// operands. The transforms a plan takes a level a batch, each value read once a level, against
+// the ops' own (2 a square, 3 a product).
+fn check_levels(p: &ThetaPlan, what: &str) -> (usize, usize) {
+    assert_eq!((p.level[0], p.by_level[0]), (0, 0), "{what}: q");
+    for v in 1..p.values {
+        let (a, b) = (p.op[v].a as usize, p.op[v].b as usize);
+        assert_eq!(p.level[v], 1 + p.level[a].max(p.level[b]), "{what}: value {v}'s level");
+    }
+    let order = &p.by_level[..p.values];
+    let mut seen = vec![false; p.values];
+    for &v in order {
+        assert!(!std::mem::replace(&mut seen[v as usize], true), "{what}: value {v} twice");
+    }
+    let key = |&v: &u8| (p.level[v as usize], p.op[v as usize].a, p.op[v as usize].b);
+    assert!(order[1..].windows(2).all(|w| key(&w[0]) < key(&w[1])), "{what}: by_level's order");
+    let (mut own, mut batched) = (0, 0);
+    let levels = p.level[..p.values].iter().copied().max().unwrap();
+    for level in 1..=levels {
+        let ops: Vec<usize> = (1..p.values).filter(|&v| p.level[v] == level).collect();
+        let mut read: Vec<u8> = ops.iter().flat_map(|&v| [p.op[v].a, p.op[v].b]).collect();
+        read.sort();
+        read.dedup();
+        own += ops.iter().map(|&v| if p.op[v].a == p.op[v].b { 2 } else { 3 }).sum::<usize>();
+        batched += read.len() + ops.len();
+    }
+    assert!(batched <= own, "{what}: {batched} transforms by levels, {own} op by op");
+    (own, batched)
+}
+
+#[test]
+fn test_theta_plan_levels() {
+    macro_rules! all {
+        ($($t:literal)*) => { $(
+            for (plan, name) in [(&ThetaPlans::<$t>::SERIAL, "serial"), (&ThetaPlans::<$t>::PARALLEL, "parallel")] {
+                check_levels(plan, &format!("T={} {name}", $t));
+            }
+        )* };
+    }
+    all!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+    // T = 3's serial plan: 2, 4, 8 each alone, then 9 and 16 on 8, then 25, 18 and 13 on 9.
+    let s = ThetaPlans::<3>::SERIAL;
+    assert_eq!(s.level[1..s.values], [1, 2, 3, 4, 4, 5, 5, 6, 5, 7]);
+    assert_eq!(check_levels(&s, "T=3 serial"), (24, 21));
+}
+
 // Running the ops in order, no slot is written while its value still has a reader, and slots is
 // the most values alive at once (an operand is alive while the op reading it last runs).
 fn check_slots(p: &ThetaPlan, what: &str) {

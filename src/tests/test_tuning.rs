@@ -1128,7 +1128,6 @@ pub(super) mod random {
         ("bin_split.static_hyper_leaf_limbs", 600),
         ("bin_split.static_hyper_leaf_terms", 64),
         ("bin_split.dyn_par", 512),
-        ("bin_split.dyn_merge_par", 512),
         ("series.horner_limbs", 64),
         ("series.horner_terms", 64),
         ("consts.dyn_ln2_par", 1100),

@@ -209,13 +209,17 @@ fn tune(args: &[String]) -> Result<(), String> {
         Some(t) => t.parse().map_err(|_| format!("bad --threads `{t}`"))?,
         None => std::thread::available_parallelism().map_or(1, |c| c.get()),
     };
-    // The file merged into is the layer below: sections not measured now keep its values. A file
-    // of another machine's target isn't this machine's to merge into.
+    // The file merged into is the top layer, over those a build has below it: sections not
+    // measured now keep its values, and a section it lacks the preset's. (Set live from the file
+    // alone, such a section ran at the schema's defaults under every fit and sweep.) A file of
+    // another machine's target isn't this machine's to merge into.
     if out.exists() {
         let name = out.to_string_lossy();
         let f = read_file(&name)?;
         resolve::layer_target_ok(&f, &HOST).map_err(|why| format!("{name}: {why}; delete it or name another file with --out"))?;
-        for w in set_live(&[(name.to_string(), f)])? {
+        let mut layers = layers_below(&out)?;
+        layers.push((name.to_string(), f));
+        for w in set_live(&layers)? {
             eprintln!("warning: {w}");
         }
     }
@@ -413,14 +417,7 @@ fn check_file(path: Option<String>, named: &[String], level: Level) -> Result<()
     };
     let name = path.display().to_string();
     let f = read_file(&name)?;
-    // The layers below FILE: the preset, unless FILE is the preset. The machine's file is left out:
-    // FILE stands in its place.
-    let same = |a: &str, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => std::path::Path::new(a) == b,
-    };
-    let mut layers = layers_in_force()?;
-    layers.retain(|(n, _)| !same(n, &path) && !machine.as_ref().is_some_and(|m| same(n, m)));
+    let mut layers = layers_below(&path)?;
     let below = if layers.is_empty() { "the schema's defaults".to_string() } else { layers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ") };
     set_live(&layers)?;
     let before = tuning::snapshot();
@@ -446,6 +443,19 @@ fn check_file(path: Option<String>, named: &[String], level: Level) -> Result<()
 // This machine's own tuning file: the one BIGBITS_TUNING names.
 fn machine_file() -> Option<PathBuf> {
     std::env::var_os("BIGBITS_TUNING").filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+// The layers below `path` when it is a build's top layer: the preset, unless `path` is the
+// preset. The machine's file is left out: `path` stands in its place.
+fn layers_below(path: &std::path::Path) -> Result<Vec<(String, file::File)>, String> {
+    let same = |a: &str, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => std::path::Path::new(a) == b,
+    };
+    let machine = machine_file();
+    let mut layers = layers_in_force()?;
+    layers.retain(|(n, _)| !same(n, path) && !machine.as_ref().is_some_and(|m| same(n, m)));
+    Ok(layers)
 }
 
 // The layers a build of this checkout resolves, as build.rs finds them: the preset, then the machine's file.

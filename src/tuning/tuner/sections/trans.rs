@@ -1,13 +1,13 @@
 //! Sections `exp`, `ln` and `theta`: algorithm parameters as sweeps through the public entries
 //! (the knob installed per probe) and the `_at` entries (which take the parameter), each under
 //! the values found before it. ln's series-against-AGM cutoff and theta term count on one
-//! thread, where the library defines them, and its parallel bound on the pool. Static at
-//! N = 1100 only; the static chunk gates keep their defaults.
+//! thread, where the library defines them, and its parallel bound and that side's term count
+//! on the pool. Static at N = 1100 only; the static chunk gates keep their defaults.
 
 use crate::tuning::tuner::check_items::EXP_FRACTION;
 use crate::tuning::tuner::measure::{on_one_thread, pad, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{cutoff_sweep_whole, geo_to, int, ints, keep, param_sweep, with_knob};
+use crate::tuning::tuner::sweep::{cutoff_sweep_whole, geo_to, int, ints, keep, param_sweep, param_sweep_highest, with_knob};
 use crate::utils::trans::{
     exp_dyn, exp_dyn_at, exp_static, exp_static_at, ln_agm_dyn_at, ln_dyn_at, theta_dyn_at, theta_static_at,
     ThetaMode,
@@ -95,8 +95,11 @@ pub fn tune_ln(level: Level) -> Vec<Tuned> {
         }
         at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
     }
+    // The highest count within the tie band of the best, and a count for each thread mode (the
+    // user's rules, 2026-11-20): the counts are close on one thread, and a threaded theta wants
+    // more of them. This one on one thread; the pool's below, under the pool's bound.
     let counts = ints(&[3, 4, 5, 6, 8, 10]);
-    keep("ln", &mut out, param_sweep(level, "ln.dyn_agm_terms", &[1024, 4096], &counts, &|n, c, p| {
+    keep("ln", &mut out, param_sweep_highest(level, "ln.dyn_agm_terms", &[1024, 4096], &counts, &|n, c, p| {
         let ((x, mut o), terms) = (xo(n, p), int(c) as usize);
         Probe::new("ln_agm", move || on_one_thread(|| agm(terms, &x, 1 - n as i64, &mut o)))
     }));
@@ -113,25 +116,52 @@ pub fn tune_ln(level: Level) -> Vec<Tuned> {
             Probe::new("agm", move || on_one_thread(|| agm(terms, &x2, 1 - n as i64, &mut o2))),
         ]
     }));
-    // The pair's parallel half, on the pool: the AGM (the lower side here) while o < knob, then
-    // the series, whose chunks split across threads.
+    // The pair's parallel half, on the pool, at the pool's count in force: the AGM (the lower
+    // side here) while o < knob, then the series, whose chunks split across threads.
     let coarse = geo_to(32.0, 3.0, 4096);
-    keep("ln", &mut out, cutoff_sweep_whole(level, "ln.dyn_agm_par_until", &coarse, 1, &|n, p| {
-        let ((x, mut o), (x2, mut o2)) = (xo(n, p), xo(n, p));
-        [
-            Probe::new("agm", move || agm(terms, &x2, 1 - n as i64, &mut o2)),
-            Probe::new("series", move || {
-                black_box(ln_dyn_at(&x, 1 - n as i64, &mut o, a_dyn).expect("X > 0"));
-            }),
-        ]
-    }));
+    let par_until = |out: &mut Vec<Tuned>| {
+        let terms = crate::tuning::k::ln::dyn_agm_par_terms();
+        keep("ln", out, cutoff_sweep_whole(level, "ln.dyn_agm_par_until", &coarse, 1, &|n, p| {
+            let ((x, mut o), (x2, mut o2)) = (xo(n, p), xo(n, p));
+            [
+                Probe::new("agm", move || agm(terms, &x2, 1 - n as i64, &mut o2)),
+                Probe::new("series", move || {
+                    black_box(ln_dyn_at(&x, 1 - n as i64, &mut o, a_dyn).expect("X > 0"));
+                }),
+            ]
+        }));
+    };
+    par_until(&mut out);
+    // The pool's count, on the pool, at the sizes ln_dyn takes the AGM at there: from the
+    // one-thread cutoff to the bound just swept (a count best at a size the pool gives the
+    // series would be read where it isn't). Then the bound again, if the count moved.
+    let (from, until) = (crate::tuning::k::ln::dyn_agm_limbs(), crate::tuning::k::ln::dyn_agm_par_until());
+    let mut taken: Vec<usize> = [until / 2, 3 * until / 4, until.saturating_sub(1)].into_iter().filter(|&n| n >= from.max(8) && n < until).collect();
+    taken.dedup();
+    if taken.is_empty() {
+        eprintln!("  ln.dyn_agm_par_terms: not swept, as ln_dyn takes the AGM at no size on a pool (from {from} limbs and under {until})");
+    } else {
+        let before = crate::tuning::k::ln::dyn_agm_par_terms();
+        let counts = ints(&[3, 4, 5, 6, 8, 10, 12]);
+        keep("ln", &mut out, param_sweep_highest(level, "ln.dyn_agm_par_terms", &taken, &counts, &|n, c, p| {
+            let ((x, mut o), terms) = (xo(n, p), int(c) as usize);
+            Probe::new("ln_agm", move || agm(terms, &x, 1 - n as i64, &mut o))
+        }));
+        if crate::tuning::k::ln::dyn_agm_par_terms() != before {
+            par_until(&mut out);
+        }
+    }
     crate::tuning::restore(&saved);
     out
 }
 
 /// Section `theta`: the plan gate, the serial plan against the threaded parallel one, in the
-/// frames ln's AGM gives it (T = 5 dynamic, 6 static). The parallel plan runs from frame limbs
-/// >= knob, and the frame is the output and a guard limb: the knob is two past the last serial size.
+/// frames ln's AGM gives it at the theta term counts in force (`ln.dyn_agm_par_terms`, the
+/// pool's, as the gate is; `ln.static_agm_terms`: ln's knobs, downstream of this section, so a
+/// tune that moves one is followed by this section again). The parallel plan runs from frame limbs >= knob, and the
+/// frame is the output and a guard limb: the knob is two past the last serial size. The dynamic
+/// sides are theta_dyn's own routes at the gate's two ends: under it the serial plan in order,
+/// a level a batch past the batch dispatcher's floor.
 pub fn tune_theta(level: Level) -> Vec<Tuned> {
     // x of n limbs with its top bit set, and the shift that gives q the lead the AGM would.
     let input = |n: usize, t: u64, p: usize| {
@@ -140,24 +170,47 @@ pub fn tune_theta(level: Level) -> Vec<Tuned> {
         let lead = (64 * n as u64 / (4 * (t + 1) * (t + 1))).max(2);
         (x, 64 * n as u64 + lead)
     };
+    // theta at a term count known at run time: a const generic, one arm a valid value.
+    fn dynamic(t: usize, x: &[u64], shift: u64, th2: &mut [u64], th3: &mut [u64], mode: ThetaMode) {
+        macro_rules! at {
+            ($($n:literal)*) => {
+                match t {
+                    $($n => { black_box(theta_dyn_at::<$n>(black_box(x), shift, th2, th3, mode)); })*
+                    _ => unreachable!("a theta term count past 16"),
+                }
+            };
+        }
+        at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    }
+    fn fixed(t: usize, x: &[u64], shift: u64, th2: &mut [u64], th3: &mut [u64], mode: ThetaMode) {
+        macro_rules! at {
+            ($($n:literal)*) => {
+                match t {
+                    $($n => { black_box(theta_static_at::<1100, $n>(black_box(x), shift, th2, th3, mode).expect("N holds the frame")); })*
+                    _ => unreachable!("a static theta term count past 9"),
+                }
+            };
+        }
+        at!(0 1 2 3 4 5 6 7 8 9)
+    }
+    // (The static parallel plan fits its slots to T = 6: past that its gate has nothing to
+    // choose between, and the sweep is taken at 6.)
+    let (td, ts) = (crate::tuning::k::ln::dyn_agm_par_terms(), crate::tuning::k::ln::static_agm_terms().min(6));
     let grid = |hi: usize| geo_to(32.0, 3.0, hi);
-    let dynamic = cutoff_sweep_whole(level, "theta.dyn_par_limbs", &grid(4096), 2, &|n, p| {
-        let at = |mode: ThetaMode| {
-            let ((x, shift), mut th2, mut th3) = (input(n, 5, p), pad(n, 3, p), pad(n + 1, 5, p));
-            Probe::new("theta_dyn", move || {
-                black_box(theta_dyn_at::<5>(black_box(&x), shift, &mut th2, &mut th3, mode));
-            })
-        };
-        [at(ThetaMode::Serial), at(ThetaMode::Parallel { threads: true })]
+    let ends = ints(&[1 << 40, 0]);
+    let dyn_sweep = cutoff_sweep_whole(level, "theta.dyn_par_limbs", &grid(4096), 2, &|n, p| {
+        [0, 1].map(|side| {
+            let ((x, shift), mut th2, mut th3) = (input(n, td as u64, p), pad(n, 3, p), pad(n + 1, 5, p));
+            let probe = Probe::new("theta_dyn", move || dynamic(td, &x, shift, &mut th2, &mut th3, ThetaMode::Auto));
+            with_knob("theta.dyn_par_limbs", &ends[side], probe)
+        })
     });
     let stat = cutoff_sweep_whole(level, "theta.static_par_limbs", &grid(1000), 2, &|n, p| {
         let at = |mode: ThetaMode| {
-            let ((x, shift), mut th2, mut th3) = (input(n, 6, p), pad(n, 3, p), pad(n + 1, 5, p));
-            Probe::new("theta_static", move || {
-                black_box(theta_static_at::<1100, 6>(black_box(&x), shift, &mut th2, &mut th3, mode).expect("N holds the frame"));
-            })
+            let ((x, shift), mut th2, mut th3) = (input(n, ts as u64, p), pad(n, 3, p), pad(n + 1, 5, p));
+            Probe::new("theta_static", move || fixed(ts, &x, shift, &mut th2, &mut th3, mode))
         };
         [at(ThetaMode::Serial), at(ThetaMode::Parallel { threads: true })]
     });
-    vec![dynamic, stat]
+    vec![dyn_sweep, stat]
 }

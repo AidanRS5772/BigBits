@@ -3,7 +3,8 @@ use crate::utils::consts::consts::{
 };
 use crate::utils::div::{div_dyn, div_rem_dyn, div_rem_static, div_static};
 use crate::utils::mul::{
-    hi_mul_dyn, hi_mul_static, hi_sqr_dyn, hi_sqr_static, mul_prim2, sqr_dyn, sqr_static,
+    batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_mul_static, hi_sqr_dyn,
+    hi_sqr_static, mul_prim2, sqr_dyn, sqr_static, Coef, Form, HI_MUL_GUARD_LIMBS,
 };
 use crate::utils::series::{
     bit_len, bits, join2, ratio_to_fraction_dyn, ratio_to_fraction_static, series_eval_dyn,
@@ -51,6 +52,8 @@ const MAX_PAR_CHUNKS: usize = 64;
 
 // mul, hi_mul and div; sqr and hi_sqr; sqrt (radicand as scratch, root).
 type BinOp = fn(&[u64], &[u64], &mut [u64]) -> u64;
+// mul_shr of one a by two b, each at its own shift into its own out: the two lengths.
+type PairShr = fn(&[u64], [&[u64]; 2], [u64; 2], [&mut [u64]; 2]) -> [usize; 2];
 type UnOp = fn(&[u64], &mut [u64]) -> u64;
 type SqrtOp = fn(&mut [u64], &mut [u64]);
 type Ratio = fn(&[u64], &[u64], i64, &mut [u64]);
@@ -594,6 +597,61 @@ fn mul_shr(a: &[u64], b: &[u64], sh: u64, out: &mut [u64], hi_mul: BinOp) -> usi
     shr_prod(a.len() + b.len(), sh, out, |w| hi_mul(a, b, w))
 }
 
+// mul_shr of a by each of two b, on stack scratch: the static chain's two high products.
+fn pair_shr_static<const N: usize>(
+    a: &[u64],
+    b: [&[u64]; 2],
+    sh: [u64; 2],
+    [o0, o1]: [&mut [u64]; 2],
+) -> [usize; 2] {
+    [
+        mul_shr(a, b[0], sh[0], o0, hi_mul_static::<N>),
+        mul_shr(a, b[1], sh[1], o1, hi_mul_static::<N>),
+    ]
+}
+
+// a b_0 and a b_1 as one batch reads them: two products with a in common.
+pub(crate) const PAIR: [Form<3>; 2] = [
+    Form::zero().with::<0, 1>(Coef::ONE),
+    Form::zero().with::<0, 2>(Coef::ONE),
+];
+
+// mul_shr of a by each of two b, for the dynamic chain. Past the batch dispatcher's floor the
+// two are one batch on one transform of a, each output a window: the product's limbs from its
+// shift's whole limbs up, which is all mul_shr reads of it, and like hi_mul's never above the
+// product's own. Under the floor, mul_shr twice: the dispatcher's entry would cost more than
+// the products.
+pub(crate) fn pair_shr_dyn(
+    a: &[u64],
+    b: [&[u64]; 2],
+    sh: [u64; 2],
+    [o0, o1]: [&mut [u64]; 2],
+) -> [usize; 2] {
+    let full = b.map(|b| a.len() + b.len());
+    // What is left of each product above its shift's limbs: none of one, and it is zero.
+    let kept: [usize; 2] = std::array::from_fn(|i| full[i].saturating_sub(split_sh(sh[i]).0));
+    let longest = a.len().max(b[0].len()).max(b[1].len());
+    let none = a.is_empty() || b[0].is_empty() || b[1].is_empty() || kept.contains(&0);
+    if none || batch_floored(longest, 2, 5) {
+        return [
+            mul_shr(a, b[0], sh[0], o0, hi_mul_dyn),
+            mul_shr(a, b[1], sh[1], o1, hi_mul_dyn),
+        ];
+    }
+    let mut guard = DynScratch::acquire();
+    let [w0, w1] = guard.get_splits(kept);
+    batch_mul_dyn([a, b[0], b[1]], &PAIR, [&mut *w0, &mut *w1]);
+    // A window's limbs under its top, and its top limb, as hi_mul hands them to shr_prod.
+    let read = |w: &[u64], low: &mut [u64]| {
+        low.copy_from_slice(&w[..low.len()]);
+        w[low.len()]
+    };
+    [
+        shr_prod(full[0], sh[0], o0, |low| read(w0, low)),
+        shr_prod(full[1], sh[1], o1, |low| read(w1, low)),
+    ]
+}
+
 // mul_shr(a, a, ..) through a high square.
 fn sqr_shr(a: &[u64], sh: u64, out: &mut [u64], hi_sqr: UnOp) -> usize {
     shr_prod(2 * a.len(), sh, out, |w| hi_sqr(a, w))
@@ -779,14 +837,14 @@ fn chunk_quotient<'q>(
 // Chunks a = A 2^-k <= z (A odd) off z = n / d (n 2^-64w in nb, d 2^-64v in db), each passed to
 // chunk with 2a in the w-limb frame, until z's top bit passes end and the first's.
 // atanh(z) = atanh(a) + atanh((n - a d) / (d - a n)), so only a chunk's bits take a (short)
-// division. qd and qq hold v + 1 limbs. Returns the remainder's top bit, or u64::MAX once n is 0.
+// division, and a step is two products by the chunk (`pair`). qd and qq hold v + 1 limbs. Returns the remainder's top bit, or u64::MAX once n is 0.
 fn ln_chain(
     (nb, db): (&mut [u64], &mut [u64]),
     z: usize,
     end: u64,
     mut min: u64,
     [qn, qd, qq]: [&mut [u64]; 3],
-    (hi_mul, div): (BinOp, BinOp),
+    (pair, div): (PairShr, BinOp),
     mut chunk: impl FnMut(&[u64], u64, &[u64]),
 ) -> u64 {
     let (zb, v) = (64 * z as u64, db.len());
@@ -824,9 +882,9 @@ fn ln_chain(
             let (t1, t2) = (&mut qq[..v + 1], &mut qd[..v + 1]);
             shifted(a, 64 * w as i64 + 1 - k as i64, t1);
             chunk(a, k, &t1[..buf_len(t1)]);
-            // a n in d's units and a d in n's, both from the old n and d.
-            let l2 = mul_shr(a, n, k + zb, t2, hi_mul);
-            let l1 = mul_shr(a, d, k - zb, t1, hi_mul);
+            // a d in n's units and a n in d's, both from the old n and d: two products by one
+            // chunk.
+            let [l1, l2] = pair(a, [d, n], [k - zb, k + zb], [t1, t2]);
             (l1, l2)
         };
         let (bn, bd) = (sub_buf(nb, &qq[..l1]), sub_buf(db, &qd[..l2]));
@@ -897,7 +955,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
 
     let (mut pool, mut chunks, mut carry) = (Vec::new(), Vec::new(), false);
     let bufs = [qn, qd, &mut *qq];
-    let ops = (hi_mul_dyn as BinOp, div_dyn as BinOp);
+    let ops = (pair_shr_dyn as PairShr, div_dyn as BinOp);
     let min = k::ln::dyn_chunk_min_bits();
     let sl = ln_chain((nb, db), z, end, min, bufs, ops, |a, k, a2| {
         carry |= add_buf(acc, a2);
@@ -964,7 +1022,7 @@ pub fn ln_static_entry<const N: usize>(
 
     // Chunks start at lo + 3 at the earliest, after the top one.
     let chunks = exp_chunks(lo + 3, end, k::ln::static_chunk_min_bits()).count() + 1;
-    let ops = (hi_mul_static::<N> as BinOp, div_static::<N> as BinOp);
+    let ops = (pair_shr_static::<N> as PairShr, div_static::<N> as BinOp);
     // The chain, adding each 2a and any series sum returns, then the tail into qq.
     let mut chain =
         |acc: &mut [u64],
@@ -1176,10 +1234,16 @@ pub(crate) fn ln_takes_agm(
 pub fn ln_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<(i64, bool), LnError> {
     let o = out.len();
     let knobs = (k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs(), k::ln::dyn_agm_par_until());
-    if ln_takes_agm(x, m, o, knobs, rayon::current_num_threads()) {
-        // T over ln.dyn_agm_terms' valid range, 0..=THETA_MAX_TERMS.
-        return knob_generic!(k::ln::dyn_agm_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
-            T => ln_agm_dyn_at::<T>(x, m, out));
+    let threads = rayon::current_num_threads();
+    if ln_takes_agm(x, m, o, knobs, threads) {
+        // T over the counts' valid range, 0..=THETA_MAX_TERMS: ln.dyn_agm_terms on one thread,
+        // ln.dyn_agm_par_terms on a pool, where theta's powers may run side by side.
+        return match threads > 1 {
+            true => knob_generic!(k::ln::dyn_agm_par_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
+                T => ln_agm_dyn_at::<T>(x, m, out)),
+            false => knob_generic!(k::ln::dyn_agm_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
+                T => ln_agm_dyn_at::<T>(x, m, out)),
+        };
     }
     ln_dyn_at(x, m, out, k::ln::dyn_sqrt_a())
 }
@@ -1319,13 +1383,17 @@ impl ThetaSchedule {
 }
 
 // Which plan theta runs and how: the gate's (Auto), or forced for tests. Parallel runs the
-// shortest-path plan, threaded or in order; both give the same bits.
+// shortest-path plan, threaded or in order; both give the same bits. Levels runs a plan a level
+// a batch (dynamic only: Theta::levels), whose products are the batch's windows and can be a
+// unit off the ops' own in a last limb. Auto takes the levels where it would run its plan in
+// order and the frame is past the batch dispatcher's floor.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThetaMode {
     Auto,
     Serial,
     Parallel { threads: bool },
+    Levels { parallel: bool },
 }
 
 // T's plan for g-limb frames, and its workers when threaded (at least 2 when forced): the gate
@@ -1339,8 +1407,8 @@ fn theta_plan<const T: usize>(
 ) -> (&'static ThetaPlan, Option<usize>) {
     let par = match mode {
         ThetaMode::Auto => fits && g >= cutoff,
-        ThetaMode::Serial => false,
-        ThetaMode::Parallel { .. } => {
+        ThetaMode::Serial | ThetaMode::Levels { parallel: false } => false,
+        ThetaMode::Parallel { .. } | ThetaMode::Levels { parallel: true } => {
             assert!(fits, "theta's parallel plan doesn't fit its slots");
             true
         }
@@ -1352,6 +1420,7 @@ fn theta_plan<const T: usize>(
     let w = cpus.min(p.width);
     let workers = match mode {
         ThetaMode::Parallel { threads } => threads.then_some(w.max(2)),
+        ThetaMode::Levels { .. } => None,
         _ => (w > 1).then_some(w),
     };
     (p, workers)
@@ -1463,6 +1532,126 @@ impl<'a> Theta<'a> {
             }
             slots[d] = out;
             self.place(v, &slots[d][..w[v]], e[v], acc);
+        }
+    }
+}
+
+// The most ops of a level that one batch takes (Theta::levels).
+const LEVEL_OPS: usize = 4;
+
+impl Theta<'_> {
+    // The ops a level at a time (ThetaPlan::by_level), each value in a buffer of its own
+    // (vals[v], w[v] limbs). A level's ops read values of earlier levels alone, so those that
+    // read a value in common can be one batch of products, which shares that value's transform
+    // wherever the dispatcher finds it pays. An op that shares nothing is made as `value` makes
+    // it, and so is a group under the dispatcher's floor; any other group of two to LEVEL_OPS is
+    // a batch of that many outputs, no wider than it needs (the dispatcher's entry walks its
+    // forms' grid).
+    fn levels(&self, vals: &mut [&mut [u64]], acc: &mut Acc) {
+        let (p, w) = (self.p, &self.w);
+        let mut e = [0u64; MAX_VALUES];
+        self.value(0, (&[], 0), (&[], 0), vals[0]);
+        self.place(0, &vals[0][..w[0]], 0, acc);
+        let shares = |x: usize, y: usize| {
+            let (x, y) = (p.op[x], p.op[y]);
+            x.a == y.a || x.a == y.b || x.b == y.a || x.b == y.b
+        };
+        // by_level[0] is q, which is no op.
+        let order = &p.by_level[1..p.values];
+        let mut at = 0;
+        while at < order.len() {
+            // This level's ops that feed a term in the frame.
+            let level = p.level[order[at] as usize];
+            let (mut ops, mut n) = ([0usize; MAX_VALUES], 0);
+            while at < order.len() && p.level[order[at] as usize] == level {
+                let v = order[at] as usize;
+                at += 1;
+                if w[v] > 0 {
+                    (ops[n], n) = (v, n + 1);
+                }
+            }
+            // Its groups: an op and those that share an operand with it, directly or through
+            // another, up to LEVEL_OPS.
+            let mut taken = [false; MAX_VALUES];
+            for i in 0..n {
+                if std::mem::replace(&mut taken[i], true) {
+                    continue;
+                }
+                let (mut group, mut len, mut grew) = ([ops[i]; LEVEL_OPS], 1, true);
+                while grew && len < LEVEL_OPS {
+                    grew = false;
+                    for j in i + 1..n {
+                        if !taken[j] && len < LEVEL_OPS && group[..len].iter().any(|&g| shares(g, ops[j])) {
+                            (group[len], len, taken[j], grew) = (ops[j], len + 1, true, true);
+                        }
+                    }
+                }
+                // A group under the batch dispatcher's floor, by the widest window it makes and
+                // the guard limbs a cut input keeps under it, is its ops alone, like a lone op:
+                // the dispatcher would make the same products after its entry's work.
+                let widest = group[..len].iter().map(|&v| w[v]).max().unwrap_or(0);
+                let alone = len == 1 || batch_floored(widest + HI_MUL_GUARD_LIMBS, len, 2 * len + 1);
+                match (alone, len) {
+                    (true, _) => {
+                        for &v in &group[..len] {
+                            let (a, b) = (p.op[v].a as usize, p.op[v].b as usize);
+                            let out = std::mem::take(&mut vals[v]);
+                            e[v] = self.value(v, (&vals[a][..w[a]], e[a]), (&vals[b][..w[b]], e[b]), out);
+                            vals[v] = out;
+                        }
+                    }
+                    (_, 2) => self.level_batch::<4, 2>(&group[..2], vals, &mut e),
+                    (_, 3) => self.level_batch::<6, 3>(&group[..3], vals, &mut e),
+                    _ => self.level_batch::<8, 4>(&group[..4], vals, &mut e),
+                }
+                for &v in &group[..len] {
+                    self.place(v, &vals[v][..w[v]], e[v], acc);
+                }
+            }
+        }
+    }
+
+    // O ops of one level as one batch over the values they read (I = 2 O holds them): each output
+    // a window of its value's width, each input whole, which the batch cuts once to what its
+    // widest reader needs. A value is then shifted to its top bit, as `value` leaves it.
+    fn level_batch<const I: usize, const O: usize>(
+        &self,
+        ops: &[usize],
+        vals: &mut [&mut [u64]],
+        e: &mut [u64; MAX_VALUES],
+    ) {
+        let (p, w) = (self.p, &self.w);
+        debug_assert!(ops.len() == O && I >= 2 * O);
+        // The values the ops read, each once, and each op as a form over them.
+        let (mut ins, mut used) = ([0usize; I], 0);
+        let mut forms = [Form::<I>::zero(); O];
+        for (form, &v) in forms.iter_mut().zip(ops) {
+            let [ia, ib] = [p.op[v].a as usize, p.op[v].b as usize].map(|x| {
+                ins[..used].iter().position(|&i| i == x).unwrap_or_else(|| {
+                    (ins[used], used) = (x, used + 1);
+                    used - 1
+                })
+            });
+            form.set(ia, ib, Coef::ONE);
+        }
+        let mut outs: [&mut [u64]; O] = std::array::from_fn(|k| std::mem::take(&mut vals[ops[k]]));
+        let inputs: [&[u64]; I] = std::array::from_fn(|i| match i < used {
+            true => &vals[ins[i]][..w[ins[i]]],
+            false => &[][..],
+        });
+        let mut k = 0;
+        let windows = outs.each_mut().map(|out| {
+            k += 1;
+            &mut out[..w[ops[k - 1]]]
+        });
+        batch_mul_dyn(inputs, &forms, windows);
+        for (out, &v) in outs.into_iter().zip(ops) {
+            let (o, m) = (p.op[v], &mut out[..w[v]]);
+            let z = m[w[v] - 1].leading_zeros();
+            debug_assert!(z < 64);
+            shl_buf(m, z as u8);
+            e[v] = e[o.a as usize] + e[o.b as usize] + z as u64;
+            vals[v] = out;
         }
     }
 }
@@ -1703,12 +1892,24 @@ pub fn theta_dyn_at<const T: usize>(
     let (p, workers) = theta_plan::<T>(mode, g2.max(g3), k::theta::dyn_par_limbs(), true, cpus);
     let t = Theta::new(s, p, x, (hi_mul_dyn, hi_sqr_dyn));
     let wq = t.w[0];
-    // θ2, θ3 and a temp, then the pool's slots of q's width or the plan's slots at their widest.
+    // A level a batch: where the plan would run in order on a frame past the batch dispatcher's
+    // floor (a level's products that share an operand are sparse by its count), or forced.
+    let by_levels = match mode {
+        ThetaMode::Levels { .. } => true,
+        ThetaMode::Auto => workers.is_none() && !batch_floored(wq, 2, 5),
+        _ => false,
+    };
+    // θ2, θ3 and a temp, then the pool's slots of q's width, a buffer a value for the levels, or
+    // the plan's slots at their widest.
     let mut lens = [0; MAX_VALUES];
     let slots = match workers {
         Some(k) => {
             lens[0] = (p.slots + k - 1) * wq;
             1
+        }
+        None if by_levels => {
+            lens[..p.values].copy_from_slice(&t.w[..p.values]);
+            p.values
         }
         None => {
             for v in 0..p.values {
@@ -1740,6 +1941,7 @@ pub fn theta_dyn_at<const T: usize>(
             ));
             theta_flow_dyn(&t, &pool, &flow);
         }
+        None if by_levels => t.levels(rest, acc),
         None => t.serial(rest, acc),
     }
     t.out(th2, th3, acc)
@@ -2166,6 +2368,54 @@ fn agm_frame(nx: &LnNorm, o: usize, terms: usize) -> (usize, usize, Option<(u64,
     (f, g + 2, Some((l, g)))
 }
 
+// The AGM's first step from θ2 and θ3, both times 2^(64 g) (θ3 in g + 1 limbs, and scratch
+// here): b1 = θ2 θ3 into g limbs and a1 = (θ2² + θ3²) / 2 into g + 1.
+type AgmFirst = fn(&[u64], &mut [u64], &mut [u64], &mut [u64]);
+
+// The step by two high products: θ2 θ3, and (θ2 + θ3)² / 2 less it.
+fn agm_first_by(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64], hi_mul: BinOp) {
+    let g = b1.len();
+    mul_shr(th2, th3, 64 * g as u64, b1, hi_mul);
+    add_buf(th3, th2);
+    mul_shr(th3, th3, 64 * g as u64, s, hi_mul);
+    shr_buf(s, 1);
+    sub_buf(s, b1);
+}
+
+fn agm_first_static<const N: usize>(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
+    agm_first_by(th2, th3, b1, s, hi_mul_static::<N>)
+}
+
+// θ2 θ3 and θ2² + θ3² as one batch reads them.
+pub(crate) const AGM_FIRST: [Form<2>; 2] = [
+    Form::zero().with::<0, 1>(Coef::ONE),
+    Form::zero().with::<0, 0>(Coef::ONE).with::<1, 1>(Coef::ONE),
+];
+
+// The dynamic step. Past the batch dispatcher's floor its two outputs are one batch of the two
+// inputs, four transforms where the two products take six, each a window from limb g up: θ2 θ3,
+// and θ2² + θ3², whose half is a1 with no θ2 + θ3 to form and nothing to take off. Each is
+// within a unit under its value. Under the floor, the two products.
+pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
+    let g = b1.len();
+    if th2.is_empty() || batch_floored(th3.len(), 3, 4) {
+        return agm_first_by(th2, th3, b1, s, hi_mul_dyn);
+    }
+    let full = batch_out_lens(&[th2, &*th3], &AGM_FIRST);
+    let mut guard = DynScratch::acquire();
+    let [w0, w1] = guard.get_splits(full.map(|n| n - g));
+    batch_mul_dyn([th2, &*th3], &AGM_FIRST, [&mut *w0, &mut *w1]);
+    // θ2 θ3 < 1: the window's limb past b1 is zero.
+    shr_prod(full[0], 64 * g as u64, b1, |low| {
+        low.copy_from_slice(&w0[..low.len()]);
+        w0[low.len()]
+    });
+    // θ2² + θ3² < 4: its half is in s's g + 1 limbs.
+    shr_buf(w1, 1);
+    s.copy_from_slice(&w1[..g + 1]);
+    debug_assert!(w1[g + 1..].iter().all(|&l| l == 0), "θ2² + θ3² < 4");
+}
+
 // ln X = c ln 2 - T into out, each buffer k limbs.
 fn ln_agm_core(
     nx: &LnNorm,
@@ -2173,7 +2423,7 @@ fn ln_agm_core(
     out: &mut [u64],
     [a, b, c, d]: [&mut [u64]; 4],
     theta: fn(&[u64], u64, &mut [u64], &mut [u64]) -> usize,
-    (hi_mul, agm): (BinOp, fn(&[u64], &[u64], &mut [u64])),
+    (first, agm): (AgmFirst, fn(&[u64], &[u64], &mut [u64])),
     (pi, ln2, ratio): (fn(&mut [u64]), fn(&mut [u64]), Ratio),
 ) -> (i64, bool) {
     let x = nx.x;
@@ -2194,13 +2444,9 @@ fn ln_agm_core(
             let zt = theta(x, bits(x) + l, th2, th3);
             debug_assert_eq!(zt, z);
             let th2 = &th2[..buf_len(th2)];
-            // The AGM's first step: b1 = θ2 θ3 and a1 = (θ2 + θ3)² / 2 - b1.
+            // The AGM's first step is free of a root: b1 = θ2 θ3 and a1 = (θ2² + θ3²) / 2.
             let (b1, s) = (&mut c[..g], &mut d[..g + 1]);
-            mul_shr(th2, th3, 64 * g as u64, b1, hi_mul);
-            add_buf(th3, th2);
-            mul_shr(th3, th3, 64 * g as u64, s, hi_mul);
-            shr_buf(s, 1);
-            sub_buf(s, b1);
+            first(th2, th3, b1, s);
             // M = AGM(a1, b1), which stops on its own gap.
             let mm = &mut a[..g];
             agm(&s[..g], b1, mm);
@@ -2240,7 +2486,7 @@ pub fn ln_agm_dyn_at<const T: usize>(
         out,
         scratch.get_splits([k; 4]),
         theta_dyn::<T>,
-        (hi_mul_dyn, agm_dyn),
+        (agm_first_dyn, agm_dyn),
         (pi_dyn, ln2_dyn, ratio_to_fraction_dyn),
     ))
 }
@@ -2267,7 +2513,7 @@ pub fn ln_agm_static_at<const N: usize, const T: usize>(
         // SAFETY: the core writes each before reading it, as ln_agm_dyn's pooled buffers need too.
         unsafe { bufs.get_splits([k; 4]) },
         |x, s, a, b| theta_static::<N, T>(x, s, a, b).expect("ln_agm checks N"),
-        (hi_mul_static::<N>, |a, b, o| {
+        (agm_first_static::<N>, |a, b, o| {
             agm_static::<N>(a, b, o).expect("ln_agm checks N")
         }),
         (

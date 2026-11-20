@@ -626,6 +626,90 @@ fn check_signed_hyper<const K: u8>(x: &[u64], shift: u64, b: u64) {
     }
 }
 
+// A merge is the batch dispatcher's past its floor, P's two products fused in one output, and
+// its own products and sum under it (`merge_floored`). On each side of the floor, found with its
+// predicate, one merge of two leaves gives the single leaf's exact fraction: every part, and P's
+// sign where the series is signed. `longest` and `floored` read a merge's parts as it does.
+fn merges_at_the_floor<N: Node>(
+    ctx: &N::Ctx,
+    a: u64,
+    last: bool,
+    (terms, transforms): (usize, usize),
+    longest: impl Fn(&N, &N) -> usize,
+    same: impl Fn(&N, &N) -> bool,
+    what: &str,
+) {
+    use crate::utils::mul::batch_floored;
+    let halves = |b: u64| {
+        let m = a + (b - a) / 2;
+        (N::leaf(ctx, a, m, false), N::leaf(ctx, m, b, last))
+    };
+    let floored = |b: u64| {
+        let (l, r) = halves(b);
+        batch_floored(longest(&l, &r), terms, transforms)
+    };
+    // The first range past the floor, by doubling and bisection: the parts grow with the terms.
+    let (mut lo, mut hi) = (a + 2, a + 4);
+    while floored(hi) {
+        (lo, hi) = (hi, a + 2 * (hi - a));
+        assert!(hi - a < 1 << 16, "{what}: no merge past the batch's floor");
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if floored(mid) { lo = mid } else { hi = mid }
+    }
+    for b in [lo, hi, hi + 1, hi + (hi - a) / 2, a + 3 * (hi - a)] {
+        let (l, r) = halves(b);
+        let got = N::merge(ctx, l, r);
+        assert!(same(&got, &N::leaf(ctx, a, b, last)), "{what} [{a}, {b}), floored: {}", floored(b));
+    }
+}
+
+#[test]
+fn test_dyn_merges_are_exact_on_each_side_of_the_batch_floor() {
+    let len = |parts: &[&Vec<u64>]| parts.iter().map(|x| x.len()).max().unwrap();
+    // Shifts with bits and of whole limbs, the second far past the products it shifts.
+    for shift in [4u64, 64, 77] {
+        let ctx = Shift(shift);
+        merges_at_the_floor::<DynNodeBBP<BbpQuad>>(
+            &ctx, 1, true, (3, 6),
+            |l, r| len(&[&l.p, &l.q, &r.p, &r.q]),
+            |x, y| x.p == y.p && x.q == y.q,
+            &format!("BBP shift {shift}"),
+        );
+        merges_at_the_floor::<DynNodeBBP<SBbp<1, 0>>>(
+            &ctx, 1, true, (3, 6),
+            |l, r| len(&[&l.p, &l.q, &r.p, &r.q]),
+            |x, y| x.p == y.p && x.q == y.q && (x.p.is_empty() || x.neg == y.neg),
+            &format!("signed BBP shift {shift}"),
+        );
+        merges_at_the_floor::<DynNodeEngel<SEngel<0, 0>>>(
+            &ctx, 1, true, (2, 5),
+            |l, r| len(&[&l.p, &l.q, &r.q]),
+            |x, y| x.p == y.p && x.q == y.q && (x.p.is_empty() || x.neg == y.neg),
+            &format!("signed Engel shift {shift}"),
+        );
+    }
+    for (x, shift) in [(vec![1u64], 9u64), (vec![12345], 20), (vec![0x9e37_79b9_7f4a_7c15, 0xff_ffff_ffff], 112)] {
+        let ctx = DynHyperCtx::new(&x, shift);
+        for last in [true, false] {
+            let what = format!("Hyper x={x:?} shift {shift} last={last}");
+            let counts = if last { (3, 7) } else { (4, 9) };
+            merges_at_the_floor::<DynNodeHyper<SHyp<1, 0>>>(
+                &ctx, 0, last, counts,
+                |l, r| {
+                    let lr = l.r.as_ref().unwrap();
+                    let mut parts = vec![&l.p, &l.q, lr, &r.p, &r.q];
+                    parts.extend(r.r.as_ref());
+                    len(&parts)
+                },
+                |x, y| x.p == y.p && x.q == y.q && x.r == y.r && (x.p.is_empty() || x.neg == y.neg),
+                &what,
+            );
+        }
+    }
+}
+
 #[test]
 fn test_signed_bbp_matches_unsigned_parts() {
     for b in [2, 3, 17, 300, 2500] {

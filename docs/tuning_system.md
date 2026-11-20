@@ -160,12 +160,12 @@ one revision, after a product was made in its output and the fit read 5.5%) and 
 dispatcher's one-thread side is the M1's second thorough tune of that day, with windowed shapes
 in its fits, on a machine in use (a load of 2 to 4): the squares' prices, `hi_sqr_buf`'s six,
 term by term's four, the FFT batch's ten under its gate and the two floors (`terms_to`, 91;
-`sparse_to`, 129). A tune of `batch` still measures that side alone (the user's
-say): `sections/batch.rs` has two switches, `POOL` and `STATIC`, both off, which leave out
-the fits that run on the pool and the static cutoff's sweep, so `fft_par`, `fft_pool_*`,
-`ntt_*` and `static_ntt` stay the tune of 2026-11-17. The preset's `bin_split`, `series`,
-`exp` and `ln` record another hash for `batch` than its values now give, so every build warns
-that those four were tuned on other upstream values; their values are kept.
+`sparse_to`, 129). Those are the schema's defaults. Since 2026-11-20 a tune of `batch`
+measures every side (the two switches that left out the pool's fits and the static cutoff's
+sweep are gone, on the user's word) and takes its callers' batches in its fits, its sweeps
+and its gate. The M1's tune of that day is the preset's `batch` section, its first
+(`tuning_implementation.md`, "The retune"); the schema's defaults stay the tunes above, and
+x86 runs on them.
 
 ### Accessors and their two backings
 
@@ -229,7 +229,10 @@ text of each upstream section's resolved values.
 
 `presets/aarch64.toml` is the M1's thorough tune and serves every aarch64 target for now (unmeasured
 on other aarch64 hardware). There is no x86 preset yet. `cargo tune tune` writes the machine's own
-`presets/local.toml`, which the next build layers over the preset; delete it to return to the
+`presets/local.toml`, which the next build layers over the preset. A tune of some sections into a
+file that exists starts from what a build resolves with that file on top (`layers_below`: the
+preset under the machine's file), so a section the file lacks keeps the preset's values while
+the others are measured; delete the file to return to the
 preset. `--write-preset` writes the preset a build resolves, and should be run with no local file
 in force, since the gate's "before" is whatever the build resolves.
 
@@ -283,8 +286,11 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   2026-11-17: "the size where it is always faster"). The first is 91 limbs on the M1 (90 before
   the sweep took batches with windows); the least-loss cut read 110 on the timings of
   2026-11-17, with one batch of 132 under it 8% slower. The second, for a batch with at most
-  half as many terms as transforms, is swept on its own three form sets to 1,200 limbs with
-  the first at 0, and reads 129 (`mul.md`, "The second floor", has what cuts it there).
+  half as many terms as transforms, is swept on its own form sets to 1,200 limbs with the
+  first at 0, and reads 181 since its sweep took the callers' sets and the fits behind it
+  their shapes (2026-11-20; 129 on three sets before: `mul.md`, "The second floor"). A floor
+  is the first loss among the batches sampled, so a sweep takes as many a form set whatever
+  the number of sets.
 - *Several inputs: fitted runtime equations.* Each algorithm gets an equation in its theoretical
   form, with constants fitted to that algorithm's own timings; dispatch compares them per call. An
   equation may include another's fitted time (a Karatsuba level includes schoolbook's). **Never
@@ -379,12 +385,24 @@ form's.
   the evidence says UNSTABLE.
 - A gate whose loss is flat past the point where it does its job takes the lowest candidate within
   the tie band (`param_sweep_lowest`).
+- Theta's term counts, one a thread mode, each take the highest candidate within the tie band
+  (`param_sweep_highest`; the user's rules, 2026-11-20: "I would go with T a higher T if there is
+  a tie", and "The T shold be thread dependenent"). They are ln's knobs and ln is the last
+  section, so they are swept after everything they rest on; theta's plan gate, upstream, is
+  swept at the pool's count in force and again if a tune moves it (`ln_agm.md`, "The term
+  count again").
+- Theta's plan gate times `theta_dyn` itself with the gate at each end: under it the serial
+  plan in order, a level a batch past the batch dispatcher's floor, which is what a call
+  runs.
 - *A phase's fits go live before its sweeps.* A sweep through an entry that dispatches on equations
   must run under the equations just fitted, or a tune that starts from defaults keeps a wrong value.
 
 **Parallel algorithms.** A tune runs at the thread count the code will be used at. A
 thread-dependent value is a serial/parallel pair: a second plain knob read by the call site for its
-thread count (`ln.dyn_agm_limbs` and `ln.dyn_agm_par_until`). On a pool a decision may not be
+thread count (`ln.dyn_agm_limbs` and `ln.dyn_agm_par_until`; `ln.dyn_agm_terms` and
+`ln.dyn_agm_par_terms`). The parallel half is swept where the call site reads it: the pool's
+term count at the sizes `ln_dyn` takes the AGM at on a pool, since the count best where theta
+is threaded (10 to 12) costs 6 to 14% at those. On a pool a decision may not be
 one-directional, so shape the parallel knob as a bound. Measure from the main thread on rayon's
 global pool, not from a private pool's worker. The tuner's main thread is a caller outside the
 pool: it doesn't call `set_threads` (`parallel.md`).
@@ -440,10 +458,9 @@ A full thorough tune of the M1 takes about 36 minutes.
 
 ```
 base ─► mul ─► div ─► sqrt ─────────────┐
-         ├─► batch                       │
+         ├─► batch ──────────────────────┼──► theta ─► ln
          │      │                        ▼
          │      └──► bin_split ─► series ─► consts ─► exp, ln
-         └──────────────────────────────► theta ─► ln
                             sqrt, div, mul ─► agm ─► ln
 ```
 
@@ -453,7 +470,12 @@ has no tuner (its gates stay at their defaults). A section's fits read the equat
 sections above it (division's on mul's, the series' on both), so tune upstream first and retune
 downstream after an upstream change; the upstream hash records which values a section saw.
 `batch` is upstream of `bin_split`, `series`, `consts`, `exp` and `ln` since 2026-11-17, when
-those merges began to ask it for shared transforms.
+those merges began to ask it for shared transforms, and of `theta` since 2026-11-20, whose
+in-order path runs a level a batch. Its own fits and sweeps take its callers' batches beside
+its synthetic family (`sections/batch.rs`, `CALLERS`: a BBP and a Hyper merge with P fused,
+ln's chain pair, the AGM's first step, a round of rect's powers, a group of a theta level,
+each with its kernel's own forms, counts and windows, and in a fit only where its caller
+hands it over), and the same batches are gate items.
 
 ### Validation
 

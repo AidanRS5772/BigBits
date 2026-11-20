@@ -590,7 +590,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "bin_split",
-        version: 3,
+        version: 4,
         derive: 1,
         after: &["base", "mul", "batch", "div"],
         doc: "Binary splitting: where a tree stops splitting into leaves (per node kind, dyn and \
@@ -619,10 +619,6 @@ pub const SCHEMA: &[Section] = &[
                 "A dynamic tree builds a split's halves in parallel (on a pool of two or more \
                  threads) from this many estimated limbs; also read by the series cost model.",
             ),
-            Knob::usize("dyn_merge_par", "DYN_BIN_SPLIT_MERGE_PAR_CUTOFF", 256).kind(Kind::Sweep).threads(Threads::Pool).doc(
-                "A dynamic merge (on a rayon worker) runs its two products in parallel from this \
-                 many limbs of its operands' Q parts.",
-            ),
             Knob::u64("dyn_par_work", "", 0).kind(Kind::Sweep).threads(Threads::Pool).doc(
                 "A dynamic tree started off the pool (on its caller's own thread) builds a split's \
                  halves in parallel only from this many limbs times terms at the node, as well as \
@@ -638,7 +634,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "series",
-        version: 9,
+        version: 10,
         // 5: the small-series table's layout (octave frames, eight kinds, rows of 16 to a kind). A
         // table of another layout would be misread, so it falls through.
         derive: 5,
@@ -822,7 +818,7 @@ pub const SCHEMA: &[Section] = &[
         name: "theta",
         version: 2,
         derive: 1,
-        after: &["base", "mul"],
+        after: &["base", "mul", "batch"],
         doc: "Theta's powers: the frame limbs from which it takes the PARALLEL plan (threaded on \
               two or more workers) rather than SERIAL.",
         knobs: &[
@@ -873,7 +869,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "ln",
-        version: 5,
+        version: 6,
         derive: 1,
         after: &["base", "mul", "batch", "div", "sqrt", "series", "consts", "theta", "agm"],
         doc: "ln: the square roots before the series, its chunks, and the series-vs-AGM choice \
@@ -912,8 +908,13 @@ pub const SCHEMA: &[Section] = &[
                 .threads(Threads::Cpus)
                 .doc("ln_static's counterpart of dyn_agm_par_until, on two or more CPUs. Approximate (unswept)."),
             Knob::usize("dyn_agm_terms", "DYN_LN_AGM_TERMS", 5).kind(Kind::Sweep).int_range(0, 16).doc(
-                "Theta's term count T in ln_dyn's AGM (a const generic): 0..=16, \
+                "Theta's term count T in ln_dyn's AGM on one thread (a const generic): 0..=16, \
                  THETA_MAX_TERMS.",
+            ),
+            Knob::usize("dyn_agm_par_terms", "", 5).kind(Kind::Sweep).threads(Threads::Pool).int_range(0, 16).doc(
+                "Theta's term count T in ln_dyn's AGM on a pool of two or more threads: the \
+                 parallel half of the pair with dyn_agm_terms, swept on the tune's pool at the \
+                 sizes ln_dyn takes the AGM at there. 0..=16.",
             ),
             Knob::usize("static_agm_terms", "STATIC_LN_AGM_TERMS", 6).int_range(0, 9).doc(
                 "Theta's term count T in ln_static's AGM: 0..=9, the T whose least-work plan fits \

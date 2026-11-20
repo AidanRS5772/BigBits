@@ -4,8 +4,9 @@ use crate::tuning::k;
 use crate::utils::{
     div::{div_dyn, div_prim, div_prim2, dyn_div_best, rcp_static, DivEq},
     mul::{
-        batch_products, batch_products_ns, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn,
-        mul_prim, mul_prim2, mul_static, mul_work, school_at, BatchKnobs, HiEq, MulEq,
+        batch_floored, batch_forms_ns, batch_mul_dyn, batch_out_lens, batch_terms_at, hi_mul_dyn,
+        hi_mul_static, mul_add_prim, mul_dyn, mul_prim, mul_prim2, mul_static, mul_work, school_at,
+        BatchKnobs, Coef, Form, HiEq, MulEq,
     },
     utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul, trim_lz},
     in_section, join, CapacityError, DynScratch, StaticScratch,
@@ -861,32 +862,97 @@ fn dyn_leaf(a: u64, b: u64, shift: u64, narrow: bool, k: LeafKernel) -> (Vec<u64
     (p, q, neg)
 }
 
-// The products a dynamic merge puts to the batch dispatcher together, as index pairs into the
-// parts it passes. Each is read by the merge and by its price in the series' equations
-// (`merge_parts`), which must agree: lp rq and lq rq of [lp, lq, rq]; BBP's lp rq, lq rp and
-// lq rq of [lp, lq, rp, rq]; x a and x b of [x, a, b] (`shared_pair`).
-const MERGE_PAIRS: [(usize, usize); 2] = [(0, 2), (1, 2)];
-const BBP_MERGE_PAIRS: [(usize, usize); 3] = [(0, 3), (1, 2), (1, 3)];
-const SHARED_PAIR: [(usize, usize); 2] = [(0, 1), (0, 2)];
+// A dynamic merge past the batch dispatcher's floor is one call of it, P's two products fused
+// in one output beside Q (and Hyper's R): an inverse transform for P where its products apart
+// take two, and no sum by hand. Under the floor (`merge_floored`) a merge multiplies and sums on
+// its own (`dyn_merge_own`): the dispatcher's entry would cost more than it could save there.
+//
+// Each family's forms, with the terms they hold, which the floor reads. A merge and its price in
+// the series' equations (`merge_parts`) take the same ones.
 
-// A dynamic merge's exact P = lp rq 2^sh + u and Q = lq rq, and P's sign. Its two products both
-// read rq: on one transform of it where the batch dispatcher finds that pays, else each its own.
+// BBP's P = lp rq 2^sh + lq rp and Q = lq rq of [lp, lq, rp, rq], the P terms' signs given.
+pub(crate) const BBP_TERMS: usize = 3;
+pub(crate) fn bbp_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<4>; 2] {
+    [
+        Form::zero().with::<0, 3>(Coef { sh, neg: ln }).with::<1, 2>(Coef { sh: 0, neg: rn }),
+        Form::zero().with::<1, 3>(Coef::ONE),
+    ]
+}
+
+// Engel's lp rq 2^sh and Q = lq rq of [lp, lq, rq]: its P adds rp, which is no product.
+pub(crate) const ENGEL_TERMS: usize = 2;
+pub(crate) fn engel_forms(sh: u64) -> [Form<3>; 2] {
+    [
+        Form::zero().with::<0, 2>(Coef { sh, neg: false }),
+        Form::zero().with::<1, 2>(Coef::ONE),
+    ]
+}
+
+// Hyper's P = lp rq 2^sh + rp lr, Q = lq rq and R = lr rr of [lp, lq, lr, rp, rq, rr].
+pub(crate) const HYPER_TERMS: usize = 4;
+pub(crate) fn hyper_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<6>; 3] {
+    [
+        Form::zero().with::<0, 4>(Coef { sh, neg: ln }).with::<2, 3>(Coef { sh: 0, neg: rn }),
+        Form::zero().with::<1, 4>(Coef::ONE),
+        Form::zero().with::<2, 5>(Coef::ONE),
+    ]
+}
+
+// Hyper's P and Q of [lp, lq, lr, rp, rq], for a right child that ends the sum and has no R.
+pub(crate) const HYPER_LAST_TERMS: usize = 3;
+pub(crate) fn hyper_last_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<5>; 2] {
+    [
+        Form::zero().with::<0, 4>(Coef { sh, neg: ln }).with::<2, 3>(Coef { sh: 0, neg: rn }),
+        Form::zero().with::<1, 4>(Coef::ONE),
+    ]
+}
+
+// Whether a merge of these parts into `outs` outputs, `terms` products in all, is under the batch
+// dispatcher's floor: by the parts' lengths alone.
+fn merge_floored<const I: usize>(parts: &[&[u64]; I], terms: usize, outs: usize) -> bool {
+    let longest = parts.iter().map(|x| x.len()).max().unwrap_or(0);
+    batch_floored(longest, terms, I + outs)
+}
+
+// A merge's forms on the batch dispatcher: each output exact, in a buffer of its full length,
+// trimmed, and its sign.
+fn merge_batch<const I: usize, const O: usize>(
+    parts: [&[u64]; I],
+    forms: &[Form<I>; O],
+) -> ([Vec<u64>; O], [bool; O]) {
+    let mut bufs = batch_out_lens(&parts, forms).map(|n| vec![0; n]);
+    let signs = batch_mul_dyn(parts, forms, bufs.each_mut().map(|v| &mut v[..]));
+    bufs.iter_mut().for_each(trim_lz);
+    (bufs, signs)
+}
+
+// A dynamic merge's exact P = lp rq 2^sh + u and Q = lq rq, and P's sign, for a u that is no
+// product of this merge's (Engel's rp): its two products read rq, and go to the batch dispatcher
+// past its floor.
 fn dyn_merge(
     (lp, lq, ln): (&[u64], &[u64], bool),
     (u, rq, un): (&[u64], &[u64], bool),
     sh: u64,
     signed: bool,
 ) -> (Vec<u64>, Vec<u64>, bool) {
-    match shared_products([lp, lq, rq], MERGE_PAIRS, sh, u.len()) {
-        Some([p, q]) => {
-            let (p, neg) = dyn_p(p, lp.len() + rq.len(), u, (ln, un), sh, signed);
-            (p, q, neg)
-        }
-        None => dyn_merge_own((lp, lq, ln), (u, rq, un), sh, signed),
+    let parts = [lp, lq, rq];
+    if merge_floored(&parts, ENGEL_TERMS, 2) {
+        return dyn_merge_own((lp, lq, ln), (u, rq, un), sh, signed);
     }
+    let forms = engel_forms(sh);
+    let [tl, ql] = batch_out_lens(&parts, &forms);
+    // A spare limb past the longer of t 2^sh and u, for their sum.
+    let (mut p, mut q) = (vec![0; tl.max(u.len()) + 1], vec![0; ql]);
+    batch_mul_dyn(parts, &forms, [&mut p, &mut q]);
+    trim_lz(&mut q);
+    let n = p.len();
+    let (len, neg) = p_sum(&mut p, n, (0, u), (ln, un), false, signed);
+    p.truncate(len);
+    (p, q, neg)
 }
 
-// dyn_merge with each product its own, the two side by side from `bin_split.dyn_merge_par`.
+// A merge under the batch dispatcher's floor: P = lp rq 2^sh + u and Q = lq rq, each product its
+// own and P summed here.
 fn dyn_merge_own(
     (lp, lq, ln): (&[u64], &[u64], bool),
     (u, rq, un): (&[u64], &[u64], bool),
@@ -896,13 +962,8 @@ fn dyn_merge_own(
     let (sl, _) = split_sh(sh);
     let pl = lp.len() + rq.len();
     let mut p = vec![0; (sl + pl + 1).max(u.len()) + 1];
-    let par = lq.len() + rq.len() >= k::bin_split::dyn_merge_par()
-        && in_section();
-    let (_, q) = join2(
-        par,
-        || mul_dyn(lp, rq, &mut p[sl..sl + pl]),
-        || product(lq, rq),
-    );
+    mul_dyn(lp, rq, &mut p[sl..sl + pl]);
+    let q = product(lq, rq);
     let (p, neg) = dyn_p(p, pl, u, (ln, un), sh, signed);
     (p, q, neg)
 }
@@ -922,46 +983,6 @@ fn dyn_p(
     let (len, neg) = p_sum(&mut p, n, (0, u), signs, false, signed);
     p.truncate(len);
     (p, neg)
-}
-
-// A dynamic merge's products on shared transforms, where the batch dispatcher finds that pays: a
-// part two of them read is then transformed once (`batch_products`). `pairs` index `parts`;
-// the first is t, the product a merge's P = t 2^sh + u shifts, and comes back in P's buffer, at
-// the shift's limbs, with room for a u of `u_len` limbs. The others come back trimmed, in order.
-// None when sharing doesn't pay: the merge then multiplies as it always did (`dyn_merge_own`).
-fn shared_products<const I: usize, const O: usize>(
-    parts: [&[u64]; I],
-    pairs: [(usize, usize); O],
-    sh: u64,
-    u_len: usize,
-) -> Option<[Vec<u64>; O]> {
-    // The plan first: a merge whose products stay its own allocates nothing here.
-    let plan = batch_products(&parts, pairs)?;
-    let lens = pairs.map(|(a, b)| parts[a].len() + parts[b].len());
-    let (sl, _) = split_sh(sh);
-    let mut k = 0;
-    let mut bufs = lens.map(|n| {
-        k += 1;
-        vec![0; if k == 1 { (sl + n + 1).max(u_len) + 1 } else { n }]
-    });
-    let mut k = 0;
-    let outs = bufs.each_mut().map(|v| {
-        k += 1;
-        if k == 1 { &mut v[sl..sl + lens[0]] } else { &mut v[..] }
-    });
-    plan.run(parts, outs);
-    bufs[1..].iter_mut().for_each(trim_lz);
-    Some(bufs)
-}
-
-// x a and x b on one transform of x, trimmed, where the batch dispatcher finds that pays.
-fn shared_pair(x: &[u64], a: &[u64], b: &[u64]) -> Option<(Vec<u64>, Vec<u64>)> {
-    let plan = batch_products(&[x, a, b], SHARED_PAIR)?;
-    let (mut xa, mut xb) = (vec![0; x.len() + a.len()], vec![0; x.len() + b.len()]);
-    plan.run([x, a, b], [&mut xa, &mut xb]);
-    trim_lz(&mut xa);
-    trim_lz(&mut xb);
-    Some((xa, xb))
 }
 
 // A dynamic node's S = P / (Q 2^bits) into out, and whether it's negative.
@@ -1183,20 +1204,17 @@ impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
         }
     }
 
-    // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq. Its three products read lq and rq twice.
+    // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq: one batch, P's two products fused.
     fn merge(ctx: &Shift, l: Self, r: Self) -> Self {
         let sh = ctx.0 * (r.b - r.a);
         let parts = [&l.p[..], &l.q, &r.p, &r.q];
-        let (p, q, neg) = match shared_products(parts, BBP_MERGE_PAIRS, sh, l.q.len() + r.p.len()) {
-            Some([p, u, q]) => {
-                let tl = l.p.len() + r.q.len();
-                let (p, neg) = dyn_p(p, tl, &u, (l.neg, r.neg), sh, S::SIGNED);
-                (p, q, neg)
-            }
-            None => {
-                let u = product(&l.q, &r.p);
-                dyn_merge_own((&l.p, &l.q, l.neg), (&u, &r.q, r.neg), sh, S::SIGNED)
-            }
+        let (p, q, neg) = if merge_floored(&parts, BBP_TERMS, 2) {
+            let u = product(&l.q, &r.p);
+            dyn_merge_own((&l.p, &l.q, l.neg), (&u, &r.q, r.neg), sh, S::SIGNED)
+        } else {
+            let signs = (S::SIGNED && l.neg, S::SIGNED && r.neg);
+            let ([p, q], [neg, _]) = merge_batch(parts, &bbp_forms(sh, signs));
+            (p, q, neg)
         };
         DynNodeBBP {
             a: l.a,
@@ -1658,25 +1676,36 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
         }
     }
 
-    // P = lp rq 2^(shift (b - m)) + rp lr, Q = lq rq, R = lr rr. Two pairs of products, one on lr
-    // and one on rq (`dyn_merge`'s), that share nothing between them.
+    // P = lp rq 2^(shift (b - m)) + rp lr, Q = lq rq, R = lr rr: one batch, P's two products
+    // fused. A right node that ends the sum has no R.
     fn merge(ctx: &DynHyperCtx, left: Self, right: Self) -> Self {
         let lr = left
             .r
             .expect("a node that ends the sum can't merge as a left child");
-        // A right node that ends the sum has no R, and rp lr is then a product alone.
-        let (u, r) = match right.r.as_deref() {
-            Some(rr) => match shared_pair(&lr, &right.p, rr) {
-                Some((u, r)) => (u, Some(r)),
-                None => (product(&right.p, &lr), Some(product(&lr, rr))),
-            },
-            None => (product(&right.p, &lr), None),
+        let sh = ctx.shift * (right.b - right.a);
+        let signs = (S::SIGNED && left.neg, S::SIGNED && right.neg);
+        let (lp, lq, rp, rq) = (&left.p[..], &left.q[..], &right.p[..], &right.q[..]);
+        let own = |r: Option<Vec<u64>>| {
+            let u = product(rp, &lr);
+            let (p, q, neg) = dyn_merge_own((lp, lq, left.neg), (&u, rq, right.neg), sh, S::SIGNED);
+            (p, q, r, neg)
         };
-        let (l, rt) = (
-            (&left.p[..], &left.q[..], left.neg),
-            (&u[..], &right.q[..], right.neg),
-        );
-        let (p, q, neg) = dyn_merge(l, rt, ctx.shift * (right.b - right.a), S::SIGNED);
+        let (p, q, r, neg) = match right.r.as_deref() {
+            Some(rr) if merge_floored(&[lp, lq, &lr, rp, rq, rr], HYPER_TERMS, 3) => {
+                own(Some(product(&lr, rr)))
+            }
+            Some(rr) => {
+                let forms = hyper_forms(sh, signs);
+                let ([p, q, r], [neg, ..]) = merge_batch([lp, lq, &lr, rp, rq, rr], &forms);
+                (p, q, Some(r), neg)
+            }
+            None if merge_floored(&[lp, lq, &lr, rp, rq], HYPER_LAST_TERMS, 2) => own(None),
+            None => {
+                let forms = hyper_last_forms(sh, signs);
+                let ([p, q], [neg, _]) = merge_batch([lp, lq, &lr, rp, rq], &forms);
+                (p, q, None, neg)
+            }
+        };
         DynNodeHyper {
             a: left.a,
             b: right.b,
@@ -2405,7 +2434,7 @@ fn mul_frac(acc: &mut [u64], len: usize, x: &[u64], tmp: &mut [u64], hi_mul: HiM
 }
 
 // x shifted so its top bit is set, in out: x' = xn 2^(-64 x.len()) = x 2^(-bits(x)).
-fn normalize<'x>(x: &[u64], out: &'x mut [u64]) -> &'x [u64] {
+pub(crate) fn normalize<'x>(x: &[u64], out: &'x mut [u64]) -> &'x [u64] {
     let out = &mut out[..x.len()];
     out.copy_from_slice(x);
     shl_buf(out, x[x.len() - 1].leading_zeros() as u8);
@@ -2643,22 +2672,135 @@ fn horner_hyper<S: WideHyperSeries>(
     (len, neg)
 }
 
-// pw[j] <- x'^(j + 1) 2^(64 P), P = pw[0].len(), for x' = xn 2^(-64 xn.len()), through tmp,
-// and zs[j] <- pw[j]'s zero low limbs. Each step multiplies by x' without its padding.
-fn rect_powers(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64], hi_mul: HiMul) {
-    let (first, rest) = pw.split_first_mut().expect("rect needs a power");
+// Rect's powers: pw[j] <- x'^(j + 1) 2^(64 P), P = pw[0].len(), for x' = xn 2^(-64 xn.len()), and
+// zs[j] <- pw[j]'s zero low limbs. A power of j x-lengths has P less that many zero limbs while it
+// is short of the frame, and every product is made on its operands' limbs past them.
+type RectPowers = fn(&[u64], &mut [&mut [u64]], &mut [u64], &mut [u64]);
+
+// x' as the first power: xn's top limbs at the top of the frame.
+fn rect_first(xn: &[u64], first: &mut [u64]) {
     let (p, c) = (first.len(), xn.len().min(first.len()));
     first[..p - c].fill(0);
     first[p - c..].copy_from_slice(&xn[xn.len() - c..]);
+}
+
+// The next power from the last: out <- about prev x' at the frame, for x1 = x' without its zero
+// low limbs. The product of prev's limbs past its own by x1 is the whole of it while it fits the
+// frame, exact, above the limbs it leaves zero; past that its top limbs, from a window a limb
+// lower in tmp.
+fn rect_step(prev: &[u64], x1: &[u64], out: &mut [u64], tmp: &mut [u64], hi_mul: HiMul) {
+    let (p, a) = (out.len(), &prev[low_zeros(prev)..]);
+    let full = a.len() + x1.len();
+    if full <= p {
+        let low = p - full;
+        out[..low].fill(0);
+        out[p - 1] = hi_mul(a, x1, &mut out[low..p - 1]);
+    } else {
+        let top = hi_mul(a, x1, &mut tmp[..p]);
+        out[..p - 1].copy_from_slice(&tmp[1..p]);
+        out[p - 1] = top;
+    }
+}
+
+// The powers as a chain, each from the last by x': the static kernel's, and the dynamic one's
+// under the batch dispatcher's floor.
+pub(crate) fn rect_powers(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64], hi_mul: HiMul) {
+    let (first, rest) = pw.split_first_mut().expect("rect needs a power");
+    rect_first(xn, first);
     let x1 = &first[low_zeros(first)..];
     let mut prev: &[u64] = first;
     for x in rest.iter_mut() {
-        x.copy_from_slice(prev);
-        mul_frac(x, p, x1, tmp, hi_mul);
+        rect_step(prev, x1, x, tmp, hi_mul);
         prev = x;
     }
     for (z, x) in zs.iter_mut().zip(pw.iter()) {
         *z = low_zeros(x) as u64;
+    }
+}
+
+fn rect_powers_static<const N: usize>(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
+    rect_powers(xn, pw, zs, tmp, hi_mul_static::<N>)
+}
+
+// The most powers one round makes (rect_powers_dyn).
+const RECT_ROUND: usize = 4;
+
+// The dynamic powers, in rounds: from x'^1..x'^j the next n <= min(j, RECT_ROUND) are x'^j by each
+// of x'^1..x'^n, n products with x'^j in common, which is one batch (the user's say, 2026-11-20:
+// "skip zeros and fully use the batch multiplier"). A round under the batch dispatcher's floor,
+// by x'^j's limbs, and a round of one, is a step of the chain.
+pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
+    let (p, m) = (pw[0].len(), pw.len());
+    rect_first(xn, pw[0]);
+    zs[0] = low_zeros(pw[0]) as u64;
+    let mut j = 1;
+    while j < m {
+        let n = j.min(RECT_ROUND).min(m - j);
+        if n == 1 || batch_floored(p - zs[j - 1] as usize, n, 2 * n + 1) {
+            let (made, rest) = pw.split_at_mut(j);
+            let x1 = &made[0][zs[0] as usize..];
+            rect_step(made[j - 1], x1, rest[0], tmp, hi_mul_dyn);
+            zs[j] = low_zeros(rest[0]) as u64;
+            j += 1;
+            continue;
+        }
+        match n {
+            2 => rect_round::<3, 2>(pw, zs, j),
+            3 => rect_round::<4, 3>(pw, zs, j),
+            _ => rect_round::<5, 4>(pw, zs, j),
+        }
+        for k in j..j + n {
+            zs[k] = low_zeros(pw[k]) as u64;
+        }
+        j += n;
+    }
+}
+
+// A round's products as one batch reads them, over [x'^j, x'^1, .., x'^O]: output k is x'^j by
+// x'^(k + 1), which is x'^j's own square where k + 1 = j (its slot is then left empty). The
+// kernel and its price in the series' equations (`rect_powers_parts`) take the same ones.
+pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; O] {
+    let mut forms = [Form::<I>::zero(); O];
+    for (k, form) in forms.iter_mut().enumerate() {
+        form.set(0, if k + 1 == j { 0 } else { k + 1 }, Coef::ONE);
+    }
+    forms
+}
+
+// The next O powers of pw from its first j, as one batch of I = O + 1 inputs: x'^j, and x'^1..x'^O
+// (x'^j's own square where O = j), each a power's limbs past its zero low ones. A product longer
+// than the frame is a window with a limb under it, which is dropped as rect_step drops its own;
+// a shorter one is exact, above the limbs it leaves zero.
+fn rect_round<const I: usize, const O: usize>(pw: &mut [&mut [u64]], zs: &[u64], j: usize) {
+    let p = pw[0].len();
+    let (made, new) = pw.split_at_mut(j);
+    let power = |i: usize| &made[i - 1][zs[i - 1] as usize..];
+    let inputs: [&[u64]; I] = std::array::from_fn(|i| match i {
+        0 => power(j),
+        i if i != j => power(i),
+        _ => &[][..],
+    });
+    let forms = rect_forms::<I, O>(j);
+    let full: [usize; O] = std::array::from_fn(|k| power(j).len() + power(k + 1).len());
+    let mut guard = DynScratch::acquire();
+    let mut windows = guard.get_splits(full.map(|n| if n > p { p + 1 } else { 0 }));
+    {
+        let (mut rows, mut scratch) = (new.iter_mut(), windows.iter_mut());
+        let outs: [&mut [u64]; O] = std::array::from_fn(|k| {
+            let (row, window) = (rows.next().expect("a row a power"), scratch.next().unwrap());
+            match full[k] > p {
+                true => &mut **window,
+                false => {
+                    let low = p - full[k];
+                    row[..low].fill(0);
+                    &mut row[low..]
+                }
+            }
+        });
+        batch_mul_dyn(inputs, &forms, outs);
+    }
+    for k in (0..O).filter(|&k| full[k] > p) {
+        new[k].copy_from_slice(&windows[k][1..]);
     }
 }
 
@@ -2745,9 +2887,9 @@ fn hyper_rect<S: WideHyperSeries>(
     out: &mut [u64],
     [acc, tmp, xs]: [&mut [u64]; 3],
     (pw, zs): (&mut [&mut [u64]], &mut [u64]),
-    hi_mul: HiMul,
+    (powers, hi_mul): (RectPowers, HiMul),
 ) -> bool {
-    rect_powers(normalize(x, xs), pw, zs, tmp, hi_mul);
+    powers(normalize(x, xs), pw, zs, tmp);
     let kernel = |bit: Bit, budget, acc: &mut [u64]| {
         let p = (&*pw, &*zs);
         rect_hyper::<Narrow<S>>(a, b, bit, budget, p, acc, tmp, hi_mul)
@@ -2776,7 +2918,7 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     let mut powers = DynScratch::acquire();
     let mut pw = powers.get_split_vec(std::iter::repeat(n).take(m));
     let (bufs, p) = ([acc, tmp, xs], (&mut pw[..], zs));
-    hyper_rect::<S>((ctx.shift, x), a, b, zeros, out, bufs, p, hi_mul_dyn)
+    hyper_rect::<S>((ctx.shift, x), a, b, zeros, out, bufs, p, (rect_powers_dyn, hi_mul_dyn))
 }
 
 // series_eval's dispatch predicts each eligible algorithm's time and takes the fastest. Dynamic
@@ -3751,8 +3893,8 @@ impl SeriesEq {
 }
 
 /// What the equations read besides the shape, once per decision: mul's equations (the full
-/// product's and the high product's), the batch dispatcher's (a merge's products on shared
-/// transforms), division's, and the tree's parallel gates. (The pool itself is only looked at by
+/// product's and the high product's), the batch dispatcher's (a merge past its floor),
+/// division's, and the tree's parallel gates. (The pool itself is only looked at by
 /// a tree wide enough to split.)
 #[doc(hidden)]
 pub struct SeriesEnv {
@@ -3798,24 +3940,27 @@ impl SeriesEnv {
         }
     }
 
-    // c merges' group of plain products of parts of about `lens` limbs, `pairs` naming each
-    // product's two: the batch dispatcher's price where it would plan them on shared transforms,
-    // as the merge asks it to (`shared_products`), else each product's own (`mul`).
-    fn shared<const I: usize, const O: usize>(
+    // c merges' products of parts of about `lens` limbs past the batch dispatcher's floor, where
+    // a merge is one call of it (`merge_batch`): its price of the merge's forms, `terms`
+    // products in all. False under the floor with nothing priced: the merge then multiplies and
+    // sums on its own, which the caller prices.
+    fn fused<const I: usize, const O: usize>(
         &self,
         lens: [f64; I],
-        pairs: [(usize, usize); O],
+        forms: impl FnOnce() -> [Form<I>; O],
+        terms: usize,
         c: f64,
         w: &mut Parts,
-    ) {
-        if c <= 0.0 {
-            return;
-        }
+    ) -> bool {
         let limbs = lens.map(|l| l.ceil().max(1.0) as usize);
-        match batch_products_ns(&limbs, pairs, &self.batch) {
-            Some(ns) => w.product += c * ns,
-            None => pairs.iter().for_each(|&(a, b)| self.mul(lens[a], lens[b], c, w)),
+        let longest = limbs.iter().copied().max().unwrap_or(0);
+        if batch_terms_at(longest, terms, I + O, (self.batch.terms_to, self.batch.sparse_to)) {
+            return false;
         }
+        if c > 0.0 {
+            w.product += c * batch_forms_ns(&limbs, &forms(), &[usize::MAX; O], &self.batch);
+        }
+        true
     }
 
     // hi_mul_dyn's predicted ns for an l-limb operand by an s-limb one (2 or more) into l limbs:
@@ -4270,8 +4415,9 @@ impl Shape {
     // Rect at block length m, as rect_hyper runs it (each count read against counters in the
     // kernel on 2026-11-12: docs/tuning_implementation.md, "Rect: everything tried"):
     //
-    // - m - 1 powers, each a high product of the whole accumulator by x', a copy either way and
-    //   a scan for its zero low limbs;
+    // - m - 1 powers, as `rect_powers_parts` counts them (the chain's steps on a power's limbs
+    //   past its zero low ones, and rounds on the batch past its floor), a copy and a scan for
+    //   its zero low limbs;
     // - per block but the deepest, a high product of the sum so far by the block's power, at
     //   that power's significant limbs: `power_step` limbs a term of the block, and the
     //   shallowest block holds what the others leave;
@@ -4287,7 +4433,7 @@ impl Shape {
     // the next block's product take, is a q below the frame, in a top limb half full on average.
     fn rect_parts(&self, m: usize, env: &SeriesEnv) -> Parts {
         let p = horner_acc_len(self.len, true);
-        let (pf, mf, xl) = (p as f64, m as f64, self.xl.max(1));
+        let (pf, mf) = (p as f64, m as f64);
         let xw = self.power_step();
         // What the ceiling adds to a power's limbs on average.
         let half = if self.xb % 64 == 0 { 0.0 } else { 0.5 };
@@ -4371,7 +4517,7 @@ impl Shape {
         }
         // The powers, then each block's product on the sum of the blocks below it, whose length
         // is what the division at the next block's shallowest term left.
-        env.hi(pf, xl as f64, mf - 1.0, &mut w);
+        self.rect_powers_parts(m, env, &mut w);
         let mut back = 0.0;
         if n_blocks > 1 {
             let l = self.active_lifted(1.0 + tb, p, after);
@@ -4385,13 +4531,82 @@ impl Shape {
                 back += c * l;
             });
         }
-        // Copies: a power's from the last and back from the product, the accumulator's fill and
-        // the result, each block product's back into the sum; and the scan of each power for
-        // its zero low limbs, which the first jc powers have.
+        // Copies: a power's fill or its window out of scratch, the accumulator's fill and the
+        // result, each block product's back into the sum; and the scan of each power for its
+        // zero low limbs, which the first jc powers have.
         let jc = ((pf - half) / xw).floor().min(mf);
         let scan = jc * pf - self.power_limbs(jc);
-        w.light += (2.0 * mf - 1.0) * pf + (p + self.len) as f64 + back + scan.max(0.0);
+        w.light += mf * pf + (p + self.len) as f64 + back + scan.max(0.0);
         w
+    }
+
+    // The m - 1 powers past the first as rect_powers_dyn makes them, power j of
+    // min(p, ceil(j xw)) limbs past its zero low ones. The kernel steps up the chain, a power at
+    // a time by x', while a round would be one power or under the batch dispatcher's floor by
+    // x'^j's limbs; from there it makes rounds of up to RECT_ROUND on the batch.
+    //
+    // - The steps are high products of a power by x': those short of the frame at their mean
+    //   length (a product's time is close to linear in its longer side), the rest at the frame.
+    // - A round is priced by the batch dispatcher, as it would pick it, at the round's lengths
+    //   and windows (`batch_forms_ns`). That is a decision of the batch's a round, so of the
+    //   full rounds only the first and last short of the frame are priced, the ones between
+    //   read off them, and one at the frame for all that are; a round of two or three (the
+    //   first of a long x, the last of any) is priced as it is.
+    fn rect_powers_parts(&self, m: usize, env: &SeriesEnv, w: &mut Parts) {
+        let (p, xl, xw) = (horner_acc_len(self.len, true), self.xl.max(1) as f64, self.power_step());
+        let pf = p as f64;
+        let sig = |j: usize| ((j as f64 * xw).ceil().min(pf) as usize).max(1);
+        let floors = (env.batch.terms_to, env.batch.sparse_to);
+        // A round of O powers from x'^j, as rect_round runs it.
+        fn round<const I: usize, const O: usize>(j: usize, p: usize, sig: impl Fn(usize) -> usize, kn: &BatchKnobs) -> f64 {
+            let lens: [usize; I] = std::array::from_fn(|i| match i {
+                0 => sig(j),
+                i if i != j => sig(i),
+                _ => 0,
+            });
+            let outs: [usize; O] = std::array::from_fn(|k| match sig(j) + sig(k + 1) > p {
+                true => p + 1,
+                false => usize::MAX,
+            });
+            batch_forms_ns(&lens, &rect_forms::<I, O>(j), &outs, kn)
+        }
+        let (mut steps, mut short) = (0.0, 0.0);
+        // The full rounds short of the frame (the first's and the last's j, and how many) and at it.
+        let (mut ramp, mut at_frame, mut ns) = ((0, 0, 0.0), (0, 0.0), 0.0);
+        let mut j = 1;
+        while j < m {
+            let n = j.min(RECT_ROUND).min(m - j);
+            if n == 1 || batch_terms_at(sig(j), n, 2 * n + 1, floors) {
+                // A step on x'^j's limbs: short of the frame, or the frame's.
+                if sig(j) < p {
+                    (steps, short) = (steps + 1.0, short + sig(j) as f64);
+                } else {
+                    env.hi(pf, xl, 1.0, w);
+                }
+                j += 1;
+                continue;
+            }
+            match n {
+                2 => ns += round::<3, 2>(j, p, sig, &env.batch),
+                3 => ns += round::<4, 3>(j, p, sig, &env.batch),
+                _ if sig(j) >= p => at_frame = (j, at_frame.1 + 1.0),
+                _ if ramp.2 == 0.0 => ramp = (j, j, 1.0),
+                _ => ramp = (ramp.0, j, ramp.2 + 1.0),
+            }
+            j += n;
+        }
+        if steps > 0.0 {
+            env.hi((short / steps).max(xl), xl, steps, w);
+        }
+        if ramp.2 > 0.0 {
+            let first = round::<5, 4>(ramp.0, p, sig, &env.batch);
+            let last = if ramp.1 == ramp.0 { first } else { round::<5, 4>(ramp.1, p, sig, &env.batch) };
+            ns += ramp.2 * (first + last) / 2.0;
+        }
+        if at_frame.1 > 0.0 {
+            ns += at_frame.1 * round::<5, 4>(at_frame.0, p, sig, &env.batch);
+        }
+        w.product += ns;
     }
 
     // The tree as bin_split_tree_at builds it, level by level: a node of n terms is a leaf at
@@ -4555,44 +4770,73 @@ impl Shape {
 
     // c merges of children of l and r terms (c_r of them with an R product): P = lp rq 2^sh + u
     // and Q = lq rq into new zeroed buffers, with u = lq rp for BBP, rp for Engel and rp lr for
-    // Hyper, which also forms R = lr rr; P's product is shifted when the shift has bits, and u
-    // added.
+    // Hyper, which also forms R = lr rr. Past the batch dispatcher's floor a merge is one call of
+    // it, priced as it prices the merge's forms; under it each product is its own, P's is
+    // shifted when the shift has bits, and u added (`DynNode*::merge`).
     #[inline(always)]
     fn merge_parts(&self, (l, r): (u64, u64), (c, c_r): (f64, f64), env: &SeriesEnv, w: &mut Parts) {
         use Part::{P, Q, R};
         let (lf, rf) = (l as f64, r as f64);
         let (lp, lq, rp, rq) = (self.part(P, lf), self.part(Q, lf), self.part(P, rf), self.part(Q, rf));
-        // The products in the groups the merge puts to the batch dispatcher (`DynNode*::merge`):
-        // BBP's three together, the others' lp rq with lq rq.
-        match self.family {
-            Family::BBP => env.shared([lp, lq, rp, rq], BBP_MERGE_PAIRS, c, w),
-            _ => env.shared([lp, lq, rq], MERGE_PAIRS, c, w),
-        }
+        let sh = self.shift.wrapping_mul(r);
         w.light += c * (self.part(P, lf + rf) + 2.0 + lq + rq);
         w.alloc += 2.0 * c;
-        let u = match self.family {
-            Family::BBP => {
-                w.light += c * (lq + rp);
-                w.alloc += c;
-                lq + rp
+        // A merge's own sum: t shifted in place where the shift has bits, and u added.
+        let sum = |u: f64, c: f64, w: &mut Parts| {
+            if sh % 64 != 0 {
+                w.add += c * (lp + rq);
+                w.call += c;
             }
-            Family::Engel => rp,
+            w.add += c * u;
+            w.call += c;
+        };
+        match self.family {
+            Family::BBP => {
+                if !env.fused([lp, lq, rp, rq], || bbp_forms(sh, (false, false)), BBP_TERMS, c, w) {
+                    env.mul(lp, rq, c, w);
+                    env.mul(lq, rp, c, w);
+                    env.mul(lq, rq, c, w);
+                    w.light += c * (lq + rp);
+                    w.alloc += c;
+                    sum(lq + rp, c, w);
+                }
+            }
+            Family::Engel => {
+                if env.fused([lp, lq, rq], || engel_forms(sh), ENGEL_TERMS, c, w) {
+                    w.add += c * rp;
+                    w.call += c;
+                } else {
+                    env.mul(lp, rq, c, w);
+                    env.mul(lq, rq, c, w);
+                    sum(rp, c, w);
+                }
+            }
             Family::Hyper => {
                 let (lr, rr) = (self.part(R, lf), self.part(R, rf));
-                // rp lr with lr rr in the c_r merges that have an R, and alone in the others.
-                env.shared([lr, rp, rr], SHARED_PAIR, c_r, w);
-                env.mul(rp, lr, c - c_r, w);
-                w.light += c * (rp + lr) + c_r * (lr + rr);
-                w.alloc += c + c_r;
-                rp + lr
+                w.light += c_r * (lr + rr);
+                w.alloc += c_r;
+                // The merges with an R, then the ones that end the sum and have none.
+                let signs = (false, false);
+                let own = |c: f64, r: bool, w: &mut Parts| {
+                    env.mul(lp, rq, c, w);
+                    env.mul(lq, rq, c, w);
+                    env.mul(rp, lr, c, w);
+                    if r {
+                        env.mul(lr, rr, c, w);
+                    }
+                    w.light += c * (rp + lr);
+                    w.alloc += c;
+                    sum(rp + lr, c, w);
+                };
+                if !env.fused([lp, lq, lr, rp, rq, rr], || hyper_forms(sh, signs), HYPER_TERMS, c_r, w) {
+                    own(c_r, true, w);
+                }
+                let last = c - c_r;
+                if !env.fused([lp, lq, lr, rp, rq], || hyper_last_forms(sh, signs), HYPER_LAST_TERMS, last, w) {
+                    own(last, false, w);
+                }
             }
-        };
-        if self.shift.wrapping_mul(r) % 64 != 0 {
-            w.add += c * (lp + rq);
-            w.call += c;
         }
-        w.add += c * u;
-        w.call += c;
     }
 }
 
@@ -4845,5 +5089,5 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
     let mut zs = [0; RECT_MAX_M];
     let x = (ctx.shift, &x[..*l]);
     let p = (&mut pw[..m], &mut zs[..m]);
-    hyper_rect::<S>(x, a, b, zeros, out, bufs, p, hi_mul_static::<N>)
+    hyper_rect::<S>(x, a, b, zeros, out, bufs, p, (rect_powers_static::<N>, hi_mul_static::<N>))
 }

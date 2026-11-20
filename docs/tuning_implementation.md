@@ -72,13 +72,16 @@ None of it blocking.
     schema's defaults**, to four figures: the dynamic dispatcher's one-thread side from the
     thorough tune of 2026-11-18 (below, "Windows"), and the pool's side and the static cutoff
     from the second thorough run of 2026-11-17 on version 6's forms. Every target runs on
-    them, the M1 too: the preset has no `batch` section.
+    them, the M1 too: the preset has no `batch` section. (Tuned again on 2026-11-20, pool and
+    static sides with it and on its callers' batches: "The retune", below. That tune is the
+    preset's `batch` section since the same day, its first; the schema's defaults are as they
+    were, and x86 runs on them.)
 
     *Its first caller: binary splitting's dynamic merges (2026-11-17, the user's say:
-    "integrate the engine into the binary splitting algorithms").* `batch_products` plans a
-    merge's plain products on shared transforms where the dispatcher prices that lower, before
-    the merge sets up an output (`series.md`, "Shared transforms in a dynamic merge"); the
-    sums and shifts stay in the merge. All 237 `tuning_bias` hashes are unchanged and the
+    "integrate the engine into the binary splitting algorithms"; replaced on 2026-11-19 by
+    the fused merge, below).* `batch_products` planned a
+    merge's plain products on shared transforms where the dispatcher priced that lower, before
+    the merge set up an output; the sums and shifts stayed in the merge. All 237 `tuning_bias` hashes are unchanged and the
     suites pass. Timed against the commit before it, the machine in use: `ln2_dyn` 0.75-0.88
     of its time from 1,500 to 100,000 limbs, `pi_dyn` 0.82-0.91 from 6,000 and 0.96-1.04
     under; the gate's 26 series 1.005 on the geometric mean, four of them 2% slower (a first
@@ -91,11 +94,227 @@ None of it blocking.
     and the four sections were tuned again into the preset (thorough, 2026-11-17: no fit
     rejected or noisy, no sweep unstable, every swept value the same, binary splitting's fit
     4.1% held out against 3.6%; no `tuning_bias` output changed and their times read 1.001,
-    1.001 and 0.997 against the commit before; `series.md`, "Shared transforms in a dynamic
-    merge"). Left: the series' decision is dearer, 3.6% of a call on average against 2.4%,
+    1.001 and 0.997 against the commit before). Left: the series' decision is dearer, 3.6% of a call on average against 2.4%,
     since a merge past the batch's floor is priced through the batch's pick; and a declined
     merge pays that decision too. A lower bound from the batch's own equation would spare
     both (a guard computed from an equation: proposed, not built).
+
+    *Merges with P fused (2026-11-19; the user's say, asked with an estimate of where it
+    would lose: "Fuse always").* A dynamic merge past the dispatcher's floor is one call of
+    `batch_mul_dyn`, P's two products fused in one output beside Q and Hyper's R
+    (`series.md`, "A dynamic merge is one batch"); under the floor (`batch_floored`, asked
+    with lengths alone) it keeps its own products and sum. The plan's API went
+    (`batch_products`, `BatchProducts`, `batch_products_ns`, `batch_run`'s picks);
+    `batch_forms_ns` prices a batch from lengths for the series' equation
+    (`SeriesEnv::fused`). All 251 `tuning_bias` hashes are master's outside the pool, as a
+    member and on one thread; the suites pass under the preset, the schema's defaults (with
+    and without AVX2) and `tune`. Timed against master, the machine in use: gains of 6-17% on
+    dense BBP and balanced Hyper trees and on ln 2 and π around 6,000 limbs; losses of 4-33%
+    on `exp_dyn` and pooled `ln_dyn` from 8,000 limbs, a BBP tree with a 64-bit shift, and
+    the constants from 25,000 (`ln2_dyn` 1.32 at 25,000 on one thread); the gate's series
+    1.006. The series' decision is 3.6% of a call, as before. The losses have three causes,
+    each timed on root merges (`series.md`): on a pool a transform's size sets the time, so
+    the products apart on shared transforms beat the fused batch by 11-62%, and the
+    dispatcher has no such route; a fused P passes the FFT's bound at half a product's
+    length; and the pick, read on forms no fit takes, is wrong on one thread (the fused FFT
+    where term by term is 1.4-1.9 times as fast; the NTT batch at three times term by term).
+    **Waited for the retune, and done in it (2026-11-20, below):** `bin_split.dyn_merge_par` had no reader (a merge's side-by-side pair went with
+    the plan: the engine's term by term runs in turn) and stayed in the schema, the tuner's
+    sweep and the preset; `series` stayed version 9 though its merge prices changed
+    (`Shape::merge_parts`), its fitted prices the old counts'. A bump drops a preset
+    section to the schema's defaults, and each phase was timed on the values in force.
+    **Found, not changed:** the equation's estimate of a node's P (`Shape::part`) counts a
+    term's shift for every term, where P has one fewer, so a few-term node at a wide shift
+    reads up to a shift's limbs long and can fall on the wrong side of the floor
+    (`test_bin_split_parts_count_the_tree` allows for it). The figures above are the fused
+    batch's alone: the next entry answers the pool's loss and the FFT's reach.
+
+    *The products apart, and the pick priced as the pool will run it (2026-11-19 and the
+    night after; the user's say on the figures above: "add an unfused route to the dispatcher
+    but dont attempt to tune it").* `BatchPick::Apart` (`mul.md`, "Products apart"): a
+    component in full with a sum in it can run each of its distinct products on an inverse
+    transform of its own, from the spectra they share, and then term by term's sums. It has
+    no knob and no fit: its price is the FFT batch's own equation at that shape and term by
+    term's two pass prices, and it is taken where that is under the fused way's and term by
+    term's. FFT only, outputs in full only, dynamic only. **One change with it that was not
+    asked for, and was open** (the last entry of this item, below): the pick prices each
+    engine as the pool it is on will run it, asking the pool for a second thread once a
+    decision and only by a shape past a gate. Without that the third way's short transforms
+    were priced side by side on one thread, and a bit-burst-shaped tree went from 1.00 of
+    master's time to 1.26 at 8,000 limbs and from 1.12 to 1.39 at 30,000. With both, against
+    master: one thread reads 0.88 to 1.01 on every tree and entry timed but π at 1,500 limbs
+    (1.07); eight threads 0.78 to 1.04 on ln 2, π and the trees but one (1.14, a
+    bit-burst-shaped tree at 8,000, in the noise of ±10%), with `exp_dyn` 1.08 and 1.15 and
+    pooled `ln_dyn` 1.05 and 1.12 at 8,000 and 30,000 limbs (not broken down: `series.md`).
+    The gate: series 1.006, exp, ln, theta and the AGM 1.004, the batch's own items 1.000,
+    no hash of 251 changed in any thread mode; three series are 3.5 to 5% slower, which is
+    the series' own decision (4.7 µs where it took 1.9 on one of them) and merges just past
+    the floor. **Still not tuned, by the user's word:** nothing here was fitted or swept, and
+    the retune's first step (section `batch`, with these forms among its fits' shapes and
+    `POOL` and `STATIC` on) is where the pick's remaining misses are to be measured.
+
+    *ln's chain on one batch (2026-11-19, phase 2 of the same plan).* A chain step's two
+    products by one chunk, a·n and a·d, are one batch of two windows past the dispatcher's
+    floor (`pair_shr_dyn`, `trans.md`), on one transform of a. A step of 10,000-limb
+    residuals takes 0.87 of two high products' time on one thread and 0.46 on eight; of
+    30,000-limb ones 0.90 and 0.42. Just past the floor the pair goes term by term and a
+    step pays the dispatcher's entry (6% of a step of 300-limb residuals). The chain is a
+    small part of ln's core, so the core reads 0.99 to 1.00 of its time on one thread from
+    100 to 30,000 limbs and 0.93 to 1.01 on eight (±8%), and pooled `ln_dyn` 0.93 at 30,000.
+    The static chain is as it was. No `tuning_bias` hash changed.
+
+    *The AGM's first step on one batch (2026-11-20, phase 3).* In the theta–AGM logarithm
+    b1 = θ2θ3 and a1 = (θ2² + θ3²)/2 are one batch of two inputs and two windows past the
+    dispatcher's floor (`agm_first_dyn`, `trans.md`), four transforms for six. The step:
+    0.93 of its time at 300 limbs, 0.75 from 600 to 3,000, 0.70 from 10,000 on one thread;
+    0.52 at 3,000 and 0.39 from 10,000 on eight. The logarithm: 0.986 to 0.994 from 300 to
+    3,000 limbs, 1.00 from 10,000. **A band loses:** from the floor (92 limbs) to about 220
+    the dispatcher mostly goes term by term, a product and two squares where the step's own
+    way is two products, so the step takes 1.04 to 1.32 of its time (0.93 at 190 and 0.78
+    from 250, on a transform) and the logarithm 1.004 to 1.014 (100 to 200 limbs). The floor answers "does a transform ever win here among the batch's own
+    ways", and this caller's own way is cheaper than the batch's term by term, which the
+    floor does not know. **Proposed, not built:** a cutoff of the step's own in section `ln`
+    (one number, so a sweep), at the retune, since a new knob bumps `ln` and drops the
+    preset's section until it is tuned. (The user, on the band: "Just leave it".)
+
+    *Theta a level a batch (2026-11-20, phase 4).* `ThetaPlan` has each value's level and the
+    values in level order; where the dynamic entry would run its plan in order and the frame
+    is past the dispatcher's floor, `Theta::levels` runs it by levels, the ops of a level that
+    read a value in common as one batch of windows (`trans.md`, "theta"). The plans as they
+    are share about 18% of their transforms that way (T = 5: 39 to 32). Three things it took
+    to make the level path worth its entry: only ops that share go to the batch (an eight-input
+    batch for every level cost 1 to 1.5 µs a call and lost 5 to 28% of theta from 130 to 450
+    limbs); a group gets a batch no wider than itself; and the floor is asked a group, with the
+    group's widest window. With them, at T = 5 on one thread, theta takes 1.02 to 1.07 of its
+    op-by-op time from 150 to 420 limbs (a group past the floor is priced there and still goes
+    term by term), 0.97 at 500, 0.94 at 600 and 0.92 to 0.94 from 2,000 to 32,000; the
+    logarithm 1.006 to 1.022 from 150 to 300 limbs and 0.990 to 0.996 from 600. **Theta's
+    bits now depend on the pool** on such frames: a level's products are the batch's windows,
+    a unit off a high product's at most, where an op-by-op run gives the same bits threaded or
+    not. Every mode is within a unit of the oracle. The static entry and the threaded dataflow
+    are as they were. **Left:** the band from the floor to about 450 limbs is the batch
+    dispatcher's own decision on forms its floors were not swept on, which the retune's first
+    step takes (a theta level is among the forms it adds); a planner costed in transforms.
+    `tune_theta` read T = 5 and 6 as literals and now reads the counts in force.
+
+    *Theta's term count, looked at again (2026-11-20; `ln_agm.md` has the tables).* One
+    thread: 5 still, 3 to 6 within 1 to 2%. Eight threads: 10 to 12 where theta is threaded,
+    2.6 to 5% of the logarithm over 5, and the series takes 0.38 to 0.49 of the AGM's time
+    there, so `ln_dyn` never asks for it: no knob for the pool was proposed. (The user, the
+    same day: "You should rerun the T sweep last since it relies on well tuned underlying
+    algoirthms. The T shold be thread dependenent." So the retune adds a pool count beside
+    `ln.dyn_agm_terms`, read by the thread count, and sweeps both after every other knob is
+    in force: the plan's phase 6, step 3.) Two things found
+    beside it, for the user: past theta's plan gate one thread runs the `PARALLEL` plan in
+    order, which costs nothing at 5 (the plans are one) and 4 to 20% of theta from 6 to 12, so
+    the in-order path could take `SERIAL` now that its bits are the batch's anyway, and the
+    count is then flat from 5 to 10; and on one thread at 128 and 256 limbs the series takes
+    0.89 of the AGM's time on a generic X, under `ln.dyn_agm_limbs` = 32.
+
+    *Rect's powers: zero limbs skipped, and rounds on the batch (2026-11-20, phase 5).* Timed
+    alone first, as the plan had it: a chain that skips each power's zero low limbs read 0.48
+    to 1.00 of the chain's time and never lost; rounds of four won from an x near the frame's
+    length (0.68 to 0.75 from 1,000 limbs) and on a pool from 3,000 limbs (0.21 to 0.55), and
+    lost up to 1.6× for a short x on a frame to 1,000 limbs. Shown that, the user: "skip zeros
+    and fully use the batch multiplier", and again while it was being built, "impliment the
+    zero limb optimization and the batch multiplier compleatly". Built so (`series.md`,
+    "Rect's powers"): `rect_step` for both kernels; `rect_powers_dyn` in rounds of up to four,
+    x'^j by x'^1..x'^n as one `batch_mul_dyn` with a window an output, wherever the batch's
+    floor (`batch_floored` by x'^j's limbs) does not send it term by term; `batch_forms_ns`
+    takes the outputs' lengths, and `Shape::rect_powers_parts` prices the steps and the rounds
+    as the kernel makes them. End to end against the tree before, with a build of the chain
+    alone beside it (`RECT_ROUND` = 1): the zero limbs are 0.85 to 1.00 everywhere; the rounds
+    take a series to 0.71 to 0.90 where x is the frame's length and on a pool from 1,000
+    limbs, and to 1.03 to 1.16 as dispatched (1.35 at a forced block length) where x is short
+    on a frame up to 1,000 limbs, in both thread modes. The gate's 26 series: 0.986 from
+    outside the pool and 0.990 on one thread, seven 3 to 15% faster, `geo56 w256 t256 x4096`
+    1.10 and `fact w500 t2000 x512` 1.05 slower; exp and ln 0.998. All 251 hashes unchanged in
+    the three thread modes. The series' decision reads 4.0% of a call (3.7%), past 5% at 21
+    indices (16): a round's price is the batch's pick at each of rect's three candidates.
+    What is open is item 18. `series` stays version 9 until the retune.
+
+    *The retune (2026-11-20, phase 6; the user's word: "move on to phase 6", in the order they
+    had set, `batch` and then what runs on it).* The tuner first. `sections/batch.rs`'s shapes
+    are batches of any counts of inputs and outputs (`Case`, `Batch<I, O>`), so each caller's
+    batch is in at its kernel's own forms, counts and windows (`CALLERS`: a BBP and a Hyper
+    merge with P fused, ln's chain pair, the AGM's first step, a round of rect's powers, a
+    group of a theta level): in every fit where its caller hands it over, in the pool gate's
+    sweep, in the floors' (the AGM's step with the dense sets, the rest with the sparse) and
+    in the gate (18 items; 269 in all). `POOL` and `STATIC` went: a tune measures both sides.
+    Theta's plan gate times `theta_dyn` itself at the gate's two ends. `bin_split.dyn_merge_par`
+    was purged (`bin_split` version 4), `series` is version 10, `batch` is upstream of `theta`,
+    and `ln` (version 6) has the pool's term count, `ln.dyn_agm_par_terms`. Two faults were
+    found on the way: a floor's sweep read later with its batches shared among more form sets
+    (it now takes as many a set), and `tune` set its live values from the output file alone
+    ("Lessons": the second `batch` run was void by it).
+
+    The tunes, each thorough, a section a run with a rest of four minutes before it, into the
+    machine's file (`presets/local.toml`; the preset is not written). Held-out rms a fit:
+
+    - *`batch`* (the first and third runs agree): the squares 4.0, 1.9 and 3.6%, `hi_sqr_buf`'s
+      two 2.7 and 1.8%; term by term 2.2% (the callers' shapes 1.9%); the FFT batch on one
+      thread 3.5% (2.4%) and past its gate 5.6%, NOISY as before (the family 4.9%, the callers
+      7.0%: item 19, k); the NTT square 3.6%, product 4.1%, batch 4.8% (the merges 3.5%).
+      `batch.fft_par` 8192 (6912), the floors 91 and 181 (91 and 129), `batch.static_ntt`
+      3074 (the same; 44 of its sweep's 210 samples unsettled). Its gate reads 0.991 against
+      the schema's defaults.
+    - *`bin_split`*: Engel's leaf 48 limbs (64), the static BBP leaf 128 (192), the wake
+      14.1 µs (14.8); `dyn_hyper_leaf_terms` 64 (the M1's was 32) and `dyn_par_work` 1,048,576
+      (524,288) kept from the schema's defaults, which costs a tree of wide terms 1.2 to 2.5
+      times (item 19, m).
+    - *`series`* (25 minutes): Horner 3.2%, binary splitting 4.4%, rect 6.3%, NOISY (item 19,
+      l); `series.small` 221 change points over 8 kinds; the guard's two knobs the same; the
+      decision 3.4% of a call, past 5% at 14 indices.
+    - *`theta`*, *`exp`*: every value the same. *`ln`*: the chunk gate 768 (1280), the cut 32
+      and the pool's bound 129 the same, and both term counts 5 (the pool's swept at 64, 96 and
+      128 limbs, where `ln_dyn` takes the AGM on a pool).
+
+    Against master (the preset's values, `batch` on the schema's defaults): `tuning_bias
+    --compare` on one list of 269 items, and scratch programs past its sizes in fresh
+    processes in turn, six rounds; time over master's.
+
+    | | One thread | From outside the pool |
+    |---|---|---|
+    | The gate's `batch` items (42) | 0.994 | 0.995 |
+    | its series (26) | 0.978 | 0.985 |
+    | its constants (4) | 0.999 | 0.998 |
+    | exp, ln, theta, the AGM (48) | 0.996 | 1.002 |
+    | `ln2_dyn`, 1,500 to 100,000 limbs | 0.97, 0.92, 0.98, 0.96 | 1.01, 0.94, 1.00, 0.97 |
+    | `pi_dyn`, the same | 1.10, 1.03, 0.99, 1.00 | 1.01, 0.89, 0.92, 1.00 |
+    | `exp_dyn`, 2,000, 8,000, 30,000 | 0.93, 0.89, 0.88 | 0.99, 1.00, 0.99 |
+    | `ln_dyn`, 100 to 30,000 | 1.03, 1.02, 1.02, 0.99, 0.99, 0.99, 0.99 | 1.02, 1.03, 1.01, 1.02, 1.02, 0.99, 1.00 |
+    | `ln_agm_dyn_at::<5>`, 100 to 10,000 | 1.02, 1.01, 1.01, 0.99, 0.99, 0.99 | the same |
+    | A dense BBP tree, 2,000, 8,000, 30,000 | 0.92, 0.89, 0.88 | 1.05, 0.92, 0.92 |
+    | A BBP tree at a 6-bit shift | 0.96, 0.90, 0.91 | 0.92, 0.92, 0.90 |
+    | at a 64-bit shift | 1.01, 0.95, 0.95 | 1.03, 0.92, 0.96 |
+    | An Engel tree | 1.00, 1.00, 0.99 | 0.93, 0.99, 1.03 |
+    | A balanced Hyper tree | 0.95, 0.93, 0.92 | 0.92, 0.76, 0.76 |
+    | A Hyper tree with a 4-limb x | 1.02, 0.99, 0.91 | 1.02, 1.14 (±19%), 0.85 |
+    | with a 32-limb x, 8,000 and 30,000 | 1.46, 1.23 | 2.46, 1.33 |
+    | Rect as dispatched, a short x on a frame to 1,000 | 0.92 to 1.16 | 0.91 to 1.16 |
+
+    No output changed: every hash of the list is master's in both modes, the windows' and the
+    approximate entries' too. What is slower is in item 19, each with its cause as far as it
+    is known: the tree with a 32-limb x is two of `bin_split`'s values (m), not the batch;
+    rect with a short x is its rounds (g); π at 1,500 limbs on one thread is still not
+    explained (b). The loss the fused merges brought on a pool (`exp_dyn` and `ln_dyn` from
+    8,000 limbs, 1.05 to 1.15) is gone. The suites pass under these values, under the
+    schema's defaults on the x86 target (with and without AVX2) and under `tune`.
+    **The preset, on the user's word the same day** ("Do 1 and with 2 write the presets and
+    commit and merge to master"). `bin_split`, `series` and `ln` are of new versions, so
+    without the tune in the preset its sections of those names would fall through to the
+    schema's defaults (`series` with no table: its entry reads the equations at 252 of the
+    indices `cargo tune dispatch` tries, 13.9% of a call). The six sections were written into
+    `presets/aarch64.toml` by hand from the machine's file, a section's block for a section's
+    block (no command of the tuner moves a file's sections into the preset, and
+    `--write-preset` measures them again), `batch` as the preset's first section of that
+    name. With them, `bin_split.dyn_hyper_leaf_terms` and `bin_split.dyn_par_work` were put
+    back by hand to the M1's values of 2026-11-17, 32 and 524,288, each with what happened as
+    its evidence (item 19, m). `series` was tuned under the other two and records their hash,
+    so every build warns once that `[series]` was tuned on other upstream values and keeps
+    them: the sections after `bin_split` are not tuned again, as the user plans to replace
+    the fits ("The user's decisions"). The debug and `tune` suites and the thread tests pass
+    on the preset alone, and every `tuning_bias` hash is as it was.
 
     *The floor (version 7, 2026-11-17; the user's say: "a simple if statment of the size where
     it is always faster to send the multiplies to individual algorithms", in place of a
@@ -332,7 +551,8 @@ None of it blocking.
       three times; a component that is the whole batch is not copied; a product is priced at
       one evaluation of its equations (`dyn_large_priced`); `batch_products` and
       `batch_products_ns` are one walk (`batch_products_plan`), and a plan refuses operands
-      other than the ones it was made for. Against the build before it: `triple 24` 0.973 and
+      other than the ones it was made for (the plan and its three names went on 2026-11-19,
+      with the merges' fused P). Against the build before it: `triple 24` 0.973 and
       0.980, `complex 60` 0.990 and 0.988, the 19 batch items 0.994 and 0.999, products 0.997
       and 1.001, series 0.999, all 246 hashes the same. Against `d37862e`: `triple 24` 1.034
       [1.026, 1.042] and `complex 60` 0.998. (Two schoolbook `hi_sqr_dyn` items read 1-2%
@@ -403,7 +623,9 @@ None of it blocking.
       the same four in both runs: the chain of three (a d, b c, b d) at 408 × 338, 416 × 290
       and 451 × 284 limbs, and at 582 × 358 under a window of 38%. Proposed: the three sparse
       sets among the fits' form sets (rule 3, the shapes an equation is read for), then the
-      section again.
+      section again. (Done another way on 2026-11-20: the fits take the callers' own
+      batches, five of whose six sets are that sparse. The chain of three with unequal
+      operands is still the pick's worst past the floor, 20% at one batch: "The retune".)
       (ii) *`hi_alg` reads the window alone.* `hi_mul_dyn` takes `hi_mul_buf` for any window
       up to `mul.dyn_partial_mul` limbs (244), also where the window is nearly the whole of
       a product past Karatsuba's cutoff: a b + c d at 130 limbs under a window of 92% is 17%
@@ -468,12 +690,16 @@ None of it blocking.
       `RAYON_NUM_THREADS=1`: 1.00 under the pool gates and 1.30 to 1.57 past them, where the
       branch's stages had run on the caller and rayon's lone worker together (CPU 1.2 times
       the wall time; 0.99 now): the one-thread mode is one thread.
-      **Left for the user:** `POOL` and `STATIC` are still off. The pool's side was tuned
-      from outside the pool on the branch's stages, and `batch.static_ntt` while the static
-      batch cleared 3·O + 2·I + 5 rows of N limbs a call, so both are to be measured again on
-      the user's word. And on one thread the pick prices a batch past its gate by the pooled
+      **Left for the user then, and done on their word on 2026-11-20 ("The retune",
+      above; the two switches are gone):** `POOL` and `STATIC` were off. The pool's side was
+      tuned from outside the pool on the branch's stages, and `batch.static_ntt` while the
+      static batch cleared 3·O + 2·I + 5 rows of N limbs a call, so both were to be measured
+      again (`batch.static_ntt` read 3074 again). And on one thread the pick priced a batch past its gate by the pooled
       equation, where the one-thread one is its time: reading the thread count into
-      `BatchKnobs` would settle it, at the cost that `BatchKnobs::read` starts the pool.
+      `BatchKnobs` would have settled it, at the cost that `BatchKnobs::read` starts the pool.
+      (Settled another way on 2026-11-19, with the products apart: the pick asks the pool
+      for a second thread itself, once a decision and only by a shape past a gate, so a
+      batch under the gates never starts it. Below, "The products apart".)
 17. **The pool gates for a member caller.** `set_threads` (2026-11-17, `parallel.md`) makes the
     caller a pool thread, which starts a section in 0.5 µs where a caller outside pays 12.9. Every
     pool value was tuned from outside, and a member is held to the same gates on purpose
@@ -481,6 +707,53 @@ None of it blocking.
     series equation's wake (`bin_split.dyn_wake_ns`, 14 µs) are conservative for it. Whether to
     tune values for a member, how a build would hold both, and whether the tuner should measure
     as one, is the user's call. The tuner doesn't call `set_threads`.
+
+18. **Rect's rounds against rect's own chain** (2026-11-20; `series.md`, "Rect's powers"). A
+    round is taken wherever the batch's floor allows (the user's say: "fully use the batch
+    multiplier"), and the floor is the batch's: a transform against the batch's own term by
+    term. Rect's chain is cheaper than either where x is short (a step multiplies by x', a
+    round by x'^1..x'^4), so a series with a short x on a frame of 150 to 1,000 limbs is 3 to
+    16% slower than before and 8 to 24% slower than the chain alone would be; the round wins
+    where x is a third of the frame or more, and on a pool from 1,000 limbs. Proposed, not
+    built: take a round only where the batch's price of it (`batch_forms_ns`, as the equation
+    already reads) is under its steps' (`HiEq`, `MulEq`), read once a round; the best of the
+    two measured is 0.85 to 1.00 of the tree before at every shape timed. It is a decision
+    read from equations in a kernel, which is why it is put to the user and not added (rule
+    2). The other ways: a swept cutoff on x's share of the frame, which a pool would want a
+    second value of; or leaving it to the retune, whose `series.small` table and block
+    lengths then choose around the rounds but cannot turn one off. Beside it: the equation
+    prices up to five rounds a candidate block length, which took the series' decision from
+    3.7 to 4.0% of a call; the rounds at the frame cost the same at every candidate and could
+    be priced once a call.
+
+19. **Regressions of the batch in its callers, each with a fix proposed** (kept at the
+    user's word, 2026-11-20: "record any regressions you encounter and a proposed solution so
+    we can look at implementing them after the tuning run"; and on the retune, "We'll work out
+    tuning problems after we have thoroughly tuned everything to see if this approach was
+    beneficial"). Times are new over the tree before the change that brought the loss, under
+    the values in force then (the preset's, `batch` on the schema's defaults). Nothing here is
+    built. The last column is filled from the A/B against master once the retune is in force.
+    Two entries are a fit's quality and not a loss of time (k, l): on those the user, the same
+    day, "Noisy runs are acceptable for now I'm considering doing a substantial overhaul of the
+    tuner so there's no need chasing stable fits right now." They are kept as found and not
+    looked into further.
+
+    | # | Where | How much | Cause, as far as it is known | Proposed | After the retune |
+    |---|---|---|---|---|---|
+    | a | `exp_dyn`, and `ln_dyn` by the series, from 8,000 limbs on a pool (merges fused, phase 1) | 1.05 to 1.15 | Not established. A guess: the chunks already fill the pool, and a merge inside one is priced as if the pool had threads to spare (the pick reads the pooled equations whenever the pool has more than one thread) | Time a chunk's root merges inside `exp_dyn` on each route first. If the guess holds, the pick reads the one-thread equations inside a section (`utils::in_section()`, the rule every other gate has) | Gone. On a pool `exp_dyn` reads 1.00 and 0.99 at 8,000 and 30,000 limbs and `ln_dyn` 0.99 and 1.00; on one thread `exp_dyn` 0.93, 0.89 and 0.88 from 2,000 to 30,000. Which of the batch's new values did it was not separated |
+    | b | `pi_dyn` at 1,500 limbs on one thread (phase 1) | 1.07 | The pick's equations read on a fused merge's forms, which no fit took | The `batch` retune on the callers' form sets (this phase). Timed again after it | Not gone: 1.10 [1.08, 1.12] at 1,500 limbs and 1.03 at 6,000 on one thread (1.00 from 25,000; on a pool 1.01, 0.89, 0.92, 1.00). Still to find: time the root merges on each route |
+    | c | Three of the gate's 26 series, frames to 1,000 limbs (phase 1) | 1.035 to 1.05 | The series' decision prices a merge through the batch's pick at each tree level (4.7 µs where it took 1.9 on `den32 w120 t100 x2000`); and a merge just past the floor is slower fused (`geo56 w700 t100 x300`, 140.1 µs for 137.0) | The `series` retune's table gives an index whose decision is dear a pick of its own; the floors are swept on merges now. Beyond that, a lower bound from the batch's own equation that spares the pick where it cannot change the answer (a guard from an equation: the user's call) | The gate's series read 0.985 from outside the pool and 0.978 on one thread, and none of those three is 3% slower. Four others are, in both modes, each a rect with a short x (g): `geo56 w256 t256 x4096` 1.11, `geo8 w1000 t256 x128` 1.07, `fact w500 t2000 x512` 1.07, `fact w120 t600 x7680` 1.05 |
+    | d | The series' decision: 4.0% of a call, past 5% at 21 of 78 indices (2.4% and none before the batch) | 1.6 points | A merge and a round of rect's powers are each priced by a decision of the batch's | Price the rounds at the frame once a call, not once a candidate block length; price a tree level's merge once a distinct size. Then the table | 3.4% of a call, past 5% at 14 of 79 indices, with the retuned table |
+    | e | The AGM's first step, 92 to about 220 limbs (phase 3) | step 1.04 to 1.32; `ln_agm` 1.004 to 1.014 at 100 to 200 limbs | The batch's term by term is a product and two squares; the step's own way is two products. The batch's floor does not know the caller's way is cheaper | A swept cutoff of the step's own, in `ln` (one number: θ3's limbs from which the step is a batch) | As it was: `ln_agm` 1.017, 1.014 and 1.006 at 100, 200 and 300 limbs with (f), and 0.986 to 0.990 from 1,000 |
+    | f | Theta a level a batch, frames of 150 to 420 limbs at T = 5 on one thread (phase 4) | theta 1.02 to 1.07; `ln_agm` 1.006 to 1.022 at 150 to 300 limbs | A group's batch pays the dispatcher's entry and its windows' copies where its products are still Karatsuba's | A swept floor of theta's own (frame limbs from which the in-order path goes by levels), in `theta`; the batch's floors are swept on a theta group now, which may move it without one | With (e) above. A theta group is under the second floor to 181 limbs now and runs as its own products there; the gate's `theta_dyn<5>` reads 1.00 at 100 limbs, 1.03 at 300 and 0.91 at 1,200 on one thread |
+    | g | Rect's rounds, an x under a third of the frame on frames of 150 to 1,000 limbs (phase 5; item 18) | series 1.03 to 1.16 as dispatched, where the chain alone reads 0.89 to 0.98 | A round multiplies by x'^1..x'^4 where a step multiplies by x' | A round only where its price (`batch_forms_ns`) is under its steps' (`HiEq`, `MulEq`); or a swept cutoff on x's share of the frame, one for a pool | As it was for a short x: 1.16 at 300 limbs with an x of 75, 1.10 at 600 with 150, 1.05 to 1.09 at 300 with 18, 1.04 at 1,000 with 62 (both modes). And new with the retune: an x of the frame's length reads 1.07 at 1,000 limbs and 1.05 at 3,000, where it read 0.98 and 0.99 before it; the series' new prices or the batch's new pick, not looked into |
+    | h | Past theta's plan gate on one thread, T from 6 (found in phase 4; no loss at T = 5) | theta 1.04 to 1.20 | The in-order path runs the `PARALLEL` plan, which does more work than `SERIAL` | The in-order path takes `SERIAL`: its bits are the batch's now, so nothing ties it to the threaded run's plan. Matters once a count past 5 is in force | The counts are 5 on one thread and on a pool: nothing to gain yet |
+    | i | `ln_dyn` at 128 and 256 limbs on one thread (found in phase 4; older than the batch) | the series is 0.89 of the AGM's time, and the AGM is taken | `ln.dyn_agm_limbs` = 32 is one cut, and the AGM loses again in a band above it | `ln`'s retune reads the cut again. If the band stays, a second bound (the AGM from a size, the series between) is the shape `ln.dyn_agm_par_until` has | As it was: the cut reads 32 again (the AGM never loses at the sweep's lowest size), losing 2.8% over its sweep and 13.6% at worst. `ln_dyn` at 100 to 300 limbs reads 1.02 to 1.03 of master on one thread |
+    | k | The FFT batch's price past its pool gate, on the callers' batches (the `batch` retune, 2026-11-20: the fit reads 5.6% held out, marked NOISY as it was at 5.3% before) | the family's shapes 4.9%, the callers' 7.0%: a round of rect's powers 8.1% over its price on average (rms 10.3%), a Hyper merge 3.6% over (6.7%), the AGM's step 4.6% over (6.2%), a BBP merge 7.4% rms | Not established. The misses are on the batches with five and six inputs, where a stage hands the pool more transforms than the four performance cores; the family's have four at most. The equation counts the tasks handed over, not how many run at once | Time a stage of four, five and six transforms side by side against one. If the step is there, a term for the tasks past the performance cores (an equation's terms: the user's call). The pick leans to this route by that much on those batches until then | Kept as found |
+    | l | Rect's equation (the `series` retune, 2026-11-20) | 6.3% held out over 42 shapes, worst 25.6%, written marked NOISY; 2.7% in the preset, before the powers were rounds | Not broken down yet. The powers' part was a count of high products, fitted with rect's other counts; it is now the batch dispatcher's own price of each round, in ns, and a round's price past the pool gate is the FFT batch's, which reads 8% under on rounds (k) | The report's dump by shape (`cargo tune series`, verbose) with rounds and without, first. Then, by what it shows: a price of rect's own on the rounds' ns (one more constant in the equation: the user's call), or (g), which takes most rounds out of the shapes the equation is read for | Kept as found |
+    | m | A binary-splitting tree of wide terms built on its own: a Hyper series with a 32-limb x at shift 2 bits(x), exp's chunk shape (found in the A/B after the retune) | 1.46 at 8,000 limbs and 1.23 at 30,000 on one thread; 2.46 and 1.33 from outside the pool. `exp_dyn` and `ln_dyn` themselves are not slower | Confirmed, each by a build that differs in one value. `bin_split`'s version went to 4 with the purge of `dyn_merge_par`, so its tune began from the schema's defaults and not the M1's values. `dyn_hyper_leaf_terms` was then kept at the default 64 inside the tie band (32, the M1's, was 0.4% better on the sweep's narrow-term trees): the one-thread loss. `dyn_par_work` was kept at the default 1,048,576 after an unstable sweep (the M1's was 524,288), which stops the root's split at 8,000 limbs: the rest of the pool's. With both put back the tree reads 1.00 and 0.98 on one thread and 0.96 and 1.10 (±20%) on the pool | Three, the user's to choose among. (1) Put the two values back in the machine's file. (2) A tune of a bumped section starts from the preset's values for the knobs that survive the bump, so a tie keeps the machine's own value: a change to how a bump is resolved (`build.rs`, the tuner). (3) A wide-term tree among the workloads of both sweeps (rule 7), so the choice is measured and not a tie. After (1) or (2) the sections after `bin_split` want their tune again | (1), on the user's word (2026-11-20), by hand in the preset: the tree reads 1.00 and 0.98 of master on one thread and 0.96 and 1.10 (±20%) from outside the pool. The sections after `bin_split` were not tuned again, and `series` says so at every build |
+    | n | The gate's `batch_mul_dyn pair 2500` (a b and a c, operands of 2,500 and 1,875 limbs) on one thread, after the retune | 1.09 [1.07, 1.11]; 1.00 from outside the pool | Not looked into. The code for it is master's but for the pick, so it is the pick under the equations as refitted | Time the three routes for the pair at that size on one thread before anything else | |
+    | j | The first fit of a freshly built tuner (seen 2026-11-20, quick level) | `batch.sqr_school_scale` read with passes 24.5% apart, and term by term's small shapes with squares then 18 to 48% off | The first seconds of a new binary's first launch are disturbed (item 13), and the squares' prices are the first thing the section fits | Item 13's warm-up before the first measurement. Until then: launch a new tuner once before the tune that is kept | Launched once before each tune kept here |
 
 ## The x86 handoff
 
@@ -739,7 +1012,19 @@ Each is from something that went wrong.
   `pmset -g batt`, `pmset -g adapter` and `uptime`, and time one fixed workload for 40 s, before a
   tune whose values are kept.
 - **Launch a freshly copied binary once before timing with it.** Its first seconds are slowed: a
-  quick tune's first fit read 25–39% high, REJECTED.
+  quick tune's first fit read 25–39% high, REJECTED. A freshly built one run in place does the
+  same (2026-11-20: `batch.sqr_school_scale` with its passes 24.5% apart).
+- **A tune of some sections must start from what a build resolves** (2026-11-20). `tune` set its
+  live values from the output file alone, over the schema's defaults: with a machine's file that
+  held only `[batch]`, a second `cargo tune tune batch` ran with `mul`, `div` and `series` at
+  the schema's defaults, not the preset's. The signs: a first line that the file's section "was
+  tuned on different upstream values", term by term's fit (priced through `mul`'s equations) at
+  8.0% where the run before read 2.2%, and a dispatch report with the series' entry reading its
+  equations at 252 indices for 78. Fixed (`layers_below`, which `check` already had). A tune of
+  every section into a new file, and `--write-preset`, were never affected; an earlier tune of
+  one section into a machine's file that already existed would have been, and which of the
+  2026-11-17 and 11-18 `batch` tunes were made so is not on record. Read the first line and the
+  dispatch lines of every tune.
 - **One bench item can move 10–15% from binary layout alone** (`mul_dyn` 100 × 100 after a schema
   change, mul's source untouched). Check the tune's in-process gate, build the new code with the old
   values, and compare each executable with itself, before blaming a tune.
@@ -764,9 +1049,13 @@ Each is from something that went wrong.
 The rule: a fit above the 5% line is reported with a proposed form and waits for approval, once. A
 model already revised once that still misses is accepted noisy, marked NOISY, and recorded here.
 
-**One is marked: the FFT batch's price past its pool gate**, which reads at the line (5.3% and
-4.9%). Its price on one thread was marked on 2026-11-17 and is inside the line since the same
-day; its record is kept below. The other records are kept so that what was tried isn't tried
+**Two are marked: the FFT batch's price past its pool gate**, which reads at the line (5.3% and
+4.9%; 5.6% in the retune of 2026-11-20, with its callers' batches among its shapes), **and
+rect's equation** since that retune (6.3% held out, 2.7% before its powers were rounds on the
+batch). What is known of each is in "What is left", 19 (k and l); neither is being looked into,
+on the user's word of that day ("Noisy runs are acceptable for now I'm considering doing a
+substantial overhaul of the tuner"). The FFT batch's price on one thread was marked on
+2026-11-17 and is inside the line since the same day; its record is kept below. The other records are kept so that what was tried isn't tried
 again, and because the tuner still treats BZ's, NR's and the series' forms as revised: a future
 miss reads NOISY and is written, not a stop (confirmed by the user, 2026-11-13).
 
@@ -1019,3 +1308,31 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   main branch before it's integrated into the rest of the crate."
 - The carried limb (2026-11-18): "I think the addition of the carried limb is adds to much
   complexity simply just bumb it into a new transform size so theres no after the fact fixing."
+- The batch in its callers (2026-11-19/20). On the merges, shown where fusing P would lose:
+  "Fuse always". On the fused merges' losses on a pool: "add an unfused route to the dispatcher
+  but dont attempt to tune it." The retune's order: "start with retuning the batch engine and
+  then retune anything that now will impliment it", with the batch's pool side and static cutoff
+  in it ("Everything"). On a band where a caller's own products beat the batch's term by term
+  (the AGM's first step): "Just leave it move on".
+- Theta's term count (2026-11-20): "take another look at the optimal number of Theta terms to
+  use in parallel mode and sequential", and on the look: "I would go with T a higher T if there
+  is a tie." The sweep takes the highest count within the tie band (`param_sweep_highest`).
+  Told that a pool's best count is never asked for and no knob was proposed: "You should
+  rerun the T sweep last since it relies on well tuned underlying algoirthms. The T shold be
+  thread dependenent."
+- The retune of 2026-11-20: "Well work out tuning problems after we have thoroughly tuned
+  everything to see if this approach was beneficial"; "record any regressions you encounter and
+  a proposed solution so we can look at implementing them after the tuning run"; and, told of
+  two fits over the line, "Noisy runs are acceptable for now I'm considering doing a
+  substantial overhaul of the tuner so there's no need chasing stable fits right now." Shown
+  the comparison with master and that its losses are wrong values, wrong picks and choices no
+  dispatcher makes yet, not the cost of deciding: "I'm hesitant to do a full retune because I
+  have a plan to replace the fittings approach we've been doing with general small neural
+  networks that should be more accurate and resilient to internal algorithm changes. If
+  regressions are mostly in the dispatcher making wrong decisions then we can leave it be for
+  now." So item 19 stands as a record, and nothing in it is being built but the one that is
+  no fit: asked whether to put `bin_split`'s two values back, and what to do with the branch,
+  "Do 1 and with 2 write the presets and commit and merge to master."
+- Rect's powers (2026-11-20), shown the zero-skipping chain and the rounds timed alone, the
+  rounds losing for a short x: "skip zeros and fully use the batch multiplier"; and while it
+  was built, "impliment the zero limb optimization and the batch multiplier compleatly".

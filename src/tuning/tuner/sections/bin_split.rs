@@ -120,9 +120,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         // split started from the main thread has to wake the pool, which misleads (inside exp and ln
         // the trees are built by chunks already on workers).
         let gates = ints(&[64, 128, 256, 512, 1024, 1 << 40]);
-        for path in ["bin_split.dyn_par", "bin_split.dyn_merge_par"] {
-            keep("bin_split", &mut out, param_sweep(level, path, &[0, 1, 2, 3, 4, 5], &gates, &|w, c, _| with_knob(path, c, caller(w))));
-        }
+        keep("bin_split", &mut out, param_sweep(level, "bin_split.dyn_par", &[0, 1, 2, 3, 4, 5], &gates, &|w, c, _| with_knob("bin_split.dyn_par", c, caller(w))));
 
         // The split's work gate applies only off the pool, where a split has to wake it. Its loads:
         // few wide terms, where the wake costs several times the tree (Engel trees of 2 to 125 terms
