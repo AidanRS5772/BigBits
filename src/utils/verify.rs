@@ -11,7 +11,7 @@
 //! Residues compose, so other identities check the same way: division (n = q·d + r) and square
 //! roots (x = s² + r). The checks cost about one Montgomery reduction per limb per prime and never
 //! allocate.
-use crate::utils::mul::{mod_mul, reduce_mont, NTTPrime, P1, P2, P3};
+use crate::utils::ntt::{mod_mul, reduce_mont, NTTPrime, P1, P2, P3};
 
 /// The moduli, P1, P2 and P3 of the NTT.
 pub const PRIMES: [u64; 3] = [P1::P, P2::P, P3::P];
