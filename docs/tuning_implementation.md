@@ -1053,11 +1053,13 @@ entries themselves (products to 200,000 limbs, squares, middle products, the sta
 NTT batch), on the pool and on one thread. Its times on the pool were 1.002 of the tree
 before over those 24 (geometric mean, each within 4%), read while another session's jobs held
 the four performance cores; on one thread the same runs drifted by 50% from first to last and
-say nothing. The second, third and fourth commits were compiled only (both packages, every target,
-and the crate for x86-64), on the user's word that the crate is about to change: no test and
-no timing was run on them. If a time has moved, look first at inlining across the crate's boundary in a profile
-without fat LTO, and at the gates, which a transform read as constants and now takes as
-arguments.
+say nothing. The last commit (the crate pinned, `7a3c8be`): the debug suite (668 tests, six
+having gone to the crate), the `tune` feature's (682), the two thread tests, the crate's own six
+on AArch64 and on x86-64 under Rosetta, and the same hashes again, all 293, in both modes. Not
+run: this tree's whole suite under the schema's defaults (Rosetta), and any timing across the
+crate's boundary, the machine not being free. If a time has moved, look first at inlining across
+that boundary in a profile without fat LTO, and at the gates, which a transform read as
+constants and now takes as arguments.
 
 ## Lessons
 
