@@ -265,7 +265,8 @@ leaves every output untouched.
   working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one
   fails a test here.
 
-**`crates/bigbits-ntt/src/tests.rs`** (`cargo test -p bigbits-ntt`; in `test_mul.rs` until
+**`../bigbits-ntt/src/tests.rs`** (the NTT crate's repository: `cargo test` there, or
+`cargo test --manifest-path ../bigbits-ntt/Cargo.toml` from here; in `test_mul.rs` until
 2026-11-20) — the NTT crate on its own. Its transforms' structured-operand tests are the NTT
 entries', in `test_mul.rs`.
 - *The field:* the portable reductions mod 17 against `%`; `exp_cnt`, `neg_inv_mod_2_64`,

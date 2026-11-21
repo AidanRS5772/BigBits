@@ -18,7 +18,7 @@ dynamic NTT's. The interface is in `utils/mod.rs`.
 Two rules keep these true:
 
 - **A two-way split is `utils::join`, never `rayon::join`.** The one exception is inside
-  `bigbits-ntt` (`crates/bigbits-ntt`), which names nothing of BigBits' and has a `join` of its
+  `bigbits-ntt` (its own repository, `../bigbits-ntt`), which names nothing of BigBits' and has a `join` of its
   own: rayon's, in turn on a pool of one thread, with no mark. Its branches are a convolution's
   two forward transforms and a radix-3 or radix-5 step's sub-transforms, and nothing under them
   asks `in_section()` (its two readers are in `series.rs`). Code there that came to call back

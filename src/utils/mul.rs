@@ -2665,8 +2665,8 @@ fn fft_entry_impl(
 //NTT MULTIPLICATION
 //
 // The transforms, their tables, one prime's convolution and the CRT are the bigbits-ntt crate
-// (crates/bigbits-ntt). What is here gives them scratch and the pool gates, and turns their
-// residues into limbs.
+// (its own repository, ../bigbits-ntt). What is here gives them scratch and the pool gates, and
+// turns their residues into limbs.
 
 // The transforms' pool gates at this build's knobs: `mul.ntt_par`, `mul.ntt_par_radix3` and
 // `mul.ntt_par_radix5`. A transform and the scratch sized for it take the same ones.

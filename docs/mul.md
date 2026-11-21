@@ -1,4 +1,4 @@
-# Multiplication (`src/utils/mul.rs`, `verify.rs`, `crates/bigbits-ntt`)
+# Multiplication (`src/utils/mul.rs`, `verify.rs`, the `bigbits-ntt` crate)
 
 Entries, contracts, dispatch and the transform machinery. The 16-bit FFT's soundness (balanced
 digits, the fold check, the limits) is in `fft_precision.md`; how the knobs are measured is in
@@ -940,8 +940,8 @@ are swept through the NTT entries. In debug builds
 verifier. A static batch runs each prime's transform whole too, in guards whose rows are its
 own counts of inputs and outputs ([The NTT engines](#the-ntt-engines)).
 
-**The crate** (`crates/bigbits-ntt`, a workspace member, since 2026-11-20; `mul.rs` held all of it
-before). It has the transform core and nothing of a big integer: the primes and their Montgomery
+**The crate** (`bigbits-ntt`, since 2026-11-20 its own repository, checked out beside this one
+at `../bigbits-ntt` and taken as a path dependency; `mul.rs` held all of it before). It has the transform core and nothing of a big integer: the primes and their Montgomery
 field with its asm kernels (`field.rs`), the twiddle tables and the per-thread cache
 (`twiddles.rs`), `ntt` and its radix steps (`transform.rs`), one prime's convolution of two
 operands or of one with itself (`convolution.rs`), the CRT (`crt.rs`) and the size search
@@ -961,7 +961,7 @@ The crate names nothing of BigBits', so three things cross the boundary as argum
 - **`join`** is the crate's own copy of `utils::join`: rayon's, in turn on a pool of one thread.
   It sets no section mark, which nothing under a transform reads (`parallel.md`).
 
-Its tests (`cargo test -p bigbits-ntt`) are the field's, the CRT's and the size search's, and
+Its tests (`cargo test` in its repository) are the field's, the CRT's and the size search's, and
 each prime's convolutions against the cyclic sum. The transforms' structured-operand tests are
 the entries', in `test_mul.rs`.
 
