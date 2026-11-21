@@ -940,9 +940,9 @@ are swept through the NTT entries. In debug builds
 verifier. A static batch runs each prime's transform whole too, in guards whose rows are its
 own counts of inputs and outputs ([The NTT engines](#the-ntt-engines)).
 
-**The crate** (`bigbits-ntt`, since 2026-11-20 its own repository, checked out beside this one
-at `../bigbits-ntt` and taken as a path dependency; `mul.rs` held all of it before). It has the transform core and nothing of a big integer: the primes and their Montgomery
-field with its asm kernels (`field.rs`), the twiddle tables and the per-thread cache
+**The crate** (`bigbits-ntt`, since 2026-11-20 its own repository, github.com/AidanRS5772/bigbits-ntt,
+which `Cargo.toml` pins to one commit; `mul.rs` held all of it before). It has the transform
+core and nothing of a big integer: the primes and their Montgomery field with its asm kernels (`field.rs`), the twiddle tables and the per-thread cache
 (`twiddles.rs`), `ntt` and its radix steps (`transform.rs`), one prime's convolution of two
 operands or of one with itself (`convolution.rs`), the CRT (`crt.rs`) and the size search
 (`size.rs`). `mul.rs` keeps what turns that into products: the scratch (`dyn_convolution` on
@@ -964,6 +964,18 @@ The crate names nothing of BigBits', so three things cross the boundary as argum
 Its tests (`cargo test` in its repository) are the field's, the CRT's and the size search's, and
 each prime's convolutions against the cyclic sum. The transforms' structured-operand tests are
 the entries', in `test_mul.rs`.
+
+**Changing it.** The dependency is `git` with a `rev`, and `Cargo.lock` holds the same hash, so
+a commit here names the crate it was built with, and cargo builds its own fetched copy, not the
+checkout at `../bigbits-ntt`. A change to the crate reaches this tree in three steps: commit
+and push it there, move the `rev` here, build. To build this tree against the checkout
+before that (both being changed at once), override the source for the one command,
+
+    cargo check --config 'patch."https://github.com/AidanRS5772/bigbits-ntt".bigbits-ntt.path="../bigbits-ntt"'
+
+or put the same `[patch]` table in `Cargo.toml` for a session. Either drops the crate's
+`source` line from `Cargo.lock`; the next build without the override puts it back. Commit
+neither the table nor that lock.
 
 **The CRT** (`ScaledCrt`, built once a call by `CRT::scaled`; every NTT entry ends in it, one
 coefficient at a time, on one thread). A convolution leaves prime i's residue as the coefficient

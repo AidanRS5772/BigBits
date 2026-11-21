@@ -8,9 +8,9 @@ criterion = "0.5.1"
 rand = "0.8.5"
 
 [dependencies]
-# The NTT's transform core: its own repository, checked out beside this one. A path while the
-# crate is being reworked; pin it (a git rev or a published version) before this reaches master.
-bigbits-ntt = { path = "../bigbits-ntt" }
+# The NTT's transform core, in its own repository, pinned to one commit: a change to the crate
+# reaches a build here once it is pushed and this rev is moved (docs/mul.md, "The NTT").
+bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "fe508c30fae829637ad88455de9653f530535877" }
 nalgebra = { version = "0.34", optional = true }
 rayon = "1.12.0"
 rustfft = "6.4.1"

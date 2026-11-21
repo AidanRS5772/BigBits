@@ -1033,13 +1033,13 @@ What it leaves open is item 17 of "What is left".
 Not a tune: no knob value, equation, table or dispatch rule changed. The first step of the
 user's plan to rework the NTT and publish it: the primes and their field, the tables, the
 transforms, one prime's convolution, the CRT and the size search left `mul.rs` for the
-`bigbits-ntt` crate (`mul.md`, "The NTT"), in three commits. The first made them a module that
+`bigbits-ntt` crate (`mul.md`, "The NTT"), in four commits. The first made them a module that
 names nothing of the rest (`a8336d6`); the second lifted that module out unchanged as a
-workspace member (`9713045`); the third moved it to a repository of its own beside this one
-(`../bigbits-ntt`, its first commit `cd347b8`), which this one takes as a path dependency. A
-submodule was passed over: git's own manual advises against several worktrees of a
-superproject. The path is unpinned, so until it is replaced by a git rev or a published version
-a commit here does not record which commit of the crate it was built with.
+workspace member (`9713045`); the third moved it to a repository of its own (`f95f965`; the
+crate's first commit is `cd347b8`), taken by path; the fourth pinned it to the commit published
+at github.com/AidanRS5772/bigbits-ntt (`fe508c3`), so a commit here names the crate it was built
+with. A submodule was passed over: git's own manual advises against several worktrees of a
+superproject.
 
 - **The three pool gates** (`mul.ntt_par`, `mul.ntt_par_radix3`, `mul.ntt_par_radix5`) reach
   the transforms as a `Gates` value, which `mul::ntt_gates` builds from the knobs. The knobs,
@@ -1053,7 +1053,7 @@ entries themselves (products to 200,000 limbs, squares, middle products, the sta
 NTT batch), on the pool and on one thread. Its times on the pool were 1.002 of the tree
 before over those 24 (geometric mean, each within 4%), read while another session's jobs held
 the four performance cores; on one thread the same runs drifted by 50% from first to last and
-say nothing. The second and third commits were compiled only (both packages, every target,
+say nothing. The second, third and fourth commits were compiled only (both packages, every target,
 and the crate for x86-64), on the user's word that the crate is about to change: no test and
 no timing was run on them. If a time has moved, look first at inlining across the crate's boundary in a profile
 without fat LTO, and at the gates, which a transform read as constants and now takes as

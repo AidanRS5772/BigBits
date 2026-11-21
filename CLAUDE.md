@@ -11,7 +11,7 @@ cargo build
 cargo test --lib                              # debug; never judge by --release (see Testing)
 cargo test --lib --features tune              # adds the tuner's tests and the random-knob test
 cargo test test_mul                           # one module; test_mul::<name> for one test
-cargo test --manifest-path ../bigbits-ntt/Cargo.toml   # the NTT crate's own tests, in its repository
+cargo test --manifest-path ../bigbits-ntt/Cargo.toml   # the NTT crate's own tests, on its checkout
 cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
@@ -34,7 +34,7 @@ scripts/coverage.sh                           # needs cargo-llvm-cov
 
 ```
 src/utils/       raw limb-buffer arithmetic: mul, div, sqrt, series, trans, consts, verify
-../bigbits-ntt/  the NTT's transform core: its own repository beside this one, a path dependency
+../bigbits-ntt/  the NTT crate's checkout; a build here uses the commit Cargo.toml pins, not this folder
 src/tuning/      performance knobs: schema, resolver, file format; tuner/ (tune builds only)
 build.rs         generates knob accessors from the schema, the target's preset and the machine's file
 presets/         aarch64.toml (the M1's tune, for every aarch64 target); local.toml (gitignored)
@@ -117,7 +117,7 @@ harnesses still run in a worktree at `faa9971`.
   their transforms on rayon past `batch.fft_par` and `mul.ntt_par`), each have a per-call
   soundness predicate (`fft_batch_sound`, `ntt_batch_sound`), a limit like the four, past which
   they go term by term.
-- **`bigbits-ntt`** (`../bigbits-ntt`, its own repository) — the primes and their Montgomery field (asm kernels), twiddle tables
+- **`bigbits-ntt`** (its own repository, github.com/AidanRS5772/bigbits-ntt) — the primes and their Montgomery field (asm kernels), twiddle tables
   and their per-thread cache, `ntt` (radix 2, 3 and 5), one prime's convolution, the CRT
   (`ScaledCrt`) and the size search. No entry, no scratch of its own, no knob: the pool gates
   come in as a `Gates` value. A shared BigBits helper it needs is recreated in it, never
@@ -293,11 +293,11 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   the tuner and the random-knob test only. Never change a knob while a library call runs.
 - `_bench_internals` — exposes utils internals to Criterion. Not for non-bench code.
 - `_fft_cutoffs` — enables the long FFT soundness test.
-- `bigbits-ntt` is a path dependency on its own repository, checked out beside this one
-  (`../bigbits-ntt`, the same folder from every worktree here): a build needs it there. It is
-  unpinned while the user reworks the crate, so a commit here does not say which of its commits
-  it was built with. Pin it (a git rev or a published version) before `ntt_crate` reaches
-  master or another machine. It builds under this manifest's profiles.
+- `bigbits-ntt` is a git dependency pinned to one commit (`rev` in `Cargo.toml`): cargo builds
+  its own fetched copy, never the checkout at `../bigbits-ntt`, so a change to the crate reaches
+  a build here only once it is pushed and the `rev` moved. Building against the checkout while
+  working on both is a `[patch]` that is never committed (`docs/mul.md`, "The NTT"). It builds
+  under this manifest's profiles.
 - `build.rs` layers the schema's defaults, then `presets/<arch>-<os>.toml` (else `<arch>.toml`),
   then the file `BIGBITS_TUNING` names (`presets/local.toml` through `.cargo/config.toml`). Delete
   `presets/local.toml` to build with the preset again.
