@@ -42,11 +42,20 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 name = "big_bits"
 version = "0.1.0"
 dependencies = [
+ "bigbits-ntt",
  "criterion",
  "nalgebra",
  "rand",
  "rayon",
  "rustfft",
+]
+
+[[package]]
+name = "bigbits-ntt"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "rayon",
 ]
 
 [[package]]

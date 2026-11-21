@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use crate::tuning::k;
-use crate::utils::ntt::*;
+use bigbits_ntt::*;
 use crate::utils::verify::Residues;
 use crate::utils::{utils::*, *};
 use core::task;
@@ -2664,8 +2664,9 @@ fn fft_entry_impl(
 
 //NTT MULTIPLICATION
 //
-// The transforms, their tables, one prime's convolution and the CRT are utils::ntt. What is here
-// gives them scratch and the pool gates, and turns their residues into limbs.
+// The transforms, their tables, one prime's convolution and the CRT are the bigbits-ntt crate
+// (crates/bigbits-ntt). What is here gives them scratch and the pool gates, and turns their
+// residues into limbs.
 
 // The transforms' pool gates at this build's knobs: `mul.ntt_par`, `mul.ntt_par_radix3` and
 // `mul.ntt_par_radix5`. A transform and the scratch sized for it take the same ones.

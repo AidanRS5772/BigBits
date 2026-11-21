@@ -5,7 +5,8 @@
 //! Nothing here reads a tuning knob or takes scratch of its own: a caller passes the pool gates
 //! ([`Gates`]) and the buffers.
 
-#![allow(dead_code)]
+// The primes' constants (a generator, its powers) are worked out at compile time.
+#![allow(long_running_const_eval)]
 
 mod convolution;
 mod crt;

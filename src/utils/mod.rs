@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod consts;
 pub mod div;
 pub mod mul;
-pub(crate) mod ntt;
 pub mod series;
 pub mod sqrt;
 pub mod theta_plan;

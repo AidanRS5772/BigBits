@@ -3,11 +3,17 @@ name = "big_bits"
 version = "0.1.0"
 edition = "2021"
 
+# The NTT's transform core is a crate of its own. Cargo commands here act on big_bits alone;
+# `-p bigbits-ntt` names the other.
+[workspace]
+members = ["crates/bigbits-ntt"]
+
 [dev-dependencies]
 criterion = "0.5.1"
 rand = "0.8.5"
 
 [dependencies]
+bigbits-ntt = { path = "crates/bigbits-ntt" }
 nalgebra = { version = "0.34", optional = true }
 rayon = "1.12.0"
 rustfft = "6.4.1"

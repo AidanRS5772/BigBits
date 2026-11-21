@@ -1028,6 +1028,32 @@ gain was the hand-off, and it spreads wide work one branch a thread a heartbeat,
 
 What it leaves open is item 17 of "What is left".
 
+### The NTT's transform core in a crate of its own (2026-11-20)
+
+Not a tune: no knob value, equation, table or dispatch rule changed. The first step of the
+user's plan to rework the NTT and publish it: the primes and their field, the tables, the
+transforms, one prime's convolution, the CRT and the size search left `mul.rs` for
+`crates/bigbits-ntt` (`mul.md`, "The NTT"), in two commits. The first made them a module that
+names nothing of the rest (`a8336d6`); the second lifted that module out unchanged.
+
+- **The three pool gates** (`mul.ntt_par`, `mul.ntt_par_radix3`, `mul.ntt_par_radix5`) reach
+  the transforms as a `Gates` value, which `mul::ntt_gates` builds from the knobs. The knobs,
+  their sweeps and the scratch they size are as they were.
+- **`join`** is the crate's own copy, on the user's rule that a shared helper the core needs is
+  recreated in it: rayon's, in turn on one thread, without the section mark.
+
+What was checked, and what was not. The first commit: the debug suite (674 tests), and every
+output hash as on the tree before, for `tuning_bias`'s 269 items and for 24 calls of the NTT
+entries themselves (products to 200,000 limbs, squares, middle products, the static entries, the
+NTT batch), on the pool and on one thread. Its times on the pool were 1.002 of the tree
+before over those 24 (geometric mean, each within 4%), read while another session's jobs held
+the four performance cores; on one thread the same runs drifted by 50% from first to last and
+say nothing. The second commit was compiled only (both packages, every target, and the crate
+for x86-64), on the user's word that the crate is about to change: no test and no timing was
+run on it. If a time has moved, look first at inlining across the crate's boundary in a profile
+without fat LTO, and at the gates, which a transform read as constants and now takes as
+arguments.
+
 ## Lessons
 
 Each is from something that went wrong.

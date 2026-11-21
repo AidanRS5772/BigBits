@@ -265,6 +265,23 @@ leaves every output untouched.
   working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one
   fails a test here.
 
+**`crates/bigbits-ntt/src/tests.rs`** (`cargo test -p bigbits-ntt`; in `test_mul.rs` until
+2026-11-20) — the NTT crate on its own. Its transforms' structured-operand tests are the NTT
+entries', in `test_mul.rs`.
+- *The field:* the portable reductions mod 17 against `%`; `exp_cnt`, `neg_inv_mod_2_64`,
+  `split_mul` and `mod_mul` against u128; `Montgomery`'s operators and `acc_convolution`.
+- *The CRT:* `test_ntt_crt_returns_the_coefficient` picks a coefficient by its Garner digits
+  (each at 0, 1, its prime's two largest and at random, so from 0 to the primes' product less
+  one), hands its remainders in as convolutions of several sizes leave them (`crt_limbs`), and
+  wants its three limbs back, worked out here in u128. The digits' six constants fold the sizes'
+  and the primes' inverses together: a wrong one fails every case.
+- *The convolutions:* `test_convolutions_match_the_cyclic_sum` runs `ntt_convolution` and
+  `ntt_sqr_convolution` for each prime at every size it has to 2,000 points (each radix alone
+  and every mix) against the cyclic sum in u128, on limbs that run past the prime and scratch
+  that comes filled, with no gate open (`Gates::SERIAL`) and with every one at 0, where each
+  step that can split does, on scratch of its own a part.
+- *`find_max_ntt_size`* at sizes that are and aren't 5-smooth.
+
 **`test_mul.rs`** — products, squares, high and middle products, dyn and static, against schoolbook;
 boundary finders for algorithm transitions.
 - *FFT machinery:* `find_fft_size` against a direct search; `fft_twidles` exact; `scale_and_round`
@@ -283,11 +300,6 @@ boundary finders for algorithm transitions.
   build without `FFT_RESIDUE_CHECK`).
 - *Dispatch limits:* each dynamic entry runs a worst-case and a random operand at each limit and
   one past it.
-- *The NTT's CRT:* `test_ntt_crt_returns_the_coefficient` picks a coefficient by its Garner digits
-  (each at 0, 1, its prime's two largest and at random, so from 0 to the primes' product less
-  one), hands its remainders in as convolutions of several sizes leave them (`crt_limbs`), and
-  wants its three limbs back, worked out here in u128. The digits' six constants fold the sizes'
-  and the primes' inverses together: a wrong one fails every case.
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
   folded NTT square at and past its limit.
 - *Equations:* `test_hi_window_products_counts_the_kernels` counts the limb products directly;

@@ -1,4 +1,4 @@
-# Multiplication (`src/utils/mul.rs`, `verify.rs`)
+# Multiplication (`src/utils/mul.rs`, `verify.rs`, `crates/bigbits-ntt`)
 
 Entries, contracts, dispatch and the transform machinery. The 16-bit FFT's soundness (balanced
 digits, the fold check, the limits) is in `fft_precision.md`; how the knobs are measured is in
@@ -931,13 +931,39 @@ stack scratch. The static entries are the dynamic ones on that scratch (`static_
 transform size is at most 15/13 of its target, so the three residue buffers of a product that fits
 N limbs, and each convolution's twiddles, second operand and transform scratch, fit 4N + 8 limbs
 (`static_ntt_fits`; schoolbook if they ever don't). Until 2026-11-17 static buffers stopped at N
-and a larger transform (N not 5-smooth) was emulated in chunks. The three primes' convolutions and the
-transforms' internal splits are `utils::join`s on rayon (in turn on one thread) behind
-`mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par_radix3` and `mul.ntt_par_radix5`, swept through
-the NTT entries. In debug builds
+and a larger transform (N not 5-smooth) was emulated in chunks. The three primes' convolutions are
+`utils::join`s on rayon (`join3`, in turn on one thread) behind `mul.ntt_par_conv`; a
+convolution's two forward transforms and a radix-3 or radix-5 step's sub-transforms are the
+crate's own joins behind `mul.ntt_par`, `mul.ntt_par_radix3` and `mul.ntt_par_radix5`. All four
+are swept through the NTT entries. In debug builds
 `mul_dyn`, `sqr_dyn` and `ntt_batch_mul_dyn` assert every NTT result against the residue
 verifier. A static batch runs each prime's transform whole too, in guards whose rows are its
 own counts of inputs and outputs ([The NTT engines](#the-ntt-engines)).
+
+**The crate** (`crates/bigbits-ntt`, a workspace member, since 2026-11-20; `mul.rs` held all of it
+before). It has the transform core and nothing of a big integer: the primes and their Montgomery
+field with its asm kernels (`field.rs`), the twiddle tables and the per-thread cache
+(`twiddles.rs`), `ntt` and its radix steps (`transform.rs`), one prime's convolution of two
+operands or of one with itself (`convolution.rs`), the CRT (`crt.rs`) and the size search
+(`size.rs`). `mul.rs` keeps what turns that into products: the scratch (`dyn_convolution` on
+`DynScratch`, `static_convolution` on `StaticScratch`), the three primes side by side (`join3`),
+the limbs' carried sum (`ntt_accumulate`, `ntt_sum_limbs`), every entry, the middle product and
+the batch engines. `verify.rs` and the FFT's fold check take the primes and `add_mod`, `sub_mod`,
+`reduce_mont` and `mod_mul` from the crate.
+
+The crate names nothing of BigBits', so three things cross the boundary as arguments or copies:
+
+- **The pool gates** are a `Gates` value (`par`, `par_radix3`, `par_radix5`) passed down the
+  transforms, which read `k::mul` themselves before. `mul::ntt_gates` builds it from the three
+  knobs where a wrapper takes its scratch, so a transform and `ntt_scratch_len` get the same
+  one: a step that splits gives each part scratch of its own, and the length follows the gates.
+- **Scratch** is the caller's slices, as it was: the crate allocates only its twiddle tables.
+- **`join`** is the crate's own copy of `utils::join`: rayon's, in turn on a pool of one thread.
+  It sets no section mark, which nothing under a transform reads (`parallel.md`).
+
+Its tests (`cargo test -p bigbits-ntt`) are the field's, the CRT's and the size search's, and
+each prime's convolutions against the cyclic sum. The transforms' structured-operand tests are
+the entries', in `test_mul.rs`.
 
 **The CRT** (`ScaledCrt`, built once a call by `CRT::scaled`; every NTT entry ends in it, one
 coefficient at a time, on one thread). A convolution leaves prime i's residue as the coefficient
