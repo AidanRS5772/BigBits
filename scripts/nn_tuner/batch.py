@@ -26,8 +26,9 @@ SETS = {
     0: "a2 ab b2", 1: "complex", 2: "four squares", 3: "limb shifts", 5: "bit shifts", 6: "a2+ab+b2",
     7: "six in two", 8: "ab, ac", 9: "chain of three", 10: "ab+cd",
     11: "BBP merge", 12: "Hyper merge", 13: "ln chain pair", 14: "AGM step", 15: "rect round", 16: "theta group",
+    17: "ln short chain",
 }
-CALLERS = [11, 12, 13, 14, 15, 16]
+CALLERS = [11, 12, 13, 14, 15, 16, 17]
 SUMMARY = ["longest", "shortest", "mean", "inputs", "outputs", "terms", "products", "pass_whole", "pass_bits",
            "shared", "ntt", "digits", "digits_octave", "shifted", "apart", "apart_digits", "apart_octave",
            "windowed", "floor", "shift", "threads"]

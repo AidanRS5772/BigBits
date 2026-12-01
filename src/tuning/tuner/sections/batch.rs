@@ -72,6 +72,10 @@ const AGM_STEP: usize = 14;
 const RECT_ROUND: usize = 15;
 const THETA_GROUP: usize = 16;
 pub(super) const CALLERS: [usize; 6] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP];
+// ln's chain pair as `ln_dyn` hands it over: a short multiplier (a 128th to a half of the others)
+// by two long operands, each output a window above the multiplier's limbs. Only the pick
+// network's candidates take it (`batch_net`): the section's fits are left as they were tuned.
+pub(super) const CHAIN_SHORT: usize = 17;
 
 // The merges: the callers whose outputs are in full, so the ones a batch past the FFT's reach has.
 const MERGES: [usize; 2] = [MERGE4, MERGE6];
@@ -335,6 +339,13 @@ pub(super) fn case(set: usize, l: f64, r: f64, top: usize) -> Shape {
             Batch::of(set, [a, b, c, a, b, c], hyper_forms(64 * (a - b) as u64 + 37, (a % 2 == 1, false)), None)
         }
         CHAIN_PAIR => Batch::of(set, [a, b, (4 * b / 5).max(1)], PAIR, Some([a + 1; 2])),
+        CHAIN_SHORT => {
+            // r of 0.25 to 1 puts the multiplier at 2^-7 to 2^-1 of a, a power of two apart per
+            // eighth of the range: ln's chunks double.
+            let x = ((a as f64) * (-7.0 + 8.0 * (r - 0.25)).exp2()).round().max(1.0) as usize;
+            let c = (9 * a / 10).max(1);
+            Batch::of(set, [x, a, c], PAIR, Some([a, c]))
+        }
         AGM_STEP => {
             let full = Batch::full(&[a, a + 1], &AGM_FIRST);
             Batch::of(set, [a, a + 1], AGM_FIRST, Some(full.map(|n| n - a)))

@@ -1117,8 +1117,49 @@ it against `74a5884` (the equations picking) at its own preset.
   picked by both.
 
 The network is in every build now (the schema's default; the preset has no `[batch_pick]`).
-Whether it stays, the equations come back for the batch's pick, or the fixes above are made
-first is the user's word.
+Asked whether it stays, the equations come back, or the fixes come first, the user chose **"Fix,
+then re-A/B (Recommended)"**.
+
+**The fix (2026-12-01).** A trace of what `ln_dyn` hands the dispatcher (a test build under
+`batch_final.toml`'s network, every priced component printed with both picks): of 151 priced
+batches at 500 and 1,040 limbs, the network and the equations differ on 21. Most are **ln's chain
+pair with a short multiplier**: `pair_shr_dyn` multiplies a chunk of 1 to 140 limbs, doubling,
+by two operands of 500 to 1,000, each output a window above the multiplier's limbs. There the
+network took the shared transform (71 us by the equations' prices) where term by term costs
+12.5 us. The tuner's chain pair (`CHAIN_PAIR`) always makes the multiplier the longest input,
+so no candidate had that shape: the risk of forms no tune has timed, inside a caller's own set.
+The rest are ln's series merges of three terms, within a few percent. So:
+
+- A candidate set for it, `CHAIN_SHORT` (`sections/batch.rs`, 17): the multiplier a 128th to a
+  half of the longer operand, the other operand 9/10 of it, windows above the multiplier's limbs.
+  The network's candidates only; the section's fits keep their sets (they never took this shape
+  either: worth a look at `batch`'s next tune).
+- Twice the points drawn (16,000 and 4,000 unseen): 13,878 candidates in the thorough range.
+- Then `final` again: the tune and the A/B against `74a5884`.
+
+**The re-A/B (2026-12-01).** The tune: the loop now ended on its cap (1,200 s, the council still
+splitting on 0.9%), 10,153 shapes timed, 542 s of waiting (the reference up to 49% over its
+first: a long tune heats this machine), the fit probes' passes 1.8% rms apart; ACCEPTED, the copy
+0.43% on the unseen and 0.43% of their time (the equations 0.24%, 0.26%); held out the copy
+0.46%, 0.43%, the equations 0.31%, 1.06% (worst 131%, one thread). Its network is now the default
+(`src/tuning/batch_pick_net.in`). The A/B (0 hash mismatches in 158 items): the batch's items
+**1.008** on the pool and **1.003** on one thread, the series' **0.999**, exp, ln, theta and the
+AGM **1.001**.
+
+- *Fixed*: `ln_dyn` at 1,040 limbs 1.077 to **0.985**, at 500 1.044 to **1.004**;
+  `theta_dyn<5> 300` 1.018 to 1.002.
+- *Kept*: `pair 2500` on one thread 0.916.
+- *Left*: `merge of four 6000` on the pool 1.050, and new, `batch window complex 150 top [150,
+  150]` 1.090 on the pool and 1.093 on one thread; small batches of 160 limbs 1 to 2% slower.
+  Both are the network's pick in a near tie of the equations' prices: the complex window's term
+  by term 10% under its shared transform, which the network takes; the merge of four's shared
+  transform and products apart within 1 to 2.5% of each other from 4,000 to 8,000 limbs, the
+  network on the other side at 6,000 and the equations at 8,000. A learned boundary's own error,
+  inside the training's range.
+
+So the batch's network matches its equations end to end and does not beat them: they lose
+0.24% on unseen shapes against its 0.43%, and their one weakness is one equation (the NTT
+batch's one-thread price past 18,000 limbs). Whether the network stays is the user's word.
 
 **Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running; 1 to
 3 done 2026-12-01):
