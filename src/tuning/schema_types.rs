@@ -23,6 +23,20 @@ pub enum Ty {
         measure: &'static str,
         inputs: u8,
     },
+    /// A dispatch network's weights, `f32`: `inputs` to `hidden` ReLU units to `outputs` logits,
+    /// flat as `utils::net::pick` reads them (`net_len` of them).
+    Net {
+        inputs: u16,
+        hidden: u16,
+        outputs: u16,
+    },
+}
+
+/// The weights of a network of these widths: the first layer a row an input, its biases, the
+/// second layer a row a hidden unit, its biases.
+pub const fn net_len(inputs: u16, hidden: u16, outputs: u16) -> usize {
+    let (i, h, o) = (inputs as usize, hidden as usize, outputs as usize);
+    i * h + h + h * o + o
 }
 
 /// A knob's declared default. `Follows` takes another knob's resolved value plus a constant,
@@ -33,6 +47,7 @@ pub enum DefaultValue {
     Float(f64),
     Bool(bool),
     Table(&'static [u32]),
+    Net(&'static [f32]),
     /// A step function of the thread count: (threads, value) from each count up.
     Steps(&'static [(u32, f64)]),
     Follows { from: &'static str, plus: i64 },
@@ -40,13 +55,15 @@ pub enum DefaultValue {
 
 /// A range of values. `valid` is a correctness contract (invariant 1); `search` is where a sweep
 /// looks, always inside `valid`. A table's validity is structural (ascending change points,
-/// eligible picks), so its range is `Table`.
+/// eligible picks), so its range is `Table`. A network's is its length and finite weights: its
+/// mask is applied outside it, so any such weights pick an algorithm that can run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Range {
     Int { min: u64, max: u64 },
     Float { min: f64, max: f64 },
     Bool,
     Table,
+    Net,
 }
 
 /// How a knob's value is decided. `Interim` is an old `mod.rs` constant migrated as it was.
@@ -59,6 +76,9 @@ pub enum Kind {
     /// cost more than `tuner::tables::SHARE` of the call, the algorithm that was fastest there. Its
     /// layout is the section's `derive` number.
     Table,
+    /// A dispatcher's network, trained by the tuner on measured times (`tuner/net.rs`). Its
+    /// inputs and widths are the section's `derive` number, as a table's layout is.
+    Net,
 }
 
 /// Which thread count a knob's predictions or value read.
@@ -107,6 +127,7 @@ const fn full_range(ty: Ty) -> Range {
         Ty::F64 => Range::Float { min: 0.0, max: f64::MAX },
         Ty::Bool => Range::Bool,
         Ty::Table { .. } => Range::Table,
+        Ty::Net { .. } => Range::Net,
     }
 }
 

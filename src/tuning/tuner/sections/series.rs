@@ -1,34 +1,36 @@
-//! Section `series`: the dynamic nodes' dispatch among Horner, rect and binary splitting.
-//! `timings` forces each algorithm on the synthetic family (`tuner/synth.rs`: no caller's series)
-//! and times the decision; `tune` fits the three equations (`SeriesEq` over each algorithm's
-//! `Parts`) to the series whose decision is within the share of the call; `small_table` measures
-//! the table under that fit; `tune_late` fits again on what the table leaves (`Rows`) and sweeps
-//! rect's guard; `report` is `cargo tune series`. Each forced time has the entry's own work
-//! taken off (context, term count, eligibility: the same whichever algorithm runs).
+//! Section `series`: the dynamic nodes' dispatch among Horner, rect and binary splitting. The
+//! pick past the small-series table is a network's (`series_net.rs`, which `tune_late` trains);
+//! what is fitted here are Horner's and rect's equations (`SeriesEq` over each one's `Parts`),
+//! which the entry reads for rect's block length and nothing else. `timings` forces the two on
+//! the synthetic family (`tuner/synth.rs`: no caller's series) and times the decision; `tune`
+//! fits them on the series whose decision is within the share of the call; `small_table`
+//! measures the table under that fit; `tune_late` fits again on what the table leaves (`Rows`)
+//! and trains the network; `report` is `cargo tune series`. Each forced time has the entry's
+//! own work taken off (context, term count, eligibility: the same whichever algorithm runs).
 
 use crate::tuning::Value;
 use crate::tuning::tuner::design::{Design, UNSEEN};
 use crate::tuning::tuner::fit::{fit_named, fit_rel, rel_rms, Fit};
 use crate::tuning::tuner::measure::{dump, pad, time_fit, verbose, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{ints, keep, param_sweep, with_knob};
+use crate::tuning::tuner::sweep::keep;
 use crate::tuning::tuner::synth::{x_static, Big, Den, Fact, Geo, Odd, Synth};
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::utils::series::{
-    bin_split_tree_at, series_eval_at, series_eval_dyn, series_eval_dyn_at, small_frame_span, BBPSeries, Bbp, Costs, Engel, EngelSeries, Guarded, Hyper,
-    HyperSeries, Parts, Series, SeriesAlg, SeriesEnv, SeriesEq, SeriesGuards, SeriesNode, Shape, SplitCutoffs, SMALL_KINDS, SMALL_PICKS, SMALL_ROWS,
+    series_eval_at, series_eval_dyn_at, small_frame_span, BBPSeries, Bbp, Costs, Engel, EngelSeries, Hyper, HyperSeries, Parts, Series, SeriesAlg, SeriesEnv,
+    SeriesEq, SeriesNode, Shape, SMALL_KINDS, SMALL_PICKS, SMALL_ROWS,
 };
 use std::cell::RefCell;
 use std::hint::black_box;
 use std::rc::Rc;
 
 pub const ALGS: [SeriesAlg; 3] = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit];
-// Each one's equation: its knobs' name and the columns its fit prices.
-const EQS: [(&str, &[usize]); 3] = [("horner", &SeriesEq::HORNER), ("rect", &SeriesEq::RECT), ("bin_split", &SeriesEq::BIN_SPLIT)];
+// The two with an equation, in `ALGS`' order: its knobs' name and the columns its fit prices.
+const EQS: [(&str, &[usize]); 2] = [("horner", &SeriesEq::HORNER), ("rect", &SeriesEq::RECT)];
 
-// An equation set's prices, in `ALGS`' order.
-fn prices(eq: &SeriesEq) -> [&[f64; Parts::N]; 3] {
-    [&eq.horner, &eq.rect, &eq.bin_split]
+// An equation set's prices, in `EQS`' order.
+fn prices(eq: &SeriesEq) -> [&[f64; Parts::N]; 2] {
+    [&eq.horner, &eq.rect]
 }
 
 // The column of `Parts` a kind of work is counted in.
@@ -36,7 +38,7 @@ fn col(name: &str) -> usize {
     Parts::NAMES.iter().position(|n| *n == name).expect("a column of Parts")
 }
 
-// The least of a range's predictions, over the algorithms that can sum it.
+// The least of a range's predictions, over the algorithms that have one and can sum it.
 fn least(c: &Costs) -> f64 {
     ALGS.iter().filter_map(|&alg| c.of(alg)).fold(f64::INFINITY, f64::min)
 }
@@ -51,42 +53,33 @@ pub(crate) fn framed<C: Series>(ctx: &C, w: usize) -> Option<(usize, usize, (u64
 
 // The family is walked this many times over: a fit takes only the part its equations are read for.
 const WALK: usize = 3;
-// The parallel gains tried for a tree split across the pool: 0, 0.05, ..., 1.
-const GAINS: usize = 21;
 
-// Where each algorithm is timed, and so fitted: rect from a rho of 1/4 (below it its powers save
-// nothing), Horner to a rho of 64 where x has 16 limbs or more and rect can run (rect's guard
-// takes those), binary splitting at every beta.
+// Where each of the two is timed, and so fitted: rect from a rho of 1/4 (below it its powers save
+// nothing), Horner to a rho of 64 where x has 16 limbs or more and rect can run.
 const RECT_FROM: f64 = 0.25;
 const HORNER_TO: (f64, usize) = (64.0, 16);
-// A forced algorithm predicted past this many ns, or 50 times the best, isn't timed.
+// A forced algorithm predicted past this many ns, or 50 times the other's, isn't timed.
 const HOPELESS_NS: f64 = 1e8;
 
-/// One workload's measurements: each forced algorithm's ns (infinite where not timed), the
-/// dispatcher's, the decision's, each algorithm's parts, and what settles the range ahead of them.
+/// One workload's measurements: Horner's and rect's forced ns (infinite where not timed), the
+/// decision's, each one's parts, and what the table says of the range.
 #[derive(Clone)]
 pub struct SeriesTiming {
     pub name: String,
     /// Held out of a fit.
     pub held: bool,
-    pub ns: [f64; 3],
-    pub auto: f64,
-    /// Binary splitting's tree without its finalize.
-    pub tree: f64,
+    pub ns: [f64; 2],
     /// The entry's own work, inside every forced time.
     pub entry: f64,
-    /// The decision at explicit knobs: shape, guards, equations.
+    /// The decision: the shape, the network's pick, and rect's block length where it picks rect.
     pub decide: f64,
-    /// Each algorithm's parts under the live knobs (rect's at the block length timed).
-    pub parts: [Option<Parts>; 3],
-    /// Binary splitting's parts at each gain of `GAINS`.
-    pub gained: Vec<Parts>,
+    /// Each one's parts under the live knobs (rect's at the block length timed).
+    pub parts: [Option<Parts>; 2],
     /// The small-series table's pick under the live knobs.
     pub small: Option<SeriesAlg>,
-    /// Whether each algorithm is in its area: a fit reads only those.
-    pub area: [bool; 3],
-    /// The guard's verdict under the live knobs, and the shape's two ratios.
-    pub guard: Guarded,
+    /// Whether each is in its area: a fit reads only those.
+    pub area: [bool; 2],
+    /// The shape's two ratios.
     pub rho: f64,
     pub beta: f64,
     /// `Shape::dials` and the table's class, for the dump.
@@ -100,7 +93,7 @@ impl SeriesTiming {
         Some(self.ns[i] - self.entry).filter(|v| v.is_finite() && *v > 0.0)
     }
 
-    // The fastest forced algorithm's time.
+    // The faster of the two's time (binary splitting is not timed here: it has no equation).
     fn best(&self) -> f64 {
         self.ns.iter().cloned().fold(f64::INFINITY, f64::min)
     }
@@ -142,7 +135,7 @@ fn most_terms(w: usize) -> u64 {
 }
 
 // A point between lo and hi in log scale, from a scatter's y in [1, 2).
-fn along(lo: f64, hi: f64, y: f64) -> u64 {
+pub(crate) fn along(lo: f64, hi: f64, y: f64) -> u64 {
     (lo * (hi / lo).powf(y.log2())).round() as u64
 }
 
@@ -191,10 +184,9 @@ fn family(from: usize, n: &dyn Fn(usize) -> usize, v: &mut impl Visit) {
     plain::<Big<40>, _>("bbp", "", Bbp::<Big<40>>::new, at(10), n(6), v);
 }
 
-// The fit's walk: each workload's parts and probes (each algorithm in its area, then with
-// `extras` the dispatcher's pick and the tree alone, then the entry's own work and the decision).
+// The fit's walk: each workload's parts and probes (Horner and rect, each in its area, then the
+// entry's own work and the decision).
 struct Timer<'p> {
-    extras: bool,
     probes: &'p mut Vec<Probe<'static>>,
     rows: Vec<SeriesTiming>,
 }
@@ -206,44 +198,22 @@ impl Visit for Timer<'_> {
         let ok = <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros);
         let shape = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
         let costs: Costs = shape.predictions_at(ok, &SeriesEq::read());
-        let mut env = SeriesEnv::read();
-        let parts = <C::Dyn as SeriesNode>::parts(&node, a, b, len, zeros, None, &env);
-        let gained = (0..GAINS)
-            .map(|i| {
-                env.par_gain = i as f64 / (GAINS - 1) as f64;
-                <C::Dyn as SeriesNode>::parts(&node, a, b, len, zeros, Some(1), &env)[2].expect("bin_split always runs")
-            })
-            .collect();
+        let parts = <C::Dyn as SeriesNode>::parts(&node, a, b, len, zeros, None, &SeriesEnv::read());
         let (rho, beta) = (shape.rho(), shape.beta());
-        let in_area = |alg: SeriesAlg| match alg {
-            SeriesAlg::Horner => !(ok.rect && rho > HORNER_TO.0 && shape.x_limbs() >= HORNER_TO.1),
-            SeriesAlg::Rect => rho >= RECT_FROM,
-            SeriesAlg::BinSplit => true,
-        };
-        let area = ALGS.map(|alg| costs.of(alg).is_some() && in_area(alg));
+        let in_area = [!(ok.rect && rho > HORNER_TO.0 && shape.x_limbs() >= HORNER_TO.1), rho >= RECT_FROM];
+        let area = [0, 1].map(|i| costs.of(ALGS[i]).is_some() && in_area[i]);
         let best = least(&costs);
         let ctx = Rc::new(ctx);
-        let mut ns = [f64::INFINITY; 3];
-        for (i, alg) in ALGS.into_iter().enumerate() {
-            let Some(pred) = costs.of(alg) else { continue };
-            if !(area[i] || self.extras) || pred > HOPELESS_NS || pred > 50.0 * best {
+        let mut ns = [f64::INFINITY; 2];
+        for i in 0..2 {
+            let Some(pred) = costs.of(ALGS[i]) else { continue };
+            if !area[i] || pred > HOPELESS_NS || pred > 50.0 * best {
                 continue;
             }
             ns[i] = 0.0; // timed: filled in from the probes' order
-            let (ctx, mut out) = (ctx.clone(), vec![0u64; len]);
+            let (ctx, mut out, alg) = (ctx.clone(), vec![0u64; len], ALGS[i]);
             self.probes.push(Probe::new("forced", move || {
                 black_box(series_eval_dyn_at(&*ctx, &mut out, alg));
-            }));
-        }
-        if self.extras {
-            let mut out = vec![0u64; len];
-            let auto_ctx = ctx.clone();
-            self.probes.push(Probe::new("auto", move || {
-                black_box(series_eval_dyn(&*auto_ctx, &mut out));
-            }));
-            let tree_ctx = ctx.clone();
-            self.probes.push(Probe::new("tree", move || {
-                black_box(bin_split_tree_at::<C::Dyn>(&tree_ctx.dyn_ctx(), a, b, true, SplitCutoffs::of::<C::Dyn>()));
             }));
         }
         let entry_ctx = ctx.clone();
@@ -258,15 +228,11 @@ impl Visit for Timer<'_> {
             name,
             held,
             ns,
-            auto: f64::INFINITY,
-            tree: f64::INFINITY,
             entry: 0.0,
             decide: 0.0,
             parts,
-            gained,
             small: <C::Dyn as SeriesNode>::small(&node, a, b, len, zeros).map(|s| s.0),
             area,
-            guard: <C::Dyn as SeriesNode>::guards(&node, a, b, len, zeros),
             rho,
             beta,
             dials: shape.dials(),
@@ -275,23 +241,26 @@ impl Visit for Timer<'_> {
     }
 }
 
-// A probe of the decision for a range: shape, guards and equations, knobs read beforehand.
+// A probe of the decision for a range: its shape, the network's inputs and its pick (and rect's
+// block length where it picks rect), the network read beforehand. What a decision costs does not
+// follow its weights, so the table is measured before a tune trains them.
 pub(crate) fn decide_probe<C: Series + 'static>(node: Rc<<C::Dyn as crate::utils::series::Node>::Ctx>, (a, b): (u64, u64), (len, zeros): (usize, usize)) -> Probe<'static> {
     let ok = <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros);
-    let (env, eq, guards) = (SeriesEnv::read(), SeriesEq::read(), SeriesGuards::read());
+    let (net, threads) = (crate::tuning::k::series::pick_net(), rayon::current_num_threads());
     Probe::new("decide", move || {
         let shape = <C::Dyn as SeriesNode>::shape(black_box(&node), a, b, len, zeros);
-        let g = shape.guards(ok, &guards);
-        black_box(shape.decide_with(ok, g, &env, &eq));
+        black_box(shape.decide_at(ok, net, threads));
     })
 }
 
-/// The family's timings and their noise. `report` also times the dispatcher and the tree, on
-/// points no tune takes; `cache` reads the times from a file that holds this set, else writes it.
+/// The family's timings and their noise: on the points a tune takes, or with `report` on points
+/// none does; `cache` reads the times from a file that holds this set, else writes it.
 pub fn timings(level: Level, report: bool, cache: Option<&std::path::Path>) -> (Vec<SeriesTiming>, Option<f64>) {
     let build = |probes: &mut Vec<Probe<'static>>| -> Vec<SeriesTiming> {
-        let mut timer = Timer { extras: report, probes, rows: Vec::new() };
-        family(if report { UNSEEN } else { 0 }, &|quick| WALK * level.fit_shapes(quick), &mut timer);
+        let mut timer = Timer { probes, rows: Vec::new() };
+        // BIGBITS_SERIES_FROM: a report on another stretch of the sequences.
+        let unseen = std::env::var("BIGBITS_SERIES_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(UNSEEN);
+        family(if report { unseen } else { 0 }, &|quick| WALK * level.fit_shapes(quick), &mut timer);
         timer.rows
     };
     let mut rows = build(&mut Vec::new());
@@ -312,10 +281,6 @@ pub fn timings(level: Level, report: bool, cache: Option<&std::path::Path>) -> (
             *v = timed.ns[at];
             at += 1;
         }
-        if report {
-            (r.auto, r.tree) = (timed.ns[at], timed.ns[at + 1]);
-            at += 2;
-        }
         (r.entry, r.decide) = (timed.ns[at], timed.ns[at + 1]);
         at += 2;
     }
@@ -325,8 +290,8 @@ pub fn timings(level: Level, report: bool, cache: Option<&std::path::Path>) -> (
     (rows, Some(timed.noise))
 }
 
-// `--timings FILE`: a line a workload (name, three forced times, dispatcher, tree, entry,
-// decision), so a change to the equations is read against the same measurements.
+// `--timings FILE`: a line a workload (name, the two forced times, entry, decision), so a change
+// to the equations is read against the same measurements.
 fn load(path: &std::path::Path, rows: &mut [SeriesTiming]) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else { return false };
     let lines: std::collections::HashMap<&str, Vec<f64>> = text
@@ -336,12 +301,12 @@ fn load(path: &std::path::Path, rows: &mut [SeriesTiming]) -> bool {
             Some((f.next()?, f.filter_map(|v| v.parse().ok()).collect()))
         })
         .collect();
-    if !rows.iter().all(|r| lines.get(r.name.as_str()).is_some_and(|v| v.len() == 7)) {
+    if !rows.iter().all(|r| lines.get(r.name.as_str()).is_some_and(|v| v.len() == 4)) {
         return false;
     }
     for r in rows {
         let v = &lines[r.name.as_str()];
-        (r.ns, r.auto, r.tree, r.entry, r.decide) = ([v[0], v[1], v[2]], v[3], v[4], v[5], v[6]);
+        (r.ns, r.entry, r.decide) = ([v[0], v[1]], v[2], v[3]);
     }
     true
 }
@@ -350,19 +315,19 @@ fn save(path: &std::path::Path, rows: &[SeriesTiming]) {
     use std::io::Write;
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
     for r in rows {
-        let _ = writeln!(f, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.name, r.ns[0], r.ns[1], r.ns[2], r.auto, r.tree, r.entry, r.decide);
+        let _ = writeln!(f, "{}\t{}\t{}\t{}\t{}", r.name, r.ns[0], r.ns[1], r.entry, r.decide);
     }
 }
 
 // Algorithm i's prices over its columns (`EQS`), fitted to its own times in its area on the
 // workloads `rows` takes; the other columns keep `base`'s prices. `tied` (into, from, weight)
-// prices `from` at `weight` times `into`. Trees split across the pool aren't fitted. Returns the
-// prices, the fit and the workload it misses most.
+// prices `from` at `weight` times `into`. Returns the prices, the fit and the workload it misses
+// most.
 fn fit_cols(t: &[SeriesTiming], i: usize, base: [f64; Parts::N], tied: Option<(usize, usize, f64)>, noise: Option<f64>, rows: Rows) -> ([f64; Parts::N], Fit, String) {
     let (alg, cols) = EQS[i];
     let (mut x, mut y, mut fixed, mut held, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for r in t {
-        if let (Some(p), Some(own)) = (r.parts[i].filter(|p| r.area[i] && p.wake == 0.0 && r.fitted(rows)), r.own(i)) {
+        if let (Some(p), Some(own)) = (r.parts[i].filter(|_| r.area[i] && r.fitted(rows)), r.own(i)) {
             let mut f = p.features();
             // A tied column is that much of the other's work.
             if let Some((into, from, weight)) = tied {
@@ -392,32 +357,14 @@ fn fit_cols(t: &[SeriesTiming], i: usize, base: [f64; Parts::N], tied: Option<(u
 /// The equations fitted to a set of timings.
 pub struct Fitted {
     pub eq: SeriesEq,
-    /// The parallel gain (and its index in `GAINS`); the trees split across the pool: (count, rms).
-    pub gain: f64,
-    pub gi: usize,
-    pub par: (usize, f64),
-    /// Horner's, rect's and binary splitting's fits, and each one's worst workload.
-    pub fits: [Fit; 3],
-    pub worst: [String; 3],
+    /// Horner's and rect's fits, and each one's worst workload.
+    pub fits: [Fit; 2],
+    pub worst: [String; 2],
 }
 
-// (count, relative rms) of the pool-split trees' predictions at gain g.
-fn par_rms<'a>(t: impl IntoIterator<Item = &'a SeriesTiming>, g: usize, prices: &[f64; Parts::N], wake: f64) -> (usize, f64) {
-    let e: Vec<f64> = t.into_iter().filter(|r| r.gained[0].wake != 0.0).filter_map(|r| r.own(2).map(|own| r.gained[g].ns_with(prices, wake) / own - 1.0)).collect();
-    (e.len(), rel_rms(&e))
-}
-
-/// Fits the three equations to the workloads `rows` takes: binary splitting on serial trees, then
-/// the gain that predicts the pool-split ones best (kept in each timing's parts), Horner, and
-/// rect on Horner's prices for the kernels they share.
-pub fn fit_equations(t: &mut [SeriesTiming], noise: Option<f64>, rows: Rows) -> Fitted {
-    let live = SeriesEq::read();
-    let (bin_split, fb, wb) = fit_cols(t, 2, [0.0; Parts::N], None, noise, rows);
-    let rms: Vec<(usize, f64)> = (0..GAINS).map(|g| par_rms(t.iter(), g, &bin_split, live.wake)).collect();
-    let gi = (0..GAINS).min_by(|&a, &b| rms[a].1.partial_cmp(&rms[b].1).unwrap()).unwrap();
-    for r in t.iter_mut() {
-        r.parts[2] = Some(r.gained[gi]);
-    }
+/// Fits the two equations to the workloads `rows` takes: Horner, and rect on Horner's prices for
+/// the kernels they share.
+pub fn fit_equations(t: &[SeriesTiming], noise: Option<f64>, rows: Rows) -> Fitted {
     // A two-limb pass is priced at the kernels' ratio times a one-limb pass.
     let pass2 = (col("mul1"), col("mul2"), crate::tuning::k::series::horner_pass2());
     let (horner, fh, wh) = fit_cols(t, 0, [0.0; Parts::N], Some(pass2), noise, rows);
@@ -425,122 +372,28 @@ pub fn fit_equations(t: &mut [SeriesTiming], noise: Option<f64>, rows: Rows) -> 
     let mut base = horner;
     (base[col("call")], base[col("step")]) = (0.0, 0.0);
     let (rect, fr, wr) = fit_cols(t, 1, base, None, noise, rows);
-    Fitted { eq: SeriesEq { horner, rect, bin_split, wake: live.wake }, gain: gi as f64 / (GAINS - 1) as f64, gi, par: rms[gi], fits: [fh, fr, fb], worst: [wh, wr, wb] }
-}
-
-// Each algorithm's predicted ns under `eq`.
-fn predict(r: &SeriesTiming, eq: &SeriesEq) -> [Option<f64>; 3] {
-    let prices = prices(eq);
-    [0, 1, 2].map(|i| r.parts[i].map(|p| p.ns_with(prices[i], eq.wake)))
-}
-
-// The dispatch's pick under `eq`: the live table's, else rect's guard, else the least prediction
-// (bin_split on a tie, as `Costs::pick`).
-fn pick(r: &SeriesTiming, eq: &SeriesEq) -> usize {
-    if let Some(alg) = r.small {
-        return ALGS.iter().position(|&a| a == alg).expect("one of the three");
-    }
-    if r.guard.rect_first {
-        return 1;
-    }
-    let ns = predict(r, eq);
-    let mut best = (2, ns[2].expect("bin_split always runs"));
-    for i in [1, 0] {
-        if let Some(v) = ns[i].filter(|&v| v <= best.1) {
-            best = (i, v);
-        }
-    }
-    best.0
-}
-
-// (mean, worst, of the summed time) lost by picks against each workload's fastest algorithm. A
-// pick that wasn't timed counts as 50 times the best.
-fn lost(t: &[&SeriesTiming], pick: impl Fn(&SeriesTiming) -> f64) -> (f64, f64, f64) {
-    if t.is_empty() {
-        return (0.0, 0.0, 0.0);
-    }
-    let got: Vec<f64> = t.iter().map(|r| Some(pick(r)).filter(|g| g.is_finite()).unwrap_or(50.0 * r.best())).collect();
-    let v: Vec<f64> = t.iter().zip(&got).map(|(r, g)| g / r.best() - 1.0).collect();
-    let total = got.iter().sum::<f64>() / t.iter().map(|r| r.best()).sum::<f64>() - 1.0;
-    (v.iter().sum::<f64>() / v.len() as f64, v.iter().cloned().fold(f64::MIN, f64::max), total)
-}
-
-// The guard sweep's loads: the family on points no fit or report takes.
-const GUARD_FROM: usize = UNSEEN / 2;
-// Turns a guard off: no ratio reaches it.
-const OFF: f64 = 1e9;
-
-type Load = Rc<dyn Fn() -> Probe<'static>>;
-
-// Loads run 50 us to 20 ms by their best prediction. The floor keeps the dispatch's own cost
-// out of the sweep: a short series is the table's to answer for, not a guard's.
-const GUARD_LOADS_NS: (f64, f64) = (5e4, 2e7);
-
-const GUARD_LOADS: usize = 20;
-
-// Collects the guard sweep's loads: the typed entry on every shape rect can sum at a rho of 1 or
-// more (where its guard can change the pick), bar those outside `GUARD_LOADS_NS`.
-impl Visit for Vec<Load> {
-    fn series<C: Series + 'static>(&mut self, _: String, ctx: C, w: usize, _: bool) {
-        let Some((zeros, len, (a, b))) = framed(&ctx, w) else { return };
-        let node = ctx.dyn_ctx();
-        let ok = <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros);
-        let shape = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
-        let best = least(&<C::Dyn as SeriesNode>::costs(&node, a, b, len, zeros, None));
-        let timed = (GUARD_LOADS_NS.0..=GUARD_LOADS_NS.1).contains(&best);
-        if !(timed && ok.rect && shape.rho() >= 1.0) {
-            return;
-        }
-        let ctx = Rc::new(ctx);
-        self.push(Rc::new(move || {
-            let (ctx, mut out) = (ctx.clone(), vec![0u64; len]);
-            Probe::new("auto", move || {
-                black_box(series_eval_dyn(&*ctx, &mut out));
-            })
-        }));
-    }
-}
-
-/// Rect's guard: its rho and its narrowest x, each swept on the dispatcher's entry over up to
-/// `GUARD_LOADS` of the shapes found, under the equations in force.
-fn sweep_guards(level: Level, out: &mut Vec<Tuned>) {
-    let mut found: Vec<Load> = Vec::new();
-    family(GUARD_FROM, &|quick| 8 * quick, &mut found);
-    // The loads timed, spread evenly through those found.
-    let (n, k) = (found.len(), GUARD_LOADS.min(found.len()));
-    let all: Vec<usize> = (0..k).collect();
-    let rhos: Vec<Value> = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, OFF].into_iter().map(Value::Float).collect();
-    for (path, cands) in [("series.rect_rho", rhos), ("series.rect_x_limbs", ints(&[2, 4, 8, 16, 32, 64]))] {
-        if k > 0 {
-            keep("series", out, param_sweep(level, path, &all, &cands, &|w, c, _| with_knob(path, c, found[w * n / k]())));
-        }
-    }
+    Fitted { eq: SeriesEq { horner, rect }, fits: [fh, fr], worst: [wh, wr] }
 }
 
 // A tune's timings, their noise and its first fits' held-out rms: first phase to second.
-type Kept = (Vec<SeriesTiming>, Option<f64>, [f64; 3]);
+type Kept = (Vec<SeriesTiming>, Option<f64>, [f64; 2]);
 
 thread_local! {
     static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
 }
 
-// The equations' prices and the parallel gain as tuned values, set live. `said` gives a fit's evidence.
+// The equations' prices as tuned values, set live. `said` gives a fit's evidence.
 fn keep_fitted(f: &Fitted, said: &dyn Fn(usize, &Fit, &str) -> String, out: &mut Vec<Tuned>) {
-    const WHAT: [&str; 3] = ["Horner forced", "rect forced, on Horner's prices for the kernels they share", "binary splitting forced, serial trees"];
+    const WHAT: [&str; 2] = ["Horner forced", "rect forced, on Horner's prices for the kernels they share"];
     for (i, prices) in prices(&f.eq).into_iter().enumerate() {
         let ((alg, cols), what) = (EQS[i], WHAT[i]);
         // A column's knob: `series.<alg>_ns_<column>`.
         let key = |c: &usize| crate::tuning::knob(&format!("series.{alg}_ns_{}", Parts::NAMES[*c])).expect("every fitted column has its knob").name;
         let keys: Vec<&'static str> = cols.iter().map(key).collect();
-        let evidence = said(i, &f.fits[i], &format!("{what}, where it competes")) + &f.fits[i].dropped_text(&keys);
+        let evidence = said(i, &f.fits[i], &format!("{what}, in its area")) + &f.fits[i].dropped_text(&keys);
         for (&c, &key) in cols.iter().zip(&keys) {
             keep("series", out, Tuned { key, value: Value::Float(prices[c]), evidence: evidence.clone() });
         }
-    }
-    let evidence = format!("the gain under which the serial trees' prices predict the {} trees that split across the pool best: relative rms {:.1}%", f.par.0, 100.0 * f.par.1);
-    // No pool-split tree: nothing to read the gain from.
-    if f.par.0 != 0 {
-        keep("series", out, Tuned { key: "bin_split_par_gain", value: Value::Float(f.gain), evidence });
     }
 }
 
@@ -581,29 +434,30 @@ fn pass2_ratio(level: Level) -> Option<Tuned> {
     Some(Tuned { key: "horner_pass2", value: Value::Float((two.beta[0] / one.beta[0]).clamp(1.0, 16.0)), evidence })
 }
 
-/// First phase: the equations fitted to the family, on the series the rule on tables would leave
-/// them one by one (`Rows::Share`). The table is measured under this fit, which carries no verdict.
+/// First phase: Horner's and rect's equations fitted to the family, on the series the rule on
+/// tables would leave the decision one by one (`Rows::Share`). The table is measured under this
+/// fit (its rect cells run at the block length it gives), which carries no verdict.
 pub fn tune(level: Level) -> Vec<Tuned> {
     let saved = crate::tuning::snapshot();
     let mut out = Vec::new();
     let share = tables::share();
-    let (mut t, noise) = timings(level, false, None);
+    let (t, noise) = timings(level, false, None);
     // After the timings: as a tune's first measurement both kernels read 1.85x slow.
     if let Some(ratio) = pass2_ratio(level) {
         keep("series", &mut out, ratio);
     }
-    let f = fit_equations(&mut t, noise, Rows::Share(share));
+    let f = fit_equations(&t, noise, Rows::Share(share));
     let (read, all) = (t.iter().filter(|r| r.read(share)).count(), t.len());
     let said = |_: usize, fit: &Fit, what: &str| {
         format!(
-            "a first fit, which the table is measured under (fitted again after it, on the series it leaves to the equations): {} shapes, held out {:.1}% ({what}; of the {read} of {all} synthetic series whose decision is within {:.0}% of the call)",
+            "a first fit, which the table is measured under (fitted again after it, on the series it hands on): {} shapes, held out {:.1}% ({what}; of the {read} of {all} synthetic series whose decision is within {:.0}% of the call)",
             fit.n,
             100.0 * fit.judged(),
             100.0 * share
         )
     };
     keep_fitted(&f, &said, &mut out);
-    let first = [0, 1, 2].map(|i| f.fits[i].judged());
+    let first = [0, 1].map(|i| f.fits[i].judged());
     KEPT.with(|k| *k.borrow_mut() = Some((t, noise, first)));
     crate::tuning::restore(&saved);
     out
@@ -618,8 +472,9 @@ impl Visit for std::collections::HashMap<String, Option<SeriesAlg>> {
 }
 
 /// Second phase, once `series.small` is in force: the equations fitted again from the first
-/// phase's timings on the series the table leaves them (`Rows::Table`), then rect's guard. A fit
-/// above the line reads NOISY (the model was revised once). Nothing without a first phase.
+/// phase's timings on the series the table leaves them (`Rows::Table`), then the pick network
+/// trained under them (rect is timed at the block length they give). A fit above the line reads
+/// NOISY (the model was revised once). Nothing without a first phase.
 pub fn tune_late(level: Level) -> Vec<Tuned> {
     let Some((mut t, noise, first)) = KEPT.with(|k| k.borrow_mut().take()) else { return Vec::new() };
     let saved = crate::tuning::snapshot();
@@ -630,14 +485,14 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
     for r in t.iter_mut() {
         r.small = named[&r.name];
     }
-    let f = fit_equations(&mut t, noise, Rows::Table);
+    let f = fit_equations(&t, noise, Rows::Table);
     let (read, all, share) = (t.iter().filter(|r| r.fitted(Rows::Table)).count(), t.len(), tables::share());
     // What the two rules differ by.
     let taken = t.iter().filter(|r| r.read(share) && !r.fitted(Rows::Table)).count();
     let handed = t.iter().filter(|r| !r.read(share) && r.fitted(Rows::Table)).count();
     let said = |i: usize, fit: &Fit, what: &str| {
         format!(
-            "{} ({what}; the {read} of {all} synthetic series series.small names no algorithm for, the calls the equations are read for: the table takes {taken} whose own decision is within {:.0}% of the call and hands on {handed} past it; the first fit, on the series within it, read {:.1}% held out; the entry's own work taken off{})",
+            "{} ({what}; the {read} of {all} synthetic series series.small names no algorithm for, where rect's block length is read from these equations: the table takes {taken} whose own decision is within {:.0}% of the call and hands on {handed} past it; the first fit, on the series within it, read {:.1}% held out; the entry's own work taken off{})",
             fit.evidence_revised(),
             100.0 * share,
             100.0 * first[i],
@@ -645,7 +500,10 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         )
     };
     keep_fitted(&f, &said, &mut out);
-    sweep_guards(level, &mut out);
+    match super::series_net::report(level, false, None) {
+        Ok(t) => keep("series", &mut out, Tuned { key: "pick_net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Err(e) => eprintln!("the series' pick network: {e}"),
+    }
     crate::tuning::restore(&saved);
     out
 }
@@ -831,150 +689,73 @@ pub fn small_table(level: Level) -> (Vec<u32>, String) {
     (t, ev)
 }
 
-// One set's lines: the picks' loss, each equation's rms under `eq`, and the costliest picks.
+// One set's line: each equation's relative rms against its algorithm's own times, under `eq`.
 fn show(label: &str, t: &[&SeriesTiming], eq: &SeriesEq) {
-    let l = lost(t, |r| r.ns[pick(r, eq)]);
-    // Each equation's relative rms against its algorithm's own times.
-    let e = [0, 1, 2].map(|i| rel_rms(&t.iter().filter_map(|r| Some(predict(r, eq)[i]? / r.own(i)? - 1.0)).collect::<Vec<f64>>()));
-    println!(
-        "    {label:<16} picks lose mean {:.2}%, worst {:.1}%, {:.2}% of the total time; rms Horner {:.1}%, rect {:.1}%, bin_split {:.1}%",
-        100.0 * l.0, 100.0 * l.1, 100.0 * l.2, 100.0 * e[0], 100.0 * e[1], 100.0 * e[2]
-    );
-    let mut worst: Vec<(f64, &SeriesTiming)> = t.iter().map(|r| (r.ns[pick(r, eq)] / r.best() - 1.0, *r)).collect();
-    worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    for (loss, r) in worst.iter().take(4).filter(|w| w.0 > 0.05) {
-        let pred: Vec<String> = predict(r, eq).iter().map(|p| p.map_or("-".into(), |v| format!("{v:.0}"))).collect();
-        println!(
-            "      {}: picks {:?}{}, {:.0}% over; ns H {:.0} R {:.0} B {:.0} (entry {:.0}, decision {:.0}); predicted {} / {} / {}",
-            r.name, ALGS[pick(r, eq)], if r.small.is_some() { " (the table)" } else { "" }, 100.0 * loss, r.ns[0], r.ns[1], r.ns[2], r.entry, r.decide, pred[0], pred[1], pred[2]
-        );
-    }
+    let prices = prices(eq);
+    let e = [0, 1].map(|i| {
+        let v: Vec<f64> = t.iter().filter_map(|r| Some(r.parts[i]?.ns_with(prices[i]) / r.own(i)? - 1.0)).collect();
+        (v.len(), rel_rms(&v))
+    });
+    println!("    {label:<12} rms Horner {:.1}% over {}, rect {:.1}% over {}", 100.0 * e[0].1, e[0].0, 100.0 * e[1].1, e[1].0);
 }
 
-// The entry's own loss on a set, by the fastest algorithm's time, and its two worst workloads.
-fn show_entry(t: &[&SeriesTiming]) {
-    let l = lost(t, |r| r.auto);
-    println!("    the entry itself: mean {:.2}%, worst {:.1}%, {:.2}% of the total time   (its dispatch included)", 100.0 * l.0, 100.0 * l.1, 100.0 * l.2);
-    let bands: Vec<String> = [(0.0, 1e3, "under 1 us"), (1e3, 1e4, "1-10 us"), (1e4, 1e5, "10-100 us"), (1e5, f64::INFINITY, "past 100 us")]
-        .iter()
-        .filter_map(|&(lo, hi, what)| {
-            let v: Vec<f64> = t.iter().filter(|r| (lo..hi).contains(&r.best())).map(|r| r.auto / r.best() - 1.0).collect();
-            (!v.is_empty()).then(|| format!("{what} {:.1}% ({})", 100.0 * (v.iter().sum::<f64>() / v.len() as f64), v.len()))
-        })
-        .collect();
-    println!("      by the fastest algorithm's time: {}", bands.join(", "));
-    let mut worst: Vec<&SeriesTiming> = t.to_vec();
-    worst.sort_by(|a, b| (b.auto / b.best()).partial_cmp(&(a.auto / a.best())).unwrap());
-    for r in worst.iter().take(2).filter(|r| r.auto / r.best() > 1.1) {
-        let ran = r.small.map_or("the equations".to_string(), |alg| format!("the table: {alg:?}"));
-        println!("      {}: the entry {:.0} ns against {:.0} ({ran}); ns H {:.0} R {:.0} B {:.0}", r.name, r.auto, r.best(), r.ns[0], r.ns[1], r.ns[2]);
-    }
-}
-
-/// `cargo tune series`, on workloads no tune fitted: the equations fitted now on the half not
-/// held out; on each half the time lost by the picks under the live and the fitted equations and
-/// by the entry; the same where the table decides; and what other shares would leave the equations.
+/// `cargo tune series`, on workloads no tune fitted: Horner's and rect's equations, which the
+/// entry reads for rect's block length (its pick is the network's: `series --net`), fitted now on
+/// the half not held out; each one's rms on each half under the live prices and the fitted; and
+/// the decision's share of the call.
 pub fn report(level: Level, cache: Option<&std::path::Path>) {
     let here = tables::share();
-    // The table in force was measured at the rule's share: under another, a series is the equations' by its own decision.
+    // The table in force was measured at the rule's share: under another, a series is the
+    // decision's by its own cost.
     let rows = if here == tables::SHARE { Rows::Table } else { Rows::Share(here) };
-    println!("the series equations ({}), on the synthetic family", level.name());
-    let (mut all, noise) = timings(level, true, cache);
-    // The workloads the equations are read for, held out or fitted.
-    fn of(t: &[SeriesTiming], rows: Rows, held: bool) -> Vec<&SeriesTiming> {
-        t.iter().filter(|r| r.fitted(rows) && r.held == held).collect()
-    }
-    // `fit_equations` sets the trees' parts to its gain's: the live equations read this copy.
-    let (live, as_live) = (SeriesEq::read(), all.clone());
-    let f = fit_equations(&mut all, noise, rows);
+    println!("the series' equations ({}): Horner's and rect's, on the synthetic family", level.name());
+    let (all, noise) = timings(level, true, cache);
+    let live = SeriesEq::read();
+    let f = fit_equations(&all, noise, rows);
     let read: Vec<&SeriesTiming> = all.iter().filter(|r| r.fitted(rows)).collect();
-    let tabled: Vec<&SeriesTiming> = all.iter().filter(|r| !r.fitted(rows)).collect();
-    match rows {
-        Rows::Table => println!(
-            "{} workloads: the equations are read for {} (series.small names no algorithm for them), and the table has the other {}; by its own decision alone ({:.0}% of the call) the table takes {} that are within it and hands on {} past it",
-            all.len(),
-            read.len(),
-            tabled.len(),
-            100.0 * here,
-            tabled.iter().filter(|r| r.read(here)).count(),
-            read.iter().filter(|r| !r.read(here)).count()
-        ),
-        Rows::Share(_) => println!(
-            "{} workloads: the equations are read for {} (the decision within {:.0}% of the call), and a table at that share has the other {}",
-            all.len(),
-            read.len(),
-            100.0 * here,
-            tabled.len()
-        ),
-    }
-    let settled = |f: &dyn Fn(&SeriesTiming) -> bool| all.iter().filter(|r| f(r)).count();
     println!(
-        "  as the dispatch stands: the small-series table takes {} and the rect guard {}",
-        settled(&|r| r.small.is_some()),
-        settled(&|r| r.small.is_none() && r.guard.rect_first)
+        "{} workloads: the table names an algorithm for {}; the other {} are the network's to pick for, and rect's block length there is these equations'",
+        all.len(),
+        all.len() - read.len(),
+        read.len()
     );
     let named = |cols: &[usize], prices: &[f64; Parts::N]| -> String {
         cols.iter().map(|&c| format!("{} {:.4}", Parts::NAMES[c], prices[c])).collect::<Vec<_>>().join(", ")
     };
-    println!("where the equations are read:");
     for (i, prices) in prices(&f.eq).into_iter().enumerate() {
-        println!("  fitted now, {:?}: {}\n    {}", ALGS[i], f.fits[i].evidence_revised(), named(EQS[i].1, prices));
-    }
-    let held_par = par_rms(of(&all, rows, true), f.gi, &f.eq.bin_split, live.wake);
-    if f.par.0 + held_par.0 != 0 {
-        println!(
-            "  trees that split across the pool: gain {:.2} a thread; rms {:.1}% over {} fitted, {:.1}% over {} held out",
-            f.gain, 100.0 * f.par.1, f.par.0, 100.0 * held_par.1, held_par.0
-        );
+        println!("  fitted now, {:?}: {}{}\n    {}", ALGS[i], f.fits[i].evidence_revised(), f.worst[i], named(EQS[i].1, prices));
     }
     for (name, held) in [("fitted set", false), ("held-out set", true)] {
-        let t = of(&all, rows, held);
-        let wins: Vec<usize> = (0..3).map(|i| t.iter().filter(|r| r.ns[i] == r.best()).count()).collect();
-        println!("  {name} ({} workloads; fastest: Horner {}, rect {}, bin_split {}):", t.len(), wins[0], wins[1], wins[2]);
+        let t: Vec<&SeriesTiming> = read.iter().cloned().filter(|r| r.held == held).collect();
+        println!("  {name} ({} workloads):", t.len());
+        show("live prices", &t, &live);
         show("fitted now", &t, &f.eq);
     }
-    // Other shares on the same timings: the equations' own picks, no table.
-    println!("  the rule's number, on these timings (each share's equations fitted to the workloads whose own decision is within it; a table is taken to pick the fastest):");
-    let mut again: Vec<SeriesTiming> = Vec::new();
-    for share in tables::OTHER_SHARES.into_iter().chain([f64::INFINITY]) {
-        again.clear();
-        again.extend(all.iter().map(|r| SeriesTiming { small: None, ..r.clone() }));
-        let g = fit_equations(&mut again, noise, Rows::Share(share));
-        let read: Vec<&SeriesTiming> = again.iter().filter(|r| r.read(share) && r.held).collect();
-        let lost_ns: f64 = read.iter().map(|r| Some(r.ns[pick(r, &g.eq)]).filter(|v| v.is_finite()).unwrap_or(50.0 * r.best()) - r.best()).sum();
-        let held_ns: f64 = again.iter().filter(|r| r.held).map(|r| r.best()).sum();
-        let l = lost(&read, |r| r.ns[pick(r, &g.eq)]);
+    // The decision against the call, by the faster of the two timed.
+    let share: Vec<f64> = read.iter().filter(|r| r.best().is_finite()).map(|r| r.decide / r.best()).collect();
+    if !share.is_empty() {
         println!(
-            "    {:>4}: read for {:>3} of {} workloads; held out Horner {:.1}%, rect {:.1}%, bin_split {:.1}%; their picks lose mean {:.2}%, worst {:.1}% ({:.2}% of all the workloads' time)",
-            if share.is_finite() { format!("{:.0}%", 100.0 * share) } else { "all".into() },
-            again.iter().filter(|r| r.read(share)).count(),
-            again.len(),
-            100.0 * g.fits[0].judged(),
-            100.0 * g.fits[1].judged(),
-            100.0 * g.fits[2].judged(),
-            100.0 * l.0,
-            100.0 * l.1,
-            100.0 * lost_ns / held_ns
+            "  the decision is {:.1}% of the call on average over {} of them and {:.1}% at most (against the faster of Horner and rect: binary splitting is not timed here)",
+            100.0 * share.iter().sum::<f64>() / share.len() as f64,
+            share.len(),
+            100.0 * share.iter().cloned().fold(0.0, f64::max)
         );
     }
     if verbose() {
         let mut tsv: Vec<String> = Vec::new();
         for r in all.iter() {
-            let pred = predict(r, &f.eq);
-            for i in 0..3 {
+            for (i, prices) in prices(&f.eq).into_iter().enumerate() {
                 if let (Some(p), Some(own)) = (r.parts[i], r.own(i)) {
                     let cols: Vec<String> = p.features().iter().map(|v| format!("{v}")).collect();
                     tsv.push(format!(
-                        "{}\t{}\t{}\t{:?}\t{own}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{:?}\t{own}\t{}\t{}\t{}\t{}\t{}\t{}",
                         if r.fitted(rows) { "read" } else { "table" },
                         if r.held { "held" } else { "fit" },
                         r.name,
                         ALGS[i],
-                        r.tree,
-                        pred[i].unwrap_or(f64::NAN),
+                        p.ns_with(prices),
                         r.decide,
                         cols.join("\t"),
-                        p.wake,
                         r.rho,
                         r.beta,
                         r.area[i] as u8
@@ -982,45 +763,7 @@ pub fn report(level: Level, cache: Option<&std::path::Path>) {
                 }
             }
         }
-        let head = format!("region\tset\tname\talg\tns\ttree\tpred\tdecide\t{}\twake\trho\tbeta\tarea", Parts::NAMES.join("\t"));
+        let head = format!("region\tset\tname\talg\tns\tpred\tdecide\t{}\trho\tbeta\tarea", Parts::NAMES.join("\t"));
         dump("series_parts.tsv", &format!("{head}\n{}\n", tsv.join("\n")));
     }
-    if verbose() {
-        // A row a workload: its numbers, times, and the table's and the equations' picks.
-        let mut tsv = vec![format!("name\theld\tclass\t{}\trho\tbeta\thorner\trect\tbin_split\tentry\tdecide\tauto\ttable\tequations\tcan", Shape::DIALS.join("\t"))];
-        for r in &as_live {
-            let dials: Vec<String> = r.dials.iter().map(|v| format!("{v}")).collect();
-            let bare = SeriesTiming { small: None, ..r.clone() };
-            tsv.push(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                r.name,
-                r.held as u8,
-                r.class.map_or(-1, |c| c as i64),
-                dials.join("\t"),
-                r.rho,
-                r.beta,
-                r.ns[0],
-                r.ns[1],
-                r.ns[2],
-                r.entry,
-                r.decide,
-                r.auto,
-                r.small.map_or(-1, |alg| ALGS.iter().position(|&a| a == alg).expect("one of the three") as i64),
-                pick(&bare, &live),
-                // Which algorithms can sum the range.
-                (0..3).map(|i| (r.parts[i].is_some() as u8) << i).sum::<u8>()
-            ));
-        }
-        dump("series_workloads.tsv", &(tsv.join("\n") + "\n"));
-    }
-    for (name, held) in [("fitted set", false), ("held-out set", true)] {
-        println!("  {name}:");
-        let t = of(&as_live, rows, held);
-        show("live equations", &t, &live);
-        show_entry(&t);
-    }
-    let t: Vec<&SeriesTiming> = as_live.iter().filter(|r| !r.fitted(rows)).collect();
-    println!("where the table decides ({} workloads):", t.len());
-    show("the live table", &t, &live);
-    show_entry(&t);
 }

@@ -197,7 +197,10 @@ where a merge's shift disagrees with zero mod a digit) and the products apart. `
 dispatch` reads it at 3.7% of a call on average (3.6% with the plain products), past 5% at 16
 of the 78 indices that read the equations (13), worst 22% on 16 terms of a 600-limb BBP
 frame. (4.0% and 21 since rect's powers are priced through the batch's pick too, 2026-11-20:
-a round's price at each of rect's three candidate block lengths.) The `series` retune's table is where an index whose decision is dear gets a pick of
+a round's price at each of rect's three candidate block lengths.) **Since 2026-11-23 no
+merge is priced in a decision**: the pick is a network's, and what is left of this cost is a
+round of rect's powers at its three candidate block lengths, where the pick is rect
+("Dynamic dispatch"). The `series` retune's table is where an index whose decision is dear gets a pick of
 its own.
 
 **Merges and finalize.** `Family::products` lists a merge's products (Hyper: P = lp·rq·2^(…) +
@@ -357,42 +360,54 @@ only for the Hyper nodes.
 
 1. **The small-series table** `series.small` (`SeriesNode::small`). Row = kind × 16 + the frame's
    octave (`small_frame`, 16 buckets to 65535 limbs); change points run over the terms; a cell is
-   Horner, rect, binary splitting or "the equations" (`SMALL_PICKS`). A kind (`small_class`,
-   `SMALL_KINDS` = 8) is the family and x's width: BBP, Engel, and Hyper with no x, an x to a limb,
-   of 2 limbs, 3–16, 17–32, more. Coefficients past 64 bits have no class. The pick is checked
-   against the range's own eligibility and falls to the equations otherwise, so any valid table is
-   correct; rect's block length under a table pick is still the model's. The default table hands
-   everything to the equations. 232 change points in the preset.
-2. **Rect's guard** (`Shape::guards` at explicit `SeriesGuards`, `Shape::decide_at`): rect outright,
-   at the balance block length, where rho reaches `series.rect_rho` (32) and x has at least
-   `series.rect_x_limbs` (16) limbs. There is no guard on beta.
-3. **The least fitted prediction** (`costs` → a `Costs` of each eligible algorithm's ns; `pick`).
+   Horner, rect, binary splitting or "the network" (`SMALL_PICKS`' last, which hands the call
+   on). A kind (`small_class`, `SMALL_KINDS` = 8) is the family and x's width: BBP, Engel, and
+   Hyper with no x, an x to a limb, of 2 limbs, 3–16, 17–32, more. Coefficients past 64 bits
+   have no class. The pick is checked against the range's own eligibility and falls to the
+   network otherwise, so any valid table is correct; rect's block length under a table pick is
+   still its equation's. The default table hands everything on.
+2. **The pick network** `series.pick_net` (`Shape::decide_at(ok, net, threads)`, since
+   2026-11-23): the shape's 26 inputs (`Shape::inputs`, named by `Shape::INPUTS` in ten groups,
+   `INPUT_GROUPS`) to 32 ReLU units to a logit an algorithm (`utils::net::pick`), and the pick
+   is the greatest logit among the algorithms that can sum the range. The mask is outside the
+   network, so any finite weights are a valid value: a wrong network is slow, never wrong. The
+   thread count is an input (`rayon::current_num_threads()` where the call is: 1 in a pool of
+   one). When the pick is rect its block length is `Shape::rect_len`'s, from rect's equation.
+   The inputs: the kind as three flags; the terms, the frame's limbs and its zero limbs; the two
+   shifts; x's bits and limbs; q's, r's and p's bits and the two mean logarithms; q's logarithm
+   at the range's two Gauss points, the bits of its product, whether the first q is 1; the
+   exact fraction's three widths; whether the kind is signed; the frame's and P's places in
+   their octaves (`utils::net::octave`); the thread count. Sizes go in as `plog2(v + 1)`.
+
+Until 2026-11-23 the second step was a guard on rho for rect and then the least of three
+fitted predictions; binary splitting's equation and the guard went with that comparison
+(`nn_dispatch.md`, "The build"; the code is in git history).
 
 The two ratios of a shape: **rho** (`Shape::rho`) is x's bits over the bits a term fixes (the
 frame's bits over the terms); **beta** (`Shape::beta`) is the exact fraction's width (the tree's P)
 over the frame. Rect against Horner follows rho; binary splitting follows beta. A bit-burst chunk
 has rho 0.5–1 and beta 1–2 by construction, the triple point where the runner-up is a median 1.21×
-from the winner: exp's and ln's chunks are the hardest place to dispatch and the least informative
-to fit on.
+from the winner: exp's and ln's chunks are the hardest place to dispatch.
 
-### The equations
+### The equations that stay
 
-One equation an algorithm (`SeriesEq`): the algorithm's own `Parts`, read off its kernel
-(`Shape::horner_parts`, `rect_parts`, `bin_split_parts`), times fitted prices. `Parts` has thirteen
-columns (`Parts::N`). Multi-limb products are priced in ns by mul's equations (`MulEq::mul_ns`); a
-high product by `SeriesEnv::hi`, which follows `hi_mul_dyn` (a `mul_prim` pass for a one-limb
-operand, `HiEq` up to `mul.dyn_partial_mul`, the guarded product above); finalize's division by
-`dyn_div_best`. A full product with a one- or two-limb side is a `mul_prim`/`mul_prim2` pass, not
-schoolbook's equation, which is fitted from 10 limbs.
+Horner's and rect's (`SeriesEq`), read for **rect's block length** and nothing else: the
+algorithm's own `Parts`, read off its kernel (`Shape::horner_parts`, `rect_parts`), times fitted
+prices. `Parts` has thirteen columns (`Parts::N`; `division` and `alloc` were binary splitting's
+and are unused, kept so the fitted columns keep their places). Multi-limb products are priced
+in ns by mul's equations (`MulEq::mul_ns`); a high product by `SeriesEnv::hi`, which follows
+`hi_mul_dyn` (a `mul_prim` pass for a one-limb operand, `HiEq` up to `mul.dyn_partial_mul`, the
+guarded product above). A full product with a one- or two-limb side is a `mul_prim`/`mul_prim2`
+pass, not schoolbook's equation, which is fitted from 10 limbs.
 
 | Algorithm | Prices (`series.<alg>_ns_*`) |
 |---|---|
 | Horner (8) | product, div1, div2, mul1, light, term, call, step |
 | Rect (5) | product, div1, add, term, one |
-| Binary splitting (12) | product, division, div1, div2, mul1, mul2, add, light, term, call, alloc, step |
 
 plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`; measured on
-`mul_prim2` against `mul_prim`, 3.46) and `series.bin_split_par_gain` (0.3 on the 8-thread pool).
+`mul_prim2` against `mul_prim`, 3.46). Rect's equation takes Horner's prices for the kernels
+they share, which is why Horner's is still fitted.
 
 - **Horner.** Per group a division by Q over the frame at the group's shallowest term
   (`Shape::groups`). For a q of one size the groups are whole (`whole_group`), taken from the deep
@@ -414,32 +429,26 @@ plus `series.horner_pass2` (a two-limb pass is priced at this ratio times `mul1`
   Per block but the deepest a high product by the block's power at that power's significant limbs,
   ceil(j·bits(x)/64) for power j (`power_step`, `power_limbs`); per group a division and a product
   by R at the group's own frame; per term its weight times its power over the lesser of the power's
-  limbs and the limbs under the term's bit, once plus `spill` of a second pass. Rect takes Horner's
-  prices for the kernels they share and fits its own for the rest. Its groups end at its blocks
-  (`group_of`). Its block length is the fastest predicted of three candidates (`Shape::rect_len`:
-  the a/m + b·m balance, 1, and the length whose power fills the accumulator).
-- **Binary splitting.** The parts walk the tree `bin_split_tree_at` builds, level by level: each
-  merge at its children's part sizes, as the merge runs it (`SeriesEnv::fused`: the batch
-  dispatcher's price of the merge's forms past its floor, each product's own and the merge's
-  sum under it; "A dynamic merge is one batch"), each leaf's passes over parts that grow, and
-  finalize (division's equations, or `div1`/`div2` a quotient limb by a Q of one or two limbs:
-  Knuth's equation reads 27% high at two). An x-leaf's terms are `step`s. A tree wide enough to
-  split has each level's work divided by 1 + gain·(threads − 1) and pays one wake
-  (`bin_split.dyn_wake_ns`) at a caller's top level.
+  limbs and the limbs under the term's bit, once plus `spill` of a second pass. Its groups end at
+  its blocks (`group_of`). **Its block length is the fastest predicted of three candidates**
+  (`Shape::rect_len`: the a/m + b·m balance, 1, and the length whose power fills the
+  accumulator). That choice is to become a network's own piece later (the user, 2026-11-22: "a
+  more intricate problem that needs more attention").
 - **One model of a group's size** for Horner and rect: `Shape::group_room`, `whole_group`,
   `group_count`.
 
-Held out in the preset: Horner 3.4%, rect 2.7%, binary splitting 3.6%. On 960 unseen series the
-equations' picks lose 0.07% and 0.02% on the mean (worst 12.4%), the entry 2.9% and 2.3%. In
-the retune of 2026-11-20 (`series` version 10, in the preset since: the merges one batch
-and rect's powers rounds): Horner 3.2%, binary splitting 4.4%, and rect 6.3%, marked NOISY
-(`tuning_implementation.md`, "What is left", 19, l); the unseen series were not timed again.
+In the retune of 2026-11-20 (the preset's `[series]`, version 10, which no build reads since
+the section went to 11): Horner 3.2% held out and rect 6.3%, marked NOISY
+(`tuning_implementation.md`, "What is left", 19, l).
 
-**What a decision costs.** 40–60 ns for a BBP or Engel range, 55–230 for a Hyper one up to 64
-limbs, more where rect is predicted or binary splitting's tree is walked (200–570 ns at a high
-beta). It is kept down by not predicting what can't matter and by closed forms; `sum_sampled` is
-left for the guarded tier, rect's blocks and leaf products past schoolbook. The table exists
-because this was 22% of a series under 1 µs.
+**What a decision costs.** The shape and the network: measured as the table's builder times it
+(`decide_probe`), and where rect is picked the three candidates of its block length besides. On
+a quick tune of 2026-11-23 (functional, the machine busy) `cargo tune dispatch` read it at 2.7%
+of a call on average over the indices the table hands on, past 5% at 10 of them, all frames of
+2 limbs that no one algorithm serves (3.4% and 14 under the equations). The thorough tune of
+2026-11-30, on a steady machine, read 2.6% on average, past 5% at 12 indices, the worst BBP
+series of 64 to 128 terms in frames of 2 to 4 limbs (21.6%, 19.2%, 13.5%), each one the table
+hands on itself because no one algorithm serves its kind (`nn_dispatch.md`, "The final tune").
 
 ## Static nodes
 
@@ -465,32 +474,54 @@ Approximate, like every static decision. `SeriesNode::TABLED` is false: no table
   bits: size and no convergence), `Den<LQ>` (an LQ-bit q over r = 1), `Fact` (q(n) = n), and for BBP
   `Odd` and `Big<LQ>`. Never put `Exp` or `ATanh` back into the section's fits, sweeps or gate
   items.
-- Shapes are scattered over (frame, terms) and, with an x, (frame, terms, x's bits); frames 4–1024
-  limbs. Each algorithm is timed where it competes and some way past (`RECT_FROM`, `HORNER_TO`).
+- **The equations' shapes** are scattered over (frame, terms) and, with an x, (frame, terms, x's
+  bits); frames 4–1024 limbs. Horner and rect are timed in their areas (`RECT_FROM`,
+  `HORNER_TO`), bar where one is predicted past 50 times the other. Binary splitting is not
+  timed for the fits: it has no equation.
 - The table is measured on the kind's **members** (`member_cell`, 72 synthetic series), each summed
   by every algorithm that can, forced, with the decision timed beside them (`decide_probe`). A cell
-  is the pick that costs its members least together, and **reading the equations is one of the
-  picks**. A row ends where the decision is within the share of every member.
-- The section fits twice from one set of timings: first on the series whose own decision is within
-  the share, then, after the table, on what the table leaves (`tune_late`, `Rows::Table`), where the
-  guard is also swept, on series of 50 µs and more.
+  is the pick that costs its members least together, and **handing the call to the network is
+  one of the picks**. A row ends where the decision is within the share of every member. What a
+  decision costs does not follow the network's weights, so the table is measured before a tune
+  trains them.
+- The section fits its two equations twice from one set of timings: first on the series whose own
+  decision is within the share, then, after the table, on what the table leaves (`tune_late`,
+  `Rows::Table`).
+- **Then the network** (`series_net::report`, from `tune_late`), under those equations, since
+  rect is timed at the block length they give: candidates of the family over frames to 4,096
+  limbs (coefficients of 8 to 62 bits, members of alternating sign, members with a p of 8, 24
+  and 40 bits), 240 timed at random, a council of eight networks from fixed seeds, the next
+  batch half where they pick differently and half at random, until they split on under 2%, 1%
+  or 0.5% of the untimed shapes in range (quick, normal, thorough: frames to 1,024, 2,048 or
+  4,096 limbs), and one network trained to copy their vote, which is what is written. It is
+  accepted when it loses at most 1% of the time on shapes no round chose, at the thorough
+  level (`nn_dispatch.md`, "Decided").
 - **A layout change** to the table means raising the section's `derive` number in
   `tuning/schema.rs` (5 now) and `cargo tune tune series --tables`, then `cargo tune series` to
   score it.
-- `cargo tune series --timings FILE` keeps the timings between runs, so a change to an equation is
-  read against the same measurements. `BIGBITS_TUNE_VERBOSE=1` writes `series_parts.tsv`,
-  `series_workloads.tsv` and (with `--tables`) `series_cells.tsv` under `target/tuning/`.
+- `cargo tune series --timings FILE` keeps the equations' timings between runs, so a change to
+  one is read against the same measurements. `BIGBITS_TUNE_VERBOSE=1` writes `series_parts.tsv`
+  and (with `--tables`) `series_cells.tsv` under `target/tuning/`.
+- `cargo tune series --net` is the network's step alone, with its report; `--collect FILE`
+  times every shape of a level's range once (the step that wants the machine to itself) and
+  `--timings FILE` replays a tune from it (`tuning_system.md`, "The command line").
 
-Not covered by the tuner: coefficients past 64 bits (the wide kernels), frames past 1024 limbs.
+Not covered by the tuner: coefficients past 64 bits (the wide kernels), and for the equations
+frames past 1024 limbs (the network's shapes go to 4,096; past its range its picks degrade
+by distance, `nn_dispatch.md`, "Why a council").
 
 ## Known issues and open items
 
 - Static Hyper binary splitting can panic in `hi_mul_shifted` when an R product is zero (r(n) = 0
   with enough terms to merge).
 - Rect picks among three candidate block lengths; the best timed length is 8% faster on average.
-- A lower bound from binary splitting's own equation would spare the tree's walk where it can't
-  win. It is a shortcut computed from the equations, so proposed and not built.
-- Binary splitting's `div1` and `div2` rest on a few series a half at the quick and normal levels.
+- `series.pick_net`'s default is the clean thorough run's copy of 2026-11-30; the preset's
+  `[series]` is that day's final thorough tune: `nn_dispatch.md`, "The build".
+- Rect's block length prices its rounds by the batch's dispatcher and equations
+  (`batch_forms_ns`), so `BatchEq` stays fitted while it does, whatever picks the batch.
+- `bin_split.dyn_wake_ns` is measured and read by nothing since binary splitting's equation
+  went; removing it is the user's word (it bumps `bin_split`'s version, which drops the preset's
+  section, the two values put back by hand among them).
 - A holonomic (matrix) node for joint sin/cos and other D-finite functions is sketched in
   `holonomic_series.md`.
 

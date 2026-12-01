@@ -8,6 +8,7 @@ pub mod design;
 pub mod dispatch;
 pub mod fit;
 pub mod measure;
+pub mod net;
 pub mod out;
 pub mod sections;
 pub mod sweep;
@@ -61,6 +62,23 @@ const USAGE: &str = "usage: cargo tune <command>
                        where the equations are read, the measured time lost by the picks under
                        the live prices and under refitted ones, and by the entry itself; where
                        the table decides, the time its picks lose (--set: with those knob values)
+  series --net [--level L] [--analyze] [--timings FILE]
+                       the series' pick network, which no entry reads yet: a council of networks
+                       trained on synthetic series timed over the level's range (frames to 1,024,
+                       2,048 or 4,096 limbs), the timed set grown where the council splits, and one
+                       network trained to copy its vote; the time its picks lose against the live
+                       dispatch's on held-out and unseen series, and where the council still
+                       splits. --analyze: also what each group of inputs is worth.
+                       --timings: nothing is timed, the shapes' times are read from FILE
+  series --net --collect FILE [--level L]
+                       time every shape of the level's range into FILE for --timings to read: the
+                       one step that wants the machine to itself. Stopped, it resumes where it was
+  batch --net --collect FILE [--level L] [--n N]
+                       the batch's pick network, explored: past the dispatcher's floors, each way
+                       (term by term, the shared transform, products apart) forced and the
+                       dispatcher itself, on the pool and on one thread, with what its decision
+                       reads, over the level's range (longest inputs to 4,096, 16,384 or 32,768
+                       limbs), into FILE for scripts/nn_tuner/batch.py. N: shapes drawn. Resumes
   list [SECTION]       every knob: kind, valid range, live value
   status [--file FILE] the layers a build of this checkout resolves (the target's preset, then
                        this machine's file) and which supplies each section; with --file, that
@@ -71,7 +89,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 // The flags that take no value; every other `--flag` is followed by one.
-const SWITCHES: [&str; 5] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables"];
+const SWITCHES: [&str; 6] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net"];
 
 fn switch(args: &[String], name: &str) -> bool {
     debug_assert!(SWITCHES.contains(&name), "`positional` must know {name} takes no value");
@@ -163,7 +181,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             measure::settle_counts();
             let cache = flag(rest, "--timings").map(PathBuf::from);
+            if switch(rest, "--net") {
+                match flag(rest, "--collect") {
+                    Some(file) => sections::series_net::collect(level, &PathBuf::from(file))?,
+                    None => sections::series_net::report(level, switch(rest, "--analyze"), cache.as_deref()).map(|_| ())?,
+                }
+                fit_line();
+                return Ok(());
+            }
             sections::series::report(level, cache.as_deref());
+            fit_line();
+            Ok(())
+        }
+        "batch" => {
+            let level = ready()?;
+            if !switch(rest, "--net") {
+                return Err("batch: only `batch --net --collect FILE` (the section is tuned by `tune batch`)".into());
+            }
+            let file = flag(rest, "--collect").ok_or("batch --net: --collect FILE")?;
+            let n = flag(rest, "--n").map(|n| n.parse::<usize>().map_err(|e| format!("--n {n}: {e}"))).transpose()?;
+            measure::settle_counts();
+            sections::batch_net::collect(level, &PathBuf::from(file), n)?;
             fit_line();
             Ok(())
         }
@@ -385,6 +423,7 @@ fn list(section: Option<&str>) {
             Kind::Model { .. } => "model".into(),
             Kind::Sweep => "sweep".into(),
             Kind::Table => "table (measured)".into(),
+            Kind::Net => "network (trained)".into(),
         };
         let v = tuning::get(&f.path).map(|v| v.text()).unwrap_or_default();
         let v = if v.len() > 60 { format!("{}…", &v[..60]) } else { v };

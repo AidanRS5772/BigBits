@@ -867,8 +867,7 @@ fn dyn_leaf(a: u64, b: u64, shift: u64, narrow: bool, k: LeafKernel) -> (Vec<u64
 // take two, and no sum by hand. Under the floor (`merge_floored`) a merge multiplies and sums on
 // its own (`dyn_merge_own`): the dispatcher's entry would cost more than it could save there.
 //
-// Each family's forms, with the terms they hold, which the floor reads. A merge and its price in
-// the series' equations (`merge_parts`) take the same ones.
+// Each family's forms, with the terms they hold, which the floor reads.
 
 // BBP's P = lp rq 2^sh + lq rp and Q = lq rq of [lp, lq, rp, rq], the P terms' signs given.
 pub(crate) const BBP_TERMS: usize = 3;
@@ -1905,8 +1904,8 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
 }
 
 // The series_eval functions sum by reverse Horner, rectangular splitting (Hyper with x of
-// two or more limbs) or binary splitting, whichever their cost model picks, and write S as
-// Node::finalize does.
+// two or more limbs) or binary splitting, whichever their dispatch picks (a dynamic node's
+// table, then its network; a static node's cost model), and write S as Node::finalize does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesAlg {
     Horner,
@@ -1944,16 +1943,18 @@ pub trait SeriesNode: Node + Send {
     // What the cost model sees of the range.
     #[doc(hidden)]
     fn shape(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Shape;
-    // Each eligible algorithm's predicted work, rect's at block length m (None: the model's).
+    // Each eligible algorithm's predicted work, rect's at block length m (None: the model's). A
+    // dynamic node has none for binary splitting.
     #[doc(hidden)]
     fn costs(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize, m: Option<usize>) -> Costs {
         let ok = Self::eligible(ctx, a, b, len, zeros);
         Self::shape(ctx, a, b, len, zeros).costs(ok, m)
     }
-    // The rebuilt equations' parts for Horner, rect at block length m, and binary splitting
-    // (dynamic nodes): None where the algorithm can't sum the range.
+    // The equations' parts for Horner and for rect at block length m (dynamic nodes): None
+    // where the algorithm can't sum the range. Binary splitting has no equation: the pick is the
+    // network's, and the two that stay are read for rect's block length.
     #[doc(hidden)]
-    fn parts(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize, m: Option<usize>, env: &SeriesEnv) -> [Option<Parts>; 3] {
+    fn parts(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize, m: Option<usize>, env: &SeriesEnv) -> [Option<Parts>; 2] {
         let ok = Self::eligible(ctx, a, b, len, zeros);
         Self::shape(ctx, a, b, len, zeros).parts(ok, m, env)
     }
@@ -1977,9 +1978,9 @@ pub trait SeriesNode: Node + Send {
         None
     }
     // What the small-series table (`series.small`) says to run, and rect's block length: None
-    // where it leaves the range to the equations, or names an algorithm that can't sum it.
+    // where it leaves the range to the network, or names an algorithm that can't sum it.
     // Read ahead of everything else: a lookup costs a coefficient or two and a few compares,
-    // where the equations cost as much as a short series does.
+    // where the network costs a share of a short series.
     #[doc(hidden)]
     fn small(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Option<(SeriesAlg, Option<usize>)> {
         let alg = small_pick(k::series::small(), Self::small_class(ctx, a, b)?, len, b - a)?;
@@ -1990,15 +1991,9 @@ pub trait SeriesNode: Node + Send {
         let m = (alg == SeriesAlg::Rect).then(|| Self::shape(ctx, a, b, len, zeros).rect_m());
         Some((alg, m))
     }
-    // What the guards settle for the range before any equation is read (`Shape::guards`).
-    #[doc(hidden)]
-    fn guards(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Guarded {
-        let ok = Self::eligible(ctx, a, b, len, zeros);
-        Self::shape(ctx, a, b, len, zeros).live_guards(ok)
-    }
     // The algorithm the range runs where no table (or, for a static node, horner_first) has
-    // settled it, and rect's block length: what the guards settle, else the eligible algorithm
-    // with the least predicted time.
+    // settled it, and rect's block length: a dynamic node's network's pick among the algorithms
+    // that can sum the range; a static node's eligible algorithm of the least predicted time.
     #[doc(hidden)]
     fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
         let ok = Self::eligible(ctx, a, b, len, zeros);
@@ -2043,7 +2038,7 @@ where
 {
     debug_assert!(a < b);
     // A short series by the table, which costs next to nothing to read (a static node: the
-    // ranges horner_first takes); then the guards and the equations.
+    // ranges horner_first takes); then the network (a static node: its cost model).
     let small = N::small(ctx, a, b, out.len(), zeros);
     if small.is_none() && N::horner_first(ctx, a, b, out.len(), zeros) {
         return N::horner(ctx, a, b, zeros, out);
@@ -2921,9 +2916,11 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     hyper_rect::<S>((ctx.shift, x), a, b, zeros, out, bufs, p, (rect_powers_dyn, hi_mul_dyn))
 }
 
-// series_eval's dispatch predicts each eligible algorithm's time and takes the fastest. Dynamic
-// nodes compare fitted runtime equations, one an algorithm (`SeriesEq` over `Parts`, further
-// down). Static nodes keep the older model, approximate like every static decision: each
+// series_eval's dispatch. A dynamic node's pick is a network's (`series.pick_net`, read by
+// `Shape::decide_at`), trained on measured times; of the fitted runtime equations it had until
+// 2026-11-23, Horner's and rect's stay (`SeriesEq` over `Parts`, further down), read for rect's
+// block length alone. Static nodes predict each eligible algorithm's time and take the
+// fastest, by the older model, approximate like every static decision: each
 // algorithm's kernel primitive counts (`Work`), read off the kernels, times one ns constant per
 // primitive shared by the three (`series.ns_*`), with products as mul_work's schoolbook limb
 // products along mul_static's tiers. See docs/series.md, "Static nodes".
@@ -3009,13 +3006,14 @@ impl Work {
     }
 }
 
-// Each eligible algorithm's predicted ns, and rect's block length.
+// Each eligible algorithm's predicted ns, and rect's block length. Binary splitting's is a
+// static node's alone: a dynamic node has equations for Horner and rect only.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Costs {
     pub horner: Option<f64>,
     pub rect: Option<(usize, f64)>,
-    pub bin_split: f64,
+    pub bin_split: Option<f64>,
 }
 
 impl Costs {
@@ -3023,14 +3021,14 @@ impl Costs {
         match alg {
             SeriesAlg::Horner => self.horner,
             SeriesAlg::Rect => self.rect.map(|r| r.1),
-            SeriesAlg::BinSplit => Some(self.bin_split),
+            SeriesAlg::BinSplit => self.bin_split,
         }
     }
 
-    // The eligible algorithm with the least predicted time (binary splitting on a tie, and when
-    // a prediction isn't a number).
+    // A static node's pick: the eligible algorithm with the least predicted time (binary
+    // splitting on a tie, and when a prediction isn't a number).
     pub fn pick(&self) -> SeriesAlg {
-        let mut best = (SeriesAlg::BinSplit, self.bin_split);
+        let mut best = (SeriesAlg::BinSplit, self.bin_split.unwrap_or(f64::INFINITY));
         for alg in [SeriesAlg::Rect, SeriesAlg::Horner] {
             if let Some(ns) = self.of(alg).filter(|&ns| ns <= best.1) {
                 best = (alg, ns);
@@ -3123,39 +3121,11 @@ pub fn small_pick(table: &crate::tuning::table::Table2, class: usize, len: usize
     SMALL_PICKS.get(pick).copied().flatten()
 }
 
-/// The dispatch's guard (knobs `series.rect_rho`, `series.rect_x_limbs`): a ratio of the shape
-/// that settles a range before any equation is read, where rect is far ahead. Read once per
-/// decision.
-///
-/// There was a second until 2026-11-13, on beta: binary splitting was neither predicted nor
-/// taken where its tree's width passed `series.bin_split_beta` (8) frames and another algorithm
-/// could sum the range. It went at the user's word ("if the beta gaurd is causing a slow down
-/// remove it and rely purely on the table and the fitted equations"): once binary splitting's
-/// equation fitted (3% held out), the guard was barring it where the equations were right to
-/// take it, 67% and 75% slow on two unseen series of a few microseconds, and its sweep, on
-/// series from 50 us, could not see them. What it spared was the tree's walk in the decision,
-/// 0.2-0.5 us on those ranges, which the small-series table answers for by the rule on tables.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SeriesGuards {
-    /// Rect is taken outright where rho reaches `rect_rho` and x has at least `rect_x` limbs.
-    pub rect_rho: f64,
-    pub rect_x: usize,
-}
-
-impl SeriesGuards {
-    pub fn read() -> Self {
-        use k::series as s;
-        SeriesGuards { rect_rho: s::rect_rho(), rect_x: s::rect_x_limbs() }
-    }
-}
-
-/// What the guard settles for a range.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Guarded {
-    pub rect_first: bool,
-}
+// The pick network's widths (`series.pick_net`): its inputs are `Shape::inputs`.
+const NET_IN: usize = Shape::INPUTS.len();
+const NET_HIDDEN: usize = crate::tuning::schema::SERIES_NET.1 as usize;
+const NET_OUT: usize = crate::tuning::schema::SERIES_NET.2 as usize;
+const _: () = assert!(NET_IN == crate::tuning::schema::SERIES_NET.0 as usize);
 
 // What the cost model sees of a call, O(1) from the series at its midpoint.
 #[doc(hidden)]
@@ -3191,9 +3161,8 @@ pub struct Shape {
     r: u64,
     // N for static nodes, 0 for dynamic ones.
     cap: usize,
-    // Node::leaf_limbs() and leaf_terms(), and whether halves build in parallel.
+    // Node::leaf_limbs() and leaf_terms().
     leaf: (u64, u64),
-    par: bool,
 }
 
 // A pass by a `limbs`-limb scalar, per limb: mul_prim2 costs about four mul_prim passes.
@@ -3309,7 +3278,6 @@ impl Shape {
             r: rl,
             cap,
             leaf: (N::leaf_limbs(), N::leaf_terms()),
-            par: N::PARALLEL,
         }
     }
 
@@ -3363,67 +3331,89 @@ impl Shape {
         ]
     }
 
-    /// The guard at explicit knobs: rect outright for a wide x at a high rho.
-    pub fn guards(&self, ok: Eligible, g: &SeriesGuards) -> Guarded {
-        Guarded { rect_first: ok.rect && self.xl >= g.rect_x && self.rho() >= g.rect_rho }
+    /// The names of `inputs`' numbers, and their groups in order: (name, how many).
+    pub const INPUTS: [&'static str; 26] = [
+        "bbp", "engel", "hyper", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits", "p_bits", "lq", "lr", "gq0", "gq1", "qs", "q1", "p_limbs",
+        "q_limbs", "r_limbs", "signed", "len_octave", "p_octave", "threads",
+    ];
+    pub const INPUT_GROUPS: [(&'static str, usize); 10] =
+        [("kind", 3), ("call", 3), ("shifts", 2), ("x", 2), ("coefficients", 5), ("growth of q", 4), ("exact fraction", 3), ("sign", 1), ("transform position", 2), ("pool", 1)];
+
+    /// What a dispatch network sees of the shape on a pool of `threads` (docs/nn_dispatch.md):
+    /// the family as three flags, sizes as `plog2(v + 1)`, the logarithms as they are, the
+    /// frame's and P's places in their octaves, and the thread count. A dynamic node's.
+    pub fn inputs(&self, threads: usize) -> [f32; Self::INPUTS.len()] {
+        use crate::utils::net::{octave, plog2};
+        let size = |v: u64| plog2(v.saturating_add(1));
+        let flag = |b: bool| b as u8 as f32;
+        [
+            flag(self.family == Family::BBP),
+            flag(self.family == Family::Engel),
+            flag(self.family == Family::Hyper),
+            size(self.t),
+            size(self.len as u64),
+            size(self.zeros as u64),
+            size(self.k),
+            size(self.shift),
+            size(self.xb),
+            size(self.xl as u64),
+            size(self.qb),
+            size(self.rb),
+            size(self.pb),
+            self.lq as f32,
+            self.lr as f32,
+            self.gq[0] as f32,
+            self.gq[1] as f32,
+            size(self.qs as u64),
+            flag(self.q1),
+            size(self.p),
+            size(self.q),
+            size(self.r),
+            flag(self.signed),
+            octave(self.len as u64),
+            octave(self.p),
+            plog2(threads as u64),
+        ]
     }
 
-    // The guards under the live knobs. Static nodes have none: their model is approximate, and
-    // their trees are cut at N.
-    fn live_guards(&self, ok: Eligible) -> Guarded {
-        if self.stat() {
-            return Guarded::default();
-        }
-        self.guards(ok, &SeriesGuards::read())
-    }
-
-    // The algorithm to run and rect's block length under the live guards.
+    // The algorithm to run and rect's block length: a dynamic node's by its network
+    // (`series.pick_net`) on the pool the call is on, a static node's the least of its model's
+    // predictions.
     fn decide(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
-        self.decide_at(ok, self.live_guards(ok))
-    }
-
-    /// The algorithm to run and rect's block length, given the guard's verdict: what it settles,
-    /// else the least prediction.
-    pub fn decide_at(&self, ok: Eligible, g: Guarded) -> (SeriesAlg, Option<usize>) {
         if self.stat() {
             let costs = self.costs(ok, None);
             return (costs.pick(), costs.rect.map(|r| r.0));
         }
-        self.decide_with(ok, g, &SeriesEnv::read(), &SeriesEq::read())
+        self.decide_at(ok, k::series::pick_net(), rayon::current_num_threads())
     }
 
-    /// `decide_at` for a dynamic node at explicit equations (invariant 6). What a decision costs
-    /// against the series it decides for is timed through this, with the knobs read beforehand,
-    /// as a normal build has them (`tuner/tables.rs`: where that is past the table's share of
-    /// the call, the index is the small-series table's).
-    pub fn decide_with(&self, ok: Eligible, g: Guarded, env: &SeriesEnv, eq: &SeriesEq) -> (SeriesAlg, Option<usize>) {
-        if g.rect_first {
-            // The balance of blocks against powers and adds, unpredicted: at a high rho a
-            // block's power fills the frame well before the balance, which is then the best of
-            // rect_len's candidates.
-            return (SeriesAlg::Rect, Some(self.rect_cands(env, eq)[0]));
-        }
-        let costs = self.costs_with(ok, None, env, eq);
-        (costs.pick(), costs.rect.map(|r| r.0))
+    /// A dynamic node's decision at an explicit network and thread count (invariant 6): the
+    /// greatest logit among the algorithms that can sum the range, whatever the weights are,
+    /// and rect's block length, which is its equation's still.
+    pub fn decide_at(&self, ok: Eligible, net: &[f32], threads: usize) -> (SeriesAlg, Option<usize>) {
+        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(net, &self.inputs(threads), [ok.horner, ok.rect, true]);
+        let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
+        (alg, (alg == SeriesAlg::Rect).then(|| self.rect_m()))
     }
 
-    /// Every eligible algorithm's predicted ns under `eq` (a dynamic node's shape), rect's at
-    /// the block length the run takes, which is the live equations' whatever `eq` is: what the
-    /// tuner's reports read for prices other than the live ones.
+    /// Horner's and rect's predicted ns under `eq` (a dynamic node's shape), rect's at the block
+    /// length the run takes, which is the live equations' whatever `eq` is: what the tuner's
+    /// fits read for prices other than the live ones.
     pub fn predictions_at(&self, ok: Eligible, eq: &SeriesEq) -> Costs {
         let env = SeriesEnv::read();
         Costs {
-            horner: ok.horner.then(|| self.horner_parts(&env).ns_with(&eq.horner, 0.0)),
+            horner: ok.horner.then(|| self.horner_parts(&env).ns_with(&eq.horner)),
             rect: ok.rect.then(|| {
                 let m = self.rect_m();
-                (m, self.rect_parts(m, &env).ns_with(&eq.rect, 0.0))
+                (m, self.rect_parts(m, &env).ns_with(&eq.rect))
             }),
-            bin_split: self.bin_split_parts(&env).ns_with(&eq.bin_split, eq.wake),
+            bin_split: None,
         }
     }
 
-    // Every eligible algorithm's prediction: what the tests and the tuner read. The dispatch
-    // itself goes through `decide`, which rect's guard may spare these.
+    // Every eligible algorithm's prediction: what the tests and the tuner read. A static node's
+    // dispatch takes the least of them; a dynamic node's reads none (its network picks) but
+    // rect's, for its block length.
     //
     // Dynamic nodes: the fitted equations of each algorithm (`SeriesEq` over its `Parts`).
     // Static nodes keep the shared prices over `Work` (approximate, like every static decision).
@@ -3437,7 +3427,7 @@ impl Shape {
             return Costs {
                 horner: ok.horner.then(|| self.horner().ns_with(&model)),
                 rect: ok.rect.then(|| rect(m)).map(|(m, w)| (m, w.ns_with(&model))),
-                bin_split: self.bin_split().ns_with(&model),
+                bin_split: Some(self.bin_split().ns_with(&model)),
             };
         }
         self.costs_with(ok, m, &SeriesEnv::read(), &SeriesEq::read())
@@ -3451,15 +3441,15 @@ impl Shape {
         // that, its block lengths aren't worth predicting, and it reads as Horner plus the
         // fixed cost, at block length 1.
         let by_x = horner.map_or(f64::INFINITY, |w| w.product * eq.horner[0] + w.mul2 * eq.horner[5]);
-        let horner = horner.map(|w| w.ns_with(&eq.horner, 0.0));
+        let horner = horner.map(|w| w.ns_with(&eq.horner));
         Costs {
             horner,
             rect: ok.rect.then(|| match (m, horner) {
-                (Some(m), _) => (m, self.rect_parts(m, env).ns_with(&eq.rect, 0.0)),
+                (Some(m), _) => (m, self.rect_parts(m, env).ns_with(&eq.rect)),
                 (None, Some(h)) if by_x <= eq.rect[11] => (1, h + eq.rect[11]),
                 (None, _) => self.rect_len(env, eq),
             }),
-            bin_split: self.bin_split_parts(env).ns_with(&eq.bin_split, eq.wake),
+            bin_split: None,
         }
     }
 
@@ -3716,11 +3706,11 @@ impl Shape {
     }
 }
 
-// The dynamic nodes' runtime equations (rebuilt 2026-11-10, the user's decision): each
+// The dynamic nodes' runtime equations (rebuilt 2026-11-10, the user's decision): an
 // algorithm's time as its own parts, read off its kernel, with multi-limb products priced by
-// mul's fitted equations and finalize's division by division's, and one set of fitted prices an
-// algorithm (`SeriesEq`). On exp's and ln's own series their picks lose 0.1-0.2% of measured
-// time where the shared prices over `Work` lost 3.8-4.3% (`cargo tune series`).
+// mul's fitted equations, and one set of fitted prices an algorithm (`SeriesEq`). Horner's and
+// rect's: binary splitting's went with the comparison of predictions (2026-11-23), when the
+// pick became a network's, and these two are what rect's block length is chosen by.
 
 /// An algorithm's predicted work by kind of operation: the regressors of its runtime equation.
 #[doc(hidden)]
@@ -3728,7 +3718,8 @@ impl Shape {
 pub struct Parts {
     /// Products of operands of three limbs or more, in ns by mul's equations (`MulEq`).
     pub product: f64,
-    /// Finalize's division, in ns by division's equations (`DivEq`).
+    /// Unused since binary splitting's equation went (finalize's division); a column still, so
+    /// the fitted ones keep their places.
     pub division: f64,
     /// Limbs of div_prim passes, and of div_prim2 passes.
     pub div1: f64,
@@ -3753,11 +3744,8 @@ pub struct Parts {
     /// The call's fixed cost.
     pub one: f64,
     /// Steps of an algorithm's outer loop with a fixed cost of their own: Horner's groups (each
-    /// one division, with its reciprocal and the scan that forms the group), and binary
-    /// splitting's x-leaf terms (each a step: its product by x and the passes around it).
+    /// one division, with its reciprocal and the scan that forms the group).
     pub step: f64,
-    /// Pool wakes (priced by `bin_split.dyn_wake_ns`, not fitted).
-    pub wake: f64,
 }
 
 impl Parts {
@@ -3785,10 +3773,10 @@ impl Parts {
         ]
     }
 
-    /// The predicted ns under `prices` and a wake's price.
-    pub fn ns_with(&self, prices: &[f64; Parts::N], wake: f64) -> f64 {
+    /// The predicted ns under `prices`.
+    pub fn ns_with(&self, prices: &[f64; Parts::N]) -> f64 {
         let f = self.features();
-        f.iter().zip(prices).map(|(x, p)| x * p).sum::<f64>() + wake * self.wake
+        f.iter().zip(prices).map(|(x, p)| x * p).sum::<f64>()
     }
 
     // c passes over `limbs` limbs each by a multiplier of `by` limbs (one or two).
@@ -3809,10 +3797,9 @@ impl Parts {
     }
 }
 
-/// The series algorithms' fitted runtime equations (the user's rule for a decision with several
-/// inputs): each algorithm's prices over its `Parts`, in `Parts::NAMES`' order, with 0 where it
-/// has no such work (knobs `series.horner_ns_*`, `series.rect_ns_*`, `series.bin_split_ns_*`),
-/// and a pool wake's (`bin_split.dyn_wake_ns`). Rect runs Horner's kernels, so it takes
+/// Horner's and rect's fitted runtime equations: each one's prices over its `Parts`, in
+/// `Parts::NAMES`' order, with 0 where it has no such work (knobs `series.horner_ns_*`,
+/// `series.rect_ns_*`). Rect runs Horner's kernels, so it takes
 /// Horner's prices for their passes (the products by R, the copies) and has its own for what
 /// is its own: its products, its fixed cost, a term (its coefficients, its weight and its
 /// adds' calls: it has no price a call), its term adds, which are add_mul passes of a weight
@@ -3821,27 +3808,21 @@ impl Parts {
 /// two limbs and its long series hardly make one (1 of 67 on the M1), which leaves Horner's fit
 /// no price for them. Read once per decision.
 ///
-/// There is one set, fitted on the series the equations are read for (those the small-series
-/// table names no algorithm for). Horner's and binary splitting's forms are of 2026-11-13, when
-/// both came under the 5% line: `Shape::horner_parts` and `bin_split_parts` have what changed.
+/// There is one set, fitted on the series the small-series table names no algorithm for.
+/// Horner's form is of 2026-11-13, when it came under the 5% line (`Shape::horner_parts` has
+/// what changed). They are read for rect's block length (`rect_len`), not for the pick.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeriesEq {
     pub horner: [f64; Parts::N],
     pub rect: [f64; Parts::N],
-    pub bin_split: [f64; Parts::N],
-    pub wake: f64,
 }
 
 impl SeriesEq {
     /// The columns each algorithm's fit has a price for; rect's own are `RECT`, the rest of its
     /// prices Horner's. Horner's fixed costs are a term, a group (`step`) and the calls of a
-    /// term's own step; binary splitting prices every kind of limb work it does, its terms, its
-    /// calls and allocations, and an x-leaf's terms again as steps. (Horner has no fixed cost a
-    /// call of the entry: it solved 0 in the form analysis of 2026-11-11 and again on
-    /// 2026-11-13. Binary splitting's passes by a one-limb multiplier had no price from that
-    /// analysis until 2026-11-13: they are a tenth of the time of the series the rule on tables
-    /// gives the equations, and its fit read 6.3% without it and 4.5% with.)
+    /// term's own step. (Horner has no fixed cost a call of the entry: it solved 0 in the form
+    /// analysis of 2026-11-11 and again on 2026-11-13.)
     ///
     /// Horner's price for a pass by a two-limb multiplier (`mul_prim2`, and the guarded product
     /// by a two-limb x) is not among them: it is `series.horner_pass2` times its price for
@@ -3851,7 +3832,6 @@ impl SeriesEq {
     /// a tune's fitted half it read 2.0 ns a limb for 1.4, and the held-out half 5.0% for 4.1%.
     pub const HORNER: [usize; 8] = [0, 2, 3, 4, 7, 8, 9, 12];
     pub const RECT: [usize; 5] = [0, 2, 6, 8, 11];
-    pub const BIN_SPLIT: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12];
 
     pub fn read() -> Self {
         use k::series as s;
@@ -3873,41 +3853,20 @@ impl SeriesEq {
         let mut rect = horner;
         (rect[0], rect[2], rect[6], rect[8]) = (s::rect_ns_product(), s::rect_ns_div1(), s::rect_ns_add(), s::rect_ns_term());
         (rect[9], rect[11], rect[12]) = (0.0, s::rect_ns_one(), 0.0);
-        let bin_split = [
-            s::bin_split_ns_product(),
-            s::bin_split_ns_division(),
-            s::bin_split_ns_div1(),
-            s::bin_split_ns_div2(),
-            s::bin_split_ns_mul1(),
-            s::bin_split_ns_mul2(),
-            s::bin_split_ns_add(),
-            s::bin_split_ns_light(),
-            s::bin_split_ns_term(),
-            s::bin_split_ns_call(),
-            s::bin_split_ns_alloc(),
-            0.0,
-            s::bin_split_ns_step(),
-        ];
-        SeriesEq { horner, rect, bin_split, wake: k::bin_split::dyn_wake_ns() }
+        SeriesEq { horner, rect }
     }
 }
 
-/// What the equations read besides the shape, once per decision: mul's equations (the full
-/// product's and the high product's), the batch dispatcher's (a merge past its floor),
-/// division's, and the tree's parallel gates. (The pool itself is only looked at by
-/// a tree wide enough to split.)
+/// What the equations read besides the shape: mul's equations (the full product's and the high
+/// product's) and the batch dispatcher's (a round of rect's powers past its floor).
 #[doc(hidden)]
 pub struct SeriesEnv {
     mul: MulEq,
     hi: HiEq,
-    div: DivEq,
     batch: BatchKnobs<'static>,
     kara: &'static crate::tuning::table::Table2,
-    par_limbs: u64,
-    par_work: u64,
-    /// What a parallel split gains: a level run on n threads takes 1 / (1 + gain (n - 1)) of its
-    /// serial time (1: all of it).
-    pub par_gain: f64,
+    /// `mul.dyn_partial_mul`: where a high product changes tier.
+    partial_mul: usize,
 }
 
 impl SeriesEnv {
@@ -3917,50 +3876,10 @@ impl SeriesEnv {
         SeriesEnv {
             mul: batch.mul,
             hi: batch.hi,
-            div: DivEq::read(),
             batch,
             kara: batch.kara,
-            par_limbs: k::bin_split::dyn_par(),
-            par_work: k::bin_split::dyn_par_work(),
-            par_gain: k::series::bin_split_par_gain(),
+            partial_mul: k::mul::dyn_partial_mul(),
         }
-    }
-
-    // c of mul_dyn's products of operands of about l and s limbs: a mul_prim or mul_prim2 pass
-    // when a side is one or two limbs (mul's schoolbook equation was fitted from 10 limbs up),
-    // else its predicted ns.
-    #[inline(always)]
-    fn mul(&self, l: f64, s: f64, c: f64, w: &mut Parts) {
-        let (l, s) = (l.ceil().max(1.0) as usize, s.ceil().max(1.0) as usize);
-        let (l, s) = (l.max(s), l.min(s));
-        if s <= 2 {
-            w.pass(s, l as f64, c);
-        } else {
-            w.product += c * self.mul.mul_ns(l, s, self.kara);
-        }
-    }
-
-    // c merges' products of parts of about `lens` limbs past the batch dispatcher's floor, where
-    // a merge is one call of it (`merge_batch`): its price of the merge's forms, `terms`
-    // products in all. False under the floor with nothing priced: the merge then multiplies and
-    // sums on its own, which the caller prices.
-    fn fused<const I: usize, const O: usize>(
-        &self,
-        lens: [f64; I],
-        forms: impl FnOnce() -> [Form<I>; O],
-        terms: usize,
-        c: f64,
-        w: &mut Parts,
-    ) -> bool {
-        let limbs = lens.map(|l| l.ceil().max(1.0) as usize);
-        let longest = limbs.iter().copied().max().unwrap_or(0);
-        if batch_terms_at(longest, terms, I + O, (self.batch.terms_to, self.batch.sparse_to)) {
-            return false;
-        }
-        if c > 0.0 {
-            w.product += c * batch_forms_ns(&limbs, &forms(), &[usize::MAX; O], &self.batch);
-        }
-        true
     }
 
     // hi_mul_dyn's predicted ns for an l-limb operand by an s-limb one (2 or more) into l limbs:
@@ -3968,7 +3887,7 @@ impl SeriesEnv {
     // mean over several windows needn't be whole), mul's for the guarded product of the tops
     // above.
     fn hi_ns(&self, l: f64, s: f64) -> f64 {
-        if l <= self.div.partial_mul as f64 {
+        if l <= self.partial_mul as f64 {
             return self.hi.ns(l.max(1.0), s.max(1.0));
         }
         let l = l.ceil() as usize;
@@ -3984,7 +3903,7 @@ impl SeriesEnv {
         if s <= 1.0 {
             return w.pass(1, l, c);
         }
-        if l <= self.div.partial_mul as f64 {
+        if l <= self.partial_mul as f64 {
             return w.product += c * self.hi_ns(l, s);
         }
         if s <= 2.0 {
@@ -3995,12 +3914,6 @@ impl SeriesEnv {
         w.light += c * l;
     }
 
-    // div_dyn's predicted ns at a logical quotient of q limbs over d: the least of its
-    // equations (Knuth's alone where nothing else can run, which `dyn_div_best` settles before
-    // it reads another).
-    fn div_ns(&self, q: usize, d: usize) -> f64 {
-        dyn_div_best(q, d, false, &self.div, &self.mul, self.kara).1
-    }
 }
 
 // POWER_LIMBS[a][r]: the sum of ceil(j a / 64) over j = 1..=r, for a bits past whole limbs and
@@ -4030,31 +3943,8 @@ fn sum_sampled(n: u64, mut f: impl FnMut(f64, f64)) {
 }
 
 impl Shape {
-    fn parts(&self, ok: Eligible, m: Option<usize>, env: &SeriesEnv) -> [Option<Parts>; 3] {
-        [
-            ok.horner.then(|| self.horner_parts(env)),
-            ok.rect.then(|| self.rect_parts(m.unwrap_or_else(|| self.rect_m()), env)),
-            Some(self.bin_split_parts(env)),
-        ]
-    }
-
-    // Node::limbs for a node of n terms: its P, in whole limbs of whole bits a term.
-    #[inline(always)]
-    fn est(&self, n: u64) -> u64 {
-        let of = |bits: u64| n.saturating_mul(bits).div_ceil(64);
-        of(self.qb + self.shift).max(of(self.rb + self.xb))
-    }
-
-    // A part's limbs in a node of n terms. x^n has about bits(x) - 1/2 bits a term.
-    #[inline(always)]
-    fn part(&self, x: Part, n: f64) -> f64 {
-        let r = self.lr + if self.xb == 0 { 0.0 } else { self.xb as f64 - 0.5 };
-        let bits = match x {
-            Part::Q => self.lq,
-            Part::R => r,
-            Part::P => (self.lq + self.shift as f64).max(r),
-        };
-        (n * bits / 64.0).ceil().max(1.0)
+    fn parts(&self, ok: Eligible, m: Option<usize>, env: &SeriesEnv) -> [Option<Parts>; 2] {
+        [ok.horner.then(|| self.horner_parts(env)), ok.rect.then(|| self.rect_parts(m.unwrap_or_else(|| self.rect_m()), env))]
     }
 
     // The accumulator's active limbs at term i of the range (from 1), as `frame` sums them.
@@ -4294,7 +4184,7 @@ impl Shape {
                 }
                 if xl == 1 {
                     w.mul1 += steps;
-                } else if acc <= env.div.partial_mul {
+                } else if acc <= env.partial_mul {
                     w.product = self.school_products(acc, xl, env);
                 } else {
                     sum_sampled(self.t, |i, c| env.hi(self.active(i, acc), xl as f64, c, &mut w));
@@ -4402,7 +4292,7 @@ impl Shape {
             if ms[..i].contains(&m) {
                 continue;
             }
-            let ns = self.rect_parts(m, env).ns_with(&eq.rect, 0.0);
+            let ns = self.rect_parts(m, env).ns_with(&eq.rect);
             // The first candidate always stands, so a prediction that isn't a number (a price
             // at its maximum) still gives a valid block length.
             if best.0 == 0 || ns < best.1 {
@@ -4607,236 +4497,6 @@ impl Shape {
             ns += at_frame.1 * round::<5, 4>(at_frame.0, p, sig, &env.batch);
         }
         w.product += ns;
-    }
-
-    // The tree as bin_split_tree_at builds it, level by level: a node of n terms is a leaf at
-    // leaf_terms terms or under leaf_limbs estimated limbs and otherwise splits into n / 2 and
-    // n - n / 2 terms, so a level holds at most two sizes. Each leaf's and merge's parts are
-    // divided by what its level's threads gain; then finalize's.
-    fn bin_split_parts(&self, env: &SeriesEnv) -> Parts {
-        let mut w = Parts::default();
-        let is_leaf = |n: u64| n <= self.leaf.1.max(1) || self.est(n) < self.leaf.0;
-        // The pool matters only to a tree whose root is wide enough to split.
-        let wide = self.par && self.est(self.t) >= env.par_limbs;
-        let threads = if wide { rayon::current_num_threads() as f64 } else { 1.0 };
-        let off_pool = wide && !in_section();
-        // A tree that is one leaf needs no levels.
-        let mut level = [(self.t, 1.0f64), (0, 0.0)];
-        if is_leaf(self.t) {
-            self.leaf_parts(self.t, 1.0, env, &mut w);
-            level[0].1 = 0.0;
-        }
-        let (mut on, mut par_open, mut depth) = (1.0f64, threads > 1.0, 0);
-        while level[0].1 + level[1].1 > 0.0 {
-            // The larger size first: it holds the level's rightmost node, whose merge has no R
-            // product (its right child ends the sum).
-            if level[1].1 > 0.0 && level[1].0 > level[0].0 {
-                level.swap(0, 1);
-            }
-            let spread = 1.0 + env.par_gain * (on - 1.0);
-            let (mut next, mut last, mut widest) = ([(0u64, 0.0f64); 2], 1.0f64, 0);
-            for &(n, c) in level.iter().filter(|l| l.1 > 0.0) {
-                if is_leaf(n) {
-                    self.leaf_parts(n, c / spread, env, &mut w);
-                    continue;
-                }
-                let (l, r) = (n / 2, n - n / 2);
-                self.merge_parts((l, r), (c / spread, (c - last).max(0.0) / spread), env, &mut w);
-                (last, widest) = (0.0, widest.max(n));
-                for child in [l, r] {
-                    let slot = next.iter_mut().find(|s| s.1 == 0.0 || s.0 == child);
-                    let slot = slot.expect("a level holds two sizes");
-                    *slot = (child, slot.1 + c);
-                }
-            }
-            // This level's splits run their halves in parallel while every level above did:
-            // from `bin_split.dyn_par` limbs, and off the pool the root also needs
-            // `bin_split.dyn_par_work` of limbs times terms and pays one wake.
-            if widest != 0 && par_open {
-                let limbs = self.est(widest);
-                let worth = depth > 0 || !off_pool || limbs.saturating_mul(widest) >= env.par_work;
-                if limbs >= env.par_limbs && worth {
-                    if depth == 0 && off_pool {
-                        w.wake = 1.0;
-                    }
-                    on = (2.0 * on).min(threads);
-                } else {
-                    par_open = false;
-                }
-            }
-            (level, depth) = (next, depth + 1);
-        }
-        // Finalize: the numerator from P's top limbs (a copy and a shift), and one division of
-        // out's width by Q's top limbs, a div_prim pass when Q is one limb.
-        let (f, t) = ((self.len + 2) as f64, self.t as f64);
-        let (pt, qt) = (self.part(Part::P, t).min(f), self.part(Part::Q, t).min(f));
-        w.light += qt + self.len as f64;
-        w.add += pt;
-        w.call += 3.0;
-        // By a Q of two limbs the division is a pass a quotient limb at a price of its own:
-        // division's equations start at four limbs, and Knuth's reads 27% high at two.
-        if qt <= 1.0 {
-            w.div1 += (self.len + 1) as f64;
-        } else if qt <= 2.0 {
-            w.div2 += (self.len + 1) as f64;
-        } else {
-            w.division += env.div_ns(self.len + 1, qt as usize);
-        }
-        w.alloc += 1.0;
-        w.one = 1.0;
-        w
-    }
-
-    // c leaves of n terms each. Without x a step packs the terms whose coefficients fit one
-    // limb together: P by u (and its shift), Q by u, and by family BBP's Q v added to P, or
-    // Hyper's R w added and R by v; each part grows to its length over the steps. An x-leaf
-    // takes a term a step: P by q(n), t by x (a product), t p(n) added to P, t by r(n) in
-    // two-limb passes; then Q by each q(n) in two-limb passes.
-    #[inline(always)]
-    fn leaf_parts(&self, n: u64, c: f64, env: &SeriesEnv, w: &mut Parts) {
-        let (nf, hyper) = (n as f64, self.family == Family::Hyper);
-        let (p, q, r) = (self.part(Part::P, nf), self.part(Part::Q, nf), self.part(Part::R, nf));
-        let words = (self.shift.saturating_mul(n) / 64 + 1) as f64;
-        w.term += c * nf;
-        // A step's shift of P: fused into the multiplier when its low bits fit beside u, and
-        // by whole limbs (a move) from 64 bits.
-        let shifts = |sh: u64, u_bits: u64| {
-            let fused = sh % 64 == 0 || 64u64.saturating_sub(u_bits) >= sh % 64;
-            (fused, sh - if fused { sh % 64 } else { 0 } >= 64)
-        };
-        if self.xl == 0 {
-            let wide = 1 + usize::from(self.qb.max(self.pb).max(self.rb) > 64);
-            let pack = if self.shift >= 64 || wide == 2 {
-                1
-            } else {
-                let by_q = 64 / self.qb.max(self.rb).max(1);
-                let by_p = 1 + 64u64.saturating_sub(self.pb) / (self.qb + self.shift).max(1);
-                by_q.min(by_p).clamp(1, n)
-            };
-            let steps = n.div_ceil(pack) as f64;
-            // A part that grows to x over the steps is x (steps + 1) / 2 limbs in all.
-            let (cs, grown) = (c * steps, c * (steps + 1.0) / 2.0);
-            let (fused, whole) = shifts(self.shift.saturating_mul(pack), pack * self.qb);
-            w.passes(wide, grown * p, cs);
-            let q_passes = if self.family == Family::BBP { 2.0 } else { 1.0 };
-            w.passes(wide, grown * q * q_passes, cs * q_passes);
-            if hyper {
-                w.passes(wide, grown * r * 2.0, 2.0 * cs);
-            }
-            if !fused {
-                w.add += grown * p;
-                w.call += cs;
-            }
-            if whole {
-                w.light += grown * p;
-                w.call += cs;
-            }
-            let bufs = nf + words + nf * if hyper { 2.0 } else { 1.0 };
-            w.light += c * bufs * wide as f64;
-            w.alloc += c * if hyper { 3.0 } else { 2.0 };
-        } else {
-            // A part that grows to x over the terms is x (n - 1) / 2 limbs in all before each
-            // term's step, and x (n + 1) / 2 after it.
-            let (cn, before, after) = (c * nf, c * (nf - 1.0) / 2.0, c * (nf + 1.0) / 2.0);
-            let (fused, whole) = shifts(self.shift, self.qb);
-            // A term of an x-leaf is a step of its own.
-            w.step += cn;
-            w.passes(1, before * p + after * r, 2.0 * cn);
-            w.passes(2, after * r + before * q, 2.0 * cn);
-            if !fused {
-                w.add += before * p;
-                w.call += cn;
-            }
-            if whole {
-                w.light += before * p;
-                w.call += cn;
-            }
-            // t, of about r (i - 1) / n limbs before term i, times x: a pass over t for an x of
-            // one or two limbs; schoolbook's time at t's mean length where the leaf's largest
-            // such product is schoolbook's (its time is linear in the longer side); else sampled.
-            let xf = self.xl as f64;
-            if self.xl <= 2 {
-                w.passes(self.xl, (before * r).max(cn * xf), cn);
-            } else if school_at(env.kara, r.max(xf) as usize, r.min(xf) as usize) {
-                let ([a, shift], mean) = (env.mul.school, r * (nf - 1.0) / (2.0 * nf) + 0.5);
-                w.product += cn * (a * xf * mean + shift);
-            } else {
-                sum_sampled(n, |i, k| env.mul(r * (i - 1.0) / nf, xf, c * k, w));
-            }
-            w.light += c * ((nf + 1.0) * (self.xl as f64 + 1.0) + words + nf + r);
-            w.alloc += c * 4.0;
-        }
-    }
-
-    // c merges of children of l and r terms (c_r of them with an R product): P = lp rq 2^sh + u
-    // and Q = lq rq into new zeroed buffers, with u = lq rp for BBP, rp for Engel and rp lr for
-    // Hyper, which also forms R = lr rr. Past the batch dispatcher's floor a merge is one call of
-    // it, priced as it prices the merge's forms; under it each product is its own, P's is
-    // shifted when the shift has bits, and u added (`DynNode*::merge`).
-    #[inline(always)]
-    fn merge_parts(&self, (l, r): (u64, u64), (c, c_r): (f64, f64), env: &SeriesEnv, w: &mut Parts) {
-        use Part::{P, Q, R};
-        let (lf, rf) = (l as f64, r as f64);
-        let (lp, lq, rp, rq) = (self.part(P, lf), self.part(Q, lf), self.part(P, rf), self.part(Q, rf));
-        let sh = self.shift.wrapping_mul(r);
-        w.light += c * (self.part(P, lf + rf) + 2.0 + lq + rq);
-        w.alloc += 2.0 * c;
-        // A merge's own sum: t shifted in place where the shift has bits, and u added.
-        let sum = |u: f64, c: f64, w: &mut Parts| {
-            if sh % 64 != 0 {
-                w.add += c * (lp + rq);
-                w.call += c;
-            }
-            w.add += c * u;
-            w.call += c;
-        };
-        match self.family {
-            Family::BBP => {
-                if !env.fused([lp, lq, rp, rq], || bbp_forms(sh, (false, false)), BBP_TERMS, c, w) {
-                    env.mul(lp, rq, c, w);
-                    env.mul(lq, rp, c, w);
-                    env.mul(lq, rq, c, w);
-                    w.light += c * (lq + rp);
-                    w.alloc += c;
-                    sum(lq + rp, c, w);
-                }
-            }
-            Family::Engel => {
-                if env.fused([lp, lq, rq], || engel_forms(sh), ENGEL_TERMS, c, w) {
-                    w.add += c * rp;
-                    w.call += c;
-                } else {
-                    env.mul(lp, rq, c, w);
-                    env.mul(lq, rq, c, w);
-                    sum(rp, c, w);
-                }
-            }
-            Family::Hyper => {
-                let (lr, rr) = (self.part(R, lf), self.part(R, rf));
-                w.light += c_r * (lr + rr);
-                w.alloc += c_r;
-                // The merges with an R, then the ones that end the sum and have none.
-                let signs = (false, false);
-                let own = |c: f64, r: bool, w: &mut Parts| {
-                    env.mul(lp, rq, c, w);
-                    env.mul(lq, rq, c, w);
-                    env.mul(rp, lr, c, w);
-                    if r {
-                        env.mul(lr, rr, c, w);
-                    }
-                    w.light += c * (rp + lr);
-                    w.alloc += c;
-                    sum(rp + lr, c, w);
-                };
-                if !env.fused([lp, lq, lr, rp, rq, rr], || hyper_forms(sh, signs), HYPER_TERMS, c_r, w) {
-                    own(c_r, true, w);
-                }
-                let last = c - c_r;
-                if !env.fused([lp, lq, lr, rp, rq], || hyper_last_forms(sh, signs), HYPER_LAST_TERMS, last, w) {
-                    own(last, false, w);
-                }
-            }
-        }
     }
 }
 

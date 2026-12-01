@@ -3342,3 +3342,49 @@ fn test_batch_terms_make_a_product_in_its_output() {
         }
     }
 }
+
+// `batch_facts_at`, what the network exploration's collector records of a component, walks the
+// call and prices each way as the dispatcher does: its pick is `batch_pick_at`'s on one-component
+// batches in full and under windows, from under the floors to past the FFT's reach (the NTT's
+// shape), at the live knobs and with transforms free or past any price.
+#[test]
+fn test_batch_facts_are_the_pick() {
+    let pair = [Form::<4>::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<0, 2>(Coef::ONE)];
+    let chain = [Form::<4>::zero().with::<0, 3>(Coef::ONE), Form::zero().with::<1, 2>(Coef::ONE).with::<1, 3>(c(64, false))];
+    let merge = [Form::<4>::zero().with::<0, 3>(c(640 + 21, false)).with::<1, 2>(Coef::ONE), Form::zero().with::<1, 3>(Coef::ONE)];
+    let sum = [Form::<4>::zero().with::<0, 1>(Coef::ONE).with::<2, 3>(c(7, true)), Form::zero()];
+    let way = |pick: &BatchPick<4, 2>| match pick {
+        BatchPick::Terms => (0, None),
+        BatchPick::Fft(_) => (1, Some(false)),
+        BatchPick::Ntt(_) => (1, Some(true)),
+        BatchPick::Apart(_) => (2, None),
+    };
+    let floors = BatchKnobs { terms_to: 0, sparse_to: 0, ..BatchKnobs::read() };
+    let (mut seen, mut ways, mut on_ntt) = (0, [0usize; 3], 0);
+    for (n, forms) in [complex(), wide(), pair, chain, merge, sum].iter().enumerate() {
+        for l in [60usize, 100, 300, 1000, 3000, 12000, 30000] {
+            let lens = [l, 2 * l / 3, l, l / 2];
+            let x: [Vec<u64>; 4] = std::array::from_fn(|i| rand_nonzero_vec(lens[i], 0xfac7 + (n * 4 + i) as u64));
+            let inputs = [&x[0][..], &x[1], &x[2], &x[3]];
+            let full = batch_out_lens(&inputs, forms);
+            for outs in [[usize::MAX; 2], full.map(|f| (f / 3).max(1))] {
+                for kn in [BatchKnobs::read(), floors, knobs(0.0), knobs(f64::MAX)] {
+                    let facts = batch_facts_at(&inputs, forms, &outs, &kn);
+                    assert_eq!(facts.len(), 1, "form set {n} at {l}");
+                    let f = &facts[0];
+                    let (pick, ntt) = way(&batch_pick_at(&inputs, forms, &outs, &kn));
+                    assert_eq!(f.pick(), pick, "form set {n} at {l} into {outs:?}: {f:?}");
+                    if pick == 1 {
+                        assert_eq!(f.shared.map(|s| s.0), ntt, "form set {n} at {l}");
+                        on_ntt += (ntt == Some(true)) as usize;
+                    }
+                    assert!(!f.floored || pick == 0, "form set {n} at {l}");
+                    assert!(f.ns[0].is_finite() || f.floored, "form set {n} at {l}: {f:?}");
+                    (seen, ways[pick]) = (seen + 1, ways[pick] + 1);
+                }
+            }
+        }
+    }
+    // Every way is the pick somewhere: the test reaches each branch it mirrors.
+    assert!(ways.iter().all(|&w| w > 0) && on_ntt > 0, "{ways:?} ({on_ntt} on the NTT) of {seen}");
+}

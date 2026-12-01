@@ -1028,6 +1028,115 @@ gain was the hand-off, and it spreads wide work one branch a thread a heartbeat,
 
 What it leaves open is item 17 of "What is left".
 
+### Neural networks for the equations, explored (2026-11-20)
+
+Not a tune and not built: the user's plan to put small classifiers in place of the fitted
+equations, measured on `mul_dyn`, the two division entries and the series entry
+(`nn_dispatch.md`; `scripts/nn_tuner`, `examples/nn_collect.rs`, `examples/nn_infer.rs`). A
+network of one hidden layer and 100 to 600 weights picks as well as the equations or better
+(time lost 0.02% against the live 0.08% for products, 0.47% against 1.53% for series, whose
+equations alone lose 0.46%) at 5 to 35 ns a decision against 47 to 350. With its decision
+counted the series entry would go from 3.33% over the fastest algorithm to about 1.4%. Two
+inputs need 200 to 400 shapes (10 to 20 s); the series' thirteen need 1,600 chosen workloads or
+3,800 at random where the equations need 960. A network knows nothing past the sizes it was
+trained on. The collection also showed three losses of the tree as it stands (`mul.kara` past
+l = 8 s, `series.small`'s picks, `div_rem_dyn`'s NR at small quotients): recorded in
+`nn_dispatch.md`, "Benefits found", and left as they are.
+
+### The series' pick network, the tuner side (2026-11-22)
+
+The build of the networks began, series first, on a plan in three phases with a stop after each
+(`nn_dispatch.md`, "The build", has the decisions, the measurements behind them and what
+stands). Before the plan, on the saved timings: a network past its timed range degrades by
+distance and nothing simpler does better there; networks from different seeds agree in range
+and part past it, which marks where the timings settle nothing; and one network can be trained
+to their vote. So a tune trains a council of eight, times next where it splits, and ships a
+copy of its vote.
+
+Phase 1 is the tuner side only, `cargo tune series --net`: `tuner/net.rs` (the trainer, held to
+the Python by `examples/nn_check.rs`: 0.02% and 0.51% against 0.02% and 0.50%),
+`tuner/sections/series_net.rs` (candidates of the family to 4,096 limbs with coefficients of
+every size and members of alternating sign, the timer, the loop, the report),
+`Shape::inputs` (26 inputs) and `utils/net.rs`. No knob is written and the entry runs on its
+equations. Functional checks, not tunes (on battery but for one): on unseen series the vote's
+picks lost 0.06 to 0.27% at the quick level and 0.25% at normal, a copy's 0.18 to 0.37% and
+0.32%, where the live dispatch's lost 1.92 to 2.31%.
+
+What it found against its plan: the second stopping rule (until untimed candidates split no
+more often than held-out ones) compares one population with itself and was dropped, and the
+loop ends since 2026-11-23 once the council splits on under 2%, 1% or 0.5% of the untimed
+candidates in range, by level (the user's; `series_net::range`); timing a shape costs a tenth
+of the estimate, so the level budgets, now caps, timed nearly every candidate; `p_bits` never
+varied in the family (every p was 1) until `series_net::Num`, as `signed` did not until
+`series_net::Alt`; a copy is worth one member in range, not the vote; and the heat check slept
+on its own cold reading until the reference was run for 30 ms before it is read.
+
+At the Phase 1 stop (2026-11-23) the user took the stop above and five proposals
+(`nn_dispatch.md`, "Decided"): a network is accepted at 1% of the time lost by the copy on
+unseen shapes, at thorough; a miss is a rejected fit's; a group of inputs is pruned only when a
+council without it is no worse than councils with every input differ; the family gets members
+with a p; then a thorough run, the pruning, and Phase 2. The cutoffs are the user's (2%, 1%,
+0.5%). The first thorough run (the same day, on battery, another session compiling beside it)
+was REJECTED at 1.64% on one bad reading worth 1.16 points, which found that the timer charged
+an algorithm one reading where it read hopeless (now two, the lesser kept); it is to be run
+again on a steady machine (`nn_dispatch.md`, "The first thorough run").
+
+### The series' entry on its network, and the purge (2026-11-23)
+
+The user, on the machine being unusable during tunes ("very frustrating and it slows
+development"), took a change of plan: timings collected once and replayed, Phases 2 and 3 on
+provisional weights, pruning after, one unattended batch at the end ("lets go ahead with plan
+and finish up what still needs to be done with the series NN dispatcher").
+
+Built that day (`nn_dispatch.md`, "Phase 2, as built" and "Phase 3"):
+
+- `series --net --collect FILE` and `--timings FILE`: the network's shapes timed once into a
+  file, resumable, and a tune replayed from it with nothing timed.
+- A knob type for a network's weights (`Ty::Net`, `Kind::Net`), `series.pick_net`, and the
+  run-time kernel (`utils::net::logits`, `pick`).
+- The dynamic series entry picks by the network past its table (`Shape::decide_at`); rect's
+  block length is still `rect_len`'s. `series` went to version 11.
+- `series::tune_late` trains the network after its refit and writes it with its verdict.
+- The purge: binary splitting's equation (`bin_split_parts`, `leaf_parts`, `merge_parts`, its
+  twelve prices and its parallel gain), the rect guard (its two knobs, `SeriesGuards`,
+  `Guarded`, its sweep), the comparison of predictions (`decide_with`), `SeriesEnv`'s division
+  and pool gates, and the tuner's fits and report of them. `cargo tune series` is cut to the
+  two equations that stay. Two tests of the tree's equation went with it.
+
+What it found against its plan:
+
+- **The fits' rows changed without anyone choosing it.** Horner and rect were timed where each
+  was predicted within 50 times the best of three; with no prediction for binary splitting it
+  is the better of the two, so they are now timed (and fitted) on some series binary
+  splitting wins by far. The equations are read for rect's block length alone, so I left it;
+  whether their rows should be only the series rect is picked for is the user's.
+- **`SeriesTiming::best` is the faster of Horner and rect**, since binary splitting is not
+  timed by the fits: the first fit's `Rows::Share` and `cargo tune series`' "decision against
+  the call" read against that.
+- `Parts` keeps its `division` and `alloc` columns, unused, so the fitted columns keep their
+  places and their knobs' names.
+- `bin_split.dyn_wake_ns` is orphaned and left, for the user's word.
+- `series_workloads.tsv` is gone (it held the three forced times and the equations' pick), so
+  `scripts/nn_tuner`'s series sets cannot be collected from this tree again; the network's own
+  dump is `series_net_timed.tsv`, and `--collect`'s file.
+- Rules 1 to 4 of `CLAUDE.md` are untouched: their wording for networks is the user's.
+
+Checked: 676 tests in a normal build and under Rosetta (the portable kernel), 691 with the tune
+feature before the purge and 689 after it (two tests of the tree's equation removed); a quick
+tune of the section end to end before and after the purge.
+
+### The clean thorough run, and the weights it gave (2026-11-30)
+
+`collect` on a steady machine (the fit probes' passes 1.2% rms apart, against 6.5% in the
+rejected run), then `analyze` replayed from its file: ACCEPTED, the copy 0.42% on the unseen
+and 0.36% of their time. The inputs' confirmation failed narrowly (the three groups that were
+no worse alone read 0.32 / 0.65% out together, against 0.29-0.31 / 0.53-0.61% for full
+councils), and the user kept every input. Its copy is now `series.pick_net`'s default
+(`nn_dispatch.md`, "The first clean thorough run"). The same evening the section's final
+thorough tune was ACCEPTED (0.37% on the unseen) into `target/tuning/series_final.toml`, and
+the A/B against `dc08965` read the series 0.986 on the pool and 0.989 on one thread, exp and ln
+1.001, no output changed (`nn_dispatch.md`, "The final tune"). The preset is not written.
+
 ## Lessons
 
 Each is from something that went wrong.
@@ -1357,6 +1466,40 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   now." So item 19 stands as a record, and nothing in it is being built but the one that is
   no fit: asked whether to put `bin_split`'s two values back, and what to do with the branch,
   "Do 1 and with 2 write the presets and commit and merge to master."
+- The networks' build (2026-11-22). On size: "one of the main advantages of moving to this
+  tuner is hopefully having a network sophisticated enough that changing the internals of the
+  code doesn't reuire changing the tuner and that it just requires running the tunner again
+  ... So I would maybe value having a more general and robust network more then your analysis
+  seems to suggest." On inputs: "I think starting with a large rudant input space and pruning
+  is the right approach. This only needs to be doen by the developer so it is fine to not have
+  a system. I think also if no particular parameter is clearly redundant keeping a large input
+  space is fine." On the council: "Tie only the range to the thoughness level and have the
+  number of councils be standard in the tuner, I think 8 is a good starting amount and we can
+  decide if that needs to be changed." On rect's block length, having first chosen a network
+  for it: "Actually keep the rectangular length equation. Im realizing this is a more
+  intricate problem that needs more attention to it will be delt with later." And while it
+  was built: "report any problems that arise from the implimentation that deviate from the
+  plan". On when the timed set is enough (2026-11-23), offered a stop once the council splits
+  on under 2% of the untimed candidates in range, the level's seconds a cap: "As for the 2%
+  rule I think that is reasonable."
+  Then, shown that rule's first run and five proposals (what accepts a network; what a miss
+  does; how inputs are pruned; members of the family with a p other than 1; the thorough run):
+  "I agree with all your proposals here but the 2% rule seems to be determining the runtime
+  more then the thoughness so maybe tie the stop to the level of the tune." And, shown my 5%,
+  2% and 1% for the three levels: "change the cutoffs to be 2%, 1%, and .5%. Do the thurough
+  run".
+- Batching the tunes (2026-11-23), after a thorough run was spoiled by another session's
+  builds: "The fact that the computer cant be used while these tuning runs happen is very
+  frustrating and it slows development. Is there a way we can get the code base in a spot
+  where we can run these tunes all at once instead of intermittenly?" And to the answer
+  (collect once and replay, build on provisional weights, one batch at the end): "Ok lets go
+  ahead with plan and finish up what still needs to be done with the series NN dispatcher."
+  On the cutoffs once more, asking whether 2%, 1%, 0.5% was "to strict since this was
+  rejected maybe it should 3, 2, 1?": left at 2, 1, 0.5 pending a steady run (the rejection
+  was the acceptance line's, on one bad reading, not the cutoffs').
+- The inputs (2026-11-30), shown the clean thorough run's table, its narrow failure of the
+  confirmation and my recommendation to prune nothing: "Ok lets keep all parameters and
+  proceed."
 - Rect's powers (2026-11-20), shown the zero-skipping chain and the rounds timed alone, the
   rounds losing for a short x: "skip zeros and fully use the batch multiplier"; and while it
   was built, "impliment the zero limb optimization and the batch multiplier compleatly".

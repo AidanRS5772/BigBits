@@ -20,10 +20,11 @@ fn test_schema_checks_pass() {
     assert_eq!(paths, PATHS.to_vec());
 }
 
-// A value's entry in RESOLVED_BITS: a scalar's bits, a table's hash.
+// A value's entry in RESOLVED_BITS: a scalar's bits, a table's or a network's hash.
 fn value_bits(v: &Value) -> u64 {
     match v {
         Value::Table(t) => crate::tuning::hash::table_bits(t),
+        Value::Net(w) => crate::tuning::hash::net_bits(w),
         v => v.bits().unwrap(),
     }
 }
@@ -412,6 +413,27 @@ fn test_synthetic_series_converge_and_agree() {
         check(&format!("bbp odd w{w} t{t}"), Bbp::<Odd>::new(Odd::decay(64 * w as u64, t)), w, t);
         check(&format!("bbp big40 w{w} t{t}"), Bbp::<Big<40>>::new(<Big<40>>::decay(64 * w as u64, t)), w, t);
     }
+    // The members the pick network's family adds (`series_net`): a p of some size under its q,
+    // whose bits come off the tail bound and go into the shift's aim, and terms of alternating
+    // sign.
+    use crate::tuning::tuner::sections::series_net::{Alt, Num};
+    for shape in [(12, 30, 200), (40, 400, 64), (40, 20, 2560), (30, 6, 0)] {
+        hyper::<Num<Geo<32>, 8>>(shape);
+        hyper::<Num<Geo<56>, 40>>(shape);
+        hyper::<Alt<Geo<32>>>(shape);
+        hyper::<Alt<Fact>>(shape);
+    }
+    for shape in [(12, 10, 200), (40, 60, 64), (40, 20, 2560), (30, 6, 0)] {
+        hyper::<Num<Den<32>, 24>>(shape);
+        hyper::<Alt<Den<32>>>(shape);
+    }
+    for (w, t) in [(12, 30), (40, 60), (60, 100)] {
+        type P8 = Num<Den<32>, 8>;
+        type P40 = Num<Big<56>, 40>;
+        check(&format!("engel den32-p8 w{w} t{t}"), Engel::<P8>::new(P8::decay(64 * w as u64, t)), w, t);
+        check(&format!("bbp big56-p40 w{w} t{t}"), Bbp::<P40>::new(P40::decay(64 * w as u64, t)), w, t);
+        check(&format!("bbp odd-alt w{w} t{t}"), Bbp::<Alt<Odd>>::new(<Alt<Odd>>::decay(64 * w as u64, t)), w, t);
+    }
 }
 
 // The rule every table is measured by (`tuner/tables.rs`), on made-up timings: an index is the
@@ -527,6 +549,7 @@ fn test_every_table_is_a_dispatchers() {
     assert_eq!(found, listed, "a table knob and a dispatcher's table are the same thing");
     for f in &flat {
         assert_eq!(matches!(f.knob.ty, Ty::Table { .. }), f.knob.kind == Kind::Table, "{}", f.path);
+        assert_eq!(matches!(f.knob.ty, Ty::Net { .. }), f.knob.kind == Kind::Net, "{}", f.path);
     }
 }
 
@@ -540,7 +563,7 @@ fn test_fits_leave_out_what_tables_decide() {
     use crate::tuning::table::{row_index, Table2};
     use crate::tuning::tuner::sections::div::read_for;
     use crate::tuning::tuner::sections::series::{Rows, SeriesTiming};
-    use crate::utils::series::{Guarded, SeriesAlg};
+    use crate::utils::series::SeriesAlg;
     let table = |t: &'static [u32]| Table2 { t, rows: Box::leak(row_index(t).into_boxed_slice()) };
     // Quotient only: at divisors of 8 to 39 limbs Knuth for quotients to 19 limbs, NR to 99, the
     // equations from 100; from 40, BZ; from 60, the equations. With remainder: Knuth at every
@@ -557,20 +580,16 @@ fn test_fits_leave_out_what_tables_decide() {
     assert!(!read_for(true, 100, 12, tables, leaf) && read_for(true, 100, 16, tables, leaf), "with the remainder, that entry's table");
     assert!(read_for(true, 12, 20, tables, leaf) && !read_for(false, 12, 20, tables, leaf), "each entry by its own table");
 
-    // A series: its fastest algorithm takes 1000 ns, and the table names an algorithm or doesn't.
+    // A series: the faster of Horner and rect takes 1000 ns, and the table names an algorithm or doesn't.
     let timing = |decide: f64, small: Option<SeriesAlg>| SeriesTiming {
         name: String::new(),
         held: false,
-        ns: [1000.0, f64::INFINITY, 2000.0],
-        auto: f64::INFINITY,
-        tree: f64::INFINITY,
+        ns: [1000.0, f64::INFINITY],
         entry: 0.0,
         decide,
-        parts: [None; 3],
-        gained: Vec::new(),
+        parts: [None; 2],
         small,
-        area: [true; 3],
-        guard: Guarded { rect_first: false },
+        area: [true; 2],
         rho: 0.0,
         beta: 0.0,
         dials: [0.0; 13],
@@ -581,10 +600,10 @@ fn test_fits_leave_out_what_tables_decide() {
     assert!(timing(60.0, None).fitted(Rows::Share(0.10)));
     // By the table in force: a series it names an algorithm for is out though its decision is
     // within the share (its kind's row goes on for another member), and one it hands to the
-    // equations is in though its decision is past it.
+    // network is in though its decision is past it.
     assert!(!timing(40.0, Some(SeriesAlg::Horner)).fitted(Rows::Table), "the table decides: no equation is read");
     assert!(!timing(40.0, Some(SeriesAlg::Rect)).fitted(Rows::Table));
-    assert!(timing(60.0, None).fitted(Rows::Table), "handed to the equations: they are read");
+    assert!(timing(60.0, None).fitted(Rows::Table), "handed on: rect's block length is the equations'"); 
     assert!(timing(10.0, None).fitted(Rows::Table));
 }
 
@@ -726,6 +745,67 @@ fn test_tuner_output_resolves() {
     assert_eq!(f.section("mul").unwrap().get("school_scale").unwrap().comment.as_deref(), Some("fit: test"));
 }
 
+#[cfg(feature = "tune")]
+#[test]
+fn test_net_trainer_learns_repeats_and_folds() {
+    use crate::tuning::tuner::net::{copy, council, picks, split, Mlp, Rng, Samples, COUNCIL, HIDDEN};
+    // Algorithm 0 is the faster where the first input is the greater, by half again; a third
+    // input never varies.
+    let mut rng = Rng::new(7);
+    let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 24) as f32;
+    let mut s = Samples::new(3, 2);
+    let mut truth = Vec::new();
+    for _ in 0..120 {
+        let (a, b) = (8.0 * unit(), 8.0 * unit());
+        truth.push((a < b) as usize);
+        s.push_times(&[a, b, 5.0], if a >= b { &[100.0, 150.0] } else { &[150.0, 100.0] });
+    }
+    let net = Mlp::train(&s, 3);
+    // The same samples and seed: the same weights.
+    assert_eq!(net.weights(4), Mlp::train(&s, 3).weights(4));
+    let z = net.logits(&s.x);
+    let right = picks(&z, &s.can, 2).iter().zip(&truth).filter(|(a, b)| a == b).count();
+    assert!(right >= 112, "{right} of 120");
+    // The input that never varied has no weight ...
+    assert_eq!(net.flat, vec![2]);
+    let w = net.weights(4);
+    assert!(w[2 * HIDDEN..3 * HIDDEN].iter().all(|&v| v == 0.0));
+    // ... and the flat weights are the network on the inputs as they are: the first layer a row
+    // an input, its biases, the second a row a hidden unit padded to four logits, its biases.
+    assert_eq!(w.len(), 3 * HIDDEN + HIDDEN + 4 * HIDDEN + 4);
+    let (w1, rest) = w.split_at(3 * HIDDEN);
+    let (b1, rest) = rest.split_at(HIDDEN);
+    let (w2, b2) = rest.split_at(4 * HIDDEN);
+    assert!((0..HIDDEN).all(|h| w2[4 * h + 2] == 0.0 && w2[4 * h + 3] == 0.0) && b2[2..] == [0.0, 0.0]);
+    for (x, z) in s.x.chunks(3).zip(z.chunks(2)).take(20) {
+        let hid: Vec<f32> = (0..HIDDEN).map(|h| (b1[h] + (0..3).map(|i| w1[i * HIDDEN + h] * x[i]).sum::<f32>()).max(0.0)).collect();
+        for k in 0..2 {
+            let out = b2[k] + (0..HIDDEN).map(|h| w2[4 * h + k] * hid[h]).sum::<f32>();
+            assert!((out - z[k]).abs() <= 2e-3 * (1.0 + z[k].abs()), "{out} against {}", z[k]);
+        }
+    }
+    // The run-time kernel on those weights gives the trainer's logits and its picks.
+    for (x, z) in s.x.chunks(3).zip(z.chunks(2)).take(200) {
+        let x: [f32; 3] = x.try_into().unwrap();
+        let out = crate::utils::net::logits::<3, HIDDEN, 4>(&w, &x);
+        for k in 0..2 {
+            assert!((out[k] - z[k]).abs() <= 2e-3 * (1.0 + z[k].abs()), "{} against {}", out[k], z[k]);
+        }
+        if (z[0] - z[1]).abs() > 1e-2 {
+            assert_eq!(crate::utils::net::pick::<3, HIDDEN, 4, 2>(&w, &x, [true, true]), (z[1] > z[0]) as usize);
+        }
+    }
+    // An algorithm that can't run is never the pick.
+    assert_eq!(picks(&[9.0, 1.0], &[false, true], 2), vec![1]);
+    // A council's members differ, agree far from the boundary, and a copy picks as their vote does there.
+    let members = council(&s, 0);
+    assert_eq!(members.len(), COUNCIL);
+    assert_ne!(members[0].weights(4), members[1].weights(4));
+    let (far, can) = ([7.0f32, 1.0, 5.0, 1.0, 7.0, 5.0], [true; 4]);
+    assert_eq!(split(&members, &far, &can), vec![false, false]);
+    assert_eq!(picks(&copy(&members, &s.x, &s.can, 100).logits(&far), &can, 2), vec![0, 1]);
+}
+
 // --- The file format ---
 
 const SAMPLE: &str = "# BigBits tuning file.\n# Second line.\n[meta]\nformat = 1\ncpu = \"Apple M1\"\n\n\
@@ -828,6 +908,8 @@ static TEST_SCHEMA: &[Section] = &[
                 .kind(Kind::Table),
             Knob::new("st", "", Ty::U64, crate::tuning::schema_types::DefaultValue::Steps(&[(1, 5.0), (8, 11.0)]))
                 .threads(Threads::Pool),
+            // One input, four units, four logits: 28 weights.
+            Knob::new("n", "", Ty::Net { inputs: 1, hidden: 4, outputs: 4 }, crate::tuning::schema_types::DefaultValue::Net(&[0.0; 28])).kind(Kind::Net),
         ],
     },
     Section {
@@ -893,6 +975,56 @@ fn test_resolver_versions_fall_through() {
     assert!(r.warnings.iter().any(|w| w.contains("derive")));
     let r = res("[a]\nversion = 2\nderive = 3\nt = [1, 0, 5, 1]\n").unwrap();
     assert_eq!(val(&r, "a.t"), Value::Table(vec![1, 0, 5, 1]));
+
+    // A network's inputs and widths are that number too: it falls through with the tables.
+    let net: Vec<String> = (0..28).map(|i| format!("{}.5", i)).collect();
+    let text = |derive: u32| format!("[a]\nversion = 2\nderive = {derive}\ni = 20\nn = [{}]\n", net.join(", "));
+    let r = res(&text(2)).unwrap();
+    assert_eq!((val(&r, "a.i"), val(&r, "a.n")), (Value::Int(20), Value::Net(vec![0.0; 28])), "a stale layout number drops the network alone");
+    assert!(r.warnings.iter().any(|w| w.contains("derive")));
+    assert_eq!(val(&res(&text(3)).unwrap(), "a.n"), Value::Net((0..28).map(|i| i as f32 + 0.5).collect()));
+}
+
+// A network knob's value: its type's number of weights, each finite, and nothing else is asked
+// of it (its mask is outside it). Its text reads back to the same bits, whatever the weights.
+#[test]
+fn test_network_knob_values() {
+    use crate::tuning::schema_types::net_len;
+    let k = &TEST_SCHEMA[0].knobs.iter().find(|k| k.name == "n").unwrap();
+    assert_eq!(net_len(1, 4, 4), 28);
+    for (i, h, o) in [(1, 4, 4), (26, 32, 4), (3, 8, 4)] {
+        assert_eq!(net_len(i, h, o), crate::utils::net::len(i as usize, h as usize, o as usize));
+    }
+    assert!(resolve::check_value(k, &Value::Net(vec![f32::MAX; 28])).is_ok(), "any finite weights");
+    assert!(resolve::check_value(k, &Value::Net(vec![0.0; 27])).is_err(), "another length");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut w = vec![0.0; 28];
+        w[9] = bad;
+        assert!(resolve::check_value(k, &Value::Net(w)).is_err(), "{bad}");
+    }
+    assert!(resolve::check_value(k, &Value::Table(vec![1, 0])).is_err());
+    // Weights whose shortest decimals are awkward, and many at random by their bits.
+    let mut awkward = vec![0.1f32, -0.0, 1.0, f32::MAX, f32::MIN, f32::MIN_POSITIVE, f32::from_bits(1), 16_777_217.0, 3.4e-39, -7.006e-45, 1e10, 0.3, 2.5e-8];
+    let mut bits = 0x1234_5678u32;
+    while awkward.len() < 28 * 40 {
+        bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let w = f32::from_bits(bits);
+        if w.is_finite() {
+            awkward.push(w);
+        }
+    }
+    for w in awkward.chunks(28).filter(|w| w.len() == 28) {
+        let v = Value::Net(w.to_vec());
+        let parsed = file::parse(&format!("[s]\nk = {}\n", v.text())).unwrap();
+        let Value::Net(back) = resolve::parse_raw(k, &parsed.sections[0].entries[0].value).unwrap() else { panic!("a network") };
+        assert_eq!(back.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), w.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(crate::tuning::hash::net_bits(&back), crate::tuning::hash::net_bits(w));
+    }
+    // The series' own: its default is of its type, and the accessor returns it.
+    let Some(Value::Net(live)) = tuning::get("series.pick_net") else { panic!("series.pick_net is a network") };
+    let (i, h, o) = crate::tuning::schema::SERIES_NET;
+    assert_eq!(live.len(), net_len(i, h, o));
+    assert_eq!(crate::tuning::k::series::pick_net(), &live[..]);
 }
 
 #[test]
@@ -1167,6 +1299,14 @@ pub(super) mod random {
         }
     }
 
+    // A network knob's number of weights.
+    fn net_weights(k: &Knob) -> usize {
+        match k.ty {
+            Ty::Net { inputs, hidden, outputs } => crate::tuning::schema_types::net_len(inputs, hidden, outputs),
+            _ => unreachable!("only network knobs have a network's range"),
+        }
+    }
+
     // One change point (or row entry) for algorithm `a` at size `n`, in the table's layout.
     fn point(inputs: u8, n: u32, l: u32, a: u32) -> Vec<u32> {
         if inputs == 1 { vec![n, a] } else { vec![n, l, a] }
@@ -1182,6 +1322,8 @@ pub(super) mod random {
                 let (algs, inputs) = table_ty(k);
                 Value::Table(point(inputs, algs[0].min, algs[0].min, 0))
             }
+            // Every logit zero: the first algorithm that can run.
+            Range::Net => Value::Net(vec![0.0; net_weights(k)]),
         }
     }
 
@@ -1198,6 +1340,9 @@ pub(super) mod random {
                 t.extend(point(inputs, algs[last].min.max(algs[0].min + 1), algs[last].min.max(algs[0].min + 1), last as u32));
                 Value::Table(t)
             }
+            // Weights of both signs, large; at the maximum the logits overflow and compare with
+            // nothing, which is still a pick that can run.
+            Range::Net => Value::Net((0..net_weights(k)).map(|i| if capped { [1e3, -1e3][i % 2] } else { [f32::MAX, f32::MIN][i % 3 % 2] }).collect()),
         }
     }
 
@@ -1244,6 +1389,7 @@ pub(super) mod random {
             }
             Range::Bool => Value::Bool(rng.gen()),
             Range::Table => random_table(k, path, rng),
+            Range::Net => Value::Net((0..net_weights(k)).map(|_| rng.gen_range(-2.0f32..2.0)).collect()),
         }
     }
 

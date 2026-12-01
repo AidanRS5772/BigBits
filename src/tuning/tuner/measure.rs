@@ -172,6 +172,8 @@ pub struct Timed {
     pub ns: Vec<f64>,
     /// One pass's noise, relative (`pass_noise`).
     pub noise: f64,
+    /// Each pass's own ns: one decides and the other charges, for what the noise alone costs a pick.
+    pub passes: [Vec<f64>; 2],
 }
 
 // Fit probes measured, and the sum of their squared log pass ratios.
@@ -240,7 +242,7 @@ pub fn time_fit<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>
         total.0 += passes[0].len();
         total.1 += 2.0 * passes[0].len() as f64 * noise * noise;
     }
-    Timed { ns: passes[0].iter().zip(&passes[1]).map(|(a, b)| a.min(*b)).collect(), noise }
+    Timed { ns: passes[0].iter().zip(&passes[1]).map(|(a, b)| a.min(*b)).collect(), noise, passes }
 }
 
 // ns per call over one batch of `iters` calls.

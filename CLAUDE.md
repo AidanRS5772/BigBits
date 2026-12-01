@@ -16,7 +16,9 @@ ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the sa
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
-cargo tune check | dispatch | equations | division | series | list | status
+cargo tune check | dispatch | equations | division | series [--net] | list | status
+cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
+cargo tune batch --net --collect FILE [--level L] [--n N]  # the batch network's exploration timings
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
 cargo bench-utils                             # Criterion (needs _bench_internals)
@@ -41,6 +43,12 @@ src/tests/       the suite (cfg(test))
 tests/           set_threads, which fixes the process's pool: one test a file
 benches/         utils_bench (Criterion), tuning_bias, profiles, probes/
 docs/            the reference for each area
+scripts/nn_tuner the neural-network dispatch exploration (Python); its collectors are
+                 examples/nn_collect.rs (tune builds) and examples/nn_infer.rs, and
+                 examples/nn_check.rs holds the tuner's trainer to it; batch.py reads
+                 `cargo tune batch --net --collect`'s file (sections/batch_net.rs)
+scripts/series_net_batch.sh   the series network's unattended timing steps (collect, analyze,
+                 final): docs/nn_dispatch.md, "The end batch"
 ```
 
 | Doc | Read it for |
@@ -49,7 +57,7 @@ docs/            the reference for each area
 | `docs/fft_precision.md` | the 16-bit FFT's soundness: balanced digits, fold check, limits, how to remeasure |
 | `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch |
 | `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
-| `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher and its equations |
+| `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher: its table, its pick network, and the two equations kept for rect's block length |
 | `docs/trans.md` | exp, ln, theta, the AGM, the constant caches |
 | `docs/ln_agm.md` | the theta–AGM logarithm's mathematics |
 | `docs/tuning_system.md` | knobs, accessors, `build.rs`, the tuner, the method, invariants, validation |
@@ -59,6 +67,7 @@ docs/            the reference for each area
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); the batch multiplier is next |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -131,6 +140,10 @@ harnesses still run in a worktree at `faa9971`.
   for theta's powers.
 - **`consts/`** — ln 2 and π: compile-time tables to 1024 limbs, a growable cache past them.
 - **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1.
+- **`net.rs`** — a dispatch network at run time: how a size is shown to one (`plog2`,
+  `octave`), and its `logits` and `pick` (one hidden layer of ReLU units; the pick is the
+  greatest logit among the algorithms allowed, so any finite weights are valid). The dynamic
+  series entry reads it (`Shape::inputs`, `Shape::decide_at`).
 
 `src/bit_nums/` compiles `UBitInt`, `BitInt`, `UBitIntStatic<N>`, `BitIntStatic<N>` and
 `traits.rs` (`Sqr`, `DivRem`, `PowI`, `LogI`, `Abs`, the `impl_commutative*` macros).
@@ -144,7 +157,11 @@ utils API. Whether to delete them is the user's open decision.
 - **A dynamic dispatcher over several inputs** (`mul_dyn`, `div_dyn`, `div_rem_dyn`, the series'
   entry) reads a small measured table at small sizes (`mul.kara`, `div.dyn_small`,
   `div.dyn_rem_small`, `series.small`) and past it compares fitted runtime equations per call
-  (`MulEq`, `HiEq`, `DivEq`, `SeriesEq`), each algorithm's own equation next to its code.
+  (`MulEq`, `HiEq`, `DivEq`), each algorithm's own equation next to its code. **The series'
+  entry is the first on a network instead** (2026-11-23): past its table `series.pick_net`
+  picks among the algorithms that can sum the range, from the shape's inputs and the thread
+  count; of its equations Horner's and rect's stay (`SeriesEq`), read for rect's block length
+  alone (`docs/series.md`, "Dynamic dispatch"; the other stacks are to follow, `docs/nn_dispatch.md`).
   `batch_mul_dyn` compares `BatchEq`'s (section `batch`) and has no table: under a swept floor
   (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
   transforms) a sparse batch goes term by term unpriced. With a window every way runs, and is
@@ -201,6 +218,12 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 15. **Comments in `src/tuning` are terse**: what a thing is and the one reason that would stop a
     wrong change. History and numbers go in the docs.
 
+The series' pick is a network's since 2026-11-23, with the user's decisions for it in
+`docs/nn_dispatch.md`, "Decided" (a council of eight, the range and the stop by level, accepted
+at 1% of the time lost on unseen shapes at the thorough level, a miss handled as a rejected
+fit). Rules 1 to 4 above are worded for equations; how they read for networks is the user's to
+word.
+
 ## Testing
 
 - Verify with the debug suite. `cargo test --release` fails 7 `should_panic` tests by design
@@ -232,14 +255,25 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   Rosetta's AVX2: `docs/fft_precision.md`).
 - The preset carries the retune of 2026-11-20: `batch` (its pool and static sides too, on its
   callers' batches as well as its family; the preset's first section of that name),
-  `bin_split`, `series`, `theta`, `exp` and `ln`, each thorough, written into
+  `bin_split`, `series` (replaced 2026-11-30, below), `theta`, `exp` and `ln`, each thorough, written into
   `presets/aarch64.toml` by hand from the machine's file on the user's word. Two of
   `bin_split`'s values were put back by hand to the M1's of 2026-11-17
   (`dyn_hyper_leaf_terms` 32, `dyn_par_work` 524288: its version bump had started its tune from
-  the schema's defaults, which the sweeps kept). `series` was tuned under the other two, so
-  **every build prints one warning** that `[series]` was tuned on other upstream values; its
-  values are kept, and there is to be no full retune before the fits are replaced (the user,
-  2026-11-20; `docs/tuning_implementation.md`, "The retune").
+  the schema's defaults, which the sweeps kept). There is to be no full retune before the fits
+  are replaced (the user, 2026-11-20; `docs/tuning_implementation.md`, "The retune").
+- **The preset's `[series]` is the thorough tune of 2026-11-30** (version 11, the entry on its
+  network), written on the user's word: accepted at 0.37% on the unseen, A/B'd against the
+  tree before at 0.986 on the pool and 0.989 on one thread, exp/ln 1.001, no output changed
+  (`docs/nn_dispatch.md`, "The final tune"). The schema's default `series.pick_net`
+  (`src/tuning/series_pick_net.in`) is the clean `collect` run's copy, every input kept.
+  `[exp]` and `[ln]` warn that they were tuned on the older series; retuning them is the
+  user's word.
+- **Rect's block length prices its rounds by the batch's equations** (`batch_forms_ns`, all of
+  `BatchEq`), so the batch's fits stay while rect's length is decided by equations, whatever
+  picks the batch (settled 2026-11-30: the user deferred rect's length; `docs/nn_dispatch.md`).
+- `bin_split.dyn_wake_ns` is measured and read by nothing since binary splitting's equation
+  went. Removing it bumps `bin_split`'s version, which drops the preset's section with the two
+  values put back by hand: the user's word.
 - The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
   x86 runs on. `batch_mul_dyn`
   spends about 0.13 µs a call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past
@@ -253,9 +287,11 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
   NTT batch's fit, its last, reads; how to tune around that is the user's open decision
   (`docs/tuning_implementation.md`, "What is left", 16).
 - Two fits are marked NOISY and written: the FFT batch's price past its pool gate (5.6%) and
-  rect's equation (6.3% since its powers are rounds on the batch). The user plans to replace
-  the fitted equations with small neural networks and has said to leave fits and wrong picks
-  as they are until then (2026-11-20).
+  rect's equation (6.3% since its powers are rounds on the batch). The user is replacing the
+  fitted equations with small neural networks, stack by stack, and has said to leave fits and
+  wrong picks as they are until then (2026-11-20). The series is the first and is built
+  (2026-11-23): `docs/nn_dispatch.md`, "The build". Multiplication, division and the batch
+  are still on their equations.
 - The batch in its callers (2026-11-19/20: a dynamic merge with P fused, a route with a
   component's products apart, ln's chain pair, the AGM's first step, theta a level a batch,
   rect's powers in rounds), tuned, against master: the gate's series 0.98, `exp_dyn` 0.88 to
@@ -268,9 +304,10 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 - On a frame past the batch's floor dynamic theta's and rect's last bits follow the pool: a
   window's low bits are the engine's the dispatcher picks, which reads the thread count
   (`docs/trans.md`, `docs/series.md`).
-- The series dispatcher prices a merge and a round of rect's powers through the batch
-  dispatcher's pick, which makes its own decision dearer: 3.4% of a call on average with the
-  retuned table, past 5% at 14 indices the table hands to the equations (`docs/series.md`).
+- The series' decision past its table is its network's (and, where it picks rect, a round of
+  rect's powers priced at three block lengths). The thorough tune of 2026-11-30 read it at 2.6%
+  of a call on average, past 5% at 12 indices, BBP series in frames of 2 to 4 limbs that the
+  table hands on (`docs/series.md`).
 - `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;
   the user's say, 2026-11-20). Both read 5: on a pool `ln_dyn` takes the AGM only under 129
   limbs, where theta is not threaded (`docs/ln_agm.md`).

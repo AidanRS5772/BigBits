@@ -1,10 +1,11 @@
 //! The rule every dispatcher is held to, checked (`cargo tune dispatch`, and the end of a tune):
-//! where a dispatcher reads its fitted equations, that decision is within `tables::SHARE` of the
-//! call; an index where it would cost more belongs in the dispatcher's measured table.
+//! where a dispatcher decides past its table (by its fitted equations, or the series' by its
+//! network), that decision is within `tables::SHARE` of the call; an index where it would cost
+//! more belongs in the dispatcher's measured table.
 //! A table whose rows stand for kinds of call (`series.small`) may hand an index past the share
-//! to the equations as its own pick, where no one algorithm serves the kind: the check reports
+//! to the decision as its own pick, where no one algorithm serves the kind: the check reports
 //! those and doesn't count them against the rule.
-//! `TABLES` is every dispatcher in the library that reads fitted equations at run time and has a
+//! `TABLES` is every dispatcher in the library that decides that way at run time and has a
 //! table, with it; `test_every_table_is_a_dispatchers` holds the schema to it. `batch_mul_dyn` has
 //! a swept floor in a table's place (`batch.terms_to`) and is not checked here.
 
@@ -44,7 +45,7 @@ struct Index {
     harness: bool,
 }
 
-// A series index, where the live dispatch reads the equations for it (the table has no pick).
+// A series index, where the live dispatch reads its network for it (the table has no pick).
 fn series_index<C: Series + 'static>(name: String, ctx: C, w: usize, rows: &mut Vec<Index>, probes: &mut Vec<Probe<'static>>) {
     let Some((zeros, len, (a, b))) = framed(&ctx, w) else { return };
     let node = Rc::new(ctx.dyn_ctx());
@@ -179,7 +180,7 @@ pub fn line(v: &Verdict) -> String {
         format!("within the rule's {:.0}% at every one", 100.0 * tables::share())
     } else if v.chosen {
         format!(
-            "past the rule's {:.0}% at {} ({worst}), by {}'s own choice: its rows stand for kinds of series, and where no one algorithm serves a kind the table hands the index to the equations",
+            "past the rule's {:.0}% at {} ({worst}), by {}'s own choice: its rows stand for kinds of series, and where no one algorithm serves a kind the table hands the index to the network",
             100.0 * tables::share(),
             v.past.len(),
             v.table
@@ -189,12 +190,12 @@ pub fn line(v: &Verdict) -> String {
     } else {
         format!("at the rule's {:.0}% line at {} ({worst})", 100.0 * tables::share(), v.past.len())
     };
-    format!("{}: reads its equations at {} of the indices tried, the decision {:.1}% of the call on average; {verdict}", v.who, v.read, 100.0 * v.mean)
+    format!("{}: decides past its table at {} of the indices tried, the decision {:.1}% of the call on average; {verdict}", v.who, v.read, 100.0 * v.mean)
 }
 
 /// `cargo tune dispatch`: the check, a line a dispatcher; false if any is past the rule.
 pub fn report(level: Level) -> bool {
-    println!("what a dispatcher's decision costs against its call, where it reads its equations ({}):", level.name());
+    println!("what a dispatcher's decision costs against its call, where its table hands the call on ({}):", level.name());
     let verdicts = check(level);
     for v in &verdicts {
         println!("  {}", line(v));

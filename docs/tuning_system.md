@@ -57,8 +57,9 @@ approximate contracts (different tunings pick different algorithms, which agree 
   are judged by it, not by where a crossover lands. **Tie band (ε):** a relative difference below
   which two candidates count as tied.
 - **Section version.** Bumped when a section's knobs or their meaning change; a file's section with
-  another version falls through whole. **`derive` number:** the layout of the section's table; a
-  file's table with another number falls through alone.
+  another version falls through whole. **`derive` number:** the layout of the section's table,
+  and the inputs and widths of its network; a file's table or network with another number falls
+  through alone.
 - **Upstream hash.** A hash of the resolved values of the sections a section depends on, recorded
   when it is tuned; a mismatch later is a warning.
 
@@ -90,7 +91,8 @@ approximate contracts (different tunings pick different algorithms, which agree 
    the tuner's evidence for it are in the tuning file.
 10. **Bump the right version.** A section's `version` when a knob is added, removed or renamed, an
     equation's form or a work count's unit changes, or a valid range narrows. Its `derive` number
-    when its table's layout changes. Neither for a change that doesn't move timings. A version bump
+    when its table's layout changes, or its network's inputs or widths. Neither for a change
+    that doesn't move timings. A version bump
     makes every file ignore that section until it is remeasured.
 11. **The tuner sees nothing a normal build doesn't run.** It times the library's own forced
     entries and public dispatchers, never copies of source or a second implementation of a model.
@@ -117,6 +119,7 @@ src/tuning/
     measure.rs                 timing; levels; fast-core selection
     design.rs                  where a fit's shapes go
     fit.rs                     SVD fits on relative error; a form's analysis
+    net.rs                     dispatch networks: the trainer, a council, its vote and copy
     sweep.rs                   one-input sweeps and the tie band
     tables.rs, dispatch.rs     the one builder every table is measured by; the rule's check
     check.rs, check_items.rs   the end-to-end gate and its workloads
@@ -136,11 +139,14 @@ Plain `const` data, so people and agents can read, grep and edit it without a ma
 `name`, `version`, `derive`, `after` (its upstream sections) and `knobs`. A knob declares:
 
 - `name`, `old` (the `mod.rs` constant it replaced, for grep), `doc`;
-- `ty`: `Usize`, `U64`, `F64`, `Bool`, or `Table { algs, measure, inputs }` (each algorithm with the
-  smallest size at which it is eligible);
+- `ty`: `Usize`, `U64`, `F64`, `Bool`, `Table { algs, measure, inputs }` (each algorithm with the
+  smallest size at which it is eligible), or `Net { inputs, hidden, outputs }` (a dispatch
+  network's `f32` weights, flat: the first layer a row an input, its biases, the second a row a
+  hidden unit, its biases);
 - `default`: a value, or `Follows { from, plus }`, which resolves after layering;
 - `valid` and `search` ranges; a table is valid when its change points ascend and every pick is
-  eligible;
+  eligible; a network at its type's number of weights, each finite, and nothing else (its mask
+  is applied outside it, so any such weights pick an algorithm that can run: invariant 1);
 - `kind`, `threads` (`One`, `Pool`, `Cpus`), `arch`.
 
 The defaults are the values a target with no preset runs on: mostly the i7's hand-tuned values of
@@ -249,6 +255,9 @@ cargo tune dispatch [--level L] [--share X]
 cargo tune equations [--level L]
 cargo tune division [--level L] [--out FILE] [--refit]
 cargo tune series [--level L] [--set 'PATH=VALUE;...'] [--timings FILE] [--share X]
+cargo tune series --net [--level L] [--analyze] [--timings FILE]
+cargo tune series --net --collect FILE [--level L]
+cargo tune batch --net --collect FILE [--level L] [--n N]
 cargo tune list [SECTION]
 cargo tune status [--file FILE]
 ```
@@ -259,18 +268,45 @@ cargo tune status [--file FILE]
   each fit's form analysis: for whoever writes an equation, never for tuning a machine. `--share X`
   runs under another number than the rule's 5%.
 - **`check`** is the gate alone: public calls timed under FILE's values and under the layers below.
-- **`dispatch`** checks the table rule: for each dispatcher, on indices where it reads its
-  equations, what the decision costs against the call. Exits non-zero past 1.25× the share. Every
+- **`dispatch`** checks the table rule: for each dispatcher, on indices its table hands on (to
+  its equations, or the series' to its network), what the decision costs against the call. Exits non-zero past 1.25× the share. Every
   tune ends with the same lines.
-- **`equations`**, **`division`**, **`series`** report the measured time lost by the equations'
-  picks and by the entries, on shapes no tune fits (`design::UNSEEN`). `division --refit` fits now,
-  to the half not held out. `series --timings FILE` keeps the timings between runs;
-  `--set` runs under other knob values.
+- **`equations`** and **`division`** report the measured time lost by the equations' picks and
+  by the entries, on shapes no tune fits (`design::UNSEEN`). `division --refit` fits now, to the
+  half not held out. **`series`** reports the two equations the series keeps, Horner's and
+  rect's (read for rect's block length): fitted now on the half not held out, each one's rms on
+  each half under the live prices and the fitted, and the decision's share of the call.
+  `series --timings FILE` keeps the timings between runs; `--set` runs under other knob values.
+- **`series --net`** trains the series' pick network at the level's range and reports it against
+  the live dispatch (`sections/series_net.rs`; `nn_dispatch.md`, "The build"): what a tune of
+  the section does last, run alone, and it writes no knob. Its timed set grows until the council of networks picks
+  differently on under 2%, 1% or 0.5% of the untimed candidates in range (quick, normal,
+  thorough, the user's numbers: the range and this stop are what a level sets), the level's seconds of timing a
+  cap. A network is accepted when the one written loses at most 1% of the time on unseen
+  shapes, as a mean and weighted by time, at the thorough level (`net::ACCEPT`, the user's
+  number). Its weights and every timed row go to `target/tuning/` (`series_pick_net.txt`,
+  `series_net_timed.tsv`). `--analyze` adds what each group of inputs, and each input, is
+  worth (developer analysis, most of such a run's time).
+- **`series --net --collect FILE`** times every shape of the level's range into FILE, and
+  **`series --net --timings FILE`** runs the report from it with nothing timed: its loop reads
+  each shape's times and spends the seconds they took, so a replay is the tune it would have
+  been. Collecting is the one step that wants the machine to itself (mains, nothing else
+  running); stopped, it resumes where it was, and a shape whose two passes are over 10% apart
+  is timed again. Everything after it (the stop, the verdict, the inputs' analysis, a pruned
+  input list) can be read off the file on a busy machine. A file is one build's on one pool.
+- **`batch --net --collect FILE`** (`sections/batch_net.rs`) is the batch network's
+  exploration, not a tune: past the dispatcher's floors, each way (term by term, the shared
+  transform, products apart) forced and the dispatcher itself, on the pool and on one thread,
+  beside what its decision reads (`batch_facts_at`), over the batch section's form sets but the
+  one product, into FILE for `scripts/nn_tuner/batch.py`. Its protocol is `series --net
+  --collect`'s; it resumes the same way (`docs/nn_dispatch.md`, "The batch").
 - **`list`** every knob with its kind, range and live value. **`status`** the layers a build
   resolves and which supplies each section; with `--file`, one file against the schema.
 - `BIGBITS_TUNE_VERBOSE=1` writes developers' TSVs under `target/tuning/` (`series_parts.tsv`,
-  `series_workloads.tsv`, `series_cells.tsv` with `--tables`, `bz_fit.tsv` with
-  `division --refit`).
+  `series_cells.tsv` with `--tables`, `bz_fit.tsv` with `division --refit`).
+  `BIGBITS_SERIES_FROM=K` starts `cargo tune series`'s workloads at point K of their sequences
+  in place of `design::UNSEEN`. (`series_workloads.tsv`, which `scripts/nn_tuner` read, went
+  with binary splitting's equation: the network's own dump is `series_net_timed.tsv`.)
 
 The tuner runs in the release profile, as that is what ships, and asks for the fastest cores
 (`measure::prefer_fast_cores`): on an efficiency core fits read 2.5× slow.
@@ -297,6 +333,16 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   equation may include another's fitted time (a Karatsuba level includes schoolbook's). **Never
   derive a runtime purely from other algorithms' models**: of the first 25 decisions tried that
   way, one held.
+- *Several inputs, the series' entry: a network* (since 2026-11-23; the other stacks are to
+  follow, `nn_dispatch.md`). Its pick past the table is `series.pick_net`'s: the shape's inputs
+  to 32 ReLU units to a logit an algorithm, the greatest among those that can sum the range. A
+  tune trains a council of eight from fixed seeds on the synthetic family's measured times,
+  grows the timed set where they pick differently until they split on under 2%, 1% or 0.5% of
+  the untimed shapes in range (by level, with the range), and writes one network trained to
+  copy their vote. **It is accepted when it loses at most 1% of the time on shapes no round
+  chose, as a mean and weighted by time, at the thorough level**; a miss is written marked
+  REJECTED, the gate decides whether the section stays, and the developer stops and asks.
+  Horner's and rect's equations are still fitted, for rect's block length.
 - *A table where the decision is dear.* Where reading a dispatcher's equations costs more than
   `tables::SHARE` (5%) of the call, the dispatcher reads a table; past that, its equations. One
   constant for every dispatcher. **The table is measured, never derived:** at every index of its
@@ -304,7 +350,8 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   at explicit knobs. A cell is the pick that costs least (within the tie band a pick stays; one cell
   between two of another pick is dropped), and a row ends at the first index where the decision is
   within the share. A row may stand for several kinds of call (the series' table): its cell is then
-  the pick that costs them least together, and reading the equations is one of the picks.
+  the pick that costs them least together, and handing the call on (to the series' network) is
+  one of the picks.
   `dispatch::TABLES` lists every dispatcher with its table (`mul_dyn` and `mul.kara`, `div_dyn` and
   `div.dyn_small`, `div_rem_dyn` and `div.dyn_rem_small`, the series' entry and `series.small`).
   `batch_mul_dyn` has none (the user's say, 2026-11-17): where its decision is dear its answer is
@@ -446,6 +493,14 @@ A full thorough tune of the M1 takes about 36 minutes.
   pick at a size.
 - A harness's time comes off a probe's through `measure::less_harness`; a developer's TSV is written
   by `measure::dump`.
+- A dispatch network is trained by `net::Mlp::train` on `net::Samples` (inputs, soft labels, what
+  can run), always from a seed: the same samples give the same weights. `net::council` is eight
+  from eight seeds, `net::split` where they pick differently, `net::copy` one network trained
+  toward their vote, and `Mlp::weights` the layout the run-time network reads
+  (`utils::net::pick`; the inputs' scaling folded into the first layer). A section's network is
+  a `Kind::Net` knob, written by its second phase with its verdict as evidence
+  (`series::tune_late`, `series_net::report`). An input that does not vary over the samples gets zero
+  weights (`Mlp::flat`). `examples/nn_check.rs` holds the trainer to the exploration's Python.
 - Division's probes are built by `numerator`, `placed_divisor` and `copy_probe`: keep each site's
   order of allocation, as division's timings follow where its buffers lie.
 - The gate's item sections are `check::ITEM_SECTIONS`.

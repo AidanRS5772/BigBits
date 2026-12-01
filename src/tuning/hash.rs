@@ -33,3 +33,8 @@ pub fn canonical(pairs: &[(&str, String)]) -> String {
 pub fn table_bits(t: &[u32]) -> u64 {
     fnv1a(t.iter().flat_map(|v| v.to_le_bytes()))
 }
+
+/// A network knob's identity, as `table_bits` is a table's: over its weights' bits.
+pub fn net_bits(w: &[f32]) -> u64 {
+    fnv1a(w.iter().flat_map(|v| v.to_bits().to_le_bytes()))
+}

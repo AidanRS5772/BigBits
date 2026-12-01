@@ -4,7 +4,7 @@
 
 use super::file::{File, Num, Raw};
 use super::hash;
-use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Ty};
+use super::schema_types::{net_len, Alg, DefaultValue, Kind, Knob, Range, Section, Ty};
 
 /// A knob's value. Usize and U64 knobs hold `Int`.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +13,7 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Table(Vec<u32>),
+    Net(Vec<f32>),
     Steps(Vec<(u32, f64)>),
 }
 
@@ -34,7 +35,7 @@ impl Value {
             Ty::Usize | Ty::U64 => Value::Int(bits),
             Ty::F64 => Value::Float(f64::from_bits(bits)),
             Ty::Bool => Value::Bool(bits != 0),
-            Ty::Table { .. } => panic!("a table has no scalar bits"),
+            Ty::Table { .. } | Ty::Net { .. } => panic!("a table or a network has no scalar bits"),
         }
     }
 
@@ -44,6 +45,16 @@ impl Value {
             Value::Float(v) => Raw::Float(*v),
             Value::Bool(v) => Raw::Bool(*v),
             Value::Table(t) => Raw::Array(t.iter().map(|&x| Num::Int(x as i128)).collect()),
+            // A weight as the shortest decimal that reads back to it, or exactly where that one
+            // would not through an f64.
+            Value::Net(w) => Raw::Array(
+                w.iter()
+                    .map(|&x| {
+                        let short: f64 = format!("{x}").parse().unwrap_or(x as f64);
+                        Num::Float(if short as f32 == x { short } else { x as f64 })
+                    })
+                    .collect(),
+            ),
             Value::Steps(s) => Raw::Array(
                 s.iter().flat_map(|&(t, v)| [Num::Int(t as i128), Num::Float(v)]).collect(),
             ),
@@ -101,6 +112,7 @@ fn range_text(r: Range) -> String {
         Range::Float { min, max } => format!("{min:?}..={max:?}"),
         Range::Bool => "a bool".into(),
         Range::Table => "a table".into(),
+        Range::Net => "a network's weights".into(),
     }
 }
 
@@ -172,6 +184,15 @@ pub fn check_value(knob: &Knob, v: &Value) -> Result<(), String> {
         }
         (Ty::Bool, Value::Bool(_)) => {}
         (Ty::Table { algs, inputs, .. }, Value::Table(t)) => check_table(algs, inputs, t)?,
+        (Ty::Net { inputs, hidden, outputs }, Value::Net(w)) => {
+            let n = net_len(inputs, hidden, outputs);
+            if w.len() != n {
+                return Err(format!("a network of {inputs}-{hidden}-{outputs} has {n} weights, not {}", w.len()));
+            }
+            if let Some(x) = w.iter().find(|x| !x.is_finite()) {
+                return Err(format!("a weight is {x:?}"));
+            }
+        }
         (ty, v) => return Err(format!("{v:?} is not a value of type {ty:?}")),
     }
     Ok(())
@@ -193,6 +214,14 @@ pub fn parse_raw(knob: &Knob, raw: &Raw) -> Result<Value, String> {
                     Num::Float(v) => Err(format!("table entries are integers, not {v:?}")),
                 })
                 .collect::<Result<_, _>>()?,
+        ),
+        (Ty::Net { .. }, Raw::Array(a)) => Value::Net(
+            a.iter()
+                .map(|n| match *n {
+                    Num::Int(v) => v as f32,
+                    Num::Float(v) => v as f32,
+                })
+                .collect(),
         ),
         (_, Raw::Array(a)) if steps(knob) => {
             if a.len() % 2 != 0 {
@@ -225,6 +254,7 @@ fn default_type_ok(knob: &Knob) -> bool {
         (Ty::Usize | Ty::U64 | Ty::F64, DefaultValue::Steps(_)) => true,
         (Ty::Bool, DefaultValue::Bool(_)) => true,
         (Ty::Table { .. }, DefaultValue::Table(_)) => true,
+        (Ty::Net { .. }, DefaultValue::Net(_)) => true,
         _ => false,
     }
 }
@@ -236,6 +266,7 @@ fn range_type_ok(ty: Ty, r: Range) -> bool {
             | (Ty::F64, Range::Float { .. })
             | (Ty::Bool, Range::Bool)
             | (Ty::Table { .. }, Range::Table)
+            | (Ty::Net { .. }, Range::Net)
     )
 }
 
@@ -254,6 +285,7 @@ pub fn default_value(knob: &Knob) -> Option<Value> {
         DefaultValue::Float(v) => Value::Float(v),
         DefaultValue::Bool(v) => Value::Bool(v),
         DefaultValue::Table(t) => Value::Table(t.to_vec()),
+        DefaultValue::Net(w) => Value::Net(w.to_vec()),
         DefaultValue::Steps(s) => Value::Steps(s.to_vec()),
         DefaultValue::Follows { .. } => return None,
     })
@@ -494,8 +526,9 @@ pub fn resolve(
                     continue;
                 };
                 let k = flat[i].knob;
-                // A table's layout is the section's `derive` number.
-                if k.kind == Kind::Table && !derive_ok {
+                // A table's layout, and a network's inputs and widths, are the section's
+                // `derive` number.
+                if matches!(k.kind, Kind::Table | Kind::Net) && !derive_ok {
                     stale_tables = true;
                     continue;
                 }
@@ -518,8 +551,8 @@ pub fn resolve(
             }
             if stale_tables {
                 warnings.push(format!(
-                    "{lname}: [{}]'s tables are of another layout (its derive number; the crate's is {}); \
-                     they fall through: run `cargo tune tune {0} --tables`",
+                    "{lname}: [{}]'s tables and networks are of another layout (its derive number; the \
+                     crate's is {}); they fall through: run `cargo tune tune {0}` (`--tables` for its tables alone)",
                     sec.name, sec.derive
                 ));
             }

@@ -5,10 +5,12 @@ pub mod agm;
 #[cfg(target_arch = "x86_64")]
 pub mod base;
 pub mod batch;
+pub mod batch_net;
 pub mod bin_split;
 pub mod div;
 pub mod mul;
 pub mod series;
+pub mod series_net;
 pub mod sqrt;
 pub mod trans;
 

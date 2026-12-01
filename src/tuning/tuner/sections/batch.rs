@@ -71,7 +71,7 @@ const CHAIN_PAIR: usize = 13;
 const AGM_STEP: usize = 14;
 const RECT_ROUND: usize = 15;
 const THETA_GROUP: usize = 16;
-const CALLERS: [usize; 6] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP];
+pub(super) const CALLERS: [usize; 6] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP];
 
 // The merges: the callers whose outputs are in full, so the ones a batch past the FFT's reach has.
 const MERGES: [usize; 2] = [MERGE4, MERGE6];
@@ -85,26 +85,28 @@ const SPARSE_SETS: [usize; 8] = [8, 9, 10, MERGE4, MERGE6, CHAIN_PAIR, RECT_ROUN
 
 // The form sets a fit takes with a window: every one of the family's but the one product, whose
 // window is its high product with nothing priced.
-const WINDOW_SETS: [usize; 5] = [0, 1, 2, 3, 5];
+pub(super) const WINDOW_SETS: [usize; 5] = [0, 1, 2, 3, 5];
 
 // How much of each output a batch's windows ask for, in thousandths of its limbs: a tenth to
 // all but a twentieth.
-const TOPS: (f64, f64) = (100.0, 950.0);
+pub(super) const TOPS: (f64, f64) = (100.0, 950.0);
 
 // A batch's `top` with every output in full.
-const FULL: usize = 1000;
+pub(super) const FULL: usize = 1000;
 
-// An engine alone, and the name its probes go by.
+// An engine alone, and the name its probes go by. Products apart is the pick network's alone
+// (`batch_net`): no equation of the section's is fitted to it.
 #[derive(Clone, Copy)]
-enum Engine {
+pub(super) enum Engine {
     Terms,
     Fft(&'static str),
     Ntt,
+    Apart,
 }
 
 // A batch a fit or a sweep takes, of any counts of inputs and outputs: what the section reads of
 // one.
-trait Case {
+pub(super) trait Case {
     fn set(&self) -> usize;
     fn windowed(&self) -> bool;
     // Its first input's limbs: what a set's batches are held out alternately by.
@@ -134,9 +136,12 @@ trait Case {
     fn probe(&self, engine: Engine, pass: usize) -> Probe<'static>;
     // The dispatcher at explicit knobs, on the batch's own buffers.
     fn dispatch_probe(&self, name: &str, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static>;
+    // What the dispatcher reads of each component it would price (batch_facts_at), on inputs
+    // full to their top limbs as every price here is.
+    fn facts(&self, kn: &BatchKnobs) -> Vec<BatchFacts>;
 }
 
-type Shape = Rc<dyn Case>;
+pub(super) type Shape = Rc<dyn Case>;
 
 // A batch: its form set, its inputs' limbs, its forms, and the limbs its output buffers hold
 // (`top`: FULL where that is every output in full, the thousandths of each a family's windows
@@ -271,6 +276,13 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
             Engine::Ntt => buffers_probe(name("ntt"), lens, outs, pass, move |ins, outs| {
                 black_box(ntt_batch_mul_dyn(ins, &forms, outs));
             }),
+            // Never under a window: the dispatcher doesn't offer it there.
+            Engine::Apart => {
+                let fft_par = crate::tuning::k::batch::fft_par();
+                buffers_probe(name("apart"), lens, outs, pass, move |ins, outs| {
+                    black_box(fft_batch_apart_mul_at(ins, &forms, outs, fft_par));
+                })
+            }
         }
     }
 
@@ -279,6 +291,10 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
         buffers_probe(format!("{name} {}", self.label()), self.lens, self.outs, pass, move |ins, outs| {
             black_box(batch_mul_dyn_at(ins, &forms, outs, None, &kn));
         })
+    }
+
+    fn facts(&self, kn: &BatchKnobs) -> Vec<BatchFacts> {
+        self.with_inputs(|ins, forms, _| batch_facts_at(ins, forms, &self.outs, kn))
     }
 }
 
@@ -309,7 +325,7 @@ fn lens_of(l: f64, r: f64) -> [usize; 4] {
 // - the AGM's first step is two inputs a limb apart, each output from the limb its frame starts at;
 // - a round is a power of the frame's limbs by x'^1..x'^4, each a window of the frame and a limb;
 // - a theta group is a square and two products of one value, each as wide as its other operand.
-fn case(set: usize, l: f64, r: f64, top: usize) -> Shape {
+pub(super) fn case(set: usize, l: f64, r: f64, top: usize) -> Shape {
     let lens @ [a, b, ..] = lens_of(l, r);
     let one = Coef::ONE;
     match set {

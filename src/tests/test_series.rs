@@ -1237,18 +1237,17 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
                 // node with no table (a dynamic node reads the small-series table there).
                 let first = N::horner_first(ctx, a, b, len, zeros);
                 assert!((!first || ok.horner) && !(first && N::TABLED), "{what}");
-                // Past it rect's guard settles what it can, and the least prediction decides
-                // the rest.
-                let g = N::guards(ctx, a, b, len, zeros);
+                // Past it a dynamic node's network picks among what can sum the range, on the
+                // pool the call is on; a static node takes its model's least prediction.
                 let (alg, m) = N::decide(ctx, a, b, len, zeros);
                 assert!(ok.allows(alg), "{what}: decided {alg:?}");
                 assert!(alg != SeriesAlg::Rect || m.is_some_and(|m| m >= 1 && m as u64 <= b - a), "{what}: rect at {m:?}");
-                if g.rect_first {
-                    assert_eq!(alg, SeriesAlg::Rect, "{what}");
+                if N::TABLED {
+                    let s = N::shape(ctx, a, b, len, zeros);
+                    assert_eq!((alg, m), s.decide_at(ok, crate::tuning::k::series::pick_net(), rayon::current_num_threads()), "{what}");
                 } else {
                     assert_eq!(alg, costs.pick(), "{what}");
                 }
-                assert!(!g.rect_first || ok.rect, "{what}");
                 // The small-series table is read ahead of both, and only ever names an
                 // algorithm that can sum the range.
                 let small = N::small(ctx, a, b, len, zeros);
@@ -1329,11 +1328,11 @@ fn test_small_series_table_layout() {
     }
 }
 
-// The dispatch's guard at explicit knobs: rect outright from a rho and an x width; what `decide`
-// then runs (binary splitting has no guard: its equation is read at any beta); and that rect at
-// the guard's block length (the balance, unpredicted) sums the range.
+// A shape's two ratios and its network inputs; a dynamic node's decision at explicit weights
+// (the pick is always an algorithm that can sum the range); and that rect at the block length
+// the decision gives sums the range.
 #[test]
-fn test_guards_settle_ranges_by_their_ratios() {
+fn test_shape_inputs_and_the_networks_pick() {
     type N = DynNodeHyper<Exp>;
     // An x of 40 limbs a bit below its shift, 300 terms into a 50-limb frame: an argument
     // nothing has reduced.
@@ -1349,39 +1348,55 @@ fn test_guards_settle_ranges_by_their_ratios() {
     // the shift's 2561 bits and q's, over the frame.
     assert!((s.rho() - 240.0).abs() < 1e-9 && s.x_limbs() == 40, "{}", s.rho());
     assert!((240.0..250.0).contains(&s.beta()), "{}", s.beta());
-    let at = |rho: f64, x: usize| SeriesGuards { rect_rho: rho, rect_x: x };
-    assert_eq!(s.guards(ok, &at(8.0, 16)), Guarded { rect_first: true });
-    assert_eq!(s.guards(ok, &at(1e9, 0)), Guarded::default(), "off");
-    assert!(s.guards(ok, &at(240.0, 40)).rect_first, "at its rho and its x");
-    assert!(!s.guards(ok, &at(240.5, 40)).rect_first && !s.guards(ok, &at(240.0, 41)).rect_first);
-    // Rect's guard needs rect.
     let (none, horner) = (Eligible { horner: false, rect: false }, Eligible { horner: true, rect: false });
-    assert_eq!(s.guards(none, &at(0.0, 0)), Guarded::default());
-    assert_eq!(s.guards(horner, &at(0.0, 0)), Guarded::default());
     // An x of one limb has no rho to speak of, and a narrow tree no beta.
     let narrow = N::shape(&DynHyperCtx::new(&[5], 3000), 1, 4, 200, 0);
     assert!(narrow.rho() < 0.01 && narrow.beta() < 1.0, "{} {}", narrow.rho(), narrow.beta());
 
-    // decide: rect at a block length within the range under its guard; without it, the least
-    // of the three predictions, binary splitting's among them at a beta of 240 (it is far the
-    // dearest there, by its own equation and not by a guard).
-    let costs = N::costs(&ctx, a, b, len, 0, None);
-    let (alg, m) = s.decide_at(ok, Guarded { rect_first: true });
-    let m = m.expect("rect's block length");
-    assert!(alg == SeriesAlg::Rect && (1..=300).contains(&m), "{alg:?} {m}");
-    assert!(costs.bin_split.is_finite() && costs.bin_split > 4.0 * costs.rect.unwrap().1.min(costs.horner.unwrap()), "{costs:?}");
-    assert_eq!(s.decide_at(ok, Guarded::default()).0, costs.pick());
-    assert_eq!(s.decide_at(none, Guarded::default()).0, SeriesAlg::BinSplit);
-    // The live dispatch is `decide_at` under the live knobs' verdict.
-    let live = N::guards(&ctx, a, b, len, 0);
-    assert_eq!(live, s.guards(ok, &SeriesGuards::read()));
-    assert_eq!(N::decide(&ctx, a, b, len, 0), s.decide_at(ok, live));
-    assert_eq!(N::dispatch(&ctx, a, b, len, 0), s.decide_at(ok, live).0);
-    // Static nodes have no guards.
-    let sctx = StaticHyperCtx::<64>::new(&x, 64 * 40 + 1);
-    assert_eq!(<StaticNodeHyper<64, Exp> as SeriesNode>::guards(&sctx, a, b, len, 0), Guarded::default());
+    // A network's inputs: named, grouped in order, and the shape's own numbers.
+    assert_eq!(Shape::INPUT_GROUPS.iter().map(|g| g.1).sum::<usize>(), Shape::INPUTS.len());
+    let at = |name: &str| Shape::INPUTS.iter().position(|&n| n == name).unwrap();
+    let (one, eight) = (s.inputs(1), s.inputs(8));
+    assert_eq!((one[at("bbp")], one[at("engel")], one[at("hyper")]), (0.0, 0.0, 1.0));
+    // 300 terms, 50 limbs, an x of 40: sizes as plog2(v + 1).
+    assert_eq!(one[at("terms")], 8.0 + 45.0 / 256.0);
+    assert_eq!(one[at("len")], 5.0 + 19.0 / 32.0);
+    assert_eq!(one[at("x_limbs")], 5.0 + 9.0 / 32.0);
+    assert_eq!(one[at("len_octave")], 18.0 / 32.0);
+    // The thread count is the last, and the only one a pool changes.
+    assert_eq!((one[at("threads")], eight[at("threads")]), (0.0, 3.0));
+    assert_eq!(one[..25], eight[..25]);
 
-    // Rect at the guard's block length against binary splitting, within a unit of the last limb.
+    // decide_at: a network's pick among what can sum the range. At weights made by hand, a
+    // bias alone picks its algorithm where that can run and never where it can't, at any
+    // thread count; rect comes with a block length within the range, and nothing else with one.
+    let (i, h, o) = crate::tuning::schema::SERIES_NET;
+    let weights = crate::tuning::schema_types::net_len(i, h, o);
+    let bias = |k: usize| {
+        let mut w = vec![0f32; weights];
+        w[weights - o as usize + k] = 1.0;
+        w
+    };
+    for (k, alg) in ALGS.into_iter().enumerate() {
+        for threads in [1, 8] {
+            let (got, m) = s.decide_at(ok, &bias(k), threads);
+            assert_eq!((got, m.is_some()), (alg, alg == SeriesAlg::Rect), "{alg:?}");
+            assert_eq!(s.decide_at(none, &bias(k), threads), (SeriesAlg::BinSplit, None));
+            let got = s.decide_at(horner, &bias(k), threads).0;
+            assert_eq!(got, if alg == SeriesAlg::Rect { SeriesAlg::Horner } else { alg }, "rect can't run: the first that can");
+        }
+    }
+    let m = s.decide_at(ok, &bias(1), 1).1.expect("rect's block length");
+    assert!((1..=300).contains(&m), "{m}");
+    // Weights that overflow every logit still pick an algorithm that can run.
+    assert!(none.allows(s.decide_at(none, &vec![f32::MAX; weights], 8).0));
+    // The live dispatch is `decide_at` under the live network on this pool, past the table.
+    let live = s.decide_at(ok, crate::tuning::k::series::pick_net(), rayon::current_num_threads());
+    assert_eq!(N::decide(&ctx, a, b, len, 0), live);
+    if N::small(&ctx, a, b, len, 0).is_none() {
+        assert_eq!(N::dispatch(&ctx, a, b, len, 0), live.0);
+    }
+    // Rect at that block length against binary splitting, within a unit of the last limb.
     let (mut by_rect, mut by_tree) = (vec![0u64; len], vec![0u64; len]);
     N::rect(&ctx, a, b, 0, &mut by_rect, Some(m));
     series_eval_at::<N>(&ctx, a, b, 0, &mut by_tree, SeriesAlg::BinSplit);
@@ -1391,10 +1406,10 @@ fn test_guards_settle_ranges_by_their_ratios() {
     assert!(buf_len(&d) <= 1 && d[0] <= 1, "rect at m = {m} is {} units off", d[0]);
 }
 
-// A dynamic node's equations over the same edge shapes: every part finite and non-negative, an
-// algorithm's parts there exactly when it can sum the range, and the predictions the dispatch
-// compares are those parts under the live prices (rect's at an explicit block length; with
-// none it may read as Horner plus its fixed cost, where it can't win).
+// A dynamic node's equations, Horner's and rect's, over the same edge shapes: every part finite
+// and non-negative, an algorithm's parts there exactly when it can sum the range, and its
+// prediction those parts under the live prices (rect's at an explicit block length; with none it
+// may read as Horner plus its fixed cost, where it can't win). Binary splitting has none.
 fn check_node_parts<N: SeriesNode>(ctx: &N::Ctx, what: &str) {
     let (env, eq) = (SeriesEnv::read(), SeriesEq::read());
     for (a, b) in [(0, 1), (1, 2), (1, 17), (3, 300), (5, 3000)] {
@@ -1405,12 +1420,13 @@ fn check_node_parts<N: SeriesNode>(ctx: &N::Ctx, what: &str) {
                 let m = ok.rect.then_some(((b - a) as usize).min(3));
                 let parts = N::parts(ctx, a, b, len, zeros, m, &env);
                 let costs = N::costs(ctx, a, b, len, zeros, m);
-                for (i, alg) in ALGS.into_iter().enumerate() {
+                assert_eq!(costs.bin_split, None, "{what}");
+                for (i, alg) in ALGS.into_iter().take(2).enumerate() {
                     assert_eq!(parts[i].is_some(), ok.allows(alg), "{what}: {alg:?}");
                     let Some(p) = parts[i] else { continue };
                     assert!(p.features().iter().all(|v| v.is_finite() && *v >= 0.0), "{what}: {alg:?} {p:?}");
-                    let prices = [&eq.horner, &eq.rect, &eq.bin_split][i];
-                    let (want, got) = (p.ns_with(prices, eq.wake), costs.of(alg).unwrap());
+                    let prices = [&eq.horner, &eq.rect][i];
+                    let (want, got) = (p.ns_with(prices), costs.of(alg).unwrap());
                     assert!((want - got).abs() <= 1e-9 * want, "{what}: {alg:?} {want} != {got}");
                 }
             }
@@ -1499,77 +1515,6 @@ fn test_horner_cost_grows_with_terms() {
     }
 }
 
-// The leaves and merges of the tree bin_split_tree_at builds over [a, b).
-fn tree_nodes<N: Node>(ctx: &N::Ctx, a: u64, b: u64) -> (u64, u64) {
-    if b - a <= N::leaf_terms().max(1) || N::limbs(ctx, a, b) < N::leaf_limbs() {
-        return (1, 0);
-    }
-    let m = (a + b) / 2;
-    let (l, r) = (tree_nodes::<N>(ctx, a, m), tree_nodes::<N>(ctx, m, b));
-    (l.0 + r.0, l.1 + r.1 + 1)
-}
-
-// tree_nodes for a BBP tree, built: its node, its leaves, and its merges under the batch
-// dispatcher's floor and past it (a merge's own products there, one batch here). The last is
-// whether the equation's estimate of some merge's longest part can fall on the other side of a
-// floor: it counts a term's shift for every term of a node, where a node's P has one fewer, so
-// it reads up to a shift's limbs over the part.
-fn bbp_tree_merges(ctx: &Shift, a: u64, b: u64) -> (DynNodeBBP<BbpLin>, u64, [u64; 2], bool) {
-    type N = DynNodeBBP<BbpLin>;
-    if b - a <= N::leaf_terms().max(1) || N::limbs(ctx, a, b) < N::leaf_limbs() {
-        return (N::leaf(ctx, a, b, true), 1, [0, 0], false);
-    }
-    let m = (a + b) / 2;
-    let ((l, ll, lm, le), (r, rl, rm, re)) = (bbp_tree_merges(ctx, a, m), bbp_tree_merges(ctx, m, b));
-    let longest = [&l.p, &l.q, &r.p, &r.q].map(|x| x.len()).into_iter().max().unwrap();
-    let past = !crate::utils::mul::batch_floored(longest, 3, 6) as usize;
-    let floors = [crate::tuning::k::batch::terms_to(), crate::tuning::k::batch::sparse_to()];
-    let over = longest + (ctx.0 / 64) as usize + 2;
-    let edge = floors.iter().any(|&f| longest + 2 >= f && longest <= f + 2 || longest <= f && over > f);
-    let mut merges = [lm[0] + rm[0], lm[1] + rm[1]];
-    merges[past] += 1;
-    (N::merge(ctx, l, r), ll + rl, merges, le || re || edge)
-}
-
-#[test]
-fn test_bin_split_parts_count_the_tree() {
-    // Binary splitting's equation walks the tree the code builds: its allocations are the
-    // tree's leaves and merges (two buffers a leaf; a merge's P and Q, and under the batch
-    // dispatcher's floor BBP's cross product, which past it is fused into P; finalize's
-    // scratch). The walk takes q's size at the range's midpoint for every node of a
-    // level, where the tree's own estimate is smaller at its left nodes than at its right ones,
-    // so with a level right at the leaf cutoff the two can differ by a node or two: within a
-    // fifth, or two leaves and their merges where that is more (1000 terms at shift 7 under an
-    // Engel leaf of 64 limbs: the walk's 250-term nodes are all leaves at 66 limbs' estimate,
-    // and the tree splits the two on the right).
-    let env = SeriesEnv::read();
-    let allocs = |leaves: u64, merges: u64, per_merge: u64| (2 * leaves + per_merge * merges + 1) as f64;
-    let near = |got: f64, want: f64, per_merge: u64| (got - want).abs() <= (0.2 * want).max((2 * (2 + per_merge)) as f64);
-    for shift in [1u64, 7, 64, 200, 4096] {
-        for t in [1u64, 2, 3, 5, 8, 13, 100, 257, 1000] {
-            // Trees narrow enough to stay on the caller's thread, where the counts are whole.
-            if t * (shift + 12) / 64 >= crate::tuning::k::bin_split::dyn_par().min(1 << 14) {
-                continue;
-            }
-            let ctx = Shift(shift);
-            let (leaves, merges) = tree_nodes::<DynNodeEngel<Exp>>(&ctx, 1, 1 + t);
-            let got = DynNodeEngel::<Exp>::parts(&ctx, 1, 1 + t, 8, 0, None, &env)[2].unwrap().alloc;
-            let want = allocs(leaves, merges, 2);
-            assert!(near(got, want, 2), "engel shift {shift} t {t}: {got} allocations, the tree makes {want}");
-            let (_, leaves, [own, fused], edge) = bbp_tree_merges(&ctx, 1, 1 + t);
-            assert_eq!((leaves, own + fused), tree_nodes::<DynNodeBBP<BbpLin>>(&ctx, 1, 1 + t));
-            let got = DynNodeBBP::<BbpLin>::parts(&ctx, 1, 1 + t, 8, 0, None, &env)[2].unwrap().alloc;
-            let want = allocs(leaves, own, 3) + (2 * fused) as f64;
-            assert!(near(got, want, 3), "bbp shift {shift} t {t}: {got} allocations, the tree makes {want}");
-            // A tree of one leaf, and one of one term a leaf, are counted exactly, with no merge
-            // at a floor's edge.
-            if (leaves == 1 || leaves == t) && !edge {
-                assert_eq!(got, want, "bbp shift {shift} t {t}");
-            }
-        }
-    }
-}
-
 #[test]
 fn test_horner_products_closed_form() {
     // Horner's products by a multi-limb x in hi_mul_buf's tier are summed in closed form over the
@@ -1616,12 +1561,10 @@ fn test_series_equations_share_horners_kernel_prices() {
             assert_eq!(eq.rect[c], if c == 9 || c == 12 { 0.0 } else { eq.horner[c] }, "column {}", Parts::NAMES[c]);
         }
         // No price for work an algorithm doesn't do.
-        for (name, cols, prices) in [("horner", &SeriesEq::HORNER[..], &eq.horner), ("bin_split", &SeriesEq::BIN_SPLIT[..], &eq.bin_split)] {
-            for c in (0..Parts::N).filter(|c| !cols.contains(c)) {
-                // Horner's price for two-limb passes is its one-limb price times the kernels' ratio.
-                let want = if name == "horner" && c == 5 { crate::tuning::k::series::horner_pass2() * prices[4] } else { 0.0 };
-                assert_eq!(prices[c], want, "{name}: column {}", Parts::NAMES[c]);
-            }
+        for c in (0..Parts::N).filter(|c| !SeriesEq::HORNER.contains(c)) {
+            // Horner's price for two-limb passes is its one-limb price times the kernels' ratio.
+            let want = if c == 5 { crate::tuning::k::series::horner_pass2() * eq.horner[4] } else { 0.0 };
+            assert_eq!(eq.horner[c], want, "horner: column {}", Parts::NAMES[c]);
         }
     }
 }
@@ -1976,31 +1919,6 @@ fn test_horner_products_by_r_run_over_what_the_group_below_left() {
     let passes: f64 = groups.windows(2).map(|w| frame(w[0].0)).sum();
     assert_eq!(h.step, groups.len() as f64, "{h:?}");
     assert!((h.mul1 + h.mul2 - passes).abs() <= 0.1 * passes, "{} limbs multiplied by R, the kernel's groups {passes}", h.mul1 + h.mul2);
-}
-
-#[test]
-fn test_bin_split_finalize_and_x_leaf_terms() {
-    // Finalize's division is a pass a quotient limb by a Q of one limb (div1) or two (div2: the
-    // division's own equations start at four, and Knuth's reads 27% high at two), and
-    // division's equation from three. Q32's terms add 31 bits each to Q.
-    // Counted serial: a tree wide enough to split across the pool has its levels' counts
-    // divided by the gain, and whether one is depends on the gates in force (it is under the
-    // schema's defaults, which a target with no preset resolves).
-    let mut env = SeriesEnv::read();
-    env.par_gain = 0.0;
-    let tree = |t: u64| DynNodeEngel::<Q32>::parts(&Shift(4096), 1, 1 + t, 300, 0, None, &env)[2].unwrap();
-    let (one, two, more) = (tree(2), tree(4), tree(7));
-    assert_eq!((one.div1, one.div2, one.division), (301.0, 0.0, 0.0), "{one:?}");
-    assert_eq!((two.div1, two.div2, two.division), (0.0, 301.0, 0.0), "{two:?}");
-    assert!(more.div1 == 0.0 && more.div2 == 0.0 && more.division > 0.0, "{more:?}");
-    // Only an x-leaf's terms are steps.
-    assert_eq!((one.step, two.step, more.step), (0.0, 0.0, 0.0));
-    let mut rng = StdRng::seed_from_u64(95);
-    let x = rand_x(64 * 3, &mut rng);
-    for t in [1u64, 5, 40, 300] {
-        let p = DynNodeHyper::<Exp>::parts(&DynHyperCtx::new(&x, 64 * 3 + 9), 1, 1 + t, 40, 0, None, &env)[2].unwrap();
-        assert_eq!(p.step, t as f64, "{t} terms: {p:?}");
-    }
 }
 
 // Typed contexts: term counts and zeros from each series' tail bound.

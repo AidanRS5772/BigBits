@@ -63,3 +63,13 @@ harness = false
 [[example]]
 name = "tune"
 required-features = ["tune"]
+
+# The neural-network dispatch exploration (scripts/nn_tuner): its data collector.
+[[example]]
+name = "nn_collect"
+required-features = ["tune"]
+
+# The tuner's network trainer against the exploration's Python, on its saved timings.
+[[example]]
+name = "nn_check"
+required-features = ["tune"]

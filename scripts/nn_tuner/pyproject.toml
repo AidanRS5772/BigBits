@@ -1,0 +1,10 @@
+[project]
+name = "nn-tuner"
+version = "0.1.0"
+description = "Exploration: neural-network classifiers in place of fitted runtime equations for dispatch"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.4",
+    "scikit-learn>=1.7",
+    "matplotlib>=3.10",
+]

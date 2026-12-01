@@ -1,0 +1,998 @@
+# Neural networks for dispatch: an exploration
+
+**Status:** explored 2026-11-20 on the M1, branch `nn_tuner`: the report below, on whether a
+network should decide. The scripts are in `scripts/nn_tuner/`, the collectors in
+`examples/nn_collect.rs` and `examples/nn_infer.rs`. **The build began 2026-11-22 with the
+series' pick** ("The build", at the end), and since 2026-11-23 the dynamic series entry picks
+by its network, on the clean thorough run's weights since 2026-11-30 (accepted, every input
+kept), and its final thorough tune was accepted and A/B'd the same day (series 0.986 on the
+pool, 0.989 on one thread) and written into the preset. The batch multiplier is next
+(2026-11-30, the user: "do batch mul"), its exploration first.
+
+The idea (the user's): treat each stack of algorithms as a black box. Declare its inputs and its
+decisions, measure, and train a small classifier that maps inputs to the fastest algorithm, in
+place of fitted runtime equations compared per call.
+
+## Verdict
+
+**It works, and it is worth building, starting with the series dispatcher.** A network of one
+hidden layer, 100 to 600 weights, picks as well as the fitted equations or better on every
+dispatcher tried, costs 5 to 35 ns a decision against the equations' 47 to 350 ns, and needs no
+model of any algorithm. None of the three concerns is a blocker. Two things are real costs:
+
+- **A many-input dispatcher needs 2 to 4 times the measurements** the equations need for the same
+  picks (the equations carry theory, a network must see it).
+- **A network knows nothing past its data.** Its range must cover the sizes used; the equations
+  extrapolate by their forms.
+
+And one thing is not as black a box as hoped: **how sizes are encoded matters more than the
+network's size.** One generic extra input took multiplication from worse than today to four
+times better.
+
+| Dispatcher | Inputs | Time lost by the live picks | By a network's | Network |
+|---|---|---:|---:|---|
+| `mul_dyn` | l, s | 0.08% (worst 7.8%) | **0.02%** (worst 5.0%) | 3-16-3, 115 weights |
+| `div_dyn`, `div_rem_dyn` | q, d, remainder | 0.06% and 0.33% (`cargo tune division`, its own shapes) | 0.13% (worst 14%) | 3-16-3, 115 weights |
+| series entry | 13 dials | 1.53% (worst 63%); its equations alone 0.46% | **0.47%** (worst 42%) | 15-32-3, 611 weights |
+
+Mean time lost on shapes held out of training, charged at measurements the training never saw.
+With the decision's own time counted, the series entry goes from **3.33% over the fastest
+algorithm (1.64% of total time) to 1.4% (0.4% of total time)**.
+
+## What was measured
+
+- **Multiplication:** 4,735 shapes, s from 3 to 12,000 limbs, l / s from 1 to 32, l to 200,000:
+  schoolbook, one Karatsuba level, the transform (the FFT to its soundness limit, the NTT past
+  it), each forced, and `mul_dyn`; three times each. 355 s.
+- **Division:** 4,838 shapes of (q, d) to 6,000 limbs, with and without the remainder, where the
+  dispatch has a choice: Knuth, BZ and NR forced, and the entry. 53 s.
+- **Series:** five disjoint sets of 960 workloads of the synthetic family at the thorough level
+  (`cargo tune series`, `BIGBITS_SERIES_FROM`), Horner, rect and binary splitting forced. Set 0
+  (the tuner's own unseen workloads) is the test set, measured twice; sets 1 to 4 train. 100 s a
+  set.
+- **Two other machines** for the same multiplication shapes: the M1's efficiency cores (4.1 times
+  slower, the fastest algorithm differs at 9% of shapes, and noisy: 30% rms between two
+  measurements under background QoS) and the x86-64 build under Rosetta (2.0 times slower,
+  differs at 23%).
+- **A decision's cost** in Rust, with NEON, features included, against `dyn_dispatch`.
+
+A network trains on one measurement of each shape and is charged at the others, so every number
+holds both errors: between shapes and between measurements. One measurement against the next
+differs 1.6% rms for multiplication, 0.7% for division, 5.5% for series; picking the fastest by
+one measurement of the shape itself then loses 0.01%, 0.01% and 0.20%, the floor of anything
+trained on these timings. The machine was in light use throughout (a load of 2 to 5).
+
+Two things the collection had to get right:
+
+- **A forced Karatsuba must force.** `karatsuba_entry_dyn` asks `mul.kara` about its own shape
+  first, so inside the table's schoolbook region it times schoolbook. The collector calls
+  `karatsuba_core` or `chunking_karatsuba`: one level, its sub-products by the table.
+- **A hopeless algorithm is charged, not hidden.** One the series tuner did not time (50 times
+  the best) is charged 50 times the best, and stays a pick the network can make.
+
+## The three concerns
+
+### 1. Too slow to evaluate, so huge tables: no
+
+ns a decision on a performance core, back to back (`stream`) and with each waiting on the pick
+before (`chain`, the latency a call pays):
+
+| Decision | stream | chain |
+|---|---:|---:|
+| `mul_dyn` today, in its table | 3.5 | 3.5 |
+| `mul_dyn` today, reading its equations | 47 | 63 |
+| The series' equations today (the tuner's `decide`) | median 352 | |
+| The features alone, two inputs | 1.4 | 13 |
+| Network 2-8-3 | 5.0 | 26 |
+| Network 2-16-3 | 8.4 | 31 |
+| Network 2-16-16-3 | 20 | 41 |
+| Network 13-16-3 | 16 | 35 |
+| Network 13-32-3 | 30 | 51 |
+| Network 13-32-32-3 | 75 | 92 |
+
+A network is 5 to 20 times cheaper than the equations it would replace and 1.5 to 9 times
+dearer than a table lookup. So tables shrink; they do not grow. What is left under a network:
+
+- **Multiplication: a plain floor for `mul_dyn`'s own decision.** A decision of 10 to 30 ns is
+  past 5% of the call on 10 to 17% of the shapes (calls under 200 to 600 ns), and schoolbook is
+  the fastest at every one of them. Karatsuba's recursion asks at every node and keeps a table;
+  the network's decision written out as one, rows to s = 64 and l to 8 s, has 91 change points
+  where `mul.kara` has 94.
+- **Division: a small table or a floor with the cheap network.** At 10 ns the dear calls are 2%
+  of shapes, all Knuth's. At 20 to 30 ns they are 9 to 15%, and Knuth is the fastest for only 71
+  to 80%: a quotient of 8 to 21 limbs by a divisor of thousands, no remainder, is NR's by 90
+  times (579 ns against 51,875). The live entry pays about 20 ns there too (3 to 6%).
+- **Series: a small table stays.** 30% of the family's workloads take under a microsecond. Under
+  700 ns Horner is the fastest for 79% and always taking it loses 17.6%.
+
+Half of a network's latency is the features, not the network: the 13 ns of turning sizes into
+floats. An integer first layer would remove it (not tried). Past 32 units a layer the benchmark's
+times grow faster than its work (64-64 took 290 ns); nothing here needs that width.
+
+### 2. Too much data, so tuning is slow: no for two inputs, partly for thirteen
+
+From scratch, shapes drawn at random, the seconds being the timing itself (one measurement of
+each shape's algorithms, an algorithm past four times the best dropped):
+
+| Multiplication, network 16 | Shapes | Timing | Time lost |
+|---|---:|---:|---:|
+| | 100 | 5 s | 0.16% |
+| | 200 | 9 s | 0.10% |
+| | 400 | 20 s | 0.07% |
+| | 800 | 43 s | 0.04% |
+| | 3,200 | 169 s | 0.02% |
+
+The live dispatcher's 0.08% is matched at about 300 shapes, 15 seconds. Division: 200 shapes
+0.23%, 800 shapes 0.15%, 3,200 shapes 0.14%, all under 11 s. Training takes 0.4 to 2.3 s in
+numpy (3,000 Adam steps).
+
+| Series, network 32 | Workloads | Time lost |
+|---|---:|---:|
+| | 400 | 1.58% |
+| | 800 | 0.98% |
+| | 1,600 | 0.70% |
+| | 3,200 | 0.49% |
+| | 3,840 | 0.45% |
+| the fitted equations, from 960 | | 0.46% |
+
+Here the equations are ahead: they reach 0.46% from the 960 workloads of one thorough tune, and
+a network needs about 3,500 at random. At the tuner's thorough timing that is 100 s a 960: about
+six minutes against under two. Quick-level batches would cut it several times; that was not
+measured.
+
+**Choosing the shapes halves it.** Measure 200, train, then take the next batch half where the
+two likeliest algorithms are closest and half at random:
+
+| | Shapes | Chosen | At random |
+|---|---:|---:|---:|
+| Multiplication (16-16) | 200 | 0.13% | 0.26% |
+| | 800 | 0.03% | 0.05% |
+| Series (32) | 800 | 0.73% | 0.98% |
+| | 1,600 | **0.47%** | 0.70% |
+
+1,600 chosen workloads do what 3,840 at random do. For multiplication the chosen shapes also
+cost less to time (24 s against 43 s for 800: boundaries sit at small sizes).
+
+**A seed helps only when there is almost no data.** Multiplication on the performance cores,
+started from another machine's network (pulled back toward it, less as the data grows):
+
+| Shapes of the new machine | From scratch | Seed: efficiency cores | Seed: Rosetta |
+|---:|---:|---:|---:|
+| 0 | | 0.39% | 6.66% |
+| 10 | 19.3% | 0.94% | 1.72% |
+| 25 | 0.84% | 0.50% | 0.78% |
+| 50 | 0.65% | 0.25% | 0.38% |
+| 100 | 0.16% | 0.14% | 0.15% |
+| 200 | 0.10% | 0.08% | 0.13% |
+| 800 | 0.04% | 0.04% | 0.04% |
+
+A close seed used as it is loses 0.39%; a far one is no use as it is but is still a better start
+than nothing for the first 50 shapes. Past 100 shapes a seed is worth nothing, because 100
+shapes cost five seconds. A seed's value is as a preset (what a target runs on untuned), not as
+a way to tune faster.
+
+### 3. Not accurate enough: no
+
+The table under "Verdict". Three things made the difference, in this order:
+
+- **The encoding of a size.** With log2 l and log2 (l / s) alone, every network from 4 units to
+  64-64 lost 0.12% on multiplication with a worst case of 21%, all of it on the Karatsuba-FFT
+  boundary: the FFT's time steps with its transform size and nothing in two logarithms shows a
+  step. One more input, where the output's length sits inside its power of two (the mantissa
+  `plog2` has already shifted out), brought 0.02% and a worst case of 5%. It names no algorithm.
+  The same input did nothing for division (0.13% either way).
+- **Soft labels.** Train toward q_k ∝ exp(−ln(t_k / t_best) / τ), τ from 0.05 to 0.15, not toward
+  the fastest algorithm's name. A near-tie then costs nothing to get wrong and a 5x mistake
+  costs a lot. Series, 3,840 workloads: 0.45% against 0.62% for the hard label, 0.83% for
+  minimising the expected loss directly and 0.88 to 1.21% for a network that regresses every
+  algorithm's ln t and takes the least. At 400 workloads: 1.3% against 2.3% and 2.7%.
+- **A small network.** One hidden layer of 8 to 16 units for two or three inputs, 32 for
+  thirteen. More units or a second layer changed nothing with all the data and lost with little
+  (multiplication at 200 shapes: 16 units 0.10%, 16-16 0.26%). On series the width does bind
+  below 32: 8 units lose 0.79%, 16 lose 0.58%, 24 lose 0.53%, 32 lose 0.46% and 64 lose 0.47%,
+  and 16 units cannot fit even the workloads they trained on (0.30% there, 0.13% at 32). Past 32
+  the training loss keeps falling and the test loss does not: what is left is data and noise. A
+  network a family (the family is a type, so choosing one is free) is no substitute: 0.55% at
+  16 units each and 0.51% at 32, the Hyper family alone needing the width.
+
+Nearest neighbours, trees, forests and boosted trees on the same data were all behind the
+network: 0.69% at best on series, 0.22% on multiplication without the extra input.
+
+The worst case is better than today's on each dispatcher but is not small on series (42%): a
+handful of workloads the network has no neighbour for.
+
+## The four expected advantages
+
+1. **It generalises across algorithms: yes, with one qualification.** One trainer did three
+   dispatchers and one collector trait two of them (the series' timings came from the tuner's
+   dump). Each declared its inputs, its algorithms and which can run (70 to 90 lines), against
+   500 to 1,000 lines a section and the work counts kept beside each algorithm. The qualification is the encoding above: a generic recipe for
+   sizes (the logarithm, and the place in the octave of each size that sets a transform) is
+   still a choice someone makes.
+2. **It survives internal changes: likely, not tested directly.** No real code change was put
+   through it. What supports it: the network reached the equations' picks with no form at all,
+   so there is no form to go stale, and a retune is seconds to minutes. On Rosetta, where the
+   schema's defaults lose 3.52% (17% of shapes past 2%), a network from 200 shapes of that
+   machine (23 s of timing) loses 0.11%. A retune is still needed after a change: the labels
+   move.
+3. **It is more accurate and sees the hardware: yes for multiplication, a tie elsewhere on
+   picks, a clear gain on series as a whole call.** Most of what the present system loses is
+   not in its equations: it is in the series table's picks (2.21%) and in the time the
+   equations take to read (4.6% of the call where they are read).
+4. **It handles complex landscapes: yes.** Thirteen inputs with one hidden layer of 32;
+   division's 90-times cliff with 16.
+
+## The series entry as a whole call
+
+A pick's forced time plus its decision's, over the fastest forced algorithm, on the 960 test
+workloads. The live table's lookup is taken as free.
+
+| Layout | Mean | Total time | Past 2% | Past 10% |
+|---|---:|---:|---:|---:|
+| Today: the table, else the equations | 3.33% | +1.64% | 32.5% | 9.6% |
+| The network for the equations, the table kept | 1.7 to 1.8% | +0.53% | 10 to 12% | 5.5% |
+| The network past 20 decisions' time, the table's pick under | 1.4 to 1.5% | +0.4% | 20% | 2.6 to 3.0% |
+| The network everywhere | 2.5 to 5.0% | +0.4% | 31 to 43% | 7 to 17% |
+
+Ranges are the two costings of a decision (16 and 35 ns for the 16-unit network). "Past 20
+decisions' time" is read off the measured time here; a real floor needs a rule on the inputs.
+
+## Problems found
+
+- **No data, no knowledge.** Trained under a cut and tested past it: multiplication trained on
+  s < 256 is right everywhere beyond (0.00%), trained on s < 64 it has never seen the transform
+  win and loses 197%. Division trained on d < 1,024 loses 1.1% beyond, on d < 256 4.4%. Series
+  trained on outputs under 500 limbs lose 0.8% beyond, under 200 limbs 2.3%. Holding the inputs
+  at the trained range is not a remedy (it helped division trained to 1,024 limbs and hurt
+  everything else). The family
+  ends at 1,000 limbs and exp and ln run far past it.
+- **It gives no prices.** `MulEq::mul_ns` prices products inside division's, the series' and the
+  batch's equations, and `dyn_div_best` prices a series' finalize. A classifier answers "which",
+  never "how long". Converting a dispatcher leaves its equations in place for whoever still
+  prices by them, until those are converted too. Top down is the order that works: series first.
+- **A decision inside an algorithm is not a class.** Rect's block length, BZ's top block, the
+  gains: a parameter needs an output of its own or stays a sweep. Not tried.
+- **Timings depend on the dispatcher being tuned.** A Karatsuba level's time is its
+  sub-products' picks. The measurement has to go bottom up, as `mul.kara`'s rows do today, or
+  run under the picks of the tune before.
+- **The hot inner decision stays a table.** `karatsuba_mul` asks at every node of its
+  recursion: about 120 decisions in a product of 1,000 limbs, which at 10 to 30 ns each would be
+  1 to 3% of it. The table can be written from the network (rule 2 says measured).
+- **Noise goes straight into labels.** The efficiency cores' 30% rms is a seed that loses 0.39%
+  where a clean one would lose less. The tune needs the same steady machine as now.
+- **Not covered:** the batch dispatcher (its input is a form, not a few numbers), the static
+  dispatchers, the thread count as an input, a real x86 machine, a network in the library's
+  own entry.
+- **Rules it would change.** Invariant 13 (every value in a tuning file is measured) and rule
+  2's "never derived" for a table; rule 3's acceptance by a fit's rms, which becomes the time
+  lost on held-out shapes; rule 1 itself.
+
+## Benefits found
+
+- **Correctness cannot depend on the weights.** Which algorithms may run is decided outside the
+  network (the FFT's limit, `dyn_div_can`, the series' `can`), and it ranks only those.
+  Invariant 1 holds by construction.
+- **The acceptance test is the quantity wanted.** A fit is judged by its rms and a pick by the
+  time it loses; they are not the same (rect's equation reads 12 to 17% rms here and its picks
+  still lose 0.46%). A network is judged by the time lost and nothing else.
+- **The measurements audit the present system.** Collected for training, they showed:
+  - `mul.kara` loses up to 8% for s from 45 to 60 at l past 8 s (17 of 1,183 held-out shapes
+    past 2%): its rows are measured to 4 s and the last cell stands for the rest.
+  - `series.small` picks lose 2.21% on the 584 workloads it decides, 63% at worst. The
+    equations it replaces there would lose 0.47%.
+  - The series' equations cost 4.6% of the call where they are read; with their picks, 64% of
+    those workloads lose more than 2%.
+  - `div_rem_dyn` takes NR for quotients of 27 to 47 limbs by divisors of 1,300 to 3,900,
+    where Knuth is 7 to 14% faster (`cargo tune division`).
+- **Ties need no rule.** Soft labels do the tie band's work.
+
+## If it is built
+
+In the order the evidence supports:
+
+1. **Series first.** The largest gain and the dispatcher whose fits are marked NOISY. Keep its
+   table for calls under a microsecond, replace the equations.
+2. Soft labels at τ near 0.1; one hidden layer of at most 32; sizes as `plog2` with the octave
+   input where a transform is in play; shapes chosen by margin after a first random batch.
+3. Tune over the whole range the library is used at, and decide what happens past it.
+4. Sweeps stay for one-input decisions and for parameters inside an algorithm.
+5. Keep the gate. A network has islands no form has.
+6. Inference written by hand (a layer of compile-time widths, per-architecture SIMD: the
+   compiler left the portable loop scalar); the trainer's matrix products from `nalgebra`,
+   which tune builds already have. The same 3,000 Adam steps at the series' size (3,840 by 15,
+   32 units) took 3.4 s on `gemm` and 5.6 s on plain loops over slices (8.9 s with indexed
+   loops); at multiplication's 400 shapes, 0.10 s against 0.20 s.
+
+Test before committing to it: a real internal change put through a retune (advantage 2), rect's
+block length as an output, the batch dispatcher's inputs, the i7, and a network with constant
+weights in the series entry against the tree before with `tuning_bias`.
+
+## For whoever plans the build
+
+What the report above leaves out: the recipe as it was run, what stands in the tree today, and
+what is still to decide. Measured things say so; the rest is opinion or estimate and is marked.
+Read with it `tuning_system.md` (the invariants, "Adding or changing a knob") and
+`tuning_implementation.md`, "Lessons", each of which is from something that went wrong the first
+time.
+
+### The recipe that gave the numbers
+
+All of it is `scripts/nn_tuner/nnlib.py` (`fit`, `train`, `Objective`), run by `explore.py` and
+`series.py`.
+
+- **Inputs.** `plog2(x)`: the exponent plus (mantissa − 1). `octave(x)`: 2 m − 1 for
+  x = m 2^e, m in [0.5, 1). Products: `plog2(s)`, `plog2(l) − plog2(s)`, `octave(l + s)`.
+  Division: `plog2(q)`, `plog2(d)`, the remainder as 0 or 1. Series: three flags for the family,
+  `plog2(v + 1)` of terms, len, zeros, k, shift, x_bits, x_limbs, q_bits, r_bits and p_limbs, and
+  lq and lr as they are: 15. Each input less its mean over its deviation on the training shapes
+  (a port folds that into the first layer).
+- **Network.** One hidden layer, ReLU, `f32`, a logit an algorithm. The pick is the greatest
+  logit among the algorithms that can run; the same mask is in the softmax when training. Only
+  ReLU was tried.
+- **Target.** q_k ∝ exp(−ln(t_k / t_best) / τ) over the algorithms that can run. τ = 0.05 in
+  every table above unless it says otherwise; 0.05 to 0.15 are alike.
+- **Training.** Adam (0.9, 0.999), 3,000 steps, the step size a cosine from 1e-2 to 2e-4, a
+  decoupled decay of 1e-5 on the weights, the whole set a step (4,096 at random past that),
+  weights drawn normal at sqrt(2 / inputs). Two starts, the lower training loss kept.
+- **From a seed.** 1,500 steps from 5e-3 to 1e-4 with a pull of 30 / n toward the seed's weights
+  in place of the decay, the seed's input scaling kept.
+- **Choosing shapes.** A first batch at random (50 for a product, 200 for series), then batches
+  of that size, half the unmeasured shapes with the least margin between the two likeliest
+  algorithms and half at random, the network trained anew each time. From a pool measured
+  beforehand: a tuner would measure only what it chose.
+- **Timing** (`examples/nn_collect.rs`). Shapes from `design::scatter`, even in the logarithm of
+  each input. A probe runs once, is calibrated to a batch of 250 µs and timed a batch a round for
+  three rounds in shuffled order, its value the median; a call of 5 ms or more gets two rounds
+  and one of 100 ms or more is its own one sample. An algorithm past four times its shape's best
+  is not timed again. The seconds quoted for a tune are this protocol's, worked out from the
+  times (`probe_cost_s`), not a tune that was run.
+- **The series' timings are the tuner's own** (`time_fit` at the thorough level, 2 ms batches,
+  two passes): 100 s a 960 workloads, with four probes a workload a network would not need.
+  How few and how short the batches can be before the labels suffer was not measured.
+
+Not done, and a planner should know it:
+
+- **The series' forced times still hold the entry's own work** (the term count, the eligibility
+  pass), which the tuner takes off for its fits. The fastest algorithm is the same either way;
+  the soft labels of the smallest calls are flatter than they would be. Division's numerator
+  copy was taken off.
+- **The whole-call numbers for series are a costing** (a pick's forced time plus a decision's
+  benchmarked ns), not a replay in the entry. Rule 11 asks for the replay before they are quoted
+  as a loss.
+- **The Rosetta binary's first launch was its collection**, against the lesson on first
+  launches. It is used only as another machine.
+
+### What stands in the tree
+
+Counted 2026-11-20 on this branch. The split inside the four sections with fits is an estimate
+from their calls, not a reading of every line.
+
+| Part | Lines | Under networks |
+|---|---:|---|
+| Schema, resolver, file format, `build.rs`, codegen | 2,625 | kept; a knob type for weights |
+| `measure`, `sweep`, `check`, `check_items`, `design`, `synth`, `out` | 1,848 | kept |
+| Sections with no fit: sqrt, bin_split, trans, agm, base | 554 | kept |
+| The command line and tune loop, `tables`, `dispatch`, `sections/mod` | 1,240 | edited |
+| `fit.rs` | 255 | goes |
+| Sections with fits: mul, div, batch, series (28 calls of a fit between them, 10 of them batch's) | 2,907 | the fits go; sweeps, tables, probe builders and the family's walk stay |
+
+- **Knobs:** 212. 111 are an equation's constants (mul 13, batch 52, div 18, bin_split 1, series
+  27), 60 sweeps, 4 tables, 37 never measured. Of the 37, 26 are the static side's, which the
+  user is reworking: leave it out.
+- **In the library:** the equations, their work counts and the priced decisions are 1,250 lines
+  or more (`mul.rs` 817, `div.rs` 244, `series.rs` 194 and its `Shape`'s methods, not counted).
+  Tests name them about 180 times, in 5 of the 17 files (`test_mul.rs` 86, `test_batch.rs` 44).
+- **Who reads whom.** `MulEq`: `mul_dyn`, division's equations, the batch's term-by-term
+  prices, the series'. `HiEq`: the batch's windows, the series'. `DivEq`: the two division
+  entries, the series' finalize. The batch's pick with its price: the series' merges and rect's
+  rounds. `SeriesEq`: the series' entry alone. So the order that leaves nothing reading a
+  deleted equation is **series, batch, division, multiplication**, and the tree runs between
+  each.
+- **A weights knob** (opinion): the file format already reads a flat array of numbers, and a
+  table already has a live value a tune build swaps (`Value::Table`); a network can go the same
+  two ways. Every finite weight is a valid value, since what may run is decided outside.
+- **The two phases of a section** exist because a fit takes the shapes its table leaves. With a
+  network a section is: measure, train, its table or floor, the gate.
+
+### The batch dispatcher, read but not measured
+
+Its choice is small: term by term, a shared transform, and where a component is in full with a
+sum to split, its products apart (`batch_decide`). The FFT against the NTT is soundness, not a
+choice. Its input is a set of forms, the inputs' lengths, the outputs' windows and the pool,
+which a network of fixed width cannot take as it is. Opinion: the counts the dispatcher already
+makes (the longest input, terms, inputs read, outputs, shifted terms, the transform's digits
+with their octave, how much of each output is asked for, the pool) are 10 to 14 inputs, the
+series' size, and 32 units the place to start. The wrong pick on record (three products in a
+chain, unequal operands) says the lengths one by one matter, not the longest alone. A network
+a form set, its inputs the lengths and the window, would need no encoding of a form: whether
+the callers' forms are fixed where they are called was not checked.
+
+### To decide (the user's)
+
+1. Whether a table or floor under a network is measured, as rule 2 says, or written from the
+   network. Karatsuba's recursion needs one either way.
+2. What accepts a network in place of a fit's rms: a time lost on held-out shapes, at what
+   number, and what a miss does (rule 4).
+3. What a dispatcher does past the sizes it was trained at, and how far a tune goes. Rule 9
+   keeps the series on the synthetic family, which ends at 1,000 limbs.
+4. A parameter inside an algorithm (rect's block length, BZ's top block): an output of the
+   network or a sweep as now.
+5. The thread count: an input, or two networks as two knobs are a pair today.
+6. What an untuned target runs on. A far machine's network as it is lost 6.7%; the schema's
+   defaults lose 3.5% under Rosetta.
+7. The levels: how many shapes quick, normal and thorough measure.
+8. Invariant 13 and rules 1 to 3 as they will read.
+
+### To measure before or while building
+
+A real internal change put through a retune. Rect's block length as an output. The batch
+dispatcher on a real encoding. The i7. A network of constant weights in the series entry
+against the tree before (`tuning_bias`). How short the series' timing can be. An integer first
+layer (13 ns of a decision's latency is turning sizes into floats). Inference on x86: `mul_add`
+without the FMA feature is a call into libm, and the portable loop was scalar on AArch64. A rule
+on the inputs for the series' floor (the costing above read it off the measured time).
+
+### What went wrong while exploring
+
+- A forced Karatsuba that did not force, and a hopeless algorithm that was hidden: "What was
+  measured".
+- **Anything else running reaches the labels.** Four Python jobs on the efficiency cores were
+  enough to spoil the series' timings, whose pooled trees use every core; the sets were taken
+  again. Timings taken on the efficiency cores under background QoS differ 30% rms from one
+  measurement to the next.
+- `dyn_div_alg` is `pub(crate)`: a collector outside the crate cannot read division's pick and
+  timed the entry instead. One inside the tuner can.
+- More units with little data is worse, a second layer is no better, and a network that
+  regresses times is the worst of the targets: none of them is worth trying again without a
+  new reason.
+
+## The build
+
+Series first, in three phases with a stop after each for the user: the tuner side (done
+2026-11-22), the entry reading the network, the purge of what nothing then reads. The plan as
+approved is `~/.claude/plans/valiant-hatching-book-of-79f9654c-092d-4197-858a-9cecdb824bb3.md`
+on the M1; what it decided is here.
+
+### Decided (the user's, 2026-11-22)
+
+- **One hidden layer of 32, on every machine.** A more general and robust network is worth more
+  than the smallest one; a network's cost at run time is met by widening the measured table.
+- **The range is handled by a council.** Eight networks from eight fixed seeds ("a good starting
+  amount"), a constant of the tuner. Where they pick differently the timings do not settle the
+  pick: that is where the next shapes are timed, and what a tune prints of its reach. One
+  network is trained to copy their vote and is the only one a tuning file will hold.
+- **The range follows the level**, and since 2026-11-23 the stop below; nothing else does.
+- **Inputs start large and redundant and are pruned by the developer after a first training**,
+  with no system for it; an input that is not clearly redundant stays.
+- **Three kinds of decision stay**: a cutoff, a one-input table, a network.
+- **Rect's block length stays on its equation for now** ("a more intricate problem that needs
+  more attention"), so Horner's and rect's fits stay for it (rect's equation takes four of
+  Horner's prices) and only binary splitting's equation is to go.
+- **The rect guard goes. The thread count is one input**, and a shape large enough for the pool
+  to matter is timed on one thread as well.
+- A tune starts every member from its seed, never from a preset's weights: a preset's value is
+  what an untuned target runs on. (Mine, accepted: starts from a preset would agree wherever
+  this machine has no timings, which is the one thing a council cannot see.)
+
+Decided at the Phase 1 stop, 2026-11-23 (proposals of mine the user took: "I agree with all
+your proposals here"):
+
+- **The timed set is enough when the council splits on few enough of the untimed candidates in
+  range, and how few follows the level.** First 2% at every level ("As for the 2% rule I think
+  that is reasonable"; from the normal run below, where it would have stopped at 168 to 209 s
+  of 362 with the vote's loss on unseen shapes at 0.31 to 0.26% against 0.25% at the end), then
+  by level: "the 2% rule seems to be determining the runtime more then the thoughness so maybe
+  tie the stop to the level of the tune". **2%, 1% and 0.5% for quick, normal and thorough**
+  (theirs, the same day, in place of my 5%, 2% and 1%: "change the cutoffs to be 2%, 1%, and
+  .5%"). A level's seconds of timing (120, 360, 1,200) stay as caps.
+- **What accepts a network**: the copy's time lost on the unseen shapes is at most 1%
+  (`net::ACCEPT`), as a mean and weighted by time, at the thorough level only. On the unseen
+  and not the held-out quarter, which is harder the sooner a tune stops. The worst pick is
+  reported, never judged.
+- **A miss** is a rejected fit's: written and marked, the gate decides whether the section
+  stays, and the developer stops and asks once, saying where the loss sits and whether the
+  machine was steady (a network has no form to revise). Until Phase 2 nothing is written, so
+  the mark is the report's line and the weights file's.
+- **Pruning**: a group of inputs stays unless clearly redundant: a council without it loses no
+  more than councils with every input from other seeds differ, and then one council without
+  every group that passed must hold too. Done before Phase 2 (the input count is the knob's
+  layout), from a thorough run's `--analyze`.
+- **The family gets members with a p other than 1**, before that run.
+- **The copy is what ships**, its gap to the vote in range accepted.
+- **A thorough run on a steady machine, on mains**, for the weights Phase 2 ships, the pruning
+  table and the acceptance reading.
+
+### Why a council (measured 2026-11-22 on the saved timings, before the plan)
+
+Networks trained under a cut and charged past it, 32 units:
+
+- **Past its timings a network degrades by distance, not at once**: division trained to 2,048
+  limbs loses 0.19% in the next octave against 0.10% measured there; the series trained to a
+  frame of 500 limbs 0.66% against 0.44%, to 125 limbs 1.1%, 4.1% and 10.3% over three octaves.
+- **Nothing simpler does better past the range**: holding the inputs at the edge lost 12% on
+  products; one algorithm for everything past the edge 368 to 534% on division and 51 to 72%
+  on the series (there is no consensus algorithm to find); a linear model, and a network with a
+  linear part running on, no better than the network as it is.
+- **Size is not what buys it**: 16, 32, 64 and 32-32 units are alike in range and within the
+  seeds' spread past it.
+- **The seeds' spread is the signal.** In range, networks from different seeds lose alike
+  (0.02% apart on the series); past it 0.3 to 2.2% apart. Where five agreed past the range their
+  pick lost 0.65% or less in eight cuts of nine, and most of the loss past the range sat on the
+  shapes where they split (76 to 100% of it in five of eight).
+- **A vote helps where the loss is the seeds' and not where it is shared**: on the series 3.7%
+  to 2.2% (five voting) and 1.9% (fifteen); on division nothing (0.25% to 0.28% and 0.23%). On
+  the series it never reaches what timing the shapes gives (0.3 to 0.6%), so moving the edge is
+  the cure.
+- **One network can be taught the vote** (trained toward it on every candidate's inputs, timed
+  or not): past the range it loses what the vote loses to within 0.4%, and its own seed no
+  longer matters (0.00 to 0.20% between seeds against 0.18 to 2.28%). In range it is one member.
+
+### Phase 1, as built
+
+`cargo tune series --net [--level L] [--analyze]` (`tuner/sections/series_net.rs`, the trainer
+in `tuner/net.rs`). It writes no knob.
+
+- **Inputs**: `Shape::inputs`, 26 in ten groups (`Shape::INPUT_GROUPS`): the family as three
+  flags; terms, frame and zero limbs; the two shifts; x's bits and limbs; q's, r's and p's bits
+  and the two mean logarithms; q's logarithm at the range's two Gauss points, the bits of its
+  product and whether the first q is 1; P's, Q's and R's limbs; whether the kind is signed; the
+  frame's and P's places in their octaves; the thread count. Sizes are `plog2(v + 1)`
+  (`utils/net.rs`). rho and beta are left out: each is a sum of inputs already there.
+- **Candidates**: the synthetic family over frames to 4,096 limbs at every level, about 14,000
+  shapes with their inputs computed and nothing timed, 63 sets: the fits' members with q of 8,
+  16, 24, 32, 40, 48, 56 and 62 bits; members of alternating sign (`series_net::Alt`), which
+  nothing in the family was before; and, since 2026-11-23, members with a p of 8, 24 and 40
+  bits (`series_net::Num`, on `Geo`, `Den` and `Big` of 32 and 56 bits: p under q, so a sum
+  stays under 1, which leaves `Fact` and `Odd` out; with `Alt` they are held to the family's
+  test, `test_synthetic_series_converge_and_agree`). A level's range is which of them may be
+  timed: frames to 1,024, 2,048 or 4,096 limbs and a probe's work (limbs times terms) to 2^19,
+  2^20 or 2^21, in at most 120, 360 or 1,200 s of timing (starting values).
+- **Timing a shape**, with no equation to say what is hopeless: each algorithm that can sum it
+  runs once, and those within four times the fastest go through `time_fit`; the others are
+  read once more and charged the lesser reading. A frame or tree of 128 limbs or more is timed again on one thread. The
+  entry's own work is taken off. Rect runs at the block length its equation picks.
+- **The loop**: 240 shapes at random, then rounds: a council on three quarters of the timed
+  shapes, and the next batch half where it splits (least margin first), half at random. It
+  ends when the council splits on under 2%, 1% or 0.5% of the untimed candidates in range (by
+  level, `series_net::range`), when every one is timed, or at the level's cap. Then a copy
+  toward the vote over every candidate, in range or past it.
+- **What it prints**: each round's split rate and the vote's loss on unseen shapes (160, 320
+  or 1,280 scattered over the range, timed first); the live dispatch's picks, one member, the
+  vote and the copy, on the held-out quarter and the unseen, by thread mode; the verdict
+  (accepted or REJECTED, the copy on the unseen against 1%, also the second line of the weights
+  file); the peel (the outer octave withheld against the council that saw it); the split rate
+  by octave of frame to 4,096 limbs; inputs that did not vary. Every timed row goes to
+  `series_net_timed.tsv` (`held` 0 trained on, 1 held out, 2 unseen). Its heat check is a fixed
+  series timed before every chunk, which it waits on (a minute at most) while that reads 5%
+  over its first reading.
+- **`--analyze`** (what the inputs are worth, from the run's own timings): four councils with
+  every input from other seeds, a council without each of the ten groups, one without every
+  group that passed, and a council without each single input of a group of several: 39
+  councils, each by its vote's time lost on the unseen and on the held-out rows. A group
+  passes when it loses no more than the most a council with every input does, on both sets.
+  It is most of such a run: about 10 s a council, 417 s of a quick run's 605 and about 395 s
+  of the first thorough run's 1,696. A run's last line says where its time went.
+- **The trainer agrees with the Python** on the saved timings (`examples/nn_check.rs`):
+  products 0.02% against 0.02%, the series on the old 15 inputs 0.51% (0.05 between members)
+  against 0.50% (0.04). Eight members of the series' size train in 4.5 s on the pool.
+
+### Where Phase 1 left the plan
+
+- **The plan's second stopping rule was no rule.** "Until the untimed candidates split no more
+  often than held-out timed shapes" compares two samples of one population, neither trained on:
+  it held after 360 shapes. Removed; the first runs below stopped on their budgets. In its
+  place since 2026-11-23, the user's: under 2% of the untimed split ("Decided").
+- **Timing costs a tenth of the estimate, so the budgets are too large for the pool.** At
+  quick, 120 s timed 7,900 of the 9,100 candidates in range; the vote's loss on unseen shapes
+  was level from about 1,800 (22 s). They are caps since the 2% rule; the numbers are the
+  user's to set.
+- **`p_bits` never varied**: every member's p(n) was 1, as it is in every series the library
+  itself sums (exp's, atanh's), and the guard held its weights at zero. It varies since the
+  members with a p (2026-11-23, the user's).
+- **A copy is one member in range**, as measured before the plan: on unseen shapes 0.37%
+  against the vote's 0.27% in one run, 0.18% against 0.06% in another.
+- **The heat check waited on itself.** Back from its own five-second sleep the thread read the
+  reference on an idle core, several times slow (six times in one run), and slept again to its
+  one-minute limit: 60 to 140 s a run. The reference now runs for 30 ms before it is read (26 s
+  of waiting in the next run, and at most 1.4% over its first reading).
+- **One reading could be an algorithm's time** (found by the first thorough run, below): an
+  algorithm past four times the fastest in its one run was charged that run, so a single slow
+  reading of the fastest algorithm became its time and every right pick of it was charged
+  thirty times over. What reads hopeless is now read twice and the lesser kept.
+- `Shape::DIALS` and `dials()` stay (the fits' dumps and the Python read them). The unseen
+  shapes are timed before the loop and outside its budget. The wider family added 35 s to a tune
+  build (1m00 to 1m35, and 1m42 with the p members). `Alt` is in `series_net.rs`, not `synth.rs`, which the bias bench takes whole.
+
+### First runs (2026-11-22 and 23: functional checks, not tunes)
+
+Three at the quick level (two on battery, the third on mains) and one at normal (on battery,
+the machine busy as it began). The decision's own time is not counted. These four ran to
+their budgets, before the 2% stop.
+
+| Level, and on what | The live dispatch's picks | The vote's | The copy's |
+|---|---:|---:|---:|
+| quick, unseen shapes (320 rows) | 1.92%, 2.11%, 2.06% | 0.06%, 0.27%, 0.20% | 0.18%, 0.37%, 0.22% |
+| quick, timed and held out (3,900 rows) | 2.01%, 2.31%, 2.18% | 0.37%, 0.53%, 0.30% | 0.42%, 0.65%, 0.37% |
+| normal, unseen shapes (640 rows) | 2.31% | 0.25% | 0.32% |
+| normal, timed and held out (3,580 rows) | 2.01% | 0.41% | 0.57% |
+
+- The held-out shapes are harder than the unseen: half of what is timed was chosen where a
+  council split. The live dispatch was not tuned on the wider family.
+- **What the budgets bought.** Quick: 7,700 to 7,900 shapes in 120 s, the vote's loss on the
+  unseen level from about 1,800 (22 s). Normal: 7,163 shapes in 362 s, the loss 0.35% at 2,285
+  shapes (108 s) and 0.25% at the end. Training was 72 to 76 s a run, sixteen rounds.
+- **The peel.** A council that timed nothing in the outer octave lost 0.73% and 0.86% there
+  (quick, past 512 limbs) and 0.72% (normal, past 1,024), against 0.48%, 0.43% and 0.43% for the
+  council that did. In one quick run the order was the other way (0.38% against 2.30%), on two
+  2-term series among 400 rows.
+- **Splits by octave of frame**: 5 to 14% in range, 14% in the first octave past a quick range
+  and 13 to 21% in the last.
+- **One thread against the pool**: of 4,271 shapes timed in both, the fastest algorithm differed
+  at 115; binary splitting ran up to 3.2 times faster on the pool and, at its worst, 2.3 times
+  slower.
+- **What each group of inputs is worth** was read once, at quick: 0.60% with every input, 0.41
+  to 0.73% without one group, three networks each. That is inside the members' spread, so it
+  settles nothing; it wants a thorough run on a steady machine.
+
+- **The 2% stop's first run** (quick, 2026-11-23, on mains; a noisier run, the fit probes'
+  passes 3.1% rms apart against 1.6%). It ended at round 12: 3,570 shapes in 52 s of the 120,
+  the council splitting on 1.6% of the untimed, 44 s of training. On the unseen the vote lost
+  0.18% and the copy 0.20% (the live dispatch 2.11%); on the held out 0.69% and 0.85% (3.16%),
+  the noise alone 0.41% there. The peel read 1.57% against 0.69%.
+- **The held-out quarter is no measure to compare runs by.** Half of what is timed is chosen
+  where a council split, so the sooner a run stops the harder its held-out set: 30% of it split
+  in that run, 17% in the normal run that went to its budget. The unseen are scattered and
+  choose nothing.
+- **Where the copy's loss sits** (that run, its dump replayed): 4.6% of the held-out rows lose
+  over 5% and carry 84% of the mean, 1% lose over 20% and carry 43%; the 15 worst are all Hyper.
+  The two worst (135% and 109%) are bad readings, not picks: binary splitting on a call of 5 to
+  7 us read 2.4 and 2.6 times on one thread what it read in pool mode, where no pool is reached
+  (6 such among 2,800 under 30 us). By the fastest's time the copy and the live dispatch are
+  level past 100 us (1.35% against 1.40% from 0.1 to 1 ms on 151 rows, 0.17% both past 1 ms on
+  25) and the copy is ahead under it (0.4 to 1.4% against 3.1 to 3.5%), most of all on series
+  of 1 and 2 terms (0.94% against 12.0%). The modes themselves differ only past 200 us, where
+  binary splitting is a median 1.47 times slower on one thread.
+
+- **With the stop by level (then 5% at quick), the p members and the new `--analyze`** (quick,
+  2026-11-23, on mains, the passes 1.1% rms apart). 13,858 candidates, 10,530 in range. It ended at round 12:
+  3,570 shapes in 46 s, the council's splits on the untimed having gone from 6.0% to 2.1% in
+  one round (so 5% and 2% end a quick tune within a round of each other). Verdict: accepted,
+  the copy 0.42% on the unseen and 0.27% of their time (the vote 0.30%, the live dispatch
+  2.85%); on the held out the copy 0.93%, the vote 0.81%, the live dispatch 3.00%.
+- **The analysis needs both sets of rows.** On the 320 unseen rows the four councils with every
+  input read 0.29%, 0.29%, 0.30% and 0.51%, so every group and every input alone passed, while
+  a council without all ten groups lost 24%. On the 1,784 held-out rows the four read 0.76 to
+  0.84%, and without the call's inputs, x's, the coefficients' or the sign a council lost 1.08
+  to 1.17%; `p_bits` alone 1.14%. The mark therefore asks both sets (my reading of the rule,
+  the stricter one), and the thorough level times 1,280 unseen shapes where it timed 640. A
+  quick level's table settles nothing: it is the thorough run's that is read.
+
+### The first thorough run (2026-11-23): REJECTED, on a machine that was not steady
+
+`series --net --level thorough --analyze`, at the user's cutoffs. On battery (100% to 80%), and
+another session was compiling `bigbits-ntt` through its first seven minutes, which is when the
+unseen shapes are timed, and twice later. The run's own line failed: the fit probes' passes
+6.5% rms apart (1.1 to 3.1% in the quick runs). **Not a tune to keep; to be run again on mains
+with nothing else running.** Its dumps are `target/tuning/series_*_thorough_1123.*`.
+
+- 13,831 of the 13,858 candidates in range; 1,280 unseen shapes timed in 153 s. It ended at
+  round 16 on the 0.5% stop: 8,713 shapes in 965 s of the 1,200, 107 s of waiting, 76 s of
+  training, 28 minutes (1,696 s) in all, the other 395 s the analysis' 39 councils. The council's splits on the
+  untimed went 7.4%, 3.4%, 1.6%, 0.7%, 0.5% over the last five rounds (360 to 965 s), so the 2%
+  and 1% stops would have ended it at 590 and 754 s.
+- **Verdict: REJECTED**, the copy 1.64% on the unseen against 1%, and 0.30% of their time.
+  One row carries it: a pick charged 2,957% (the live dispatch's, the vote's and the copy's
+  alike) is 1.16 points of a mean over 2,560 rows. Without that row the copy's mean is 0.49%
+  and the vote's 0.30%; the live dispatch read 3.40%, and 1.17% of the time. The cause is the
+  timer's, fixed since ("Where Phase 1 left the plan"). The noise alone cost a pick 0.81% on
+  the unseen and 0.31% on the held out, against 0.01 to 0.05% in every earlier run.
+- **Held out** (4,356 rows): the live dispatch 2.54%, a member 0.81%, the vote 0.65%, the copy
+  0.80%. By time the live dispatch is ahead there (0.72% against 0.84% and 1.11%): these are
+  the shapes the council split on, and one bad reading of 653% is among them. By the fastest's
+  time the copy loses 0.45 to 0.78% under 100 us (the live dispatch 1.8 to 3.4%) and 0.85%
+  past 1 ms on 211 rows (0.30%): picks of 30 to 40% off on calls of 1 to 5 ms, to be read again
+  on steady timings before anything is made of them.
+- **The outer octave is the weak one**: on the 456 held-out rows past 2,048 limbs the council
+  loses 1.97% (2.50% for one that timed nothing there).
+- **What the inputs are worth** (indicative, for the timings it stands on). Four councils with
+  every input: 1.43 to 1.51% on the unseen (the bad row in all of them), 0.64 to 0.70% on the
+  held out. No worse without: the kind's flags (1.45%, 0.69%), the shifts (1.47%, 0.68%), q's
+  growth (1.46%, 0.66%); and without all three together, nine inputs of the 26 (1.45%, 0.66%).
+  Worse without: x (1.61%, 0.99%), the coefficients (1.50%, 0.85%), the sign (1.71%, 0.78%),
+  the call (1.48%, 0.77%), the exact fraction (1.49%, 0.75%), the pool (1.50%, 0.73%) and, by
+  0.02 on the held out, the transform position (1.41%, 0.72%). Alone, `p_bits` (0.82% on the
+  held out), `len` (0.83%) and `x_limbs` (0.82%) are the single inputs most missed.
+- A quick run after the timer's fix (functional): ended at round 13 on the 2% stop, 4,462
+  shapes in 75 s; accepted, the copy 0.43% on the unseen and 0.90% of their time.
+
+### Phase 2, as built (2026-11-23, the user's go-ahead: "lets go ahead with plan and finish up")
+
+The plan changed so that tunes are batched (the user: the machine "cant be used while these
+tuning runs happen"): timings are collected once and replayed, Phases 2 and 3 are built on
+provisional weights, pruning moves after Phase 2, and every remaining measurement is one
+unattended batch at the end.
+
+- **Collect and replay** (`series_net.rs`). `series --net --collect FILE` times every unseen
+  shape and every candidate of the level's range into FILE, a shape a line (its two runs, each
+  pass, the entry's work, the dispatch's pick, the seconds it took), in a random order;
+  stopped, it resumes where it was; a shape whose passes are over 10% apart is timed again, three
+  times at most. `series --net --timings FILE` runs the whole report from FILE and times
+  nothing: the loop reads a shape's times and spends the seconds they took, so its rounds, its
+  stop and its cap are a live tune's. A file is one build's on one pool. Checked at quick: a
+  collection killed after 20 s resumed from its 56 shapes to 12,267, and a tune replayed from
+  it (4,462 shapes, accepted) in 81 s of training alone.
+- **The weights knob**: `Ty::Net { inputs, hidden, outputs }`, `Value::Net`, `DefaultValue::Net`,
+  `Range::Net`, `Kind::Net` (`schema_types.rs`, `resolve.rs`, `hash.rs`, `build/codegen.rs`,
+  `tuning/mod.rs`): a slice of `f32` beside the tables, swapped whole in a tune build. Valid at
+  its type's length with every weight finite, and nothing else: the mask is outside the
+  network. A file holds each weight as the shortest decimal that reads back to its bits. Its
+  inputs and widths are the section's `derive` number, so a stale one drops it as it drops a
+  table.
+- **`series.pick_net`**, 26-32-4 (`schema::SERIES_NET`, asserted against `Shape::INPUTS`). Its
+  default, `src/tuning/series_pick_net.in`, was provisional (the copy of the rejected
+  thorough run above) until 2026-11-30, and is now the clean thorough run's copy ("The first
+  clean thorough run").
+- **The kernel** (`utils/net.rs`): `logits` and `pick`, the NEON layer of `nn_infer.rs` and a
+  portable loop elsewhere (`nn_infer.rs` keeps its own copy, beside the two-layer networks it
+  also times: the plan had it call the library's); the pick is the greatest logit among the algorithms allowed, and
+  the first allowed where no logit compares (weights that overflow).
+- **The entry**: a dynamic node's `Shape::decide` is `decide_at(ok, k::series::pick_net(),
+  rayon::current_num_threads())`: the network's pick among what can sum the range, and rect's
+  block length from its equation (`rect_m`). The table is read ahead of it as before. The rect
+  guard is not read. Static nodes are as they were.
+- **The tuner**: `series::tune_late` refits Horner's and rect's equations and then trains the
+  network under them (`series_net::report`), which a tune writes as `series.pick_net` with its
+  verdict as evidence (`REJECTED` where the copy misses 1%, counted with the fits'). The
+  decision a table is measured against is the network's (`decide_probe`). The guard's sweep is
+  gone. `series` is at version 11, so the preset's `[series]` falls through until a tune is
+  written (one more build warning).
+- **Checked**: the tune-feature suite, 691 passed, with the entry on the network. A quick tune
+  of the section end to end into a scratch file (`cargo tune tune series --level quick --out
+  FILE`, the machine busy): 212 change points in the table, the network accepted at 0.46% on
+  the unseen and 0.91% of their time, the gate at 0.98 of the values before over 78 workloads,
+  and `cargo tune dispatch`'s line for the series at 2.7% of a call on average, past 5% at 10
+  indices of frames of 2 limbs (3.4% and 14 under the equations).
+
+### Phase 3, as built: the purge (2026-11-23)
+
+What nothing reads since the entry picks by its network, removed:
+
+- **`utils/series.rs`**: binary splitting's equation (`bin_split_parts`, `leaf_parts`,
+  `merge_parts`, with `SeriesEnv::mul`, `fused` and `div_ns`, `Shape::est` and `part`),
+  `SeriesEq`'s `bin_split` and `wake` and `BIN_SPLIT`, `SeriesEnv`'s division and pool gates,
+  `Parts::wake`, the guard (`SeriesGuards`, `Guarded`, `Shape::guards`, `SeriesNode::guards`)
+  and the comparison of predictions (`decide_with`). A dynamic node's `Costs` has no
+  prediction for binary splitting (`bin_split: None`), and `SeriesNode::parts` is Horner's and
+  rect's. Static nodes are untouched: their model, `Work` and `horner_first` are as they were.
+- **The schema**: the twelve `series.bin_split_ns_*`, `series.bin_split_par_gain`,
+  `series.rect_rho`, `series.rect_x_limbs`.
+- **The tuner** (`sections/series.rs`): binary splitting's fit, the parallel gains, the
+  guard's sweep, and the report of the equations' picks. `fit_equations` is Horner's and
+  rect's; `cargo tune series` reports those two fits and the decision's share of a call.
+- **Tests**: the guard's assertions, `test_bin_split_parts_count_the_tree` and
+  `test_bin_split_finalize_and_x_leaf_terms` (the tree's equation), and the dynamic nodes'
+  third prediction; `test_shape_inputs_and_the_networks_pick` is the old guards test's rest.
+
+Left, each for a reason:
+
+- **`bin_split.dyn_wake_ns`**, measured and read by nothing now: removing it bumps
+  `bin_split`'s version, which drops the preset's `[bin_split]` to the schema's defaults, the
+  two values put back by hand on 2026-11-20 among them. The user's word.
+- **`Parts`' `division` and `alloc` columns**, unused: the fitted columns keep their places and
+  their knobs' names.
+- **Rules 1 to 4 of `CLAUDE.md`** as written (for equations): their wording for networks is
+  the user's.
+- **The fits' rows changed as a side effect**, and nobody chose it: Horner and rect were timed
+  where each was predicted within 50 times the best of three, and with no prediction for
+  binary splitting it is the better of the two. In a quick tune after the purge the refit read
+  Horner 4.5% held out over the 116 shapes the table hands on and rect 14.4% over 29 (4.2% and
+  14.2% before it, at quick too, the machine busy both times). Their equations are read for
+  rect's block length alone now, so which series they should be fitted on is a question of
+  its own, with that piece (the user: "dealt with later").
+- **Under the schema's defaults**, which every build runs the series on until a tune is
+  written, Horner's and rect's prices are the M1's older ones: `cargo tune series` read them
+  at 17% and 20% rms against 5% and 6 to 8% fitted now, and with no small table the decision
+  is 10% of a call on average over that report's series (134% at the shortest).
+
+Checked after it: the three suites (below), every example and the bias bench building, `cargo
+tune series --level quick`, and a quick tune of the section end to end into a scratch file
+(214 change points; Horner 4.5%, rect 14.4% NOISY; the network accepted at 0.64% on the unseen
+and 0.85% of their time; the gate 0.91 of the values before, which were the schema's defaults;
+`dispatch`'s series line 2.9% of a call on average, past 5% at 11 indices of frames of 2 and 4
+limbs; the machine busy: the fit probes' passes 7.1% rms apart).
+
+### The end batch (`scripts/series_net_batch.sh`)
+
+Every measurement that wants the machine to itself, as three unattended steps:
+
+- `collect`: every shape of the thorough range timed once into
+  `target/tuning/series_net_thorough.tsv` (about 35 minutes; resumable). On mains, with no
+  other session building or benchmarking: the script refuses otherwise (`FORCE=1`).
+- `analyze`: a thorough tune replayed from that file with what the inputs are worth. Nothing is
+  timed, so any time, on a busy machine too.
+- `final`: `cargo tune tune series --level thorough` into `target/tuning/series_final.toml`
+  (no build reads it and the preset is not written), then `tuning_bias --compare` of this tree
+  under that file against the tree before (a worktree of the commit this work began from, at
+  its own preset), on the series' items on the pool and on one thread, and on exp's and ln's.
+
+### The first clean thorough run (2026-11-30): ACCEPTED
+
+`collect` on mains, nothing else running (checked with `ps`): 16,122 shapes (2,308 unseen,
+13,814 candidates) in 2,440 s of timing, 10 s of waiting; 115 timings taken again for passes
+over 10% apart, 1 left so after 3; the reference read up to 2.5% over its first; **the fit
+probes' passes 1.2% rms apart** (6.5% in the rejected run). Then `analyze`, a replay: 446 s,
+85 of them training, 360 the inputs' councils. Logs: `target/tuning/series_net_collect.log`,
+`series_net_analyze.log`; the copy's weights `target/tuning/series_pick_net.txt` (not yet the
+default).
+
+- **Stop**: round 16 on the 0.5% stop (the council split 0.4% of the 5,852 untimed), 7,979
+  shapes (1,994 held out) in 1,206 s of the 1,200 cap: at thorough the stop and the cap land
+  together. The splits went 6.0, 3.0, 1.3, 0.7, 0.4% over rounds 12 to 16 (542, 673, 840,
+  1,048, 1,206 s). The looser set's thorough stop (1%) ends at round 15, 6,971 shapes, 1,048
+  s; 2% and 3% both at round 14, 840 s (round 13 read 3.0%, not under). The vote on the
+  unseen is flat at 0.29 to 0.30% from round 12 on; the held out keeps falling (0.87, 0.87,
+  0.82, 0.64, 0.53%) but grows each round toward split shapes, so its rounds don't compare.
+- **Verdict: ACCEPTED**, the copy 0.42% on the unseen against 1%, and 0.36% of their time.
+  Worst picks (reported, not judged): the copy 49.3% on the unseen, 55.0% on the held out.
+- **Unseen** (2,560 rows, noise 0.01%): live dispatch (the provisional weights) 0.44%, a
+  member 0.39%, the vote 0.30%, the copy 0.42%; of the time 0.36, —, 0.32, 0.36%.
+- **Held out** (3,988 rows, noise 0.01%): live 0.56%, a member 0.72%, the vote 0.53%, the copy
+  0.72%; of the time 0.46, —, 0.32, **0.81%** (on one thread the copy 0.91%, the vote 0.30%).
+  The copy is the weak step: it gives up 0.12 points of the vote's mean on the unseen and
+  0.19 on the held out, and by time on the held out it is behind the provisional weights.
+- **Outer octave**: past 2,048 limbs (398 held-out rows) this council 0.84%, one that timed
+  nothing there 1.14% (1.97% and 2.50% in the rejected run).
+- **Splits by frame**: 7.3 to 15.8% of candidates, most at 129 to 256 limbs.
+- **What the inputs are worth** (vote, unseen / held out). Four full councils: 0.29 to
+  0.31% / 0.53 to 0.61%. No worse alone: the shifts (0.26 / 0.60), the exact fraction (0.31 /
+  0.60), the transform position (0.28 / 0.51). **All three out together: 0.32 / 0.65%, past
+  the full councils on both**, so the user's confirmation step fails, narrowly. Worse without:
+  sign (0.55 / 0.70), x (0.46 / 0.76), coefficients (0.41 / 0.75), pool (0.36 / 0.67), call
+  (0.34 / 0.68), kind (0.33 / 0.57), q's growth (0.32 / 0.59). Single inputs most missed:
+  `p_bits` (0.42 / 0.78), `x_limbs` (0.43 / 0.64), `len` (0.36 / 0.72), as in the rejected run.
+  Of the rejected run's three candidates only the shifts are a candidate again; the kind's
+  flags and q's growth are now just past the full councils.
+
+### The final tune (2026-11-30): ACCEPTED, and the A/B
+
+`scripts/series_net_batch.sh final` on the same steady machine, five idle minutes after the test
+suites: `cargo tune tune series --level thorough` into `target/tuning/series_final.toml` (the
+preset not written), then `tuning_bias` of this tree under it against `dc08965` at its own
+preset. Logs: `target/tuning/series_final_tune.log`, `series_final_ab.log`; the tree before is
+the worktree `target/tuning/tree_before`.
+
+- **The tune**: fit probes' passes 0.7% rms apart; Horner's fit 3.2% rms, 3.5% held out;
+  rect's NOISY, 6.9% rms, 7.7% held out (accepted as it is, the user's standing word);
+  `series.small` 209 change points over 8 kinds. The network stopped at round 16 on the 0.5%
+  stop, 8,459 shapes in 1,216 s (the cap 1,200 again), 6 s waiting, the reference up to 3.2%
+  over its first. **ACCEPTED**: the copy 0.37% on the unseen and 0.19% of their time (the vote
+  0.29%, 0.33%); on the held out the copy 0.81%, 0.85% of the time (the vote 0.70%, 0.47%).
+  Peel: past 2,048 limbs this council 2.64%, one that timed nothing there 0.94% (0.84% and
+  1.14% in `analyze`): the outer octave is the weak one again.
+- **The live column is the entry, table and network**: it read 1.36% on the unseen and 1.80%
+  on the held out. Replayed in Python on the same rows (the replay reproduces the tune's own
+  copy to the hundredth), the network installed that day reads 0.42% / 0.33% of the time on
+  the unseen (its own `analyze` figure) and 0.58% / 0.66% on the held out, so the network
+  carried over to fresh timings. The live column parts from it only in frames of 4 to 512
+  limbs, where the new `series.small` decides by kind: at 16 and 32 limbs the entry loses 3.6%
+  and 3.4% on average where the network alone loses 0.4%; from 1,024 limbs the two agree. By
+  time it is nothing (0.35% against 0.33% on the unseen), the calls being small. The two runs'
+  timings agree: every algorithm read 2.7% faster in the tune, the ratio of binary splitting
+  to Horner moved 0.1% (median), and the fastest changed at 167 of 19,464 rows.
+- **The decision's cost** (`cargo tune dispatch`): 2.6% of a call on average past the table,
+  past 5% at 12 indices, BBP of 64 to 128 terms in frames of 2 to 4 limbs (21.6%, 19.2%,
+  13.5%), each one the table hands on itself.
+- **The tuner's gate**: 0.983 over 78 workloads against the schema's defaults; slower, `series
+  hyper geo56 w64 t64 x256` 1.121 (0.997 in the A/B against the tree before).
+- **A/B against the tree before** (after / before; 0 hash mismatches in 100 items). The
+  series on the pool: geometric mean **0.986** over 26; on one thread **0.989**. The best:
+  `hyper den32 w120 t100 x2000` 0.92, `hyper fact w120 t600 x7680` 0.95, `hyper geo56 w700
+  t100 x300` 0.95. Slower, the interval clear of 1: `hyper geo8 w64 t64 x4096` 1.046 (both
+  modes), `hyper fact w30 t200 x1920` 1.034 (both), `hyper geo56 w256 t256 x4096` 1.010 and
+  1.012, and on one thread `hyper geo8 w16 t16 x128` 1.028 and `hyper geo8 w256 t64 x1024`
+  1.004. Exp, ln, theta and the AGM on the pool: **1.001** over 48; slower `ln_dyn` at 16
+  limbs 1.017, at 2 limbs 1.012, at 4 limbs 1.005, `exp_dyn` at 16 limbs 1.007, `theta_dyn<5>`
+  at 100 limbs 1.003. Their causes are not looked into.
+
+### What is left for the series
+
+1. ~~**`collect`, then `analyze`**~~: done 2026-11-30, above.
+2. ~~**The pruning decision**~~: none (the user, 2026-11-30: "lets keep all parameters and
+   proceed"; the confirmation had failed narrowly, and the two runs pointed at different
+   groups). `Shape::INPUTS`, `SERIES_NET` and the `derive` number are unchanged; the
+   default weights are the clean run's copy as it stands.
+3. ~~**`final`**~~: done 2026-11-30 ("The final tune"), and on the user's word ("Settle both")
+   its `[series]` is the preset's, written by hand from `target/tuning/series_final.toml`.
+   The same word settled the batch's equations against rect: rect's block length prices its
+   rounds by the batch's dispatcher (`batch_forms_ns`, every term of `BatchEq`), and the user
+   has deferred rect's length, so whatever picks the batch, `BatchEq` stays fitted until
+   rect's length has a decision of its own.
+4. **The user's words**: `bin_split.dyn_wake_ns`; rules 1 to 4's text; the cutoffs; whether the
+   two equations' rows should follow where rect is picked.
+5. Not in this plan: rect's block length as a network of its own, the static side, the other
+   stacks (multiplication, division, the batch), and the i7.
+
+Found on the way: a series of 2 terms in a frame of 500 to 1,000 limbs is rect's by 2 to 3
+times (rect 0.55 to 0.75 us against binary splitting's 1.1 to 2.4), and the live dispatch
+takes binary splitting. Left as it is.
+
+## The batch (from 2026-11-30): exploring
+
+The user, given the batch or division as the next stack: "Settle both and then do batch mul".
+Exploration first, as the series had (collect once, try encodings offline, report); nothing is
+built into the library until a plan is approved.
+
+**What is fixed before it starts.**
+
+- The floors stay swept knobs (`batch.terms_to`, `batch.sparse_to`): a network would decide
+  past them only, as the series' decides past its table.
+- The choice is three ways behind a mask, as the series' is: term by term, the shared transform
+  (the FFT's where sound, else the NTT's: soundness, not a choice), and products apart (a
+  component in full with a sum to split). The decision is a component's, as now.
+- `BatchEq` stays fitted whatever picks the batch: rect's block length prices its rounds through
+  the batch's dispatcher (`batch_forms_ns`), and the user has deferred rect's length ("Settle
+  both", above).
+
+**What is built for it.**
+
+- `batch_facts_at` (`mul.rs`; tests and tune builds): each component the dispatcher would price,
+  with what its decision reads and each way's price under the equations. It mirrors
+  `batch_decide`; `test_batch_facts_are_the_pick` holds its pick to `batch_pick_at`'s from 60 to
+  30,000 limbs, in full and under windows, at four settings of the knobs, every way and the NTT
+  reached.
+- `cargo tune batch --net --collect FILE [--level L] [--n N]` (`sections/batch_net.rs`): the batch
+  section's form sets but the one product (its family 0-10, the family's windows, and its six
+  callers' batches as they hand them: the two merges, ln's chain pair, the AGM's first step, a
+  round of rect's powers, a theta group), scattered from 64 limbs of the longest input to 4,096,
+  16,384 or 32,768 by level (300, 1,500 or 4,000 drawn), kept where the dispatcher prices one
+  component. Each way that can run is forced (products apart through `fft_batch_apart_mul_at`,
+  a fourth engine of the section's probes) and the dispatcher at the live knobs beside them, on
+  the pool and on one thread, by `series --net --collect`'s protocol: hopeless ways charged a
+  run, `time_fit`'s two passes, a shape over 10% apart timed again up to three times, a
+  reference that waits out heat. Resumable.
+- `scripts/nn_tuner/batch.py FILE`: four encodings of a component, each scored on held-out
+  shapes (a quarter, a shape's two modes together, trained on one pass and charged at the other)
+  against the equations' pick, by mode and by form set, and with each caller's form set held out
+  whole. A, the dispatcher's counts (20: the longest, shortest and mean input, inputs, outputs,
+  terms, products, term by term's passes, the shared transform's kind, digits and octave and its
+  shifted terms, products apart's digits and octave, windows, the largest shift, the pool); B,
+  A and each input's limbs, longest first; C, A and each term's operands and shift, the largest
+  first (the wrong picks on record are a chain of three with unequal operands); D, C and the
+  form set, an upper bound and not general.
+
+**State.** A functional run (quick, 40 drawn, 34 past the floors) gave the rows and the script
+read them. The thorough collection is not run: the machine was on battery that evening. Owed:
+`cargo tune batch --net --collect target/tuning/batch_net_thorough.tsv --level thorough` on
+mains with nothing else running, then `batch.py` on it, then the report to the user.
+
+## Rerunning it
+
+```bash
+cargo build --release --features tune --example tune --example nn_collect
+cargo build --release --example nn_infer            # a normal build: the decision as it ships
+D=scripts/nn_tuner/data
+target/release/examples/nn_collect mul --out $D/mul_p.tsv --n 5000
+target/release/examples/nn_collect div --out $D/div_p.tsv --n 6000
+target/release/examples/nn_collect mul --cores slow --reps 2 --n 2600 --out $D/mul_e.tsv
+# Rosetta: build nn_collect with --target x86_64-apple-darwin, then --reps 2 --n 2600 into mul_r.tsv
+for s in 0a 0b 1a 2a 3a 4a; do                      # set k starts at 1000000 (k + 1)
+  BIGBITS_SERIES_FROM=$((1000000 * (${s%?} + 1))) BIGBITS_TUNE_VERBOSE=1 \
+    target/release/examples/tune series --level thorough > /dev/null 2>&1
+  cp target/tuning/series_workloads.tsv $D/series_$s.tsv
+done
+target/release/examples/nn_infer
+
+cd scripts/nn_tuner && uv sync                      # numpy, scikit-learn, matplotlib
+NN_FEATS=out uv run explore.py capacity mul         # also landscape, losses, data, active, floor,
+uv run series.py capacity                           #   extrapolate, machines, transfer; series.py
+NN_FEATS=out uv run plots.py map mul                #   baseline, data, losses, entry, hybrid, active
+```
+
+`NN_FEATS=out` adds the octave input. Collect with nothing else running: the series tuner's
+pooled trees use every core, and the Python uses four. **The series sets can no longer be
+collected from this tree**: `series_workloads.tsv` held the three forced times and the
+equations' pick, and went with binary splitting's equation on 2026-11-23 (the saved sets and
+`examples/nn_check.rs` still stand; a tree at `dc08965` collects them).
+
+The build's side: `cargo run --release --features tune --example nn_check` (the trainer against
+the Python, on that data) and `cargo tune series --net --level quick` (the series' network).

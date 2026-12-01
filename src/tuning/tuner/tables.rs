@@ -3,6 +3,8 @@
 //! table, whose cell is the algorithm that was fastest when each was timed there, forced; past
 //! that it reads its equations. So a table is never computed from the equations, and each row
 //! ends at the first index where the decision, timed at explicit knobs, is within the share.
+//! (The series' decision past its table is a network's: "the equations" below is whatever a
+//! dispatcher decides by where its table hands the call on.)
 //! `row` is the rule on one row's timings (nothing timed: tests give it made-up ones). `measure`
 //! times a table through a `Spec`; every table is measured by it (`TABLES` in `tuner/dispatch.rs`).
 
@@ -251,7 +253,7 @@ impl Tally {
             String::new()
         } else {
             format!(
-                "; {} rows reach the equations, where reading them is {:.1}% of the call on average and {:.1}% at most (the rule: {:.0}%)",
+                "; {} rows hand the call on, where the decision is {:.1}% of the call on average and {:.1}% at most (the rule: {:.0}%)",
                 self.ended,
                 100.0 * self.end_share / self.ended as f64,
                 100.0 * self.worst_end,
@@ -262,7 +264,7 @@ impl Tally {
             String::new()
         } else {
             format!(
-                "; at {} of the table's indices no one algorithm serves the calls the index stands for, and the equations are read (the decision up to {:.0}% of the call there)",
+                "; at {} of the table's indices no one algorithm serves the calls the index stands for, and the call is handed on (the decision up to {:.0}% of the call there)",
                 self.handed,
                 100.0 * self.worst_handed
             )

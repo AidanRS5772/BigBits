@@ -1184,3 +1184,73 @@ fn test_sub_mod_bnm1() {
         assert_eq!(d, one, "0 - (B^m - 2)");
     }
 }
+
+// The run-time network against its definition computed by hand: b2 + W2 relu(b1 + W1 x), the
+// weights flat (a row an input, biases, a row a hidden unit, biases); and its pick, which is
+// always an algorithm that may run, whatever the weights.
+#[test]
+fn test_net_logits_and_pick() {
+    use crate::utils::net::{len, logits, pick};
+    const I: usize = 5;
+    const H: usize = 8;
+    const O: usize = 4;
+    assert_eq!(len(I, H, O), 5 * 8 + 8 + 8 * 4 + 4);
+    let mut seed = 0x9e37_79b9u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    };
+    for _ in 0..50 {
+        let w: Vec<f32> = (0..len(I, H, O)).map(|_| next()).collect();
+        let x: [f32; I] = std::array::from_fn(|_| 8.0 * next());
+        let (w1, rest) = w.split_at(I * H);
+        let (b1, rest) = rest.split_at(H);
+        let (w2, b2) = rest.split_at(H * O);
+        let hid: Vec<f32> = (0..H).map(|h| (b1[h] + (0..I).map(|i| w1[i * H + h] * x[i]).sum::<f32>()).max(0.0)).collect();
+        let by_hand: Vec<f32> = (0..O).map(|k| b2[k] + (0..H).map(|h| w2[h * O + k] * hid[h]).sum::<f32>()).collect();
+        let z = logits::<I, H, O>(&w, &x);
+        for k in 0..O {
+            assert!((z[k] - by_hand[k]).abs() <= 1e-4 * (1.0 + by_hand[k].abs()), "{} against {}", z[k], by_hand[k]);
+        }
+        // The greatest of the allowed, for every mask of three algorithms but the empty one.
+        for mask in 1..8usize {
+            let can = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            let got = pick::<I, H, O, 3>(&w, &x, can);
+            assert!(can[got]);
+            assert!((0..3).filter(|&k| can[k]).all(|k| z[k] <= z[got]));
+        }
+    }
+    // A bias alone picks its algorithm wherever it may run, and never where it may not.
+    for k in 0..3 {
+        let mut w = vec![0.0f32; len(I, H, O)];
+        w[I * H + H + H * O + k] = 1.0;
+        let x = [3.0; I];
+        assert_eq!(pick::<I, H, O, 3>(&w, &x, [true; 3]), k);
+        let mut can = [true; 3];
+        can[k] = false;
+        assert_ne!(pick::<I, H, O, 3>(&w, &x, can), k);
+    }
+    // Weights whose logits overflow and compare with nothing still pick one that may run.
+    for fill in [f32::MAX, f32::MIN, 0.0] {
+        let w: Vec<f32> = (0..len(I, H, O)).map(|i| if i % 2 == 0 { fill } else { -fill }).collect();
+        for mask in 1..8usize {
+            let can = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            assert!(can[pick::<I, H, O, 3>(&w, &[1e30; I], can)]);
+        }
+    }
+}
+
+#[test]
+fn test_plog2_and_octave() {
+    use crate::utils::net::{octave, plog2};
+    assert_eq!([0, 1, 2, 3, 4, 6].map(plog2), [0.0, 0.0, 1.0, 1.5, 2.0, 2.5]);
+    assert_eq!([0, 1, 3, 6, 7].map(octave), [0.0, 0.0, 0.5, 0.5, 0.75]);
+    // Never falling, in [0, 1) within an octave, and within 0.0861 of log2 (at 1 / ln 2 - 1).
+    let mut last = -1.0f32;
+    for x in (1..5000u64).chain([1 << 40, (1 << 40) + 12345, u64::MAX >> 1, u64::MAX]) {
+        let p = plog2(x);
+        assert!(p >= last && (p - (x as f64).log2() as f32).abs() <= 0.0862, "{x}");
+        assert!((0.0..1.0).contains(&octave(x)), "{x}");
+        last = p;
+    }
+}

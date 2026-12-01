@@ -46,7 +46,12 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 ## Files
 
 **`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts), and
-the residues mod B^m − 1 against division by the all-ones divisor.
+the residues mod B^m − 1 against division by the all-ones divisor. `test_plog2_and_octave`: a
+network's two input functions (`utils/net.rs`) at known values, never falling, and within 0.0861
+of log2. `test_net_logits_and_pick`: the run-time network against b2 + W2 relu(b1 + W1 x)
+computed by hand from its flat weights; its pick the greatest logit among the allowed, under
+every mask; a bias alone picks its algorithm where that may run and never where it may not; and
+weights whose logits overflow still pick one that may run.
 
 **`test_threads.rs`** — the pool's interface (`parallel.md`): `join` on one thread stays on its
 caller, in order (a test thread is outside the pool, where rayon's own join would run both
@@ -264,6 +269,10 @@ leaves every output untouched.
   signs, the bias, the unwrap (sign, cut, scale, slices; code removed 2026-11-19), the capacity checks, the weights, the
   working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one
   fails a test here.
+`test_batch_facts_are_the_pick` holds `batch_facts_at` (what the batch network's collector records
+of a component: tests and tune builds only) to `batch_pick_at`: six one-component form sets from 60
+to 30,000 limbs, in full and under windows, at the live knobs, with both floors at 0, and with
+transforms free or past any price; every way and the NTT's shape must be reached.
 
 **`test_mul.rs`** — products, squares, high and middle products, dyn and static, against schoolbook;
 boundary finders for algorithm transitions.
@@ -345,22 +354,27 @@ u128 coefficient boundaries, exact cancellation, zero multipliers, and the eligi
   block length, both kernels).
 - *Contexts:* each in-crate tail bound (`Exp`, `ATanh`, `Ln2S`, `Pi`) against the exact tail,
   `zeros()`, `Hyper::new`'s errors, the 2^40-term cap.
-- *The model's counts by hand:* `test_bin_split_parts_count_the_tree` (a BBP merge's cross
-  product is a buffer of its own only under the batch dispatcher's floor, so the tree is built
-  and its merges counted on each side of it);
-  `test_horner_products_closed_form`; `test_horner_groups_are_whole` and
+- *The two equations' counts by hand* (Horner's and rect's: binary splitting's equation and
+  its tests went on 2026-11-23): `test_horner_products_closed_form`; `test_horner_groups_are_whole` and
   `test_horner_groups_of_a_growing_q` (the kernel's grouping rule walked term by term, the model
   within one group of it); `test_horner_products_by_r_run_over_what_the_group_below_left`;
   `test_rect_groups_divide_at_their_own_frames`, `test_rect_powers_are_as_wide_as_x_bits`,
   `test_rect_adds_closed_form`; `test_rect_powers_are_priced_as_the_kernel_makes_them` (one
   block, so the products are the powers': the chain's steps at their mean length under the
   batch dispatcher's floor, and past it a step, a round of two and three of four at
-  `batch_forms_ns` of the kernel's own forms and windows); `test_bin_split_finalize_and_x_leaf_terms` (counts serial, with the
-  parallel gain pinned to 0); `test_series_equations_share_horners_kernel_prices`.
-- *Dispatch:* every prediction finite and positive with an eligible pick over edge shapes;
-  `test_small_series_table_layout` (buckets, kinds, a lookup at a table made by hand);
-  `test_guards_settle_ranges_by_their_ratios` (rect's guard from both sides of each threshold, none
-  for a static node, and that live dispatch is `decide_at` under the live knobs).
+  `batch_forms_ns` of the kernel's own forms and windows);
+  `test_series_equations_share_horners_kernel_prices`.
+- *Dispatch:* every prediction finite and positive with an eligible pick over edge shapes (a
+  static node's three, a dynamic node's two: it has none for binary splitting), and over the
+  same shapes a dynamic node's decision is `decide_at` under the live network on this pool and
+  a static node's its model's least; `test_small_series_table_layout` (buckets, kinds, a lookup
+  at a table made by hand); `test_shape_inputs_and_the_networks_pick` (a shape's two ratios;
+  `Shape::inputs`, a network's view of it: its names and groups, sizes as `plog2(v + 1)`, and
+  the thread count the only input a pool changes; `decide_at` at weights made by hand: a bias
+  alone picks its algorithm where that can sum the range and never where it can't, rect comes
+  with a block length within the range, weights that overflow every logit still pick one that
+  can run; the live dispatch is `decide_at` under the live network past the table; and rect at
+  the decision's block length sums the range).
 
 **`test_trans.rs`** — `exp_dyn_entry` against a naive fixed-point Taylor oracle; `exp_dyn` against
 `exp_full_oracle` (squares e^(X/2^j) j times; uses neither ln 2 nor division); `ln_*` against
@@ -409,8 +423,17 @@ own file as `build.rs` does); the file format; the resolver on a schema of its o
 another target refused); that `src/utils` never names `resolved::`. With `tune`: the gate's verdicts
 on made-up rounds (`test_check_gate_verdicts`); fit marks and recovered coefficients
 (`test_fit_evidence_marks`, `test_fits_recover_coefficients`); fit designs
-(`test_fit_designs_cover_their_area`); the synthetic family
+(`test_fit_designs_cover_their_area`); the synthetic family, with the members the pick
+network's adds (a p of some size, alternating signs)
 (`test_synthetic_series_converge_and_agree`); the table rule on made-up timings
 (`test_table_rule_on_made_up_timings`); `test_every_table_is_a_dispatchers`;
-`test_fits_leave_out_what_tables_decide`; `test_series_table_cells_are_of_their_class`; and
-`random_knobs`.
+`test_fits_leave_out_what_tables_decide`; `test_series_table_cells_are_of_their_class`; the
+network trainer on a made-up boundary (`test_net_trainer_learns_repeats_and_folds`: it learns it,
+the same seed gives the same weights, an input that never varies has none, the flat weights
+computed by hand and through the run-time kernel give the trainer's logits and picks, a council
+agrees away from the boundary and a copy picks as it votes); a network knob's values
+(`test_network_knob_values`: its type's length and finite weights and nothing else, its text
+reading back to the same bits for awkward and random weights, `series.pick_net` of its type and
+returned by its accessor; and in `test_resolver_versions_fall_through` a stale `derive` number
+dropping a network as it drops a table); and `random_knobs`, which draws networks too (all
+zero, large of both signs, the largest finite values, and random ones).

@@ -43,7 +43,29 @@ pub fn get(path: &str) -> Option<Value> {
     if TABLE_OF[i] != usize::MAX {
         return Some(Value::Table(table_now(TABLE_OF[i]).to_vec()));
     }
+    if NET_OF[i] != usize::MAX {
+        return Some(Value::Net(net_now(NET_OF[i]).to_vec()));
+    }
     Some(Value::from_bits(k.ty, cell_bits(i)))
+}
+
+#[cfg(not(feature = "tune"))]
+fn net_now(j: usize) -> &'static [f32] {
+    NET_INIT[j]
+}
+
+#[cfg(feature = "tune")]
+fn net_now(j: usize) -> &'static [f32] {
+    net_cell(j)
+}
+
+/// A tune build's live network `j` (the generated accessors read it).
+#[cfg(feature = "tune")]
+#[inline(always)]
+pub fn net_cell(j: usize) -> &'static [f32] {
+    // SAFETY: every pointer stored in NET_CELLS points at a `&'static [f32]` that is never freed
+    // (NET_INIT's entries, or a leaked one from `prepare`).
+    unsafe { *NET_CELLS[j].load(std::sync::atomic::Ordering::Acquire) }
 }
 
 #[cfg(not(feature = "tune"))]
@@ -122,7 +144,7 @@ pub fn parse_spec(spec: &str) -> Result<Vec<(usize, Value)>, KnobError> {
 }
 
 /// Sets the live value of the knob at `path`, after checking its type and valid range. A table
-/// is leaked: readers may still hold the old slice.
+/// or a network is leaked: readers may still hold the old slice.
 #[cfg(feature = "tune")]
 pub fn set(path: &str, v: Value) -> Result<(), KnobError> {
     prepare(path, &v).map(install)
@@ -137,15 +159,17 @@ pub fn apply(spec: &str) -> Result<(), KnobError> {
     Ok(())
 }
 
-/// Every live value, to put back with `restore`: scalar cells, and table pointers (as addresses).
+/// Every live value, to put back with `restore`: scalar cells, and table and network pointers (as
+/// addresses).
 #[cfg(feature = "tune")]
 #[derive(Clone, Debug, PartialEq)]
-pub struct Snapshot(Vec<u64>, Vec<usize>);
+pub struct Snapshot(Vec<u64>, Vec<usize>, Vec<usize>);
 
 #[cfg(feature = "tune")]
 pub fn snapshot() -> Snapshot {
     let tables = TABLE_CELLS.iter().map(|c| c.load(std::sync::atomic::Ordering::Acquire) as usize).collect();
-    Snapshot((0..NKNOBS).map(cell_bits).collect(), tables)
+    let nets = NET_CELLS.iter().map(|c| c.load(std::sync::atomic::Ordering::Acquire) as usize).collect();
+    Snapshot((0..NKNOBS).map(cell_bits).collect(), tables, nets)
 }
 
 #[cfg(feature = "tune")]
@@ -156,13 +180,17 @@ pub fn restore(s: &Snapshot) {
     for (c, &p) in TABLE_CELLS.iter().zip(&s.1) {
         c.store(p as *mut table::Table2, std::sync::atomic::Ordering::Release);
     }
+    for (c, &p) in NET_CELLS.iter().zip(&s.2) {
+        c.store(p as *mut &'static [f32], std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Puts every live value back to its resolved value.
 #[cfg(feature = "tune")]
 pub fn reset() {
     let tables = (0..NTABLES).map(|j| &TABLE_INIT[j] as *const table::Table2 as usize).collect();
-    restore(&Snapshot(RESOLVED_BITS.to_vec(), tables));
+    let nets = (0..NNETS).map(|j| &NET_INIT[j] as *const &[f32] as usize).collect();
+    restore(&Snapshot(RESOLVED_BITS.to_vec(), tables, nets));
 }
 
 /// The tuner's entry point (`cargo tune`): docs/tuning_system.md, "The command line".
@@ -178,6 +206,7 @@ pub fn cli() {
 pub enum Handle {
     Scalar(usize, u64),
     Table(usize, &'static table::Table2),
+    Net(usize, &'static &'static [f32]),
 }
 
 /// Checks `v` as the value of the knob at `path` and prepares it for `install`.
@@ -197,6 +226,7 @@ pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
                 })),
             )
         }
+        Value::Net(w) => Handle::Net(NET_OF[i], Box::leak(Box::new(&*Box::leak(w.clone().into_boxed_slice())))),
         v => {
             let bits = v
                 .bits()
@@ -213,5 +243,6 @@ pub fn install(h: Handle) {
     match h {
         Handle::Scalar(i, bits) => CELLS[i].store(bits, std::sync::atomic::Ordering::Relaxed),
         Handle::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, std::sync::atomic::Ordering::Release),
+        Handle::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, std::sync::atomic::Ordering::Release),
     }
 }

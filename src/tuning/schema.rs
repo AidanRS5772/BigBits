@@ -13,6 +13,12 @@ use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads
 const SERIES_SMALL_ALGS: &[Alg] =
     &[Alg { name: "horner", min: 0 }, Alg { name: "rect", min: 0 }, Alg { name: "bin_split", min: 0 }, Alg { name: "model", min: 0 }];
 
+/// The series' pick network's widths: its inputs (`utils::series::Shape::INPUTS`, which asserts
+/// it), its hidden units, and its logits (Horner, rect, binary splitting and one unused, so the
+/// last layer is a whole vector).
+pub const SERIES_NET: (u16, u16, u16) = (26, 32, 4);
+const SERIES_PICK_NET: &[f32] = &include!("series_pick_net.in");
+
 const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
 
 // div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
@@ -634,7 +640,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "series",
-        version: 10,
+        version: 11,
         // 5: the small-series table's layout (octave frames, eight kinds, rows of 16 to a kind). A
         // table of another layout would be misread, so it falls through.
         derive: 5,
@@ -642,18 +648,16 @@ pub const SCHEMA: &[Section] = &[
         // follows mul's dispatch.
         after: &["base", "mul", "batch", "div", "bin_split"],
         doc: "series_eval's dispatch among reverse Horner, rectangular splitting and binary \
-              splitting. Dynamic nodes compare fitted runtime equations, one an algorithm: its \
-              own parts (SeriesEq over Parts), with products priced by mul's equations and \
-              finalize's division by division's (their defaults are the M1's fit). Static \
-              nodes keep the shared ns per unit of work (approximate), and the small ranges \
-              that go to Horner without it. Ahead of the equations, a measured table for the \
-              series short enough that reading them is past the tuning system's share of the \
-              call (series.small), and a guard on one of the shape's ratios, rho (x's bits over \
-              the bits a term fixes), which takes rect outright for a wide x. The equations are \
-              fitted to the series they are read for, and the guard swept, on a \
-              synthetic family of series scattered over frame, terms, x's width and the \
-              coefficients' size (tuner/synth.rs): the evaluators are general, and nothing here \
-              is fitted to a caller's series.",
+              splitting. A dynamic node reads a measured table for the series short enough that \
+              a decision is past the tuning system's share of the call (series.small), and past \
+              it a small network picks among the algorithms that can sum the range \
+              (series.pick_net), trained on measured times. Horner's and rect's fitted runtime \
+              equations (SeriesEq over Parts, products priced by mul's equations) stay for one \
+              thing: rect's block length. Static nodes keep the shared ns per unit of work \
+              (approximate), and the small ranges that go to Horner without it. Everything is \
+              measured on a synthetic family of series scattered over frame, terms, x's width \
+              and the coefficients' size (tuner/synth.rs, tuner/sections/series_net.rs): the \
+              evaluators are general, and nothing here is fitted to a caller's series.",
         knobs: &[
             Knob::f64("horner_ns_product", "", 1.034)
                 .kind(Kind::Model { work: "Horner (series_eval_dyn_at forced, the entry's own work taken off): its high products by a multi-limb x, by mul's equations" })
@@ -698,47 +702,6 @@ pub const SCHEMA: &[Section] = &[
             Knob::f64("rect_ns_one", "", 657.5)
                 .kind(Kind::Model { work: "rect: 1" })
                 .doc("Rect's fixed ns a call (its three scratch acquisitions among it)."),
-            Knob::f64("bin_split_ns_product", "", 1.017)
-                .kind(Kind::Model { work: "binary splitting (forced; trees that split across the pool left out): its merges' and x-leaves' products, by mul's equations" })
-                .doc("Binary splitting's multiple of its products' predicted time."),
-            Knob::f64("bin_split_ns_division", "", 1.001)
-                .kind(Kind::Model { work: "binary splitting: finalize's division, by division's equations" })
-                .doc("Binary splitting's multiple of finalize's division's predicted time."),
-            Knob::f64("bin_split_ns_div1", "", 2.371)
-                .kind(Kind::Model { work: "binary splitting: limbs of finalize's div_prim pass (a one-limb Q)" })
-                .doc("Binary splitting's ns per limb of a division by a one-limb Q."),
-            Knob::f64("bin_split_ns_mul2", "", 0.4104)
-                .kind(Kind::Model { work: "binary splitting: limbs of passes by a two-limb multiplier" })
-                .doc("Binary splitting's ns per limb of a pass by a two-limb multiplier."),
-            Knob::f64("bin_split_ns_add", "", 0.1222)
-                .kind(Kind::Model { work: "binary splitting: limbs added or shifted" })
-                .doc("Binary splitting's ns per limb of an addition or bit shift."),
-            Knob::f64("bin_split_ns_light", "", 0.1805)
-                .kind(Kind::Model { work: "binary splitting: limbs zero-filled or copied" })
-                .doc("Binary splitting's ns per limb zero-filled or copied."),
-            Knob::f64("bin_split_ns_term", "", 0.9234)
-                .kind(Kind::Model { work: "binary splitting: terms" })
-                .doc("Binary splitting's ns per term."),
-            Knob::f64("bin_split_ns_call", "", 1.920)
-                .kind(Kind::Model { work: "binary splitting: calls of its linear kernels" })
-                .doc("Binary splitting's ns per call of a linear kernel."),
-            Knob::f64("bin_split_ns_alloc", "", 21.39)
-                .kind(Kind::Model { work: "binary splitting: allocations" })
-                .doc("Binary splitting's ns per allocation."),
-            Knob::f64("bin_split_ns_div2", "", 8.089)
-                .kind(Kind::Model { work: "binary splitting: finalize's division by a two-limb Q, a quotient limb" })
-                .doc("Binary splitting's ns per quotient limb of a division by a two-limb Q."),
-            Knob::f64("bin_split_ns_mul1", "", 0.2777)
-                .kind(Kind::Model { work: "binary splitting: limbs of passes by a one-limb multiplier" })
-                .doc("Binary splitting's ns per limb of a pass by a one-limb multiplier."),
-            Knob::f64("bin_split_ns_step", "", 9.086)
-                .kind(Kind::Model { work: "binary splitting: an x-leaf's terms" })
-                .doc("Binary splitting's ns per term of an x-leaf."),
-            Knob::f64("bin_split_par_gain", "", 0.5000)
-                .kind(Kind::Model { work: "trees that split across the pool: the gain under which the serial trees' prices predict them best" })
-                .threads(Threads::Pool)
-                .valid(Range::Float { min: 0.0, max: 1.0 })
-                .doc("What a tree's parallel split gains: a level on n threads takes 1 / (1 + gain (n - 1)) of its serial time."),
             Knob::f64("ns_div", "SERIES_NS_DIV", 3.574)
                 .doc("Static nodes: ns per limb of div_prim/div_prim2 passes and reciprocal limbs."),
             Knob::f64("ns_scalar", "SERIES_NS_SCALAR", 0.1574)
@@ -760,24 +723,32 @@ pub const SCHEMA: &[Section] = &[
             .doc(
                 "Dynamic nodes: what a short series runs, read ahead of everything else, by \
                  change points over (kind x 16 + the frame's bucket, terms): Horner, rect, binary \
-                 splitting, or the equations (every index where reading them is within the \
+                 splitting, or the network (every index where its decision is within the \
                  tuning system's share of the call). A bucket is the octave of the frame's \
                  limbs; a kind is the family and x's width, eight of them \
                  (utils::series::small_class). Measured: at each index a spread of synthetic \
                  series of the kind is timed under every algorithm that can sum each, with the \
                  decision beside them, and the cell is the pick that costs them least together \
                  (tuner/sections/series.rs, small_table). The default hands every range to the \
-                 equations.",
+                 network.",
             ),
-            Knob::f64("rect_rho", "", 32.0).kind(Kind::Sweep).doc(
-                "Dynamic nodes: rect is taken without the equations, at its balance block \
-                 length, where x has at least rect_x_limbs limbs and rho, x's bits over the bits \
-                 a term fixes, reaches this: rect's products by x are about 2 / sqrt(rho) of \
-                 Horner's. A value no shape reaches (1e9) turns the guard off.",
-            ),
-            Knob::usize("rect_x_limbs", "", 16).kind(Kind::Sweep).doc(
-                "The narrowest x, in limbs, that the rect guard takes: under a few limbs a \
-                 product by x is a small share of Horner's work, and rect's gain with it.",
+            Knob::new(
+                "pick_net",
+                "",
+                Ty::Net { inputs: SERIES_NET.0, hidden: SERIES_NET.1, outputs: SERIES_NET.2 },
+                DefaultValue::Net(SERIES_PICK_NET),
+            )
+            .kind(Kind::Net)
+            .doc(
+                "Dynamic nodes: the network that picks among Horner, rect and binary splitting \
+                 where series.small names none. The shape's inputs \
+                 (utils::series::Shape::inputs, the thread count among them) go to 32 ReLU \
+                 units and those to a logit an algorithm; the pick is the greatest logit among \
+                 the algorithms that can sum the range, so any finite weights are valid. \
+                 Trained by the tuner on the synthetic family's measured times: a council of \
+                 networks from fixed seeds, the timed set grown where they pick differently, \
+                 and this one trained to copy their vote (tuner/sections/series_net.rs). The \
+                 default is the M1's.",
             ),
             Knob::usize("horner_limbs", "SERIES_HORNER_LIMBS", 28).doc(
                 "Output limbs up to which a small range goes to Horner without the cost model \
