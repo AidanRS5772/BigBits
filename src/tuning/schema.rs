@@ -19,6 +19,12 @@ const SERIES_SMALL_ALGS: &[Alg] =
 pub const SERIES_NET: (u16, u16, u16) = (26, 32, 4);
 const SERIES_PICK_NET: &[f32] = &include!("series_pick_net.in");
 
+/// The batch's pick network's widths: its inputs (`utils::mul::BATCH_NET_INPUTS`, which asserts
+/// it), its hidden units, and its logits (term by term, the shared transform, products apart and
+/// one unused, so the last layer is a whole vector).
+pub const BATCH_NET: (u16, u16, u16) = (51, 32, 4);
+const BATCH_PICK_NET: &[f32] = &include!("batch_pick_net.in");
+
 const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
 
 // div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
@@ -416,6 +422,37 @@ pub const SCHEMA: &[Section] = &[
         ],
     },
     Section {
+        name: "batch_pick",
+        version: 1,
+        // 1: the network's inputs (utils::mul::BATCH_NET_INPUTS) and widths. A network of other
+        // inputs would be misread, so it falls through.
+        derive: 1,
+        // Apart from `batch` so that a change to the network leaves its prices and floors, which
+        // rect's block length reads, where they are.
+        after: &["mul", "batch"],
+        doc: "batch_mul_dyn's pick for a component past batch's floors: a small network among \
+              term by term, the shared transform and products apart, trained on measured times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BATCH_NET.0, hidden: BATCH_NET.1, outputs: BATCH_NET.2 },
+            DefaultValue::Net(BATCH_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks a component's way past batch.terms_to and batch.sparse_to. \
+             What the decision has worked out (sizes, counts, the shared transform's and products \
+             apart's shapes, windows, each input and term, the thread count where the pool can \
+             matter: utils::mul::BATCH_NET_INPUTS) goes to 32 ReLU units and those to a logit a \
+             way; the pick is the greatest logit among the ways that can run, so any finite \
+             weights are valid. Trained by the tuner on the batch section's form sets' measured \
+             times: a council of networks from fixed seeds, the timed set grown where they pick \
+             differently, and this one trained to copy their vote \
+             (tuner/sections/batch_net.rs). batch's equations still price a pick for a cost \
+             model (batch_forms_ns: rect's block length).",
+        )],
+    },
+    Section {
         name: "div",
         version: 9,
         derive: 1,
@@ -596,7 +633,8 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "bin_split",
-        version: 4,
+        // 5: dyn_wake_ns gone (2026-11-30), read by nothing since binary splitting's equation.
+        version: 5,
         derive: 1,
         after: &["base", "mul", "batch", "div"],
         doc: "Binary splitting: where a tree stops splitting into leaves (per node kind, dyn and \
@@ -630,11 +668,6 @@ pub const SCHEMA: &[Section] = &[
                  halves in parallel only from this many limbs times terms at the node, as well as \
                  dyn_par limbs: the split has to wake the pool. On a pool worker dyn_par alone \
                  decides. 0 (the default) is the behaviour before 2026-11-10.",
-            ),
-            Knob::f64("dyn_wake_ns", "", 14000.0).kind(Kind::Model { work: "one pool wake: a parallel split started off the pool" }).doc(
-                "What a parallel split started off the pool costs beyond its halves' work, in ns: \
-                 a few-term tree timed with the split and without. The series cost model prices \
-                 binary splitting's wake with it.",
             ),
         ],
     },

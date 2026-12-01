@@ -32,6 +32,7 @@ fn main() {
         "src/tuning/resolve.rs",
         "src/tuning/schema.rs",
         "src/tuning/series_pick_net.in",
+        "src/tuning/batch_pick_net.in",
         "src/tuning/schema_types.rs",
         "src/tuning/table.rs",
     ] {

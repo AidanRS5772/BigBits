@@ -18,7 +18,7 @@ cargo test --test threads --test one_thread   # set_threads, a process for each 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
 cargo tune check | dispatch | equations | division | series [--net] | list | status
 cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
-cargo tune batch --net --collect FILE [--level L] [--n N]  # the batch network's exploration timings
+cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach   # the batch's network
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
 cargo bench-utils                             # Criterion (needs _bench_internals)
@@ -46,9 +46,9 @@ docs/            the reference for each area
 scripts/nn_tuner the neural-network dispatch exploration (Python); its collectors are
                  examples/nn_collect.rs (tune builds) and examples/nn_infer.rs, and
                  examples/nn_check.rs holds the tuner's trainer to it; batch.py reads
-                 `cargo tune batch --net --collect`'s file (sections/batch_net.rs)
-scripts/series_net_batch.sh   the series network's unattended timing steps (collect, analyze,
-                 final): docs/nn_dispatch.md, "The end batch"
+                 the batch network's timed rows (target/tuning/batch_net_timed.tsv)
+scripts/net_batch.sh   a pick network's unattended timing steps (series or batch: collect,
+                 analyze, final): docs/nn_dispatch.md, "The end batch"
 ```
 
 | Doc | Read it for |
@@ -67,7 +67,7 @@ scripts/series_net_batch.sh   the series network's unattended timing steps (coll
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); the batch multiplier is next |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network, built on the equations' copy and waiting on its timing; rules 1-4 for networks, proposed |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -162,10 +162,13 @@ utils API. Whether to delete them is the user's open decision.
   picks among the algorithms that can sum the range, from the shape's inputs and the thread
   count; of its equations Horner's and rect's stay (`SeriesEq`), read for rect's block length
   alone (`docs/series.md`, "Dynamic dispatch"; the other stacks are to follow, `docs/nn_dispatch.md`).
-  `batch_mul_dyn` compares `BatchEq`'s (section `batch`) and has no table: under a swept floor
+  `batch_mul_dyn` is the second on a network (2026-11-30) and has no table: under a swept floor
   (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
-  transforms) a sparse batch goes term by term unpriced. With a window every way runs, and is
-  priced on, the cut inputs, term by term through their high products.
+  transforms) a sparse batch goes term by term unpriced; past it `batch_pick.net` (its own
+  section) picks among term by term, the shared transform and products apart. `BatchEq`
+  (section `batch`) still prices each way, for `batch_forms_ns` (rect's block length) and the
+  tuner's baseline. With a window every way runs, and is priced on, the cut inputs, term by
+  term through their high products. Both networks are tuned by `tuner/council.rs`.
 - **Static dispatchers** keep cutoff rules and the old shared cost model, with approximate values.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
   call. Knobs are read once per call and passed down.
@@ -271,9 +274,11 @@ word.
 - **Rect's block length prices its rounds by the batch's equations** (`batch_forms_ns`, all of
   `BatchEq`), so the batch's fits stay while rect's length is decided by equations, whatever
   picks the batch (settled 2026-11-30: the user deferred rect's length; `docs/nn_dispatch.md`).
-- `bin_split.dyn_wake_ns` is measured and read by nothing since binary splitting's equation
-  went. Removing it bumps `bin_split`'s version, which drops the preset's section with the two
-  values put back by hand: the user's word.
+- **The batch's network is the equations' copy** (`src/tuning/batch_pick_net.in`, `cargo tune
+  batch --net --teach`: 92.7% of their picks on held-out shapes, nothing timed) until its timing
+  runs: `scripts/net_batch.sh batch collect`, `analyze`, then the user's pruning and `final`
+  (`docs/nn_dispatch.md`, "The batch"). The preset has no `[batch_pick]`; every target runs the
+  default.
 - The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
   x86 runs on. `batch_mul_dyn`
   spends about 0.13 µs a call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past

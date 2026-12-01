@@ -519,9 +519,6 @@ by distance, `nn_dispatch.md`, "Why a council").
   `[series]` is that day's final thorough tune: `nn_dispatch.md`, "The build".
 - Rect's block length prices its rounds by the batch's dispatcher and equations
   (`batch_forms_ns`), so `BatchEq` stays fitted while it does, whatever picks the batch.
-- `bin_split.dyn_wake_ns` is measured and read by nothing since binary splitting's equation
-  went; removing it is the user's word (it bumps `bin_split`'s version, which drops the preset's
-  section, the two values put back by hand among them).
 - A holonomic (matrix) node for joint sin/cos and other D-finite functions is sketched in
   `holonomic_series.md`.
 

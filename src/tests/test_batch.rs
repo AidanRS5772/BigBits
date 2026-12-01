@@ -221,11 +221,40 @@ fn pick_full<const I: usize, const O: usize>(
     batch_pick_at(inputs, forms, &[usize::MAX; O], kn)
 }
 
+// The live knobs with the transforms' prices at `transform` and the floors at 0, and a network
+// that picks as those prices would: with them free (0) the shared transform wherever it can run,
+// else products apart, else term by term; past any price term by term.
 fn knobs(transform: f64) -> BatchKnobs<'static> {
     let mut kn = BatchKnobs::read();
     (kn.eq.fft, kn.eq.fft_pool, kn.eq.ntt_batch) = ([transform; 10], [transform; 5], [transform; 12]);
     (kn.eq.fft_pool_wait, kn.terms_to, kn.sparse_to) = (transform, 0, 0);
+    kn.net = forced_net(if transform == 0.0 { [0.0, 2.0, 1.0] } else { [1.0, 0.0, 0.0] });
     kn
+}
+
+// A batch network whose logits are `prefer` (term by term, the shared transform, products apart)
+// whatever its inputs: every weight 0 but the last layer's biases.
+fn forced_net(prefer: [f32; 3]) -> &'static [f32] {
+    let (i, h, o) = crate::tuning::schema::BATCH_NET;
+    let (i, h, o) = (i as usize, h as usize, o as usize);
+    let mut w = vec![0.0f32; crate::utils::net::len(i, h, o)];
+    let b = i * h + h + h * o;
+    w[b..b + 3].copy_from_slice(&prefer);
+    Box::leak(w.into_boxed_slice())
+}
+
+// The equations' way for a batch of one component (0 term by term, 1 the shared transform, 2
+// products apart; term by term under a floor): the price `batch_forms_ns` reads, and what the
+// network's tuner compares its picks with.
+fn eq_way<const I: usize, const O: usize>(inputs: &[&[u64]; I], forms: &[Form<I>; O], out_lens: &[usize; O], kn: &BatchKnobs) -> usize {
+    let facts = batch_facts_at(inputs, forms, out_lens, kn);
+    assert_eq!(facts.len(), 1, "one component");
+    if facts[0].floored { 0 } else { facts[0].eq_pick() }
+}
+
+// A network that takes products apart wherever they can run, else the shared transform.
+fn apart_net(kn: BatchKnobs<'static>) -> BatchKnobs<'static> {
+    BatchKnobs { net: forced_net([0.0, 1.0, 2.0]), ..kn }
 }
 
 // batch_mul_dyn_at at explicit knobs, the FFT forced under a split where one is given: the
@@ -2386,12 +2415,13 @@ fn test_batch_merge_forms_match_the_oracle() {
 
 // The dispatcher's third way, a component's products apart on the FFT (`BatchPick::Apart`): each
 // distinct product on its own inverse transform from the spectra they share, then term by term's
-// sums. It is taken where the FFT's own equation prices it under the fused batch and term by
-// term, which is where a far-shifted term makes the fused transform the longer one, on one
-// thread and past the pool gate; never for a sum whose terms lie together, for a component
-// with no sum, or under a window. Where a fused sum is past the FFT's bound and each product is
-// within it, it is the FFT's only way. The transforms cost almost nothing here and term by
-// term's passes nothing, so the pick follows the transforms' sizes and counts alone.
+// sums. The equations price it under the fused batch and term by term where a far-shifted term
+// makes the fused transform the longer one, on one thread and past the pool gate, and never for
+// a sum whose terms lie together; it can't run for a component with no sum or under a window.
+// Where a fused sum is past the FFT's bound and each product is within it, it is the FFT's only
+// way. The transforms cost almost nothing here and term by term's passes nothing, so the prices
+// follow the transforms' sizes and counts alone. A network that takes it is handed its shape,
+// and the outputs are the oracle's.
 #[test]
 fn test_batch_pick_takes_products_apart_where_they_are_shorter() {
     let cheap = |par: (usize, usize)| {
@@ -2408,32 +2438,35 @@ fn test_batch_pick_takes_products_apart_where_they_are_shorter() {
             Form::zero().with::<1, 3>(Coef::ONE),
         ]
     };
+    let whole = [usize::MAX; 2];
     for par in [(usize::MAX, usize::MAX), (0, 0)] {
         let kn = cheap(par);
         // A term 300 limbs past the other: the fused transform holds 660 limbs, a product 360.
         let far = merge(64 * 300 + 5);
-        let pick = pick_full(&inputs, &far, &kn);
+        assert_eq!(eq_way(&inputs, &far, &whole, &kn), 2, "gates {par:?}");
+        let pick = pick_full(&inputs, &far, &apart_net(kn));
         let BatchPick::Apart(shape) = pick else {
             panic!("gates {par:?}: {pick:?}");
         };
         assert!(shape.sound && shape.pre == [0; 4] && shape.down == [0; 2], "{shape:?}");
         assert_eq!(shape.digits, 4 * 360 - 1);
         assert!(3 * shape.digits < 2 * fft_batch_shape(&inputs, &far).digits);
-        let (got, routes) = run_dispatch(inputs, &far, 0, None, &kn);
+        let (got, routes) = run_dispatch(inputs, &far, 0, None, &apart_net(kn));
         assert_outputs(&got, &inputs, &far, &format!("apart, gates {par:?}"));
         assert_eq!(routes, [BatchRoute::Apart; 2], "gates {par:?}");
         // The terms together: one inverse fewer on transforms no longer.
         let near = merge(0);
-        assert_eq!(pick_full(&inputs, &near, &kn), BatchPick::Fft(fft_batch_shape(&inputs, &near)));
-        // No sum to split: the same batch either way, and it stays the fused one.
+        assert_eq!(eq_way(&inputs, &near, &whole, &kn), 1, "gates {par:?}");
+        // No sum to split: it can't run, and the network is left the fused batch.
         let plain = [
             Form::<4>::zero().with::<0, 3>(c(64 * 300 + 5, false)),
             Form::zero().with::<1, 3>(Coef::ONE),
         ];
-        assert_eq!(pick_full(&inputs, &plain, &kn), BatchPick::Fft(fft_batch_shape(&inputs, &plain)));
+        assert!(!batch_facts_at(&inputs, &plain, &whole, &kn)[0].can[2]);
+        assert_eq!(pick_full(&inputs, &plain, &apart_net(kn)), BatchPick::Fft(fft_batch_shape(&inputs, &plain)));
         // A window is the cut batch's, which has the fused way and term by term.
         let full = batch_out_lens(&inputs, &far);
-        let windowed = batch_pick_at(&inputs, &far, &[full[0] - 200, full[1]], &kn);
+        let windowed = batch_pick_at(&inputs, &far, &[full[0] - 200, full[1]], &apart_net(kn));
         assert!(!matches!(windowed, BatchPick::Apart(_)), "{windowed:?}");
     }
     // Three equal terms in one output pass the FFT's bound from 21844 limbs, each alone far
@@ -2448,8 +2481,10 @@ fn test_batch_pick_takes_products_apart_where_they_are_shorter() {
     assert!(!fft_batch_sound(&three, &sum) && ntt_batch_sound(&three, &sum));
     let mut kn = cheap((usize::MAX, usize::MAX));
     kn.eq.ntt_batch = [f64::MAX; 12];
-    assert!(matches!(pick_full(&three, &sum, &kn), BatchPick::Apart(shape) if shape.sound));
+    assert_eq!(eq_way(&three, &sum, &[usize::MAX], &kn), 2);
+    assert!(matches!(pick_full(&three, &sum, &apart_net(kn)), BatchPick::Apart(shape) if shape.sound));
     // With the transforms past any price it is term by term, as ever.
+    assert_eq!(eq_way(&three, &sum, &[usize::MAX], &knobs(f64::MAX)), 0);
     assert_eq!(pick_full(&three, &sum, &knobs(f64::MAX)), BatchPick::Terms);
 }
 
@@ -2550,12 +2585,14 @@ fn test_batch_floor_is_its_predicate() {
     }
 }
 
-// The dynamic dispatcher's pick is its equations' alone: with its transforms free a component
-// takes the FFT wherever that is sound and the NTT wherever only that is, with them past any
-// price it goes term by term, and the shape it is handed is the one its engine would compute.
-// Nothing is multiplied here, so the sizes are the ones the choice is about.
+// The dynamic dispatcher's pick and its prices: a network that takes the shared transform is
+// handed the FFT's shape wherever that is sound and the NTT's wherever only that is, one that
+// takes term by term goes term by term, and the shape is the one its engine would compute. The
+// equations price what each way runs (`batch_forms_ns` and the tuner read them): products once,
+// passes, the FFT's two equations by the way the engine will run it, the NTT's counts. Nothing is
+// multiplied here, so the sizes are the ones the choice is about.
 #[test]
-fn test_batch_pick_is_the_equations() {
+fn test_batch_pick_and_its_prices() {
     let (free, dear) = (knobs(0.0), knobs(f64::MAX));
     // Three equal terms in one output pass the FFT's bound from 21844 limbs.
     let sum = [Form::<3>::zero()
@@ -2635,17 +2672,19 @@ fn test_batch_pick_is_the_equations() {
     assert_eq!(batch_fft_pool_ns(&kn.eq, m, &counts), side);
     kn.eq.fft_pool = [8.0; 5];
     assert_eq!(batch_fft_pool_ns(&kn.eq, m, &counts), one + 5.0);
-    // The pick reads the price of the way the engine will run the batch. With the side-by-side
-    // equation and the wait past any price, the transform is taken while the gate keeps it on
-    // one thread, and not once the gate hands it over; with the wait free it is taken there too,
+    // The price is the way the engine will run the batch. With the side-by-side equation and the
+    // wait past any price, the transform is priced under term by term while the gate keeps it on
+    // one thread, and not once the gate hands it over; with the wait free it is under there too,
     // at its one-thread price.
     let mut kn = knobs(0.0);
     (kn.eq.fft_pool, kn.eq.fft_pool_wait) = ([f64::MAX; 5], f64::MAX);
-    for (fft_par, pick) in [(4 * m, BatchPick::Fft(shape)), (4 * m - 1, BatchPick::Terms)] {
+    let whole = [usize::MAX; 2];
+    for (fft_par, way) in [(4 * m, 1), (4 * m - 1, 0)] {
         kn.par.0 = fft_par;
-        assert_eq!(pick_full(&inputs, &complex(), &kn), pick, "gate {fft_par}");
+        assert_eq!(eq_way(&inputs, &complex(), &whole, &kn), way, "gate {fft_par}");
     }
     kn.eq.fft_pool_wait = 0.0;
+    assert_eq!(eq_way(&inputs, &complex(), &whole, &kn), 1);
     assert_eq!(pick_full(&inputs, &complex(), &kn), BatchPick::Fft(shape));
     // The NTT batch's counts: under `mul.ntt_par` the call waits for all six transforms in turn;
     // past it for one a stage, with four beside them.
@@ -3081,10 +3120,10 @@ fn test_batch_pick_reads_the_cut_inputs() {
     let win = BatchWindows::new(&[300; 4], &complex(), &[481; 2]);
     let (m, counts) = batch_fft_counts(&shape, &win.forms, &[121; 4]);
     let work: f64 = batch_fft_parts(m, &counts).iter().sum();
-    for (over, want) in [(1.001, BatchPick::Terms), (0.999, BatchPick::Fft(shape))] {
+    for (over, way) in [(1.001, 0), (0.999, 1)] {
         let mut kn = one;
         kn.eq.fft = [over * by_terms / work; 10];
-        assert_eq!(batch_pick_at(&inputs, &complex(), &[120; 2], &kn), want, "priced {over}");
+        assert_eq!(eq_way(&inputs, &complex(), &[120; 2], &kn), way, "priced {over}");
     }
 }
 
@@ -3343,10 +3382,11 @@ fn test_batch_terms_make_a_product_in_its_output() {
     }
 }
 
-// `batch_facts_at`, what the network exploration's collector records of a component, walks the
-// call and prices each way as the dispatcher does: its pick is `batch_pick_at`'s on one-component
-// batches in full and under windows, from under the floors to past the FFT's reach (the NTT's
-// shape), at the live knobs and with transforms free or past any price.
+// `batch_facts_at`, what the batch network's tuner trains on, is the dispatcher's own decision:
+// the network's pick from its inputs is `batch_pick_at`'s on one-component batches in full and
+// under windows, from under the floors to past the FFT's reach (the NTT's shape), at the live
+// knobs and with forced networks; its ways are those that can run, and the equations' pick is
+// the least of their prices.
 #[test]
 fn test_batch_facts_are_the_pick() {
     let pair = [Form::<4>::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<0, 2>(Coef::ONE)];
@@ -3360,6 +3400,8 @@ fn test_batch_facts_are_the_pick() {
         BatchPick::Apart(_) => (2, None),
     };
     let floors = BatchKnobs { terms_to: 0, sparse_to: 0, ..BatchKnobs::read() };
+    let apart = BatchKnobs { net: forced_net([0.0, 1.0, 2.0]), ..floors };
+    let threads = rayon::current_num_threads();
     let (mut seen, mut ways, mut on_ntt) = (0, [0usize; 3], 0);
     for (n, forms) in [complex(), wide(), pair, chain, merge, sum].iter().enumerate() {
         for l in [60usize, 100, 300, 1000, 3000, 12000, 30000] {
@@ -3368,23 +3410,29 @@ fn test_batch_facts_are_the_pick() {
             let inputs = [&x[0][..], &x[1], &x[2], &x[3]];
             let full = batch_out_lens(&inputs, forms);
             for outs in [[usize::MAX; 2], full.map(|f| (f / 3).max(1))] {
-                for kn in [BatchKnobs::read(), floors, knobs(0.0), knobs(f64::MAX)] {
+                for kn in [BatchKnobs::read(), floors, apart, knobs(0.0), knobs(f64::MAX)] {
                     let facts = batch_facts_at(&inputs, forms, &outs, &kn);
                     assert_eq!(facts.len(), 1, "form set {n} at {l}");
                     let f = &facts[0];
                     let (pick, ntt) = way(&batch_pick_at(&inputs, forms, &outs, &kn));
-                    assert_eq!(f.pick(), pick, "form set {n} at {l} into {outs:?}: {f:?}");
-                    if pick == 1 {
-                        assert_eq!(f.shared.map(|s| s.0), ntt, "form set {n} at {l}");
-                        on_ntt += (ntt == Some(true)) as usize;
+                    let at = format!("form set {n} at {l} into {outs:?}: {f:?}");
+                    assert!(f.can[pick], "{at}");
+                    if f.floored {
+                        assert_eq!(pick, 0, "{at}");
+                    } else {
+                        assert_eq!(f.net_pick(kn.net, threads), pick, "{at}");
+                        assert_eq!(f.x.len(), BATCH_NET_INPUTS.len(), "{at}");
+                        assert!(!f.ns[f.eq_pick()].is_nan() && (0..3).all(|k| f.can[k] == !f.ns[k].is_nan()), "{at}");
                     }
-                    assert!(!f.floored || pick == 0, "form set {n} at {l}");
-                    assert!(f.ns[0].is_finite() || f.floored, "form set {n} at {l}: {f:?}");
+                    if pick == 1 {
+                        assert_eq!(Some(f.ntt), ntt, "{at}");
+                        on_ntt += f.ntt as usize;
+                    }
                     (seen, ways[pick]) = (seen + 1, ways[pick] + 1);
                 }
             }
         }
     }
-    // Every way is the pick somewhere: the test reaches each branch it mirrors.
+    // Every way is the pick somewhere: the test reaches each branch.
     assert!(ways.iter().all(|&w| w > 0) && on_ntt > 0, "{ways:?} ({on_ntt} on the NTT) of {seen}");
 }

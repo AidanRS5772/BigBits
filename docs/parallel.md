@@ -55,8 +55,9 @@ section then starts in place: the caller runs one branch and pool threads take t
 ## Nested, and why a member's top level isn't
 
 Two places treat a section's first split differently from a nested one:
-`SplitCutoffs::splits` (the first also needs `bin_split.dyn_par_work`) and the series' equation
-(the first pays `bin_split.dyn_wake_ns`). (Until 2026-11-19 a third: a merge joined its two
+`SplitCutoffs::splits` (the first also needs `bin_split.dyn_par_work`) and, until binary
+splitting's equation went (2026-11-23), the series' equation (the first paid a pool's wake,
+`bin_split.dyn_wake_ns`, removed 2026-11-30). (Until 2026-11-19 a third: a merge joined its two
 products only when nested. A merge is the batch engine's now, behind that engine's gates:
 `series.md`.) They used to ask `rayon::current_thread_index().is_some()`, which for a
 caller outside the pool is true exactly inside a section, as that is the only time its code runs

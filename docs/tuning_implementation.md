@@ -1115,7 +1115,8 @@ What it found against its plan:
   the call" read against that.
 - `Parts` keeps its `division` and `alloc` columns, unused, so the fitted columns keep their
   places and their knobs' names.
-- `bin_split.dyn_wake_ns` is orphaned and left, for the user's word.
+- `bin_split.dyn_wake_ns` is orphaned and left, for the user's word (removed 2026-11-30, the
+  preset's `[bin_split]` carried to version 5 by hand).
 - `series_workloads.tsv` is gone (it held the three forced times and the equations' pick), so
   `scripts/nn_tuner`'s series sets cannot be collected from this tree again; the network's own
   dump is `series_net_timed.tsv`, and `--collect`'s file.
@@ -1136,6 +1137,27 @@ councils), and the user kept every input. Its copy is now `series.pick_net`'s de
 thorough tune was ACCEPTED (0.37% on the unseen) into `target/tuning/series_final.toml`, and
 the A/B against `dc08965` read the series 0.986 on the pool and 0.989 on one thread, exp and ln
 1.001, no output changed (`nn_dispatch.md`, "The final tune"). The preset is not written.
+
+### The council shared, the batch on a network, the clean-up (2026-11-30)
+
+The user: "Settle both and then do batch mul", then "just go ahead and find the best way to
+impliment the tuner for the batch engine and go ahead and clean up and conclude any other work
+that is needed from the previous". Done that night (`nn_dispatch.md`, "The council" and "The
+batch"):
+
+- The series' `[series]` written into the preset; the series' work committed on `nn_tuner`
+  (`74a5884`), the batch A/B's tree before.
+- `tuner/council.rs`: the series' council loop, generic over a `Stack`; the series a thin stack,
+  its replay of the clean collection the same to the bit.
+- `batch_pick.net` (its own section, so `[batch]` keeps its M1 values): `batch_decide` is
+  `batch_ways` and a network's pick; `BatchEq` prices each way still (`batch_way_ns`) for
+  `batch_forms_ns` and the tuner's baseline. Its default is the equations' copy (`--teach`,
+  92.7% of their picks held out), as nothing could be timed (on battery).
+- `scripts/net_batch.sh STACK STEP` in place of `scripts/series_net_batch.sh`; the series A/B's
+  worktree removed; `bin_split.dyn_wake_ns` removed, the preset's `[bin_split]` carried to
+  version 5 by hand and `[series]`'s upstream hash moved to match (the knob was read by
+  nothing, so neither tune changes).
+- Rules 1 to 4 for networks: a wording drawn from the user's decisions, proposed, not applied.
 
 ## Lessons
 
@@ -1500,6 +1522,11 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
 - The inputs (2026-11-30), shown the clean thorough run's table, its narrow failure of the
   confirmation and my recommendation to prune nothing: "Ok lets keep all parameters and
   proceed."
+- The next stack (2026-11-30), offered the batch (its exploration first) or division: "Settle
+  both and then do batch mul" (the series' preset, and the batch's equations against rect's
+  pricing); then "just go ahead and find the best way to impliment the tuner for the batch
+  engine and go ahead and clean up and conclude any other work that is needed from the
+  previous".
 - Rect's powers (2026-11-20), shown the zero-skipping chain and the rounds timed alone, the
   rounds losing for a short x: "skip zeros and fully use the batch multiplier"; and while it
   was built, "impliment the zero limb optimization and the batch multiplier compleatly".

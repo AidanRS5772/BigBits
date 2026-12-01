@@ -248,7 +248,10 @@ call, term by term's products and its sums, a window's last copy, everything und
 the static engine but for its three primes.
 
 **The cost model** (dynamic; `BatchEq`, read once a call inside `BatchKnobs`). Each path has its
-own equation, fitted to its own timings by section `batch`:
+own equation, fitted to its own timings by section `batch`. Since 2026-11-30 the pick past the
+floors is a network's ("The pick", below); the equations price each way for a cost model
+(`batch_forms_ns`, which rect's block length reads) and are what the network's tuner compares
+its picks with, so they stay fitted:
 
 | Path | Equation |
 |---|---|
@@ -423,12 +426,20 @@ not timed. Past the floor the priced side loses 0.5% on average and 20% at worst
 of three with unequal operands as before.
 
 **The pick** (`batch_pick_at`, a pure predicate at explicit knobs and output lengths), past the
-floors: the FFT batch against term by term while the FFT's shape is sound; otherwise the NTT batch
-against term by term while the NTT's is; otherwise term by term. A component in full with an
-output of two terms or more has a third way, its products apart on the FFT, taken where it is
-priced under whichever of those won ("Products apart"). The shape computed for the pick
-is the one the engine runs under. With a window, the floors, the shapes and every price are the
-cut inputs' batch's, term by term's at its high products' ("Windows").
+floors, is a network's (`batch_pick.net`, section `batch_pick`; `nn_dispatch.md`, "The batch"):
+among term by term, the shared transform (the FFT batch while its shape is sound, else the NTT
+batch while its is: soundness, not a choice) and, for a component in full with an output of two
+terms or more, its products apart ("Products apart"). `batch_ways` works out what each way needs
+once (the counts the floors read, term by term's counts, the shared and apart shapes); the
+network's 51 inputs are drawn from it (`BATCH_NET_INPUTS`: sizes, counts, passes, the shared and
+apart shapes' digits, windows, the largest shift, each input's and each term's lengths, and the
+thread count, read only where a way can pass a pool gate, so a small batch never starts the
+pool), and the pick is the greatest logit among the ways that can run, whatever the weights. The
+shape computed for the pick is the one the engine runs under. With a window, the floors, the
+shapes and the inputs are the cut inputs' batch's. `batch_forms_ns` prices the network's pick
+by that way's equation (`batch_way_ns`). The default network is the equations' copy (`cargo
+tune batch --net --teach`, 92.7% of their picks on held-out shapes, 0.51% over their price) until
+a tune's replaces it.
 
 **Products apart** (`BatchPick::Apart`, `fft_batch_apart`; 2026-11-19, the user's say: "add an
 unfused route to the dispatcher but dont attempt to tune it"). A fused output puts every
@@ -454,9 +465,10 @@ its own**, from the inputs' spectra, which every product still shares:
 - *The price* is read, not fitted: the FFT batch's equation of the way it will run (one thread
   or past its gate) at U inputs, an output and a term a distinct product, none shifted; plus
   term by term's two pass prices over its passes, with one pass more over each product for the
-  copy. It is taken only where that is under the fused way's price and term by term's, so a
-  sum whose terms lie together, where the fused batch is the same transforms less one, stays
-  fused.
+  copy. The equations price it under the fused way and term by term only where a far-shifted
+  term makes the fused transform the longer one: a sum whose terms lie together, where the
+  fused batch is the same transforms less one, stays fused. Since 2026-11-30 a network picks
+  among the three ("The pick"); this price is what `batch_forms_ns` reads where it picks apart.
 - *Not offered:* under a window (the cut batch has the fused way and term by term), on the
   NTT (past the FFT's reach a component has the fused NTT batch or term by term, as before),
   and in the static dispatcher.
@@ -515,7 +527,7 @@ and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static
 | `fft_batch_apart_mul_at(.., fft_par)` (crate) | the FFT with each product on its own inverse, alone, with its checks and redo: for the tests |
 | `batch_pick_at(inputs, forms, out_lens, kn)`, `batch_static_ntt_at`, `batch_terms_at(longest, terms, transforms, (terms_to, sparse_to))` | the predicates |
 | `batch_forms_ns(lens, forms, out_lens, kn)` | the dispatcher's predicted ns of a batch from its inputs' lengths alone, each full to its top limb, into outputs of `out_lens` limbs (`usize::MAX`: in full; under an output's `batch_out_lens`, a window, priced on the cut inputs as the call would run): a single product at its entry's price, or its high product's as a window; any other component at its pick's. For a cost model with no operands yet (the series' equation prices a merge and a round of rect's powers with it: `series.md`) |
-| `batch_facts_at(inputs, forms, out_lens, kn)` (crate; tests and tune builds) | each component the dispatcher would price, with what its decision reads (lengths, terms and shifts, floors, term by term's counts, the shared transform's and products apart's shapes and counts) and each way's price: the batch network's collector records it (`nn_dispatch.md`, "The batch"). It mirrors `batch_decide`, and `test_batch_facts_are_the_pick` holds the two to one pick |
+| `batch_facts_at(inputs, forms, out_lens, kn)` (crate; tests and tune builds) | each component past the floors as the dispatcher sees it (`batch_ways`, which the dispatcher reads too): the network's inputs on one thread, whether the pool can matter, the ways that can run, and each way's price by its equation: what the network's tuner trains on and compares with (`nn_dispatch.md`, "The batch") |
 | `batch_floored(longest, terms, transforms)` | `batch_terms_at` at the build's two floors, for a caller with products of its own under the floor: the entry's fixed work (below) is then never paid. A merge of binary splitting asks it before it builds its forms |
 
 **The dispatcher's own cost** (M1, 2026-11-17; five form sets of four inputs; the dispatcher's

@@ -197,7 +197,7 @@ dyn_par_limbs = 408                       # sweep 32-4096, 22 sizes: measured ti
 static_par_limbs = 258                    # sweep 32-813, 15 sizes: measured time lost mean 0.00%, worst 0.0%; the previous value 258 lost 0.00%, worst 0.0%; two measurements agree
 
 [bin_split]
-version = 4
+version = 5
 derive = 1
 tuned = "2026-11-20"
 level = "thorough"
@@ -208,7 +208,6 @@ dyn_hyper_leaf_limbs = 48                 # sweep of 7 values over 9 sizes: meas
 dyn_hyper_leaf_terms = 32                 # put back by hand to the M1's value of 2026-11-17 (the user's word, 2026-11-20). The section's version bump started its tune from the schema's default, 64, which the sweep then kept inside its tie band (32 lost 0.35% and 64 0.77% on its narrow-term trees); at 64 a tree of wide terms built on its own took 1.23 to 1.46 times as long on one thread
 dyn_par = 1024                            # sweep of 6 values over 6 sizes: measured time lost mean 1.34%, worst 5.8%; the previous value 1024 lost 1.34%, worst 5.8%; two measurements agree
 dyn_par_work = 524288                     # put back by hand to the M1's value of 2026-11-17 (the user's word, 2026-11-20). The sweep was UNSTABLE (its two measurements read 1048576, the schema's default, and 524288) and kept the default; at it a tree of wide terms started off the pool at 8,000 limbs did not split at its root
-dyn_wake_ns = 14136.192218528562          # measured: a 2-term Engel tree at 1024 limbs started off the pool takes 14474 ns split and 338 ns serial
 static_bbp_leaf_limbs = 128               # sweep of 5 values over 1 sizes: measured time lost mean 0.00%, worst 0.0%; the previous value 512 lost 9.61%, worst 9.6%; two measurements agree
 static_engel_leaf_limbs = 192             # sweep of 5 values over 1 sizes: measured time lost mean 0.00%, worst 0.0%; the previous value 128 lost 3.04%, worst 3.0%; two measurements agree
 static_hyper_leaf_terms = 64              # sweep of 5 values over 1 sizes: measured time lost mean 0.00%, worst 0.0%; the previous value 8 lost 42.07%, worst 42.1%; two measurements agree
@@ -218,7 +217,7 @@ version = 11
 derive = 5
 tuned = "2026-12-01"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:3bf30250dfa04fdd bin_split:db3962aff0167b64"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:3bf30250dfa04fdd bin_split:cc471fd0c0201819"
 horner_pass2 = 3.468125229056788          # mul_prim2 at 1.251 ns a limb over mul_prim at 0.361, each timed in place at 64 lengths of 64-1024 limbs and fitted as a L + c (relative rms 1.7% and 5.8%; passes differ 1.0%)
 horner_ns_product = 1.028268791648614     # fit: 467 shapes; relative rms 3.2%, worst 12.8%; held out 3.5% over 228; passes differ 0.9%; condition 6e0 (Horner forced, in its area; the 493 of 960 synthetic series series.small names no algorithm for, where rect's block length is read from these equations: the table takes 102 whose own decision is within 5% of the call and hands on 23 past it; the first fit, on the series within it, read 3.5% held out; the entry's own work taken off; worst at hyper fact w402 t33 x6 (+13%, 5851 ns))
 horner_ns_div1 = 2.9841885813093665       # fit: 467 shapes; relative rms 3.2%, worst 12.8%; held out 3.5% over 228; passes differ 0.9%; condition 6e0 (Horner forced, in its area; the 493 of 960 synthetic series series.small names no algorithm for, where rect's block length is read from these equations: the table takes 102 whose own decision is within 5% of the call and hands on 23 past it; the first fit, on the series within it, read 3.5% held out; the entry's own work taken off; worst at hyper fact w402 t33 x6 (+13%, 5851 ns))

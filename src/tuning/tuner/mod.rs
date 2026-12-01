@@ -8,6 +8,7 @@ pub mod design;
 pub mod dispatch;
 pub mod fit;
 pub mod measure;
+pub mod council;
 pub mod net;
 pub mod out;
 pub mod sections;
@@ -73,12 +74,18 @@ const USAGE: &str = "usage: cargo tune <command>
   series --net --collect FILE [--level L]
                        time every shape of the level's range into FILE for --timings to read: the
                        one step that wants the machine to itself. Stopped, it resumes where it was
-  batch --net --collect FILE [--level L] [--n N]
-                       the batch's pick network, explored: past the dispatcher's floors, each way
-                       (term by term, the shared transform, products apart) forced and the
-                       dispatcher itself, on the pool and on one thread, with what its decision
-                       reads, over the level's range (longest inputs to 4,096, 16,384 or 32,768
-                       limbs), into FILE for scripts/nn_tuner/batch.py. N: shapes drawn. Resumes
+  batch --net [--level L] [--analyze] [--timings FILE]
+                       the batch's pick network (batch_pick.net) for a component past batch's floors:
+                       a council trained on the batch section's form sets timed over the level's
+                       range (longest inputs to 8,192, 16,384 or 32,768 limbs), grown where it
+                       splits, and one network copying its vote; the time its picks lose against
+                       the equations' on held-out and unseen batches. --analyze, --timings: as
+                       for the series
+  batch --net --collect FILE [--level L]
+                       time every batch of the level's range into FILE for --timings to read
+  batch --net --teach [--level L]
+                       the network trained to the equations' prices with nothing timed, to
+                       target/tuning/batch_pick_net.in: the default until a tune
   list [SECTION]       every knob: kind, valid range, live value
   status [--file FILE] the layers a build of this checkout resolves (the target's preset, then
                        this machine's file) and which supplies each section; with --file, that
@@ -89,7 +96,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 // The flags that take no value; every other `--flag` is followed by one.
-const SWITCHES: [&str; 6] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net"];
+const SWITCHES: [&str; 7] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net", "--teach"];
 
 fn switch(args: &[String], name: &str) -> bool {
     debug_assert!(SWITCHES.contains(&name), "`positional` must know {name} takes no value");
@@ -196,12 +203,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "batch" => {
             let level = ready()?;
             if !switch(rest, "--net") {
-                return Err("batch: only `batch --net --collect FILE` (the section is tuned by `tune batch`)".into());
+                return Err("batch: only `batch --net ...` (the section is tuned by `tune batch`, its network by `tune batch_pick`)".into());
             }
-            let file = flag(rest, "--collect").ok_or("batch --net: --collect FILE")?;
-            let n = flag(rest, "--n").map(|n| n.parse::<usize>().map_err(|e| format!("--n {n}: {e}"))).transpose()?;
             measure::settle_counts();
-            sections::batch_net::collect(level, &PathBuf::from(file), n)?;
+            if switch(rest, "--teach") {
+                sections::batch_net::teach(level)?;
+                return Ok(());
+            }
+            match flag(rest, "--collect") {
+                Some(file) => sections::batch_net::collect(level, &PathBuf::from(file))?,
+                None => sections::batch_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
+            }
             fit_line();
             Ok(())
         }

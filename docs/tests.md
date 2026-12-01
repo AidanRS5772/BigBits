@@ -269,10 +269,15 @@ leaves every output untouched.
   signs, the bias, the unwrap (sign, cut, scale, slices; code removed 2026-11-19), the capacity checks, the weights, the
   working sum, the stripped limbs (code removed 2026-11-18) and the solver's inverse: every one
   fails a test here.
-`test_batch_facts_are_the_pick` holds `batch_facts_at` (what the batch network's collector records
-of a component: tests and tune builds only) to `batch_pick_at`: six one-component form sets from 60
-to 30,000 limbs, in full and under windows, at the live knobs, with both floors at 0, and with
-transforms free or past any price; every way and the NTT's shape must be reached.
+`test_batch_facts_are_the_pick` holds `batch_facts_at` (what the batch network's tuner trains on:
+tests and tune builds only) to `batch_pick_at`: the network's pick from the facts' inputs is the
+dispatcher's on six one-component form sets from 60 to 30,000 limbs, in full and under windows, at
+the live knobs, with both floors at 0, and with forced networks (`forced_net`: every weight 0 but
+the last biases, which `knobs(transform)` sets to match its prices); every way and the NTT's shape
+must be reached. The equations still price each way for `batch_forms_ns` and the tuner's
+baseline: `eq_way` reads their pick, which `test_batch_pick_and_its_prices` (the pool gate),
+`test_batch_pick_takes_products_apart_where_they_are_shorter` and
+`test_batch_pick_reads_the_cut_inputs` hold to what each way runs.
 
 **`test_mul.rs`** — products, squares, high and middle products, dyn and static, against schoolbook;
 boundary finders for algorithm transitions.

@@ -6,8 +6,9 @@ network should decide. The scripts are in `scripts/nn_tuner/`, the collectors in
 series' pick** ("The build", at the end), and since 2026-11-23 the dynamic series entry picks
 by its network, on the clean thorough run's weights since 2026-11-30 (accepted, every input
 kept), and its final thorough tune was accepted and A/B'd the same day (series 0.986 on the
-pool, 0.989 on one thread) and written into the preset. The batch multiplier is next
-(2026-11-30, the user: "do batch mul"), its exploration first.
+pool, 0.989 on one thread) and written into the preset. The batch multiplier is built the same
+day on the same tune, now shared (`tuner/council.rs`, "The council"), its network the equations'
+copy until its timing runs ("The batch").
 
 The idea (the user's): treat each stack of algorithms as a black box. Declare its inputs and its
 decisions, measure, and train a small classifier that maps inputs to the fastest algorithm, in
@@ -775,9 +776,10 @@ What nothing reads since the entry picks by its network, removed:
 
 Left, each for a reason:
 
-- **`bin_split.dyn_wake_ns`**, measured and read by nothing now: removing it bumps
-  `bin_split`'s version, which drops the preset's `[bin_split]` to the schema's defaults, the
-  two values put back by hand on 2026-11-20 among them. The user's word.
+- **`bin_split.dyn_wake_ns`**, measured and read by nothing now. Removed 2026-11-30 (the user:
+  "clean up and conclude any other work"): `bin_split` went to version 5, and the preset's
+  `[bin_split]` was carried to it by hand, its line gone and every other value as it was (the
+  two put back by hand on 2026-11-20 among them).
 - **`Parts`' `division` and `alloc` columns**, unused: the fitted columns keep their places and
   their knobs' names.
 - **Rules 1 to 4 of `CLAUDE.md`** as written (for equations): their wording for networks is
@@ -801,19 +803,21 @@ and 0.85% of their time; the gate 0.91 of the values before, which were the sche
 `dispatch`'s series line 2.9% of a call on average, past 5% at 11 indices of frames of 2 and 4
 limbs; the machine busy: the fit probes' passes 7.1% rms apart).
 
-### The end batch (`scripts/series_net_batch.sh`)
+### The end batch (`scripts/net_batch.sh STACK STEP`)
 
-Every measurement that wants the machine to itself, as three unattended steps:
+Every measurement that wants the machine to itself, as three unattended steps for a stack
+(`series` or `batch`; until 2026-11-30 the series' own `scripts/series_net_batch.sh`):
 
 - `collect`: every shape of the thorough range timed once into
-  `target/tuning/series_net_thorough.tsv` (about 35 minutes; resumable). On mains, with no
-  other session building or benchmarking: the script refuses otherwise (`FORCE=1`).
+  `target/tuning/STACK_net_thorough.tsv` (the series' about 40 minutes; resumable). On mains,
+  with no other session building or benchmarking: the script refuses otherwise (`FORCE=1`).
 - `analyze`: a thorough tune replayed from that file with what the inputs are worth. Nothing is
   timed, so any time, on a busy machine too.
-- `final`: `cargo tune tune series --level thorough` into `target/tuning/series_final.toml`
-  (no build reads it and the preset is not written), then `tuning_bias --compare` of this tree
-  under that file against the tree before (a worktree of the commit this work began from, at
-  its own preset), on the series' items on the pool and on one thread, and on exp's and ln's.
+- `final`: the network's section tuned at the thorough level into
+  `target/tuning/STACK_final.toml` (no build reads it and the preset is not written), then
+  `tuning_bias --compare` of this tree under that file against the tree before (a worktree of
+  the commit the stack's network was built on, at its own preset: the series' `dc08965`, the
+  batch's `74a5884`), on the stack's items on the pool and on one thread, and on its callers'.
 
 ### The first clean thorough run (2026-11-30): ACCEPTED
 
@@ -855,7 +859,7 @@ default).
 
 ### The final tune (2026-11-30): ACCEPTED, and the A/B
 
-`scripts/series_net_batch.sh final` on the same steady machine, five idle minutes after the test
+`scripts/series_net_batch.sh final` (now `scripts/net_batch.sh series final`) on the same steady machine, five idle minutes after the test
 suites: `cargo tune tune series --level thorough` into `target/tuning/series_final.toml` (the
 preset not written), then `tuning_bias` of this tree under it against `dc08965` at its own
 preset. Logs: `target/tuning/series_final_tune.log`, `series_final_ab.log`; the tree before is
@@ -907,7 +911,8 @@ the worktree `target/tuning/tree_before`.
    rounds by the batch's dispatcher (`batch_forms_ns`, every term of `BatchEq`), and the user
    has deferred rect's length, so whatever picks the batch, `BatchEq` stays fitted until
    rect's length has a decision of its own.
-4. **The user's words**: `bin_split.dyn_wake_ns`; rules 1 to 4's text; the cutoffs; whether the
+4. **The user's words**: ~~`bin_split.dyn_wake_ns`~~ (removed 2026-11-30); rules 1 to 4's text
+   (a wording drawn from the decisions above is proposed under "Rules 1 to 4 for networks"); the cutoffs; whether the
    two equations' rows should follow where rect is picked.
 5. Not in this plan: rect's block length as a network of its own, the static side, the other
    stacks (multiplication, division, the batch), and the i7.
@@ -916,54 +921,131 @@ Found on the way: a series of 2 terms in a frame of 500 to 1,000 limbs is rect's
 times (rect 0.55 to 0.75 us against binary splitting's 1.1 to 2.4), and the live dispatch
 takes binary splitting. Left as it is.
 
-## The batch (from 2026-11-30): exploring
+## Rules 1 to 4 for networks (proposed 2026-11-30, for the user's word)
 
-The user, given the batch or division as the next stack: "Settle both and then do batch mul".
-Exploration first, as the series had (collect once, try encodings offline, report); nothing is
-built into the library until a plan is approved.
+`CLAUDE.md`'s rules 1 to 4 are worded for equations, and how they read for networks is the
+user's to word. This wording only restates the decisions above ("Decided"), for the user to take,
+change or drop; `CLAUDE.md` is not changed until they do.
 
-**What is fixed before it starts.**
+1. **One input: a sweep. Several inputs: a pick network** (one hidden layer of 32, on every
+   machine), trained on the stack's own measured times: a council of eight from fixed seeds,
+   the timed set grown where it splits, one network copying its vote, which is what ships. An
+   equation stays only where something needs a price (a cost model: rect's block length reads
+   the batch's), fitted as rule 3 says.
+2. **A dispatcher's table is measured at each index**, and exists only where the network's
+   decision costs more than 5% of the call; the network decides past it. The floors under it
+   are swept knobs.
+3. **A network is accepted when its copy loses at most 1% of the time on unseen shapes**, as a
+   mean and weighted by time, at the thorough level; the worst pick is reported, never judged.
+   The level sets the range and the stop (the council split on under 2%, 1% or 0.5% of the
+   untimed in range; 120, 360 or 1,200 s of timing as caps), nothing else. Which inputs a
+   network needs is developer analysis (`--analyze`), and pruning is the user's word: a group
+   stays unless a council without it is no worse than full councils from other seeds differ,
+   and those that pass must hold out together.
+4. **A rejected network**: written and marked, the gate decides whether the section stays, and
+   the developer stops and asks once, saying where the loss sits and whether the machine was
+   steady.
 
-- The floors stay swept knobs (`batch.terms_to`, `batch.sparse_to`): a network would decide
-  past them only, as the series' decides past its table.
-- The choice is three ways behind a mask, as the series' is: term by term, the shared transform
-  (the FFT's where sound, else the NTT's: soundness, not a choice), and products apart (a
-  component in full with a sum to split). The decision is a component's, as now.
-- `BatchEq` stays fitted whatever picks the batch: rect's block length prices its rounds through
-  the batch's dispatcher (`batch_forms_ns`), and the user has deferred rect's length ("Settle
-  both", above).
+## The council: one tune for every stack (2026-11-30)
 
-**What is built for it.**
+The series' tuner held a loop that knows nothing of series: candidates with their inputs and
+nothing timed, a council trained on those timed, the timed set grown where it splits, the stop
+by level, the unseen set and the verdict, the peel, the inputs' analysis, and the collection a
+tune replays. It is `tuner/council.rs` now, behind a trait a stack implements (`Stack`: its
+candidates, its timing where it is called, its reference probe, its range by level and how it
+names things); every stack has three ways (series, batch, division, products). The series is a
+thin `Stack` (`series_net.rs`). Checked by replaying the clean thorough collection through both:
+the copy's weights the same to the bit (`60c49be3...`) and the report the same line for line but
+for the seconds of training. The stop and the cap by level (2%, 1%, 0.5%; 120, 360, 1200 s) are
+`council::stop`, the user's numbers for every stack until they say otherwise.
 
-- `batch_facts_at` (`mul.rs`; tests and tune builds): each component the dispatcher would price,
-  with what its decision reads and each way's price under the equations. It mirrors
-  `batch_decide`; `test_batch_facts_are_the_pick` holds its pick to `batch_pick_at`'s from 60 to
-  30,000 limbs, in full and under windows, at four settings of the knobs, every way and the NTT
-  reached.
-- `cargo tune batch --net --collect FILE [--level L] [--n N]` (`sections/batch_net.rs`): the batch
-  section's form sets but the one product (its family 0-10, the family's windows, and its six
-  callers' batches as they hand them: the two merges, ln's chain pair, the AGM's first step, a
-  round of rect's powers, a theta group), scattered from 64 limbs of the longest input to 4,096,
-  16,384 or 32,768 by level (300, 1,500 or 4,000 drawn), kept where the dispatcher prices one
-  component. Each way that can run is forced (products apart through `fft_batch_apart_mul_at`,
-  a fourth engine of the section's probes) and the dispatcher at the live knobs beside them, on
-  the pool and on one thread, by `series --net --collect`'s protocol: hopeless ways charged a
-  run, `time_fit`'s two passes, a shape over 10% apart timed again up to three times, a
-  reference that waits out heat. Resumable.
-- `scripts/nn_tuner/batch.py FILE`: four encodings of a component, each scored on held-out
-  shapes (a quarter, a shape's two modes together, trained on one pass and charged at the other)
-  against the equations' pick, by mode and by form set, and with each caller's form set held out
-  whole. A, the dispatcher's counts (20: the longest, shortest and mean input, inputs, outputs,
-  terms, products, term by term's passes, the shared transform's kind, digits and octave and its
-  shifted terms, products apart's digits and octave, windows, the largest shift, the pool); B,
-  A and each input's limbs, longest first; C, A and each term's operands and shift, the largest
-  first (the wrong picks on record are a chain of three with unequal operands); D, C and the
-  form set, an upper bound and not general.
+## The batch (2026-11-30): built, waiting on its timing
 
-**State.** A functional run (quick, 40 drawn, 34 past the floors) gave the rows and the script
-read them. The thorough collection is not run: the machine was on battery that evening. Owed:
-`cargo tune batch --net --collect target/tuning/batch_net_thorough.tsv --level thorough` on
-mains with nothing else running, then `batch.py` on it, then the report to the user.
+The user, given the batch or division as the next stack: "Settle both and then do batch mul";
+and then "just go ahead and find the best way to impliment the tuner for the batch engine and go
+ahead and clean up and conclude any other work that is needed from the previous".
+
+**How it stands against the series' decisions** (which hold for later stacks unless the user
+says otherwise): one hidden layer of 32; a council of 8; the range and the stop by level; a
+large input set pruned after a tune's analysis; accepted at 1% on unseen shapes at thorough, a
+miss a rejected fit's; the thread count an input; collect and replay from the start; three kinds
+of decision (cutoffs, tables, networks): the floors `batch.terms_to` and `batch.sparse_to` stay
+swept, and the network decides past them, as the series' does past its table.
+
+**What is built.**
+
+- *The pick* (`mul.rs`): `batch_decide` is `batch_ways` (what each way needs, worked out once:
+  the counts the floors read, term by term's counts, the shared transform's shape and counts,
+  products apart's shape) and then the network's pick among the ways that can run
+  (`batch_pick.net`, `crate::utils::net::pick`). No mirror: the tuner's facts
+  (`batch_facts_at`) read the same `batch_ways`.
+- *The inputs* (`BATCH_NET_INPUTS`, 51 in ten groups): size (the longest, shortest and mean
+  input), counts (inputs, outputs, terms, distinct products), term by term's passes, the shared
+  transform (can run, the NTT's, its digits and their octave, terms shifted by whole digits),
+  products apart (can run, digits, octave), the window (one or not, its lowest floor), the
+  largest shift, each input's limbs (six, the longest first), each term (eight, the largest
+  first: its longer operand, the two's ratio, its shift in limbs), and the thread count. The
+  wrong picks on record (a chain of three with unequal operands) are why each input and each
+  term are there; `--analyze` and `scripts/nn_tuner/batch.py` say which groups to keep.
+- *The thread count* is read only where a way can pass a pool gate (the FFT's handed points past
+  `batch.fft_par`, the NTT's span or a product's past `mul.ntt_par`: `batch_net_pool`), else it is
+  one thread's: the dispatcher's rule that a small batch never starts the pool holds, and the
+  tuner computes the input by the same rule.
+- *The prices stay.* `BatchEq` still prices each way (`batch_way_ns`): `batch_forms_ns` prices
+  the network's pick for a cost model (rect's block length reads it: settled, above), and the
+  tuner charges the network against the equations' picks (`LIVE`).
+- *Its own section*, `batch_pick` (version 1, after `batch`), with the one knob `net` (51-32-4).
+  Not in `batch`: a new knob there bumps `batch`'s version, which drops the preset's `[batch]`
+  (the M1's 52 prices and floors of 2026-11-20), and a thorough `batch` tune heats this fanless
+  machine (`tuning_implementation.md`, "What is left", 16). A network's tune is the network's
+  alone; `tune batch_pick` times under `batch`'s values.
+- *The default weights* (`src/tuning/batch_pick_net.in`) are **the equations' copy**: `cargo tune
+  batch --net --teach` trains the council on the equations' prices for every candidate in range,
+  on the pool and on one thread, with nothing timed. On the held-out quarter (3,480 rows) the copy
+  picks as the equations do on 92.7% and loses 0.51% of their price (worst 36%, 0.67% of the
+  total). So a build behaves as the dispatcher did until a tune's network replaces it.
+- *The tuner* (`sections/batch_net.rs`, a `council::Stack`): the batch section's form sets but
+  the one product (`batch::case`: its family 0-10, the family's windows, and its six callers'
+  batches as they hand them: both merges, ln's chain pair, the AGM's first step, a round of rect's
+  powers, a theta group), 8,000 points over longest inputs of 64 to 32,768 limbs (2,000 more for
+  the unseen), kept where the dispatcher has a choice: one component, past the floors, with a
+  transform that can run (6,963 at the preset's floors). The level's range is 8,192, 16,384 or
+  32,768 limbs. Each way is forced (term by term; the FFT or NTT batch alone; products apart
+  through `fft_batch_apart_mul_at`, a fourth engine of the section's probes) and the dispatcher
+  beside them. `cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach`.
+- *The tests*: the forced networks of `test_batch.rs` (`forced_net`, set by `knobs(transform)` to
+  pick as its prices would) keep every test of what each way runs; the tests of the prices read
+  the equations' pick (`eq_way`); `test_batch_facts_are_the_pick` holds the facts' network pick
+  to the dispatcher's.
+
+**A functional run** (2026-11-30, `batch --net --level quick` on battery after the test suites: the
+reference up to 145% over its first, 124 s of waiting, the fit probes' passes 4.7% rms apart; it
+says the loop works and decides nothing). 6,963 candidates, 5,361 in the quick range; stopped at
+round 12 on the 2% stop, 3,570 shapes in 83 s of timing (so a thorough collection is likely tens
+of minutes, not hours); accepted at quick, the copy 0.52% on the unseen. Two things to look for
+in the thorough run, read with `batch.py` on its rows:
+
+- **The equations are good here**, unlike the series': 0.39% held out and 0.44% unseen. The
+  networks on each encoding read 0.34 to 0.84%: no better yet. Whether a network beats them at
+  all is the thorough run's question.
+- **A form set never seen is the network's weakness.** With a caller's form set held out whole,
+  the equations lose 0.03 to 1.7% on it and a network 0.4 to 18%: the summary groups alone
+  generalise best (0.5 to 7%), the per-input and per-term slots worst (up to 18%, the merges), as
+  if they learn which set a batch is. The tuner's unseen shapes are drawn from the same sets, so
+  its verdict does not see this. `batch_mul_dyn` is public and takes any forms: whether a
+  network may pick for forms no tune has timed, and whether the slots stay, is the user's word
+  (with the pruning).
+
+**Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running):
+
+1. `collect` (the thorough range; from the functional run, likely tens of minutes), then
+   `analyze` (no timing): the verdict, and the inputs' table, with `uv run python
+   scripts/nn_tuner/batch.py` for the encodings and each caller's form set held out whole.
+2. The pruning decision (the user's), then the default weights from the same file.
+3. `final`: the real tune of `batch_pick` and the A/B against `74a5884`, the batch's items on the
+   pool and on one thread and the series' and the transcendentals' on the pool: the first
+   measurement that counts the network's own decision against the equations'. Then the user's
+   word on the preset.
 
 ## Rerunning it
 

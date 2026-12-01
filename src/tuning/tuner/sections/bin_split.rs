@@ -145,23 +145,6 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         }));
     }
 
-    // One pool wake, which the series' equation charges a tree split off the pool: a 2-term tree
-    // at 1024 limbs started here, split and serial.
-    if rayon::current_num_threads() > 1 {
-        let two = |par_limbs: u64| {
-            tree::<DynNodeEngel<Exp>>(Shift(32768), 1, 2, move || SplitCutoffs { par_limbs, par_work: 0, ..SplitCutoffs::of::<DynNodeEngel<Exp>>() })
-        };
-        // The least of two measurements of each: a wake's time moves more than a spread bound allows.
-        let mut probes = [two(0), two(u64::MAX)];
-        let (a, b) = (time_fixed(&mut probes, level), time_fixed(&mut probes, level));
-        let t = [a[0].min(b[0]), a[1].min(b[1])];
-        out.push(Tuned {
-            key: "dyn_wake_ns",
-            value: Value::Float((t[0] - t[1]).max(0.0)),
-            evidence: format!("measured: a 2-term Engel tree at 1024 limbs started off the pool takes {:.0} ns split and {:.0} ns serial", t[0], t[1]),
-        });
-    }
-
     // Static trees at N = 1100, about 1000 limbs of terms: approximate values.
     keep("bin_split", &mut out, param_sweep(level, "bin_split.static_bbp_leaf_limbs", &[1000], &wide_leaves, &|limbs, c, _| {
         let c = int(c);
