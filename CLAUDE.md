@@ -277,9 +277,11 @@ word.
 - **The batch's network** (`src/tuning/batch_pick_net.in`, 21 inputs after the user's pruning)
   is the clean thorough collection's copy of 2026-12-01, accepted at 0.40% on unseen shapes. It
   picks well only for the form sets it was timed on (a caller's set held out cost 0.2-19%, the
-  equations 0-1%); the user accepted that for forms no tune has timed. Owed: `final` (the tune
-  and the A/B against `74a5884`) and the user's word on the preset, which has no `[batch_pick]`
-  (`docs/nn_dispatch.md`, "The batch").
+  equations 0-1%); the user accepted that for forms no tune has timed. Its final tune and A/B
+  against `74a5884` (the equations picking) read neutral: 1.003 on the batch's items, 0.999 on
+  the series', 1.003 on exp/ln, slower `merge of four 6000` 1.057 (the network's pick) and
+  `ln_dyn` 1040 1.077 and 500 1.044 (cause not found). Whether it stays is the user's word; the
+  preset has no `[batch_pick]` (`docs/nn_dispatch.md`, "The batch").
 - The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
   x86 runs on. `batch_mul_dyn`
   spends about 0.13 µs a call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past

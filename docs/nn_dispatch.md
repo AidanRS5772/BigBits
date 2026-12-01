@@ -1086,15 +1086,47 @@ the copy 0.40% on the unseen and 0.32% of their time (51 inputs: 0.45%, 0.34%); 
 on one thread 0.49%, 0.33% against 0.72%, 3.35%. Peel: past 16,384 limbs a council that timed
 nothing there loses 3.86%, this one 0.20%. It is the default (`src/tuning/batch_pick_net.in`).
 
-**Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running; 1 and
-2 done 2026-12-01):
+**The final tune and the A/B (2026-12-01): ACCEPTED, and neutral end to end.** `scripts/net_batch.sh
+batch final` on mains after the suites and five idle minutes: `tune batch_pick` at thorough into
+`target/tuning/batch_final.toml` (the preset not written; 308 s of waiting, the reference up to
+43% over its first, the fit probes' passes 1.9% rms apart), then `tuning_bias` of this tree under
+it against `74a5884` (the equations picking) at its own preset.
+
+- *The tune*: every candidate timed again; ACCEPTED, the copy 0.38% on the unseen and 0.32% of
+  their time (the equations 0.22%, 0.28%); held out the copy 0.34%, 0.41% of the time, the
+  equations 0.40%, 1.35% (worst 126%, on one thread). Peel: past 16,384 limbs a council that
+  timed nothing there 8.42%, this one 0.43%.
+- *The A/B* (after / before; 0 hash mismatches in 158 items): the batch's items on the pool
+  **1.003** over 42, on one thread **1.002**; the series' 0.999; exp, ln, theta and the AGM
+  1.003. The static items, which the network never touches, read up to 0.6% off: this A/B's
+  floor. Past it: slower, `batch_mul_dyn merge of four 6000` on the pool **1.057**, `ln_dyn` at
+  1040 limbs **1.077** and at 500 **1.044**, `theta_dyn<5> 300` 1.018, `apart 300` 1.018 (pool)
+  and 1.026 (one thread), and 0.3 to 1.3% on batches of 60 to 1,000 limbs on one thread;
+  faster, `pair 2500` on one thread **0.917**.
+- *Causes found*: the merge of four at 6,000 limbs on the pool is the network's pick, products
+  apart where the equations take the shared transform; their prices for the two are 2.5% apart
+  (a near tie) and the shared transform is 5.7% faster. The pair at 2,500 limbs is the same pick
+  on the pool by both; on one thread the equations' one-thread prices are the ones found short
+  above. `ln_dyn` at 500 and 1,040 limbs: not found; ln's own batch items (chain pair, AGM step,
+  theta group at 160 to 6,000 limbs) are not slower, so it is in what ln hands the batch at those
+  sizes.
+- *What would fix them* (proposed, not built): the loop timed every candidate before its stop
+  could decide, so the candidates are too few where it matters: more points drawn (twice the
+  8,000), and the merges' and ln's batches at 500 to 8,000 limbs on the pool among them; then a
+  collection again. And a trace of the batches `ln_dyn` hands over at 500 and 1,040 limbs, each
+  picked by both.
+
+The network is in every build now (the schema's default; the preset has no `[batch_pick]`).
+Whether it stays, the equations come back for the batch's pick, or the fixes above are made
+first is the user's word.
+
+**Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running; 1 to
+3 done 2026-12-01):
 
 1. ~~`collect`, then `analyze`~~: done 2026-12-01, above (19 minutes of timing).
 2. ~~The pruning decision, then the default weights from the same file~~: done, above.
-3. `final`: the real tune of `batch_pick` and the A/B against `74a5884`, the batch's items on the
-   pool and on one thread and the series' and the transcendentals' on the pool: the first
-   measurement that counts the network's own decision against the equations'. Then the user's
-   word on the preset.
+3. ~~`final`~~: done, above: neutral end to end, two losses past the floor. The user's word on
+   what the batch's pick is, and on the preset.
 
 ## Rerunning it
 
