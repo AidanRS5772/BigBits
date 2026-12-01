@@ -67,7 +67,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series or batch
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks, proposed |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -149,7 +149,7 @@ harnesses still run in a worktree at `faa9971`.
 `traits.rs` (`Sqr`, `DivRem`, `PowI`, `LogI`, `Abs`, the `impl_commutative*` macros).
 `bitfloat.rs`, `bitfloat_static.rs` and `bitfrac.rs` are on disk but **not compiled** (absent from
 `bit_nums/mod.rs`, broken since a 2024 refactor): reviving them is a rewrite against the current
-utils API. Whether to delete them is the user's open decision.
+utils API. Left as they are: the user is getting to them (2026-12-01).
 
 ## Dispatch
 
@@ -221,11 +221,25 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
 15. **Comments in `src/tuning` are terse**: what a thing is and the one reason that would stop a
     wrong change. History and numbers go in the docs.
 
-The series' pick is a network's since 2026-11-23, with the user's decisions for it in
-`docs/nn_dispatch.md`, "Decided" (a council of eight, the range and the stop by level, accepted
-at 1% of the time lost on unseen shapes at the thorough level, a miss handled as a rejected
-fit). Rules 1 to 4 above are worded for equations; how they read for networks is the user's to
-word.
+Rules 1 to 4 are worded for equations and hold for every fit still read (the stacks not yet on
+a network, and the prices a network leaves standing). **For a dispatcher on a network they read
+as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 for networks"):
+
+- **1.** One input: a sweep. **Several inputs: a pick network** (one hidden layer of 32, on every
+  machine) trained on the stack's own measured times: a council of eight from fixed seeds, the
+  timed set grown where it splits, and one network copying its vote, which is what ships. An
+  equation stays only where something needs a price (rect's block length reads the batch's),
+  fitted as rule 3 says.
+- **2.** A table is measured at each index and exists only where the network's decision costs
+  more than 5% of the call; the network decides past it. The floors under it are swept knobs.
+- **3.** A network is accepted when its copy loses **at most 1% of the time on unseen shapes**,
+  as a mean and weighted by time, at the thorough level; the worst pick is reported, never
+  judged. The level sets the range and the stop (the council splits on under 3%, 2% or 1% of
+  the untimed in range; 120, 360 or 1,200 s of timing as caps), nothing else. Which inputs a
+  network needs is developer analysis (`--analyze`); pruning is the user's word.
+- **4.** A rejected network is written and marked, the gate decides whether the section stays,
+  and the developer stops and asks once, saying where the loss sits and whether the machine
+  was steady.
 
 ## Testing
 
@@ -269,8 +283,8 @@ word.
   tree before at 0.986 on the pool and 0.989 on one thread, exp/ln 1.001, no output changed
   (`docs/nn_dispatch.md`, "The final tune"). The schema's default `series.pick_net`
   (`src/tuning/series_pick_net.in`) is the clean `collect` run's copy, every input kept.
-  `[exp]` and `[ln]` warn that they were tuned on the older series; retuning them is the
-  user's word.
+  `[exp]` and `[ln]` warn that they were tuned on the older series, and stay that way: they get
+  networks of their own once the other stacks are on networks (the user, 2026-12-01).
 - **Rect's block length prices its rounds by the batch's equations** (`batch_forms_ns`, all of
   `BatchEq`), so the batch's fits stay while rect's length is decided by equations, whatever
   picks the batch (settled 2026-11-30: the user deferred rect's length; `docs/nn_dispatch.md`).
@@ -280,7 +294,8 @@ word.
   exp/ln 1.001). Known losses, both its pick in a near tie of the equations' prices: `batch
   window complex 150 top [150, 150]` 1.09, `batch_mul_dyn merge of four 6000` on the pool 1.05.
   It picks well only for the form sets it was timed on (the batch section's, and ln's chain
-  with a short multiplier, `CHAIN_SHORT`); for others the user accepted the risk. The preset has
+  with a short multiplier, `CHAIN_SHORT`, which the section's fits take too since 2026-12-01,
+  from its next tune); for others the user accepted the risk. The preset has
   no `[batch_pick]`: the default is the tune's (`docs/nn_dispatch.md`, "The batch").
 - The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
   x86 runs on. `batch_mul_dyn`
@@ -292,7 +307,9 @@ word.
   alone take no window. `batch.static_ntt` (3074) was swept on the static batch while it
   still wrapped its transforms inside N; it runs them whole since the merge of 2026-11-20 and
   the cutoff was not swept again. A thorough tune of the section heats this fanless machine, which the
-  NTT batch's fit, its last, reads; how to tune around that is the user's open decision
+  NTT batch's fit, its last, reads. Since 2026-12-01 (the user's word) the section rests before
+  each fit after its light ones until its reference probe reads within 5% of its first (at most
+  300 s at thorough, 60 s otherwise); no thorough tune has run with it yet
   (`docs/tuning_implementation.md`, "What is left", 16).
 - Two fits are marked NOISY and written: the FFT batch's price past its pool gate (5.6%) and
   rect's equation (6.3% since its powers are rounds on the batch). The user is replacing the
@@ -319,7 +336,8 @@ word.
 - `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;
   the user's say, 2026-11-20). Both read 5: on a pool `ln_dyn` takes the AGM only under 129
   limbs, where theta is not threaded (`docs/ln_agm.md`).
-- No x86 preset yet: x86 builds run on the schema's defaults until the i7 is tuned.
+- No x86 preset yet: x86 builds run on the schema's defaults, the M1's two networks among them,
+  until the i7 is tuned, which waits until the system is done on aarch64 (the user, 2026-12-01).
 
 ## Features and build
 

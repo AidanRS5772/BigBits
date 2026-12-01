@@ -25,23 +25,26 @@ retune the M1 unprompted.**
 
 ## What is left
 
-None of it blocking.
+None of it blocking. The user went through every item on 2026-12-01 (their words under "The
+user's decisions, in their words"); an item they did not take up is marked *unaddressed*.
 
-1. **x86**, the user's, on the i7: [The x86 handoff](#the-x86-handoff).
+1. **x86**, the user's, on the i7: [The x86 handoff](#the-x86-handoff). After the system is done
+   on aarch64 (the user, 2026-12-01).
 2. **A lower bound from binary splitting's own equation** (its finalize and its root's products)
    would spare the decision the tree's walk where it can't win: 0.3% of the time on unseen series
-   past 100 µs. A shortcut computed from the equations, so proposed and not built.
+   past 100 µs. A shortcut computed from the equations, so proposed and not built. *Unaddressed.*
 3. **Rect's block length** is the best of three candidates; the best of the lengths timed is 8%
-   faster on average.
+   faster on average. Undecided (the user, 2026-12-01, asking whether a network could pick it):
+   four ways proposed in `nn_dispatch.md`, "The user's word of 2026-12-01".
 4. **Binary splitting's `div1` and `div2` prices** rest on a few series a half at the quick and
    normal levels (it passes as judged at every level; with the halves swapped it reads about 8%).
 5. **exp's chunk width** wants a serial and a parallel value (`trans.md`). Proposed; the user put
-   the transcendental functions after the series code.
-6. **A chunking FFT for mul** (`mul.md`): the user's call.
+   the transcendental functions after the series code. *Unaddressed.*
+6. **A chunking FFT for mul** (`mul.md`): the user's, who is working on it (2026-12-01).
 7. **mul's fits on unbalanced products.** Schoolbook's equation reads 20% high at a short side of
    3–9 limbs under a long side of 25–99, and 60% under 25. Division's NR could read `HiEq` for its
    schoolbook high products in place of its own multiple; that is a retune of div and what is built
-   on it.
+   on it. *Unaddressed.*
 8. **Near ties that flip between retunes:** `div_rem_dyn` 1030/1000 (6% apart on the clock).
 9. **Static entries** share `div.bz` and `mul.kara` with the dynamic ones and lose where they cross
    later (`div_rem_static<2048>` 200/100: 10%). Approximate by decision. Their memory handling
@@ -50,14 +53,15 @@ None of it blocking.
    remeasured since**: every `static_*` cutoff, the static chunk and parallel gates of exp and ln,
    and the static series model, whose fill counts still charge Horner one to three N-limb fills,
    rect 19 and finalize two that no longer happen. Whether to retune the static values, and whether
-   to drop those fill counts, is the user's call.
+   to drop those fill counts, is the user's call: still their rework (2026-12-01).
 10. **Knuth's inner loop and buffer placement** (`div.md`): up to 2.45× slower at an unlucky
     alignment. A property of the library, not looked into.
 11. **The "samples" line at the thorough level** sits on its own 5% warning. A threshold for the
-    user to move, if it matters.
+    user to move, if it matters. *Unaddressed.*
 12. **Linux core pinning** is compile-checked only.
 13. **A warm-up before the tuner's first measurement.** The first launch of a freshly copied tuner
     binary reads its first fit 25–39% high on this Mac. It would change what a tune does: proposed.
+    *Unaddressed.*
 14. **Not covered by the series' tune:** coefficients past 64 bits, frames past 1024 limbs, trees
     that split across the pool (one fitted gain a thread).
 15. **Deferred by the user:** the `cargo-bigbits` driver (Phase 3), `runtime-tuning` (Phase 4).
@@ -493,10 +497,17 @@ None of it blocking.
       the NTT kernels 8-17% over it, the NTT batch about 10% over the rested run's reading,
       itself a hot one, term by term's passes 54-78% over and REJECTED at 7.1%, and the FFT
       batch 5.5% on one thread and 6.3% side by side: the machine's speed follows the load of
-      the fit that is running, and the pick doesn't move. Open, the user's call
+      the fit that is running, and the pick doesn't move. Was open, the user's call
       (rule 12 is the user's, and the tuner's thermometer was taken out on purpose): leave
       it, at one pick in 36 and 9%; or have the tuner rest before its pooled fits, so that
-      every fit of a section is read on a rested machine.
+      every fit of a section is read on a rested machine. **The rest, 2026-12-01** (the
+      user's answer "Reset.", read as the rest): the section reads its reference probe as it
+      starts (`batch::reference`, which the pick network's council reads too: term by term
+      on a complex form of 512 limbs, on one thread), and before each fit and sweep after the
+      light square fits rests in steps of 5 s while the probe reads over 5% above that
+      (`measure::rest`, the council's own wait), at most 300 s at thorough and 60 s
+      otherwise, printing each rest. A section tuned after another heavy one starts warm and
+      rests less. Not yet run in a thorough tune.
     - *The FFT batch's price past its gate*, at the line (5.3% and 4.9%) on a machine in use,
       which the user has taken as it is ("Marked problems").
     - *The NTT batch under `mul.ntt_par`*: rule 7 would add batch shapes to that knob's sweep.
@@ -728,16 +739,18 @@ None of it blocking.
     caller a pool thread, which starts a section in 0.5 µs where a caller outside pays 12.9. Every
     pool value was tuned from outside, and a member is held to the same gates on purpose
     (`utils::in_section`), so `bin_split.dyn_par_work`, the chunk gates of exp and ln and the
-    series equation's wake (`bin_split.dyn_wake_ns`, 14 µs) are conservative for it. Whether to
-    tune values for a member, how a build would hold both, and whether the tuner should measure
-    as one, is the user's call. The tuner doesn't call `set_threads`.
+    series equation's wake (`bin_split.dyn_wake_ns`, 14 µs; removed 2026-11-30) are
+    conservative for it. Whether to tune values for a member: **yes** (the user, 2026-12-01).
+    How a build holds both and how the tuner measures as one are to be proposed when it is
+    built; not built. The tuner doesn't call `set_threads`.
 
 18. **Rect's rounds against rect's own chain** (2026-11-20; `series.md`, "Rect's powers"). A
     round is taken wherever the batch's floor allows (the user's say: "fully use the batch
     multiplier"), and the floor is the batch's: a transform against the batch's own term by
     term. Rect's chain is cheaper than either where x is short (a step multiplies by x', a
     round by x'^1..x'^4), so a series with a short x on a frame of 150 to 1,000 limbs is 3 to
-    16% slower than before and 8 to 24% slower than the chain alone would be; the round wins
+    16% slower than before and 8 to 24% slower than the chain alone would be (kept open: the
+    user, 2026-12-01); the round wins
     where x is a third of the frame or more, and on a pool from 1,000 limbs. Proposed, not
     built: take a round only where the batch's price of it (`batch_forms_ns`, as the equation
     already reads) is under its steps' (`HiEq`, `MulEq`), read once a round; the best of the
@@ -1161,6 +1174,18 @@ batch"):
   nothing, so neither tune changes).
 - Rules 1 to 4 for networks: a wording drawn from the user's decisions, proposed, not applied.
 
+### What was waiting, answered; the merge (2026-12-01)
+
+Shown a report of everything waiting on them, the user answered each item (their words under
+"The user's decisions, in their words"; the network side in `nn_dispatch.md`, "The user's word
+of 2026-12-01"). Done before the merge, on `nn_tuner`:
+
+- Rules 1 to 4 for networks into `CLAUDE.md`, as proposed.
+- The council's stop at 3%, 2% and 1% (`council::stop`).
+- `CHAIN_SHORT` among `batch::CALLERS` and the sparse floor's sets (rule 7), for the section's
+  next tune; the pick network's candidates are drawn as before.
+- The batch section rests before each fit after its light ones ("What is left", 16).
+
 ## Lessons
 
 Each is from something that went wrong.
@@ -1529,6 +1554,24 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   pricing); then "just go ahead and find the best way to impliment the tuner for the batch
   engine and go ahead and clean up and conclude any other work that is needed from the
   previous".
+- What was waiting (2026-12-01), shown every item waiting on them: rules 1 to 4 for networks
+  "1.1 - Yes" to "1.4 - Yes"; the branch "We can merge in master now. We were doing this on a
+  branch to test the feasablity of using NN. We have proved they are feasable so we can continue
+  the further integration of NN into the code on master. We would resolve the conflicts. I
+  imagine most to be superficial though."; exp and ln "We can impliment the NN for exp and ln
+  once we have all the other algorithms integrated with the NN method."; the stop "Move too
+  3/2/1"; the next stack "Let's merge into master, and then integrate NN into division."; rect's
+  block length "I'm still undecided I'm wondering if we can fit a NN to the block length, or if
+  there are other proposals you have let me know."; the NTT batch's one-thread price "doesn't
+  batching use NN now? Also were soon gonna integrate an all new NTT system so it's kinda a non
+  issue right now."; ln's short chain in the batch's fits "We'll go with your
+  recommendation."; x86 "We'll address x86 once the system in done on aarch64"; a network past
+  its trained range "We'll accept for now and probably widen later. Continue to mark this
+  unresolved."; the batch section's heat "Reset." (read as the rest); the batch's regressions
+  in its callers "We'll work these out after still."; rect's rounds against its chain "Idk keep
+  this open."; the static values "Still reworking static."; the pool gates for a member "Yes.";
+  a chunking FFT "Still working on it."; `bitfloat.rs` and the rest "Leave them were getting to
+  it."; "The rest just mark as unaddressed."
 - The batch's network (2026-12-01), shown the clean thorough run (the summary inputs as good in
   range and best on a form set never timed; the equations better by mean, worse by time on one
   thread): the pruning "Summary only (Recommended)", and for forms no tune has timed "Accept as

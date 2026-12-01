@@ -382,6 +382,22 @@ pub fn time_min<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>
     best
 }
 
+/// How far over its first reading a reference probe may read before the tuner rests.
+pub const WARM: f64 = 1.05;
+
+/// Rests in steps of 5 s, `most` seconds at most, while `reference` reads over `WARM` times
+/// `first`: this fanless M1 carries a pooled fit's heat into the fits after it. Returns the
+/// seconds rested and the last reading over `first`.
+pub fn rest(reference: &dyn Fn() -> f64, first: f64, most: f64) -> (f64, f64) {
+    let t = Instant::now();
+    let mut now = reference() / first;
+    while now > WARM && t.elapsed().as_secs_f64() < most {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        now = reference() / first;
+    }
+    (t.elapsed().as_secs_f64(), now)
+}
+
 /// Runs `f` on a rayon pool of one thread, so a dynamic entry inside it stays serial.
 pub fn on_one_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();

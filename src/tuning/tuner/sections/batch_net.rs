@@ -6,7 +6,7 @@
 //! is `tuner/council.rs`'s; this is the batch's side of it (`BatchStack`), and `teach`, which
 //! trains the network to the equations' prices with nothing timed: the default until a tune.
 
-use super::batch::{case, Engine, Shape, CALLERS, CHAIN_SHORT, FULL, TOPS, WINDOW_SETS};
+use super::batch::{case, Engine, Shape, CALLERS, FULL, TOPS, WINDOW_SETS};
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS, K};
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
 use crate::tuning::tuner::measure::{dump, on_one_thread, time_fit, Level, Probe};
@@ -22,9 +22,6 @@ use std::time::Instant;
 
 // The family's form sets a network decides for: every one but the one product (4).
 const FAMILY: [usize; 10] = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10];
-// The callers' sets: the section's, and ln's chain pair with a short multiplier, which the
-// network had never seen when ln_dyn read 4 to 8% slower on it (2026-12-01).
-const NET_CALLERS: [usize; 7] = [CALLERS[0], CALLERS[1], CALLERS[2], CALLERS[3], CALLERS[4], CALLERS[5], CHAIN_SHORT];
 // The thorough range: the longest input a component reads, from 64 limbs to this many.
 const TOP: f64 = 32768.0;
 // Points drawn over the thorough range before those under the floors are dropped, for the
@@ -66,7 +63,7 @@ fn points(start: usize, n: usize) -> Vec<Point> {
         .into_iter()
         .enumerate()
         .map(|(i, (l, r, t))| (WINDOW_SETS[i % WINDOW_SETS.len()], l, r, t.round() as usize));
-    let callers = scatter(start + 100_000, n - 2 * n / 5 - n / 4, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| (NET_CALLERS[i % NET_CALLERS.len()], l, r, FULL));
+    let callers = scatter(start + 100_000, n - 2 * n / 5 - n / 4, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| (CALLERS[i % CALLERS.len()], l, r, FULL));
     full.chain(windows).chain(callers).collect()
 }
 
@@ -176,12 +173,7 @@ impl Stack for BatchStack {
     // A complex product of 512 limbs term by term. Run for 30 ms before it is read: a thread
     // back from a sleep is on an idle core, which reads slow by itself.
     fn reference(&self) -> f64 {
-        let mut p = case(1, 512.0, 1.0, FULL).probe(Engine::Terms, 0);
-        let t = Instant::now();
-        while t.elapsed().as_millis() < 30 {
-            (p.run)();
-        }
-        (0..5).map(|_| once(&mut p)).fold(f64::INFINITY, f64::min)
+        super::batch::reference()
     }
 
     // An engine forced runs alone: the dispatcher's work is in none of them.

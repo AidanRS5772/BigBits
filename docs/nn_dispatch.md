@@ -486,6 +486,10 @@ your proposals here"):
   tie the stop to the level of the tune". **2%, 1% and 0.5% for quick, normal and thorough**
   (theirs, the same day, in place of my 5%, 2% and 1%: "change the cutoffs to be 2%, 1%, and
   .5%"). A level's seconds of timing (120, 360, 1,200) stay as caps.
+- **Moved to 3%, 2% and 1%** on 2026-12-01 ("Move too 3/2/1"), once clean runs existed: at the
+  thorough level the cap ended both tunes rather than the stop (the series' 0.5% stop came at
+  its cap's round, its vote on the unseen flat from round 12; the batch's second run reached its
+  cap still splitting on 0.9%).
 - **What accepts a network**: the copy's time lost on the unseen shapes is at most 1%
   (`net::ACCEPT`), as a mean and weighted by time, at the thorough level only. On the unseen
   and not the held-out quarter, which is harder the sooner a tune stops. The worst pick is
@@ -554,8 +558,9 @@ in `tuner/net.rs`). It writes no knob.
   entry's own work is taken off. Rect runs at the block length its equation picks.
 - **The loop**: 240 shapes at random, then rounds: a council on three quarters of the timed
   shapes, and the next batch half where it splits (least margin first), half at random. It
-  ends when the council splits on under 2%, 1% or 0.5% of the untimed candidates in range (by
-  level, `series_net::range`), when every one is timed, or at the level's cap. Then a copy
+  ends when the council splits on under 3%, 2% or 1% of the untimed candidates in range (by
+  level, `council::stop`; 2%, 1% and 0.5% until 2026-12-01), when every one is timed, or at the
+  level's cap. Then a copy
   toward the vote over every candidate, in range or past it.
 - **What it prints**: each round's split rate and the vote's loss on unseen shapes (160, 320
   or 1,280 scattered over the range, timed first); the live dispatch's picks, one member, the
@@ -911,9 +916,9 @@ the worktree `target/tuning/tree_before`.
    rounds by the batch's dispatcher (`batch_forms_ns`, every term of `BatchEq`), and the user
    has deferred rect's length, so whatever picks the batch, `BatchEq` stays fitted until
    rect's length has a decision of its own.
-4. **The user's words**: ~~`bin_split.dyn_wake_ns`~~ (removed 2026-11-30); rules 1 to 4's text
-   (a wording drawn from the decisions above is proposed under "Rules 1 to 4 for networks"); the cutoffs; whether the
-   two equations' rows should follow where rect is picked.
+4. **The user's words**: ~~`bin_split.dyn_wake_ns`~~ (removed 2026-11-30); ~~rules 1 to 4's
+   text~~ and ~~the cutoffs~~ (2026-12-01, below); whether the two equations' rows should follow
+   where rect is picked (not taken up on 2026-12-01: open).
 5. Not in this plan: rect's block length as a network of its own, the static side, the other
    stacks (multiplication, division, the batch), and the i7.
 
@@ -921,11 +926,12 @@ Found on the way: a series of 2 terms in a frame of 500 to 1,000 limbs is rect's
 times (rect 0.55 to 0.75 us against binary splitting's 1.1 to 2.4), and the live dispatch
 takes binary splitting. Left as it is.
 
-## Rules 1 to 4 for networks (proposed 2026-11-30, for the user's word)
+## Rules 1 to 4 for networks (the user's, 2026-12-01)
 
-`CLAUDE.md`'s rules 1 to 4 are worded for equations, and how they read for networks is the
-user's to word. This wording only restates the decisions above ("Decided"), for the user to take,
-change or drop; `CLAUDE.md` is not changed until they do.
+`CLAUDE.md`'s rules 1 to 4 are worded for equations. This wording, proposed on 2026-11-30 as a
+restatement of the decisions above ("Decided"), the user took rule by rule on 2026-12-01 ("1.1 -
+Yes", through "1.4 - Yes"), with the stop moved to 3%, 2% and 1% the same day; `CLAUDE.md`
+carries it, and rules 1 to 4 as worded for equations hold for every fit still read.
 
 1. **One input: a sweep. Several inputs: a pick network** (one hidden layer of 32, on every
    machine), trained on the stack's own measured times: a council of eight from fixed seeds,
@@ -937,7 +943,7 @@ change or drop; `CLAUDE.md` is not changed until they do.
    are swept knobs.
 3. **A network is accepted when its copy loses at most 1% of the time on unseen shapes**, as a
    mean and weighted by time, at the thorough level; the worst pick is reported, never judged.
-   The level sets the range and the stop (the council split on under 2%, 1% or 0.5% of the
+   The level sets the range and the stop (the council split on under 3%, 2% or 1% of the
    untimed in range; 120, 360 or 1,200 s of timing as caps), nothing else. Which inputs a
    network needs is developer analysis (`--analyze`), and pruning is the user's word: a group
    stays unless a council without it is no worse than full councils from other seeds differ,
@@ -956,8 +962,9 @@ candidates, its timing where it is called, its reference probe, its range by lev
 names things); every stack has three ways (series, batch, division, products). The series is a
 thin `Stack` (`series_net.rs`). Checked by replaying the clean thorough collection through both:
 the copy's weights the same to the bit (`60c49be3...`) and the report the same line for line but
-for the seconds of training. The stop and the cap by level (2%, 1%, 0.5%; 120, 360, 1200 s) are
-`council::stop`, the user's numbers for every stack until they say otherwise.
+for the seconds of training. The stop and the cap by level (3%, 2%, 1% since 2026-12-01, 2%, 1%,
+0.5% before; 120, 360, 1200 s) are `council::stop`, the user's numbers for every stack until they
+say otherwise. Its wait for the machine is `measure::rest`, which the batch section's fits share.
 
 ## The batch (2026-11-30): built, waiting on its timing
 
@@ -1173,6 +1180,62 @@ issues (`CLAUDE.md`). No preset section: the schema's default is this tune's net
 2. ~~The pruning decision, then the default weights from the same file~~: done, above.
 3. ~~`final`~~: done, above, twice: the second after the fix, at parity end to end. The network
    stays (the user's word); no preset section, as the default is the tune's.
+
+## The user's word of 2026-12-01
+
+Shown every item waiting on them, the user answered each:
+
+- **Rules 1 to 4 for networks**: taken as proposed, above, into `CLAUDE.md`.
+- **The stop**: 3%, 2% and 1% ("Move too 3/2/1"), in `council::stop`. The networks already
+  tuned stay: the stop sets how long a tune times, not what a network is.
+- **The branch**: "We can merge in master now. We were doing this on a branch to test the
+  feasablity of using NN. We have proved they are feasable so we can continue the further
+  integration of NN into the code on master." `nn_tuner` is merged into `master`, the NTT
+  crate's move resolved against it.
+- **The next stack: division**, on `master` ("Let's merge into master, and then integrate NN
+  into division"). Multiplication last, as its prices are read by the others.
+- **exp and ln**: no retune of their sections on the series' network; they get networks of their
+  own "once we have all the other algorithms integrated with the NN method". Their build
+  warnings stay until then.
+- **The NTT batch's one-thread price** (2.3 to 2.5 times high past 18,000 limbs): the batch's
+  pick no longer reads it (the network's), only rect's block length (`batch_forms_ns`) and the
+  tuner's baseline do, and a new NTT system is coming: "kinda a non issue right now". Left.
+- **ln's short chain in the batch's fits**: as recommended, `CHAIN_SHORT` is one of
+  `batch::CALLERS` and of the sparse floor's sets, so the section's fits and sweeps take it from
+  its next tune (the network's candidates are drawn as before, in the same order).
+- **x86**: after the system is done on aarch64.
+- **Past a network's trained range** (frames past 4,096 limbs for the series, inputs past
+  32,768 for the batch): accepted for now, probably widened later; **unresolved**.
+- **Rect's block length**: undecided. The user asked whether a network could pick it, or for
+  other proposals (below).
+
+**Rect's block length, proposed (for the user's word).** Today it is the fastest predicted of
+three candidates (`Shape::rect_len`: the a/m + b·m balance, 1, and the length whose power fills
+the accumulator), priced by rect's equation, which reads four of Horner's prices and the batch's
+(`batch_forms_ns`); the best length timed is 8% faster on average. Whatever replaces it retires
+`SeriesEq` and `batch_forms_ns`, and with them every reason `BatchEq` is fitted but the batch
+tuner's baseline column.
+
+1. **A network of its own, read only where the series' pick is rect** (my recommendation). Its
+   ways are rungs of a ladder that needs no price: block lengths a factor of about √2 apart
+   (1, 2, 3, 4, 6, 8, 11, 16, ...), each allowed up to the lesser of the term count and the
+   length whose power fills the accumulator. Rect's time near its best length is flat (a/m +
+   b·m), so a rung √2 off costs about 1.5% at worst. Inputs: the series' own (`Shape::inputs`)
+   and the thread count; each shape timed at every allowed rung; accepted as rule 3 for networks
+   says. The series' network and its preset are untouched. It needs two things decided: the
+   council's three ways (`council::K`) become a stack's own count, and the stop counts a split
+   only where the members' picks differ by more than a tie band, or neighbouring rungs, which
+   are near ties by nature, keep it from ever deciding.
+2. **The length folded into the series' network**: rect at each rung a way of its own beside
+   Horner and binary splitting. One decision and one evaluation a call, and the acceptance
+   measures the algorithm and its length together; but the series is retuned and its preset
+   rewritten, every shape is timed at every rung, and the same two changes are needed.
+3. **A regression network** for the length (its log), trained on the minimum of each shape's
+   timed curve. One output, no ladder; but the council, its stop and the acceptance are all built
+   on picks, so each would need a counterpart for a length.
+4. **A swept scale** (m = k·√(terms), k one knob a rule-1 sweep sets). Cheapest; one number
+   cannot follow the frame, the coefficients' and x's bits and the pool at once, which is where
+   the 8% is.
 
 ## Rerunning it
 

@@ -4,10 +4,12 @@
 
 use std::hint::black_box;
 use std::rc::Rc;
+use std::time::Instant;
 
+use crate::tuning::tuner::council::once;
 use crate::tuning::tuner::design::{scatter, scatter3, Design};
 use crate::tuning::tuner::fit::{fit_named, fit_rel, rel_rms, Fit};
-use crate::tuning::tuner::measure::{dump, pad, time_fit, verbose, Level, PadBuf, Probe};
+use crate::tuning::tuner::measure::{dump, pad, rest, time_fit, verbose, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::{push_fit, Tuned};
 use crate::tuning::tuner::sweep::{cutoff_sweep, cutoff_sweep_whole, floor_sweep_whole, ints, keep, key_of, with_knob};
 use crate::utils::mul::*;
@@ -71,11 +73,10 @@ const CHAIN_PAIR: usize = 13;
 const AGM_STEP: usize = 14;
 const RECT_ROUND: usize = 15;
 const THETA_GROUP: usize = 16;
-pub(super) const CALLERS: [usize; 6] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP];
 // ln's chain pair as `ln_dyn` hands it over: a short multiplier (a 128th to a half of the others)
-// by two long operands, each output a window above the multiplier's limbs. Only the pick
-// network's candidates take it (`batch_net`): the section's fits are left as they were tuned.
+// by two long operands, each output a window above the multiplier's limbs.
 pub(super) const CHAIN_SHORT: usize = 17;
+pub(super) const CALLERS: [usize; 7] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP, CHAIN_SHORT];
 
 // The merges: the callers whose outputs are in full, so the ones a batch past the FFT's reach has.
 const MERGES: [usize; 2] = [MERGE4, MERGE6];
@@ -85,7 +86,7 @@ const MERGES: [usize; 2] = [MERGE4, MERGE6];
 const FLOOR_SETS: [usize; 8] = [0, 1, 2, 3, 5, 6, 7, AGM_STEP];
 
 // The sparse floor's: those with at most half as many.
-const SPARSE_SETS: [usize; 8] = [8, 9, 10, MERGE4, MERGE6, CHAIN_PAIR, RECT_ROUND, THETA_GROUP];
+const SPARSE_SETS: [usize; 9] = [8, 9, 10, MERGE4, MERGE6, CHAIN_PAIR, RECT_ROUND, THETA_GROUP, CHAIN_SHORT];
 
 // The form sets a fit takes with a window: every one of the family's but the one product, whose
 // window is its high product with nothing priced.
@@ -392,6 +393,18 @@ fn caller_shapes(n: usize, sizes: (f64, f64), sets: &[usize], keep: impl Fn(&Sha
     scatter(2000, n, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| case(sets[i % sets.len()], l, r, FULL)).filter(keep).collect()
 }
 
+// The section's reference probe: term by term on a complex form of 512 limbs, on one thread.
+// The section rests on it before each fit after the light ones, and the pick network's council
+// before each round.
+pub(super) fn reference() -> f64 {
+    let mut p = case(1, 512.0, 1.0, FULL).probe(Engine::Terms, 0);
+    let t = Instant::now();
+    while t.elapsed().as_millis() < 30 {
+        (p.run)();
+    }
+    (0..5).map(|_| once(&mut p)).fold(f64::INFINITY, f64::min)
+}
+
 // A design of `shapes`. A set's batches are held out alternately by size, those in full and those
 // with windows apart: six steps of the scatter move the size half its range, so a split by rounds
 // of the sets puts the two halves at different sizes.
@@ -560,6 +573,18 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     let n = level.fit_shapes(24);
     let live = |out: &[Tuned]| out.iter().for_each(|t| t.set_live("batch").expect("a valid value"));
 
+    // The machine as the section starts. A pooled fit heats this fanless M1 into the fits after
+    // it, so each fit after the light ones first waits for the reference to read within `WARM` of
+    // this (the user's word, 2026-12-01; docs/tuning_implementation.md, "What is left", 16).
+    let first = reference();
+    let most = if matches!(level, Level::Thorough) { 300.0 } else { 60.0 };
+    let rested = |what: &str| {
+        let (waited, now) = rest(&reference, first, most);
+        if waited >= 1.0 {
+            eprintln!("  rested {waited:.0} s before {what}: the reference {:.1}% over its first", 100.0 * (now - 1.0));
+        }
+    };
+
     // The light fits come first and the NTT's last: nothing before them reads an NTT price, and
     // their transforms are what loads an 8 GB machine.
     fit_square(level, &mut out, &["sqr_school_scale", "sqr_school_row", "sqr_school_shift"], ("sqr_buf, 8-96 limbs; W = n^2, n, 1", true), n, (8.0, 96.0), &[], sqr_buf, |l| {
@@ -579,6 +604,8 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     fit_hi_square(level, &mut out, &["hi_sqr_rows_scale", "hi_sqr_rows_row", "hi_sqr_rows_shift"], &format!("hi_sqr_buf_by_rows, windows of 12-{rows_to} limbs of squares 0.55-1.5 times as long; W = its multiplications, rows, 1"), n, (12.0, rows_to as f64), hi_sqr_buf_by_rows, |w, len| len.min(w));
     fit_hi_square(level, &mut out, &["hi_sqr_cols_scale", "hi_sqr_cols_col", "hi_sqr_cols_shift"], &format!("hi_sqr_buf_cols, windows of 2-{cols_to} limbs of squares 0.55-1.5 times as long; W = its multiplications, columns, 1"), n, (2.0, cols_to as f64), hi_sqr_buf_cols, |w, _| w);
     live(&out);
+
+    rested("term by term");
 
     // Term by term: past its products, a pass a use but the one a product is made in, a
     // constant a product and one a call (the form's one revision: without the two a batch whose
@@ -605,6 +632,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         |pass| d.shapes.iter().map(|s| s.probe(Engine::Terms, pass)).collect(),
     );
 
+    rested("the FFT batch's pool gate");
     // The FFT batch has a pool gate and an equation for each side of it. The gate first: it reads
     // no equation, and each equation is fitted on the shapes it is read for.
     // `batch.fft_par`'s two ends: no batch handed to the pool, and every one.
@@ -632,6 +660,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     keep("batch", &mut out, gate);
     let gate = crate::tuning::k::batch::fft_par();
 
+    rested("the FFT batch on one thread");
     // On one thread: the shapes under the gate just swept, which are the ones the pick reads this
     // equation for, from transforms of more than FFT_FIT_FROM points. The scatter reaches the
     // longest input a batch of one product has there (two points a limb of the product, one
@@ -663,6 +692,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         live(&out);
     }
 
+    rested("the FFT batch past its pool gate");
     // And past the gate, as it ships: the lesser of the one-thread price just fitted, a wait
     // more, and the side-by-side equation. Half as many of the callers' beside the family's.
     let past = |s: &Shape| s.fft_sound() && fft_batch_par_at(handed(s), gate);
@@ -686,6 +716,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     }
     live(&out);
 
+    rested("the floors");
     // The floors under which a sparse batch goes term by term unasked: the dispatcher with a
     // floor past every size against the dispatcher with none, which prices the batch with the
     // equations just fitted, by the longest input. One cut for every form set a floor is for, and
@@ -728,6 +759,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     // The sparse floor, on its own form sets and to sizes where a transform has won on each.
     sweep_floor("batch.sparse_to", &SPARSE_SETS, 2 * n / 3, 1200.0, &|sparse_to| BatchKnobs { terms_to: 0, sparse_to, ..kn });
 
+    rested("the static cutoff");
     // The static side's cutoff: a^2, a b, b^2 at N = 8192, term by term against the NTT batch,
     // over the span 2 n - 1.
     const N: usize = 8192;
@@ -746,6 +778,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     });
     out.push(static_cutoff(level));
 
+    rested("the NTT square");
     // The NTT's kernels, past the FFT's limits, with power-of-two sizes pinned: a few to a power,
     // as the level's shapes go.
     let per = (n / 24).max(1);
@@ -761,6 +794,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     // Its pinned products are square and three to one in turn.
     let pinned = pow2_counts(FFT_16BIT_CUTOFF + 2, 999_999, per).into_iter().enumerate().map(|(i, n)| (n - n / [2, 4][i % 2], n / [2, 4][i % 2]));
     pin(&mut d, pinned.filter(|&(l, s)| fits(l, s)));
+    rested("the NTT product");
     let rows = d.shapes.iter().map(|&(l, s)| ntt_stages(l + s - 1).to_vec()).collect::<Vec<_>>();
     let zero = vec![0.0; rows.len()];
     let labels = d.shapes.iter().map(|(l, s)| format!("{l}x{s}")).collect();
@@ -777,6 +811,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     });
     live(&out);
 
+    rested("the NTT batch");
     // The NTT batch, on the shapes its equation is read for: where the FFT isn't sound. Its
     // probes' buffers are all held at once, so the shapes are kept to what 8 GB takes easily.
     // A sixth as many of the merges beside the family's: the callers that reach these sizes.

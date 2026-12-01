@@ -6,7 +6,7 @@
 //! verdict, the inputs' analysis and the collection a tune replays (`collect`) are here.
 
 use crate::tuning::tuner::fit::REJECTED;
-use crate::tuning::tuner::measure::{dump, on_one_thread, Level, Probe};
+use crate::tuning::tuner::measure::{dump, on_one_thread, rest, Level, Probe};
 use crate::tuning::tuner::net::{self, Mlp, Rng, Samples};
 use crate::utils::net::plog2;
 use std::collections::{HashMap, HashSet};
@@ -26,9 +26,6 @@ pub const AGREE: f64 = 1.10;
 pub const TRIES: u32 = 3;
 /// A way past this many times its shape's fastest in one run is charged that run.
 pub const HOPELESS: f64 = 4.0;
-// The reference probe may read this much over its first reading before a round waits.
-const WARM: f64 = 1.05;
-
 /// A level's stop and cap: the timed set is enough once the council splits on under this
 /// percentage of the untimed candidates in range (the user's numbers), and the most seconds of
 /// timing. The user's decisions: the range and the stop follow the level, nothing else. The stop
@@ -36,9 +33,9 @@ const WARM: f64 = 1.05;
 /// population.
 pub fn stop(level: Level) -> (f64, f64) {
     match level {
-        Level::Quick => (2.0, 120.0),
-        Level::Normal => (1.0, 360.0),
-        Level::Thorough => (0.5, 1200.0),
+        Level::Quick => (3.0, 120.0),
+        Level::Normal => (2.0, 360.0),
+        Level::Thorough => (1.0, 1200.0),
     }
 }
 
@@ -203,14 +200,10 @@ impl<'s, S: Stack> Clock<'s, S> {
 
     // Waits, a minute at most, while the reference reads warm.
     fn settle(&mut self) {
-        let t = Instant::now();
-        let mut now = self.stack.reference() / self.first;
-        while now > WARM && t.elapsed().as_secs_f64() < 60.0 {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            now = self.stack.reference() / self.first;
-        }
+        let stack = self.stack;
+        let (waited, now) = rest(&|| stack.reference(), self.first, 60.0);
         self.drift = self.drift.max(now);
-        self.waited += t.elapsed().as_secs_f64();
+        self.waited += waited;
     }
 
     /// Times the candidates `which`, in chunks, while `budget` seconds of timing are not spent

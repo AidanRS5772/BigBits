@@ -491,8 +491,8 @@ Approximate, like every static decision. `SeriesNode::TABLED` is false: no table
   rect is timed at the block length they give: candidates of the family over frames to 4,096
   limbs (coefficients of 8 to 62 bits, members of alternating sign, members with a p of 8, 24
   and 40 bits), 240 timed at random, a council of eight networks from fixed seeds, the next
-  batch half where they pick differently and half at random, until they split on under 2%, 1%
-  or 0.5% of the untimed shapes in range (quick, normal, thorough: frames to 1,024, 2,048 or
+  batch half where they pick differently and half at random, until they split on under 3%, 2%
+  or 1% of the untimed shapes in range (quick, normal, thorough: frames to 1,024, 2,048 or
   4,096 limbs), and one network trained to copy their vote, which is what is written. It is
   accepted when it loses at most 1% of the time on shapes no round chose, at the thorough
   level (`nn_dispatch.md`, "Decided").

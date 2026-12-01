@@ -282,8 +282,8 @@ cargo tune status [--file FILE]
 - **`series --net`** trains the series' pick network at the level's range and reports it against
   the live dispatch (`sections/series_net.rs`; `nn_dispatch.md`, "The build"): what a tune of
   the section does last, run alone, and it writes no knob. Its timed set grows until the council of networks picks
-  differently on under 2%, 1% or 0.5% of the untimed candidates in range (quick, normal,
-  thorough, the user's numbers: the range and this stop are what a level sets), the level's seconds of timing a
+  differently on under 3%, 2% or 1% of the untimed candidates in range (quick, normal,
+  thorough, the user's numbers since 2026-12-01: the range and this stop are what a level sets), the level's seconds of timing a
   cap. A network is accepted when the one written loses at most 1% of the time on unseen
   shapes, as a mean and weighted by time, at the thorough level (`net::ACCEPT`, the user's
   number). Its weights and every timed row go to `target/tuning/` (`series_pick_net.txt`,
@@ -342,7 +342,7 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   are to follow, `nn_dispatch.md`). Both are tuned by `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
   to 32 ReLU units to a logit an algorithm, the greatest among those that can sum the range. A
   tune trains a council of eight from fixed seeds on the synthetic family's measured times,
-  grows the timed set where they pick differently until they split on under 2%, 1% or 0.5% of
+  grows the timed set where they pick differently until they split on under 3%, 2% or 1% of
   the untimed shapes in range (by level, with the range), and writes one network trained to
   copy their vote. **It is accepted when it loses at most 1% of the time on shapes no round
   chose, as a mean and weighted by time, at the thorough level**; a miss is written marked
@@ -671,6 +671,9 @@ cargo build --release              # big_bits rebuilds with the tuned values
    now; every tune ends each section with the gate; a rejected fit is still written, marked.
 10. **Tables are measured, under one rule (2026-11-12);** a fit takes the shapes its equation is
     read for.
+11. **Rules 1 to 4 for networks (2026-12-01):** a dispatcher on a network is tuned, accepted and
+    rejected as `CLAUDE.md` states beside the rules for equations (`nn_dispatch.md`, "Rules 1 to
+    4 for networks"); a council's stop is 3%, 2% or 1% by level.
 
 ## Open questions
 

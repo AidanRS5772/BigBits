@@ -437,11 +437,13 @@ pass a pool gate, so a small batch never starts the pool; each input's and each 
 were pruned on the user's word, 2026-12-01), and the pick is the greatest logit among the ways that can run, whatever the weights. The
 shape computed for the pick is the one the engine runs under. With a window, the floors, the
 shapes and the inputs are the cut inputs' batch's. `batch_forms_ns` prices the network's pick
-by that way's equation (`batch_way_ns`). The default network is the M1's, from the clean thorough
-collection of 2026-12-01 (accepted at 0.40% on unseen shapes; the equations 0.22% there, but
-2.30% of the held-out shapes' time, from the NTT batch's one-thread price at 18,000 to 31,000
-limbs). A network picks well only for form sets it was timed on (the batch section's family and
-callers); for other forms the user accepted that risk.
+by that way's equation (`batch_way_ns`). The default network is the M1's thorough tune of
+2026-12-01, ln's chain with a short multiplier (`CHAIN_SHORT`) among its candidates (accepted at
+0.43% on unseen shapes, the equations 0.24%; held out the equations lose 1.06% of the time, from
+the NTT batch's one-thread price past 18,000 limbs; `nn_dispatch.md`, "The re-A/B"). A network
+picks well only for form sets it was timed on (the batch section's family and callers, which
+the section's own fits share since 2026-12-01, `CHAIN_SHORT` among them); for other forms the
+user accepted that risk.
 
 **Products apart** (`BatchPick::Apart`, `fft_batch_apart`; 2026-11-19, the user's say: "add an
 unfused route to the dispatcher but dont attempt to tune it"). A fused output puts every
