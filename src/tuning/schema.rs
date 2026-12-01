@@ -25,6 +25,12 @@ const SERIES_PICK_NET: &[f32] = &include!("series_pick_net.in");
 pub const BATCH_NET: (u16, u16, u16) = (21, 32, 4);
 const BATCH_PICK_NET: &[f32] = &include!("batch_pick_net.in");
 
+/// The division's pick network's widths: its inputs (`utils::div::DIV_NET_INPUTS`, which asserts
+/// it), its hidden units, and its logits (Knuth, BZ, NR and one unused, so the last layer is a
+/// whole vector).
+pub const DIV_NET: (u16, u16, u16) = (12, 32, 4);
+const DIV_PICK_NET: &[f32] = &include!("div_pick_net.in");
+
 const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
 
 // div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
@@ -582,6 +588,31 @@ pub const SCHEMA: &[Section] = &[
             Knob::usize("static_rcp_knuth_nr", "STATIC_RCP_KNUTH_NR_CUTOFF", 36)
                 .doc("rcp_static is Knuth up to this precision and NR above."),
         ],
+    },
+    Section {
+        name: "div_pick",
+        version: 1,
+        // 1: the network's inputs (utils::div::DIV_NET_INPUTS) and widths. A network of other
+        // inputs would be misread, so it falls through.
+        derive: 1,
+        // Apart from `div` so that a change to the network leaves the tables, the sweeps and the
+        // equations BZ's top block reads where they are.
+        after: &["mul", "div"],
+        doc: "div_dyn's and div_rem_dyn's pick past their tables: a small network among Knuth, \
+              Burnikel-Ziegler and Newton-Raphson, trained on measured times.",
+        knobs: &[Knob::new("net", "", Ty::Net { inputs: DIV_NET.0, hidden: DIV_NET.1, outputs: DIV_NET.2 }, DefaultValue::Net(DIV_PICK_NET))
+            .kind(Kind::Net)
+            .doc(
+                "The network that picks a dynamic division's algorithm past div.dyn_small and \
+                 div.dyn_rem_small. The shape (the quotient's and the divisor's widths, the \
+                 remainder, BZ's blocks, NR's products against mul's tiers, where the widths sit \
+                 in their octaves: utils::div::DIV_NET_INPUTS) goes to 32 ReLU units and those to \
+                 a logit an algorithm; the pick is the greatest logit among the algorithms that \
+                 can take the shape, so any finite weights are valid. Trained by the tuner on \
+                 forced divisions' measured times: a council of networks from fixed seeds, the \
+                 timed set grown where they pick differently, and this one trained to copy their \
+                 vote (tuner/sections/div_net.rs).",
+            )],
     },
     Section {
         name: "sqrt",

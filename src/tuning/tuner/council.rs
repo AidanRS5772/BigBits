@@ -74,8 +74,9 @@ pub trait Stack: Sync {
     const SHAPES: &'static str;
     /// The network's logits, its last layer's width.
     const OUTPUTS: usize;
-    /// The thread count's place among the inputs.
-    const THREADS: usize;
+    /// The thread count's place among the inputs; None for a stack whose times the pool can't
+    /// change, which is timed and trained on the pool alone.
+    const THREADS: Option<usize>;
     /// The inputs' names, and their groups in order (the inputs' analysis).
     fn inputs() -> &'static [&'static str];
     fn groups() -> &'static [(&'static str, usize)];
@@ -229,7 +230,7 @@ impl<'s, S: Stack> Clock<'s, S> {
             let shapes: Vec<(S::Id, [bool; K])> = chunk.iter().map(|&c| (cands[c].id, cands[c].can)).collect();
             let pool = self.stack.time_here(level, &shapes, true);
             // On one thread, those the pool can change.
-            let wide: Vec<usize> = (0..chunk.len()).filter(|&i| threads > 1 && cands[chunk[i]].pool).collect();
+            let wide: Vec<usize> = (0..chunk.len()).filter(|&i| modes::<S>(threads) > 1 && cands[chunk[i]].pool).collect();
             let narrow: Vec<(S::Id, [bool; K])> = wide.iter().map(|&i| shapes[i]).collect();
             let stack = self.stack;
             let one = if narrow.is_empty() { Vec::new() } else { on_one_thread(|| stack.time_here(level, &narrow, false)) };
@@ -268,7 +269,9 @@ impl Rows {
 
     fn push<S: Stack>(&mut self, c: &Cand<S::Id>, run: &Run, mode: usize, threads: usize) {
         let mut x = c.x.clone();
-        x[S::THREADS] = S::threads_input(c, if mode == 0 { threads } else { 1 });
+        if let Some(at) = S::THREADS {
+            x[at] = S::threads_input(c, if mode == 0 { threads } else { 1 });
+        }
         self.x.extend(x);
         self.can.extend(c.can);
         let own = |t: f64| if t.is_finite() { S::own(t, run.entry) } else { f64::NAN };
@@ -284,7 +287,7 @@ impl Rows {
     fn of<'a, S: Stack>(cands: &[Cand<S::Id>], shots: impl Iterator<Item = &'a Shot>, threads: usize) -> Rows {
         let mut r = Rows::new(S::inputs().len());
         for s in shots {
-            for mode in 0..if threads > 1 { 2 } else { 1 } {
+            for mode in 0..modes::<S>(threads) {
                 r.push::<S>(&cands[s.cand], &s.runs[mode], mode, threads);
             }
         }
@@ -323,13 +326,25 @@ impl Rows {
     }
 }
 
+// The thread counts a shape's rows are for: the pool's and one thread's, or one row where the
+// pool is one thread or the stack reads no thread count.
+fn modes<S: Stack>(threads: usize) -> usize {
+    if S::THREADS.is_some() && threads > 1 {
+        2
+    } else {
+        1
+    }
+}
+
 // Every candidate of `which`'s rows of inputs, one a thread count.
 fn inputs_of<S: Stack>(cands: &[Cand<S::Id>], which: &[usize], threads: usize) -> (Vec<f32>, Vec<bool>) {
     let (mut x, mut can) = (Vec::new(), Vec::new());
     for &c in which {
-        for t in if threads > 1 { vec![threads, 1] } else { vec![1] } {
+        for t in if modes::<S>(threads) > 1 { vec![threads, 1] } else { vec![1] } {
             let mut row = cands[c].x.clone();
-            row[S::THREADS] = S::threads_input(&cands[c], t);
+            if let Some(at) = S::THREADS {
+                row[at] = S::threads_input(&cands[c], t);
+            }
             x.extend(row);
             can.extend(cands[c].can);
         }
@@ -341,7 +356,7 @@ fn inputs_of<S: Stack>(cands: &[Cand<S::Id>], which: &[usize], threads: usize) -
 // margin of its vote between its two likeliest ways.
 fn splits<S: Stack>(members: &[Mlp], cands: &[Cand<S::Id>], which: &[usize], threads: usize) -> Vec<(bool, f32)> {
     let (x, can) = inputs_of::<S>(cands, which, threads);
-    let per = if threads > 1 { 2 } else { 1 };
+    let per = modes::<S>(threads);
     let (split, vote) = (net::split(members, &x, &can), net::vote(members, &x, &can));
     (0..which.len())
         .map(|i| {
@@ -443,7 +458,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
     let chosen: Vec<usize> = (0..want.min(pick.len())).map(|_| pick.swap_remove(rng.below(pick.len()))).collect();
     let fresh_shots: Vec<Shot> = clock.time(level, &unseen, &chosen, threads, None).into_iter().map(|(cand, runs)| Shot { cand, held: true, runs }).collect();
     let fresh = Rows::of::<S>(&unseen, fresh_shots.iter(), threads);
-    println!("  {} unseen shapes timed in {:.0} s", fresh.len() / if threads > 1 { 2 } else { 1 }, clock.spent);
+    println!("  {} unseen shapes timed in {:.0} s", fresh.len() / modes::<S>(threads), clock.spent);
     let unseen_secs = clock.spent;
     clock.spent = 0.0;
     let mut timed: HashSet<usize> = HashSet::new();
@@ -529,7 +544,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
     }
     println!("time lost by a pick, the decision's own time not counted:");
     show::<S>("timed and held out (half of the timed were chosen where a council split)", &held, &members, &copy);
-    if threads > 1 {
+    if modes::<S>(threads) > 1 {
         show::<S>("  of them on the pool", &held.only(|i| held.mode[i] == 0), &members, &copy);
         show::<S>("  of them on one thread", &held.only(|i| held.mode[i] == 1), &members, &copy);
     }

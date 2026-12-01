@@ -91,7 +91,7 @@ impl Stack for BatchStack {
     const SPAN: (f64, f64) = (64.0, TOP);
     const SHAPES: &'static str = "batches";
     const OUTPUTS: usize = crate::tuning::schema::BATCH_NET.2 as usize;
-    const THREADS: usize = F - 1;
+    const THREADS: Option<usize> = Some(F - 1);
 
     fn inputs() -> &'static [&'static str] {
         &BATCH_NET_INPUTS

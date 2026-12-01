@@ -305,7 +305,11 @@ fn dyn_bz_top_padded(dlen: usize, top: usize) -> bool {
 // div_dyn's and div_rem_dyn's choice for a request (`rem`: with the remainder), by the logical
 // quotient width q_len + 1 and the effective divisor width.
 pub(crate) fn dyn_div_alg(r: &DivisionRequest, rem: bool) -> DivAlg {
-    let (q, d) = (r.q_len + 1, r.d_len);
+    dyn_div_choice(r.q_len + 1, r.d_len, rem)
+}
+
+#[inline(always)]
+fn dyn_div_choice(q: usize, d: usize, rem: bool) -> DivAlg {
     // Knuth without reading an equation where nothing else can run.
     let leaf = k::div::bz();
     if !dyn_div_contested(q, d, leaf) {
@@ -385,6 +389,103 @@ pub(crate) fn dyn_div_best(q: usize, d: usize, rem: bool, eq: &DivEq, mul: &MulE
         best = (DivAlg::BZ, t);
     }
     best
+}
+
+/// The ways the division's pick network picks among, in its logits' order (and the tables').
+#[doc(hidden)]
+pub const DIV_WAYS: [DivAlg; 3] = [DivAlg::Knuth, DivAlg::BZ, DivAlg::NR];
+
+/// The division's pick network's inputs (`div_pick.net`, docs/nn_dispatch.md, "Division"), in
+/// groups: sizes as `plog2`, the remainder 0 or 1, BZ's blocks and NR's products as the drivers
+/// lay them out, and where the quotient and the divisor sit in their octaves. No thread count:
+/// a division's products are the FFT's to 131,066 output limbs, and nothing under them reads the
+/// pool.
+pub const DIV_NET_INPUTS: [&str; 12] = [
+    "q", "d", "n", // size
+    "ratio", // ratio
+    "rem", // remainder
+    "blocks", "top", "depth", // bz
+    "nr_mid", "nr_hi", // nr
+    "q_octave", "d_octave", // transform position
+];
+pub const DIV_NET_GROUPS: [(&str, usize); 6] = [("size", 3), ("ratio", 1), ("remainder", 1), ("bz", 3), ("nr", 2), ("transform position", 2)];
+const DIV_NET_IN: usize = DIV_NET_INPUTS.len();
+const DIV_NET_HIDDEN: usize = crate::tuning::schema::DIV_NET.1 as usize;
+const DIV_NET_OUT: usize = crate::tuning::schema::DIV_NET.2 as usize;
+const _: () = assert!(DIV_NET_IN == crate::tuning::schema::DIV_NET.0 as usize);
+
+/// What the division's pick reads besides the shape: the network and the knobs its inputs are
+/// placed against. Read once per call.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct DivKnobs {
+    pub net: &'static [f32],
+    /// div.bz: BZ's leaf, at or under which a 2/1 block is Knuth.
+    pub bz_leaf: usize,
+    /// mul.fft_mid and mul.dyn_partial_mul: where NR's middle and high products change tier.
+    pub fft_mid: usize,
+    pub partial_mul: usize,
+}
+
+impl DivKnobs {
+    pub fn read() -> Self {
+        DivKnobs { net: k::div_pick::net(), bz_leaf: k::div::bz(), fft_mid: k::mul::fft_mid(), partial_mul: k::mul::dyn_partial_mul() }
+    }
+}
+
+/// The network's inputs for a division of logical quotient width q by d limbs (DIV_NET_INPUTS):
+/// BZ's whole 2/1 blocks, its top block's share of the divisor and the levels from d to the leaf
+/// (`bz_plan`'s layout); NR's reciprocal precision h + 2 (h = q / 2 + 1) against where its
+/// middle and high products leave schoolbook (`DivEq::nr_parts`' tiers).
+#[doc(hidden)]
+#[inline]
+pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV_NET_IN] {
+    use crate::utils::net::{octave, plog2};
+    let (lq, ld) = (plog2(q as u64), plog2(d as u64));
+    let (blocks, top) = ((q - 1) / d, (q - 1) % d + 1);
+    let (mut n, mut depth) = (d, 0u32);
+    while n > kn.bz_leaf.max(2) {
+        n = n.div_ceil(2);
+        depth += 1;
+    }
+    let p = plog2((q / 2 + 3) as u64);
+    [
+        lq,
+        ld,
+        plog2((q - 1 + d) as u64),
+        lq - ld,
+        rem as u8 as f32,
+        plog2(blocks as u64 + 1),
+        top as f32 / d as f32,
+        depth as f32,
+        p - plog2(kn.fft_mid as u64),
+        p - plog2(kn.partial_mul as u64),
+        octave(q as u64),
+        octave(d as u64),
+    ]
+}
+
+/// The ways that can take a division of logical quotient width q by d limbs, in DIV_WAYS' order.
+#[doc(hidden)]
+pub fn dyn_div_ways(q: usize, d: usize, bz_leaf: usize) -> [bool; 3] {
+    DIV_WAYS.map(|alg| dyn_div_can(alg, q, d, bz_leaf))
+}
+
+/// The network's pick for a division of logical quotient width q by d limbs (`rem`: with the
+/// remainder) at explicit knobs (invariant 6): the greatest logit among the algorithms that can
+/// take the shape, so any finite weights are correct.
+#[doc(hidden)]
+#[inline]
+pub fn dyn_div_pick_at(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> DivAlg {
+    let can = dyn_div_ways(q, d, kn.bz_leaf);
+    DIV_WAYS[crate::utils::net::pick::<DIV_NET_IN, DIV_NET_HIDDEN, DIV_NET_OUT, 3>(kn.net, &div_net_inputs(q, d, rem, kn), can)]
+}
+
+/// The live dispatch's choice for a division of logical quotient width q by d limbs (`rem`: with
+/// the remainder), as `div_dyn` and `div_rem_dyn` make it: for the tuner's record of it.
+#[doc(hidden)]
+pub fn dyn_div_live(q: usize, d: usize, rem: bool) -> DivAlg {
+    dyn_div_choice(q, d, rem)
 }
 
 pub(crate) fn rcp_alg_dispatch(precision: usize, knuth_nr_cutoff: usize) -> RcpAlg {

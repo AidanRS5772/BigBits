@@ -490,7 +490,7 @@ impl Stack for SeriesStack {
     const SPAN: (f64, f64) = (4.0, TOP.0);
     const SHAPES: &'static str = "synthetic series";
     const OUTPUTS: usize = crate::tuning::schema::SERIES_NET.2 as usize;
-    const THREADS: usize = THREADS;
+    const THREADS: Option<usize> = Some(THREADS);
 
     fn inputs() -> &'static [&'static str] {
         &Shape::INPUTS

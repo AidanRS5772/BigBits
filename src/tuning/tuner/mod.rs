@@ -58,6 +58,18 @@ const USAGE: &str = "usage: cargo tune <command>
                        equations to, for div_dyn and div_rem_dyn: timings to FILE, and on the half
                        held out the measured time lost by the fitted equations' picks (--refit:
                        fitted now, to the other half) and by the entries themselves
+  division --net [--level L] [--analyze] [--timings FILE]
+                       division's pick network (div_pick.net) for div_dyn and div_rem_dyn past
+                       their tables: a council trained on forced divisions timed over the level's
+                       range (quotients and divisors to 4,096, 8,192 or 16,384 limbs), grown where
+                       it splits, and one network copying its vote; the time its picks lose against
+                       the live dispatch's on held-out and unseen divisions. --analyze, --timings:
+                       as for the series
+  division --net --collect FILE [--level L]
+                       time every division of the level's range into FILE for --timings to read
+  division --net --teach [--level L]
+                       the network trained to the equations' prices with nothing timed, to
+                       target/tuning/div_pick_net.in: the default until a tune
   series [--level L] [--set 'PATH=VALUE;...'] [--timings FILE]
                        the series equations, rect's guard and the table on synthetic series no tune takes:
                        where the equations are read, the measured time lost by the picks under
@@ -174,6 +186,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "division" => {
             let level = ready()?;
+            if switch(rest, "--net") {
+                measure::settle_counts();
+                if switch(rest, "--teach") {
+                    return sections::div_net::teach(level);
+                }
+                match flag(rest, "--collect") {
+                    Some(file) => sections::div_net::collect(level, &PathBuf::from(file))?,
+                    None => sections::div_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
+                }
+                fit_line();
+                return Ok(());
+            }
             let out = flag(rest, "--out").unwrap_or_else(|| "target/tuning/division.tsv".into());
             measure::settle_counts();
             sections::div::division(level, std::path::Path::new(&out), switch(rest, "--refit")).map_err(|e| e.to_string())?;
