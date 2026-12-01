@@ -979,7 +979,8 @@ swept, and the network decides past them, as the series' does past its table.
   products apart's shape) and then the network's pick among the ways that can run
   (`batch_pick.net`, `crate::utils::net::pick`). No mirror: the tuner's facts
   (`batch_facts_at`) read the same `batch_ways`.
-- *The inputs* (`BATCH_NET_INPUTS`, 51 in ten groups): size (the longest, shortest and mean
+- *The inputs* (`BATCH_NET_INPUTS`, 51 in ten groups as built; 21 in eight since the pruning of
+  2026-12-01, below): size (the longest, shortest and mean
   input), counts (inputs, outputs, terms, distinct products), term by term's passes, the shared
   transform (can run, the NTT's, its digits and their octave, terms shifted by whole digits),
   products apart (can run, digits, octave), the window (one or not, its lowest floor), the
@@ -994,12 +995,14 @@ swept, and the network decides past them, as the series' does past its table.
 - *The prices stay.* `BatchEq` still prices each way (`batch_way_ns`): `batch_forms_ns` prices
   the network's pick for a cost model (rect's block length reads it: settled, above), and the
   tuner charges the network against the equations' picks (`LIVE`).
-- *Its own section*, `batch_pick` (version 1, after `batch`), with the one knob `net` (51-32-4).
+- *Its own section*, `batch_pick` (version 1, after `batch`), with the one knob `net` (51-32-4 as
+  built, 21-32-4 since the pruning, the section's `derive` 2).
   Not in `batch`: a new knob there bumps `batch`'s version, which drops the preset's `[batch]`
   (the M1's 52 prices and floors of 2026-11-20), and a thorough `batch` tune heats this fanless
   machine (`tuning_implementation.md`, "What is left", 16). A network's tune is the network's
   alone; `tune batch_pick` times under `batch`'s values.
-- *The default weights* (`src/tuning/batch_pick_net.in`) are **the equations' copy**: `cargo tune
+- *The default weights* (`src/tuning/batch_pick_net.in`) were **the equations' copy** until the
+  thorough collection (since 2026-12-01 its copy, below): `cargo tune
   batch --net --teach` trains the council on the equations' prices for every candidate in range,
   on the pool and on one thread, with nothing timed. On the held-out quarter (3,480 rows) the copy
   picks as the equations do on 92.7% and loses 0.51% of their price (worst 36%, 0.67% of the
@@ -1036,12 +1039,58 @@ in the thorough run, read with `batch.py` on its rows:
   network may pick for forms no tune has timed, and whether the slots stay, is the user's word
   (with the pruning).
 
-**Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running):
+**The thorough collection and analysis (2026-12-01): ACCEPTED, and two questions for the user.**
+`scripts/net_batch.sh batch collect` on mains with nothing else running (checked): 8,703 shapes in
+1,126 s of timing, 6 s of waiting, the reference never over its first, 732 timed again and 80
+left over 10% apart after 3; **the fit probes' passes 2.1% rms apart**. Then `analyze` (948 s,
+835 of them the inputs' councils) and `batch.py` on its rows.
 
-1. `collect` (the thorough range; from the functional run, likely tens of minutes), then
-   `analyze` (no timing): the verdict, and the inputs' table, with `uv run python
-   scripts/nn_tuner/batch.py` for the encodings and each caller's form set held out whole.
-2. The pruning decision (the user's), then the default weights from the same file.
+- *The loop timed every candidate* (round 15, 6,963 shapes in 830 s): at round 14 the council
+  still split on 0.9% of the untimed, over the 0.5% stop, and the cap was not reached. The
+  candidate set, not the stop, ended it: more points drawn would let the stop decide.
+- *Verdict: ACCEPTED*, the copy 0.45% on the unseen and 0.34% of their time.
+- *Against the equations.* Unseen (2,560 rows): the equations 0.22% mean, 0.28% of the time; the
+  vote 0.38%, 0.26%; the copy 0.45%, 0.34%. Held out (3,480 rows, half chosen where a council
+  split): the equations 0.34%, **1.46%** of the time (worst 144%); the copy 0.39%, 0.33%. By
+  mean the equations are as good or better; by time they lose where the network does not.
+- *Where the equations lose*: 14 picks of 16,486 over 30% off, all on one thread at 18,000 to
+  31,000 limbs, all dense sums (four squares, a^2 + ab + b^2, six products in two outputs): the
+  shared transform (the NTT batch past the FFT's reach) at 12 to 25 ms where term by term or
+  products apart take 5 to 10 ms. Those sets lose 6.4% (four squares) and 8.5% (six in two) of
+  their time under the equations, every other set under 1.9%. The NTT batch's one-thread price
+  is short there; rect's pricing reads the same equation.
+- *The inputs* (vote, unseen / held out): full councils 0.35 to 0.39% / 0.32 to 0.36%. No worse
+  alone: counts (0.38 / 0.30), the largest shift (0.36 / 0.30), each term (0.33 / 0.30). All
+  three out together 0.43 / 0.43%: past the full councils, so the confirmation fails. Each input
+  0.40 / 0.33% (past by 0.01 on the unseen). Clearly needed: the pool (1.79%), the shared
+  transform (0.66%), then size, window and apart (0.40 to 0.42%). Inputs that never varied: the
+  shared flag (it can always run), the sixth to eighth terms' slots.
+- *Encodings* (`batch.py`, two seeds, held out / unseen): the summary groups alone (A, 21
+  inputs) 0.34% / 0.39%; with each input 0.36 / 0.41%; with each term 0.35 / 0.39%; all 51
+  0.37 / 0.41%; with the form set 0.34 / 0.43%. The slots add nothing in range.
+- *A form set never seen* (a caller's held out whole): the equations lose 0.00 to 1.01% on it;
+  the summary-only network 0.23 to 8.7% (the Hyper merge worst); all 51 inputs 0.8 to 19%; with
+  each input up to 45%. A network picks well only for forms it has been timed on, and the
+  slots make that worse.
+
+The user's word, before `final`, asked with these numbers: the pruning, answered **"Summary only
+(Recommended)"** (each input's and each term's lengths gone, 51 inputs to 21, past the rule on the
+generalisation evidence); and what a network does for forms no tune has timed, answered **"Accept
+as is"** (the library's own callers are all in the training; other forms take the risk; offered
+beside widening the training with random form sets, and keeping the equations).
+
+**The pruned network** (`batch --net --timings` on the same collection, nothing timed): accepted,
+the copy 0.40% on the unseen and 0.32% of their time (51 inputs: 0.45%, 0.34%); held out (another
+1,740 shapes, as the loop chose differently) the copy 0.37% and 0.26% of the time, the equations
+0.46% and 2.30% (worst 148%); on the pool the copy 0.25%, 0.12% and the equations 0.20%, 0.12%;
+on one thread 0.49%, 0.33% against 0.72%, 3.35%. Peel: past 16,384 limbs a council that timed
+nothing there loses 3.86%, this one 0.20%. It is the default (`src/tuning/batch_pick_net.in`).
+
+**Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running; 1 and
+2 done 2026-12-01):
+
+1. ~~`collect`, then `analyze`~~: done 2026-12-01, above (19 minutes of timing).
+2. ~~The pruning decision, then the default weights from the same file~~: done, above.
 3. `final`: the real tune of `batch_pick` and the A/B against `74a5884`, the batch's items on the
    pool and on one thread and the series' and the transcendentals' on the pool: the first
    measurement that counts the network's own decision against the equations'. Then the user's

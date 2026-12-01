@@ -22,7 +22,7 @@ const SERIES_PICK_NET: &[f32] = &include!("series_pick_net.in");
 /// The batch's pick network's widths: its inputs (`utils::mul::BATCH_NET_INPUTS`, which asserts
 /// it), its hidden units, and its logits (term by term, the shared transform, products apart and
 /// one unused, so the last layer is a whole vector).
-pub const BATCH_NET: (u16, u16, u16) = (51, 32, 4);
+pub const BATCH_NET: (u16, u16, u16) = (21, 32, 4);
 const BATCH_PICK_NET: &[f32] = &include!("batch_pick_net.in");
 
 const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
@@ -424,9 +424,9 @@ pub const SCHEMA: &[Section] = &[
     Section {
         name: "batch_pick",
         version: 1,
-        // 1: the network's inputs (utils::mul::BATCH_NET_INPUTS) and widths. A network of other
-        // inputs would be misread, so it falls through.
-        derive: 1,
+        // 2: the network's inputs (utils::mul::BATCH_NET_INPUTS, 21 since 2026-12-01) and widths.
+        // A network of other inputs would be misread, so it falls through.
+        derive: 2,
         // Apart from `batch` so that a change to the network leaves its prices and floors, which
         // rect's block length reads, where they are.
         after: &["mul", "batch"],
@@ -441,9 +441,9 @@ pub const SCHEMA: &[Section] = &[
         .kind(Kind::Net)
         .doc(
             "The network that picks a component's way past batch.terms_to and batch.sparse_to. \
-             What the decision has worked out (sizes, counts, the shared transform's and products \
-             apart's shapes, windows, each input and term, the thread count where the pool can \
-             matter: utils::mul::BATCH_NET_INPUTS) goes to 32 ReLU units and those to a logit a \
+             What the decision has worked out (sizes, counts, passes, the shared transform's and \
+             products apart's shapes, windows, the largest shift, the thread count where the pool \
+             can matter: utils::mul::BATCH_NET_INPUTS) goes to 32 ReLU units and those to a logit a \
              way; the pick is the greatest logit among the ways that can run, so any finite \
              weights are valid. Trained by the tuner on the batch section's form sets' measured \
              times: a council of networks from fixed seeds, the timed set grown where they pick \

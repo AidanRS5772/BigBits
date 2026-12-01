@@ -71,6 +71,8 @@ def main():
         "all inputs": (SUMMARY + EACH_INPUT + EACH_TERM, False),
         "D all + the set": (SUMMARY + EACH_INPUT + EACH_TERM, True),
     }
+    # A file of a pruned network has no columns for the groups pruned: those encodings are left out.
+    encodings = {k: v for k, v in encodings.items() if all(c in col for c in v[0])}
     train, test, unseen = held == 0, held == 1, held == 2
     print(f"{path.name}: {len(rows)} rows ({train.sum()} trained on, {test.sum()} held out, {unseen.sum()} unseen)")
     for label, sel in (("held out", test), ("unseen", unseen)):
@@ -92,13 +94,13 @@ def main():
             continue
         eq = data(SUMMARY, on)
         line = [f"eq {100 * lost(eq.cur, eq)['mean']:5.2f}%"]
-        for name in ("A summary", "B + each input", "C + each term", "all inputs"):
+        for name in [n for n in ("A summary", "B + each input", "C + each term", "all inputs") if n in encodings]:
             cols, _ = encodings[name]
             model, obj = nnlib.fit(data(cols, train & ~on), (32,), "soft", seed=0)
             line.append(f"{name.split()[0]} {100 * nnlib.evaluate(model, obj, data(cols, on))[0]['mean']:5.2f}%")
         print(f"  {s:2} {SETS[s]:14} {on.sum():5} rows  " + "  ".join(line))
     print("by mode (held out, the equations | a network on all inputs, seed 0):")
-    cols, _ = encodings["all inputs"]
+    cols, _ = encodings.get("all inputs", encodings["A summary"])
     model, obj = nnlib.fit(data(cols, train), (32,), "soft", seed=0)
     for m_, label in ((0, "pool"), (1, "one thread")):
         sel = test & (mode == m_)

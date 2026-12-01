@@ -1151,8 +1151,10 @@ batch"):
   its replay of the clean collection the same to the bit.
 - `batch_pick.net` (its own section, so `[batch]` keeps its M1 values): `batch_decide` is
   `batch_ways` and a network's pick; `BatchEq` prices each way still (`batch_way_ns`) for
-  `batch_forms_ns` and the tuner's baseline. Its default is the equations' copy (`--teach`,
-  92.7% of their picks held out), as nothing could be timed (on battery).
+  `batch_forms_ns` and the tuner's baseline. Its default was the equations' copy (`--teach`,
+  92.7% of their picks held out), as nothing could be timed (on battery); on 2026-12-01 the
+  clean thorough collection's copy on the 21 summary inputs (the user's pruning), accepted at
+  0.40% on the unseen.
 - `scripts/net_batch.sh STACK STEP` in place of `scripts/series_net_batch.sh`; the series A/B's
   worktree removed; `bin_split.dyn_wake_ns` removed, the preset's `[bin_split]` carried to
   version 5 by hand and `[series]`'s upstream hash moved to match (the knob was read by
@@ -1527,6 +1529,10 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
   pricing); then "just go ahead and find the best way to impliment the tuner for the batch
   engine and go ahead and clean up and conclude any other work that is needed from the
   previous".
+- The batch's network (2026-12-01), shown the clean thorough run (the summary inputs as good in
+  range and best on a form set never timed; the equations better by mean, worse by time on one
+  thread): the pruning "Summary only (Recommended)", and for forms no tune has timed "Accept as
+  is".
 - Rect's powers (2026-11-20), shown the zero-skipping chain and the rounds timed alone, the
   rounds losing for a short x: "skip zeros and fully use the batch multiplier"; and while it
   was built, "impliment the zero limb optimization and the batch multiplier compleatly".

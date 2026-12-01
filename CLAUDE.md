@@ -67,7 +67,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series or batch
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network, built on the equations' copy and waiting on its timing; rules 1-4 for networks, proposed |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network, tuned on 21 inputs and waiting on its final tune and A/B; rules 1-4 for networks, proposed |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -274,11 +274,12 @@ word.
 - **Rect's block length prices its rounds by the batch's equations** (`batch_forms_ns`, all of
   `BatchEq`), so the batch's fits stay while rect's length is decided by equations, whatever
   picks the batch (settled 2026-11-30: the user deferred rect's length; `docs/nn_dispatch.md`).
-- **The batch's network is the equations' copy** (`src/tuning/batch_pick_net.in`, `cargo tune
-  batch --net --teach`: 92.7% of their picks on held-out shapes, nothing timed) until its timing
-  runs: `scripts/net_batch.sh batch collect`, `analyze`, then the user's pruning and `final`
-  (`docs/nn_dispatch.md`, "The batch"). The preset has no `[batch_pick]`; every target runs the
-  default.
+- **The batch's network** (`src/tuning/batch_pick_net.in`, 21 inputs after the user's pruning)
+  is the clean thorough collection's copy of 2026-12-01, accepted at 0.40% on unseen shapes. It
+  picks well only for the form sets it was timed on (a caller's set held out cost 0.2-19%, the
+  equations 0-1%); the user accepted that for forms no tune has timed. Owed: `final` (the tune
+  and the A/B against `74a5884`) and the user's word on the preset, which has no `[batch_pick]`
+  (`docs/nn_dispatch.md`, "The batch").
 - The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
   x86 runs on. `batch_mul_dyn`
   spends about 0.13 µs a call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past

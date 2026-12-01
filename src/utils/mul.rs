@@ -10046,8 +10046,9 @@ fn batch_way_ns<const I: usize, const O: usize>(ways: &BatchWays<I, O>, kn: &Bat
 
 /// The batch's pick network's inputs (`batch_pick.net`, docs/nn_dispatch.md, "The batch"), in
 /// groups: what a component's decision has worked out already, as `plog2` of sizes, counts as
-/// they are, flags 0 or 1. A large set to be pruned after a tune's analysis (the user's way).
-pub const BATCH_NET_INPUTS: [&str; 51] = [
+/// they are, flags 0 or 1. Pruned from 51 on the thorough run of 2026-12-01 (the user's word):
+/// each input's and each term's lengths added nothing in range and cost a form set never timed.
+pub const BATCH_NET_INPUTS: [&str; 21] = [
     "longest", "shortest", "mean", // size
     "inputs", "outputs", "terms", "products", // counts
     "pass_whole", "pass_bits", // passes
@@ -10055,13 +10056,9 @@ pub const BATCH_NET_INPUTS: [&str; 51] = [
     "apart", "apart_digits", "apart_octave", // apart
     "windowed", "floor", // window
     "shift", // shift
-    "in0", "in1", "in2", "in3", "in4", "in5", // each input
-    "t0_long", "t0_ratio", "t0_shift", "t1_long", "t1_ratio", "t1_shift", "t2_long", "t2_ratio", "t2_shift", "t3_long", "t3_ratio",
-    "t3_shift", "t4_long", "t4_ratio", "t4_shift", "t5_long", "t5_ratio", "t5_shift", "t6_long", "t6_ratio", "t6_shift", "t7_long",
-    "t7_ratio", "t7_shift", // each term
     "threads", // pool
 ];
-pub const BATCH_NET_GROUPS: [(&str, usize); 10] = [
+pub const BATCH_NET_GROUPS: [(&str, usize); 8] = [
     ("size", 3),
     ("counts", 4),
     ("passes", 2),
@@ -10069,16 +10066,12 @@ pub const BATCH_NET_GROUPS: [(&str, usize); 10] = [
     ("apart", 3),
     ("window", 2),
     ("shift", 1),
-    ("each input", 6),
-    ("each term", 24),
     ("pool", 1),
 ];
 const BATCH_NET_IN: usize = BATCH_NET_INPUTS.len();
 const BATCH_NET_HIDDEN: usize = crate::tuning::schema::BATCH_NET.1 as usize;
 const BATCH_NET_OUT: usize = crate::tuning::schema::BATCH_NET.2 as usize;
 const _: () = assert!(BATCH_NET_IN == crate::tuning::schema::BATCH_NET.0 as usize);
-// The inputs and the terms a network reads one by one, the longest first.
-const BATCH_NET_EACH: (usize, usize) = (6, 8);
 
 // Whether a way of the component can pass a pool gate: the FFT's handed points past
 // `batch.fft_par`, or the NTT's span or a product's past `mul.ntt_par`. Only then is the pool's
@@ -10105,18 +10098,16 @@ fn batch_net_inputs<const I: usize, const O: usize>(
 ) -> [f32; BATCH_NET_IN] {
     use crate::utils::net::{octave, plog2};
     let mut x = [0.0f32; BATCH_NET_IN];
-    let (mut lens, mut n, mut sum, mut shortest, mut shift) = ([0usize; I], 0, 0usize, usize::MAX, 0u64);
-    let mut read = [false; I];
+    let (mut read, mut shift) = ([false; I], 0u64);
     for k in 0..O {
         for &(a, b, c) in live.of(k) {
             (read[a], read[b], shift) = (true, true, shift.max(c.sh));
         }
     }
+    let (mut n, mut sum, mut shortest) = (0, 0usize, usize::MAX);
     for i in (0..I).filter(|&i| read[i]) {
-        (lens[n], n, sum, shortest) = (live.lens[i], n + 1, sum + live.lens[i], shortest.min(live.lens[i]));
+        (n, sum, shortest) = (n + 1, sum + live.lens[i], shortest.min(live.lens[i]));
     }
-    let lens = &mut lens[..n];
-    lens.sort_unstable_by(|a, b| b.cmp(a));
     let size = |v: usize| plog2(v as u64);
     let more = |v: f64| plog2(v as u64 + 1);
     x[0..3].copy_from_slice(&[size(ways.longest), size(shortest), size(sum / n.max(1))]);
@@ -10135,25 +10126,6 @@ fn batch_net_inputs<const I: usize, const O: usize>(
     }
     let low = floor.iter().copied().max().unwrap_or(0);
     x[17..20].copy_from_slice(&[(low > 0) as u8 as f32, more(low as f64), more(shift as f64 / 64.0)]);
-    for (j, &l) in lens.iter().take(BATCH_NET_EACH.0).enumerate() {
-        x[20 + j] = more(l as f64);
-    }
-    // Each term: its longer operand, the two's ratio and its shift in limbs, the largest first.
-    let mut terms = [(0usize, 0usize, 0u64); 64];
-    let mut t = 0;
-    for k in 0..O {
-        for &(a, b, c) in live.of(k) {
-            if t < terms.len() {
-                let (la, lb) = (live.lens[a], live.lens[b]);
-                (terms[t], t) = ((la.max(lb), la.min(lb), c.sh), t + 1);
-            }
-        }
-    }
-    let terms = &mut terms[..t];
-    terms.sort_unstable_by(|p, q| (q.0 + q.1).cmp(&(p.0 + p.1)));
-    for (j, &(hi, lo, sh)) in terms.iter().take(BATCH_NET_EACH.1).enumerate() {
-        x[26 + 3 * j..29 + 3 * j].copy_from_slice(&[size(hi), size(hi) - size(lo), more(sh as f64 / 64.0)]);
-    }
     x[BATCH_NET_IN - 1] = if batch_net_pool(ways, kn) { plog2(threads() as u64) } else { 0.0 };
     x
 }

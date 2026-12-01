@@ -431,15 +431,17 @@ among term by term, the shared transform (the FFT batch while its shape is sound
 batch while its is: soundness, not a choice) and, for a component in full with an output of two
 terms or more, its products apart ("Products apart"). `batch_ways` works out what each way needs
 once (the counts the floors read, term by term's counts, the shared and apart shapes); the
-network's 51 inputs are drawn from it (`BATCH_NET_INPUTS`: sizes, counts, passes, the shared and
-apart shapes' digits, windows, the largest shift, each input's and each term's lengths, and the
-thread count, read only where a way can pass a pool gate, so a small batch never starts the
-pool), and the pick is the greatest logit among the ways that can run, whatever the weights. The
+network's 21 inputs are drawn from it (`BATCH_NET_INPUTS`: sizes, counts, passes, the shared and
+apart shapes' digits, windows, the largest shift, and the thread count, read only where a way can
+pass a pool gate, so a small batch never starts the pool; each input's and each term's lengths
+were pruned on the user's word, 2026-12-01), and the pick is the greatest logit among the ways that can run, whatever the weights. The
 shape computed for the pick is the one the engine runs under. With a window, the floors, the
 shapes and the inputs are the cut inputs' batch's. `batch_forms_ns` prices the network's pick
-by that way's equation (`batch_way_ns`). The default network is the equations' copy (`cargo
-tune batch --net --teach`, 92.7% of their picks on held-out shapes, 0.51% over their price) until
-a tune's replaces it.
+by that way's equation (`batch_way_ns`). The default network is the M1's, from the clean thorough
+collection of 2026-12-01 (accepted at 0.40% on unseen shapes; the equations 0.22% there, but
+2.30% of the held-out shapes' time, from the NTT batch's one-thread price at 18,000 to 31,000
+limbs). A network picks well only for form sets it was timed on (the batch section's family and
+callers); for other forms the user accepted that risk.
 
 **Products apart** (`BatchPick::Apart`, `fft_batch_apart`; 2026-11-19, the user's say: "add an
 unfused route to the dispatcher but dont attempt to tune it"). A fused output puts every

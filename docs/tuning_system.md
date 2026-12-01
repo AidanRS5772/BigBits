@@ -338,9 +338,8 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   derive a runtime purely from other algorithms' models**: of the first 25 decisions tried that
   way, one held.
 - *Several inputs, the series' entry and the batch's pick: a network* (the series since
-  2026-11-23, the batch since 2026-11-30 as `batch_pick.net`, its default the equations' copy
-  until its timing runs; division and products are to follow, `nn_dispatch.md`). Both are tuned
-  by `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
+  2026-11-23, the batch since 2026-11-30 as `batch_pick.net`, on 21 inputs; division and products
+  are to follow, `nn_dispatch.md`). Both are tuned by `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
   to 32 ReLU units to a logit an algorithm, the greatest among those that can sum the range. A
   tune trains a council of eight from fixed seeds on the synthetic family's measured times,
   grows the timed set where they pick differently until they split on under 2%, 1% or 0.5% of
