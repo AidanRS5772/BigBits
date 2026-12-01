@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-BigBits is a Rust 2021 crate for big integer and big float arithmetic. Core source lives in `src/`. `CLAUDE.md` is the map of the repository and its working rules, and `docs/` holds the reference for each area. The low-level limb-buffer algorithms are in `src/utils/`, using little-endian `Vec<u64>` buffers where index `0` is the least significant limb. Public number types and shared traits live in `src/bit_nums/`. Tests are organized under `src/tests/` and are included from `src/lib.rs` with `#[cfg(test)]`. Criterion benchmarks live in `benches/`. Helper research/tuning scripts are in `scripts/`, with Python utilities under `scripts/python/`.
+BigBits is a Rust 2021 crate for big integer and big float arithmetic. Core source lives in `src/`. `CLAUDE.md` is the map of the repository and its working rules, and `docs/` holds the reference for each area. The low-level limb-buffer algorithms are in `src/utils/`, using little-endian `Vec<u64>` buffers where index `0` is the least significant limb. The NTT's transform core is the `bigbits-ntt` crate, in its own repository (github.com/AidanRS5772/bigbits-ntt), which `Cargo.toml` pins to one commit; its tests run in its own checkout. Public number types and shared traits live in `src/bit_nums/`. Tests are organized under `src/tests/` and are included from `src/lib.rs` with `#[cfg(test)]`. Criterion benchmarks live in `benches/`. Helper research/tuning scripts are in `scripts/`, with Python utilities under `scripts/python/`.
 
 ## Build, Test, and Development Commands
 

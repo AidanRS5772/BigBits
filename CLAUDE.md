@@ -11,6 +11,7 @@ cargo build
 cargo test --lib                              # debug; never judge by --release (see Testing)
 cargo test --lib --features tune              # adds the tuner's tests and the random-knob test
 cargo test test_mul                           # one module; test_mul::<name> for one test
+cargo test --manifest-path ../bigbits-ntt/Cargo.toml   # the NTT crate's own tests, on its checkout
 cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
@@ -35,6 +36,7 @@ scripts/coverage.sh                           # needs cargo-llvm-cov
 
 ```
 src/utils/       raw limb-buffer arithmetic: mul, div, sqrt, series, trans, consts, verify
+../bigbits-ntt/  the NTT crate's checkout; a build here uses the commit Cargo.toml pins, not this folder
 src/tuning/      performance knobs: schema, resolver, file format; tuner/ (tune builds only)
 build.rs         generates knob accessors from the schema, the target's preset and the machine's file
 presets/         aarch64.toml (the M1's tune, for every aarch64 target); local.toml (gitignored)
@@ -87,7 +89,8 @@ harnesses still run in a worktree at `faa9971`.
   never `rayon::join`: it runs in turn on one thread and marks its branches. Any other construct
   (`par_iter`, a scope's spawn) wraps each task in `utils::section` and checks the thread count
   itself. A gate asks `utils::in_section()`, never `rayon::current_thread_index()`
-  (`docs/parallel.md`).
+  (`docs/parallel.md`). `bigbits-ntt` alone has a `join` of its own, with the one-thread rule
+  and no mark.
 - A product or quotient into an exactly sized output returns its overflow limb; a wider output
   stores it and returns 0.
 - Exact operations give the same bits under every tuning. Approximate ones (series, exp, ln, AGM,
@@ -106,7 +109,9 @@ harnesses still run in a worktree at `faa9971`.
 - **`mul.rs`** — schoolbook (asm rows) → Karatsuba → FFT (`rustfft`, 16-bit balanced digits,
   dynamic only) → NTT (three primes, CRT). Also squares, high products (`hi_*`, within an ulp or
   a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
-  checked (fold check, residues in debug) and redone on the NTT when a check fails. The four
+  checked (fold check, residues in debug) and redone on the NTT when a check fails. The NTT's
+  transform core is the `bigbits-ntt` crate (below); `mul.rs` gives it scratch and the pool
+  gates (`ntt_gates`) and turns its residues into limbs. The four
   `FFT_*16BIT_CUTOFF` limits in `utils/mod.rs` are soundness limits under a compile-time assert,
   never knobs. `batch_mul_dyn` and `batch_mul_static<N>` compute several quadratic forms of
   several inputs (signed sums of shifted products): they split a call into components that share
@@ -121,6 +126,12 @@ harnesses still run in a worktree at `faa9971`.
   their transforms on rayon past `batch.fft_par` and `mul.ntt_par`), each have a per-call
   soundness predicate (`fft_batch_sound`, `ntt_batch_sound`), a limit like the four, past which
   they go term by term.
+- **`bigbits-ntt`** (its own repository, github.com/AidanRS5772/bigbits-ntt) — the primes and their Montgomery field (asm kernels), twiddle tables
+  and their per-thread cache, `ntt` (radix 2, 3 and 5), one prime's convolution, the CRT
+  (`ScaledCrt`) and the size search. No entry, no scratch of its own, no knob: the pool gates
+  come in as a `Gates` value. A shared BigBits helper it needs is recreated in it, never
+  imported (the user, 2026-11-20). Being reworked by the user toward publishing
+  (`docs/mul.md`, "The NTT").
 - **`verify.rs`** — linear-time product checks by residues mod the NTT primes.
 - **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth,
   Burnikel–Ziegler and Newton–Raphson. A call is preflight, dispatch, then a prepared driver; NR
@@ -345,6 +356,11 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   the tuner and the random-knob test only. Never change a knob while a library call runs.
 - `_bench_internals` — exposes utils internals to Criterion. Not for non-bench code.
 - `_fft_cutoffs` — enables the long FFT soundness test.
+- `bigbits-ntt` is a git dependency pinned to one commit (`rev` in `Cargo.toml`): cargo builds
+  its own fetched copy, never the checkout at `../bigbits-ntt`, so a change to the crate reaches
+  a build here only once it is pushed and the `rev` moved. Building against the checkout while
+  working on both is a `[patch]` that is never committed (`docs/mul.md`, "The NTT"). It builds
+  under this manifest's profiles.
 - `build.rs` layers the schema's defaults, then `presets/<arch>-<os>.toml` (else `<arch>.toml`),
   then the file `BIGBITS_TUNING` names (`presets/local.toml` through `.cargo/config.toml`). Delete
   `presets/local.toml` to build with the preset again.

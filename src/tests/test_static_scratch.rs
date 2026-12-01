@@ -6,6 +6,7 @@ use crate::tuning::resolved;
 use crate::utils::consts::consts::{ln2_static_sum, pi_static_sum};
 use crate::utils::div::*;
 use crate::utils::mul::*;
+use bigbits_ntt::{find_max_ntt_size, find_ntt_size, NTTPrime, P1, P2, P3};
 use crate::utils::series::*;
 use crate::utils::sqrt::*;
 use crate::utils::trans::*;

@@ -4,6 +4,7 @@
 //! fft_batch_mul_raw, as the other FFT entries' is through theirs.
 use super::{fft_worst_operand, mul_ref, rand_nonzero_vec, structured_vec, FFT_WORST_KINDS};
 use crate::utils::mul::*;
+use bigbits_ntt::find_max_ntt_size;
 use crate::utils::utils::inc_buf;
 use crate::utils::verify::Residues;
 use crate::utils::{CapacityError, FFT_COEF_ROOM, FFT_FOLD_TRIGGER, NTT_COEF_ROOM};

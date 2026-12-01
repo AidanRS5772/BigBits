@@ -38,7 +38,7 @@ The dispatcher picks among these tiers using 2D boundaries over the `(long_len, 
 2. **Schoolbook** multiplication uses an assembly inner loop.
 3. **Karatsuba** is recursive, and it splits unbalanced operands into chunks.
 4. **FFT** is a real-valued FFT via `rustfft` (dynamic path only).
-5. **NTT** uses Montgomery arithmetic over three NTT-friendly primes, recombines the results with CRT, and supports radix-2/3/5 butterflies. Large transforms run in parallel with Rayon.
+5. **NTT** uses Montgomery arithmetic over three NTT-friendly primes, recombines the results with CRT, and supports radix-2/3/5 butterflies. Large transforms run in parallel with Rayon. Its transforms, twiddle tables and CRT are a crate of their own, [`bigbits-ntt`](https://github.com/AidanRS5772/bigbits-ntt).
 
 Squaring, high products and middle products are also available. The middle products drive Newton–Raphson refinement.
 

@@ -17,7 +17,12 @@ dynamic NTT's. The interface is in `utils/mod.rs`.
 
 Two rules keep these true:
 
-- **A two-way split is `utils::join`, never `rayon::join`.**
+- **A two-way split is `utils::join`, never `rayon::join`.** The one exception is inside
+  `bigbits-ntt` (its own repository), which names nothing of BigBits' and has a `join` of its
+  own: rayon's, in turn on a pool of one thread, with no mark. Its branches are a convolution's
+  two forward transforms and a radix-3 or radix-5 step's sub-transforms, and nothing under them
+  asks `in_section()` (its two readers are in `series.rs`). Code there that came to call back
+  into BigBits would need the mark.
 - **Any other construct wraps each task in `section` and checks the thread count itself.** There
   are four: `for_each_slot`'s `par_iter` (exp's and ln's chunks, behind `chunks_par`, which
   reads the thread count), `theta_flow_dyn`'s `rayon::scope` (behind the plan's worker count),
@@ -80,7 +85,8 @@ left").
 
 `join` runs its branches in turn, where it is, on a pool of one thread. rayon's own join started
 outside a one-thread pool hands the call to the lone worker and waits, which is what the NTT's
-and the constants' joins did: their gates read sizes, not the thread count. π's build went
+and the constants' joins did: their gates read sizes, not the thread count. The NTT crate's own
+`join` keeps the rule. π's build went
 further and ran its series on that worker beside the root on the caller. The series' trees,
 exp's and ln's chunks and theta's dataflow already read the thread count.
 

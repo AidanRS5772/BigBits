@@ -1041,6 +1041,39 @@ gain was the hand-off, and it spreads wide work one branch a thread a heartbeat,
 
 What it leaves open is item 17 of "What is left".
 
+### The NTT's transform core in a crate of its own (2026-11-20)
+
+Not a tune: no knob value, equation, table or dispatch rule changed. The first step of the
+user's plan to rework the NTT and publish it: the primes and their field, the tables, the
+transforms, one prime's convolution, the CRT and the size search left `mul.rs` for the
+`bigbits-ntt` crate (`mul.md`, "The NTT"), in four commits. The first made them a module that
+names nothing of the rest (`a8336d6`); the second lifted that module out unchanged as a
+workspace member (`9713045`); the third moved it to a repository of its own (`f95f965`; the
+crate's first commit is `cd347b8`), taken by path; the fourth pinned it to the commit published
+at github.com/AidanRS5772/bigbits-ntt (`fe508c3`), so a commit here names the crate it was built
+with. A submodule was passed over: git's own manual advises against several worktrees of a
+superproject.
+
+- **The three pool gates** (`mul.ntt_par`, `mul.ntt_par_radix3`, `mul.ntt_par_radix5`) reach
+  the transforms as a `Gates` value, which `mul::ntt_gates` builds from the knobs. The knobs,
+  their sweeps and the scratch they size are as they were.
+- **`join`** is the crate's own copy, on the user's rule that a shared helper the core needs is
+  recreated in it: rayon's, in turn on one thread, without the section mark.
+
+What was checked, and what was not. The first commit: the debug suite (674 tests), and every
+output hash as on the tree before, for `tuning_bias`'s 269 items and for 24 calls of the NTT
+entries themselves (products to 200,000 limbs, squares, middle products, the static entries, the
+NTT batch), on the pool and on one thread. Its times on the pool were 1.002 of the tree
+before over those 24 (geometric mean, each within 4%), read while another session's jobs held
+the four performance cores; on one thread the same runs drifted by 50% from first to last and
+say nothing. The last commit (the crate pinned, `7a3c8be`): the debug suite (668 tests, six
+having gone to the crate), the `tune` feature's (682), the two thread tests, the crate's own six
+on AArch64 and on x86-64 under Rosetta, and the same hashes again, all 293, in both modes. Not
+run: this tree's whole suite under the schema's defaults (Rosetta), and any timing across the
+crate's boundary, the machine not being free. If a time has moved, look first at inlining across
+that boundary in a profile without fat LTO, and at the gates, which a transform read as
+constants and now takes as arguments.
+
 ### Neural networks for the equations, explored (2026-11-20)
 
 Not a tune and not built: the user's plan to put small classifiers in place of the fitted
@@ -1185,6 +1218,14 @@ of 2026-12-01"). Done before the merge, on `nn_tuner`:
 - `CHAIN_SHORT` among `batch::CALLERS` and the sparse floor's sets (rule 7), for the section's
   next tune; the pick network's candidates are drawn as before.
 - The batch section rests before each fit after its light ones ("What is left", 16).
+
+Then `master` (`69ef23d`, the NTT core moved to the `bigbits-ntt` crate) merged into `nn_tuner`,
+and `master` fast-forwarded to the merge. One conflict, this file's (both sides added dated
+records); `mul.rs`, `test_batch.rs` and the other docs merged on their own, the batch network's
+code untouched by the crate's move. Checked on the merge: the debug suite (670), the `tune`
+feature's (685, 1 ignored), the two thread tests, **the whole suite under the schema's defaults
+on Rosetta (670)**, which the crate's move had not run, every example and the bias bench
+building. No timing: the A/Bs of both pieces stand on their own bases.
 
 ## Lessons
 

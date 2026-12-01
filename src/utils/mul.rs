@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use crate::tuning::k;
+use bigbits_ntt::*;
 use crate::utils::verify::Residues;
 use crate::utils::{utils::*, *};
 use core::task;
@@ -10,9 +11,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::ffi::c_short;
-use std::marker::PhantomData;
 use std::ops::*;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::thread::LocalKey;
 
 #[cfg(target_arch = "x86_64")]
@@ -2663,885 +2663,20 @@ fn fft_entry_impl(
 }
 
 //NTT MULTIPLICATION
+//
+// The transforms, their tables, one prime's convolution and the CRT are the bigbits-ntt crate
+// (its own repository, pinned in Cargo.toml). What is here gives them scratch and the pool
+// gates, and turns their residues into limbs.
 
-const NTT_RADIX_CNT: usize = 3;
-
-const NTT_RADIX: [usize; NTT_RADIX_CNT] = [2, 3, 5];
-
-pub(crate) const fn exp_cnt(mut p: u64) -> [usize; NTT_RADIX_CNT] {
-    let mut exp = [0; NTT_RADIX_CNT];
-    let mut idx = 0;
-    while idx < NTT_RADIX_CNT {
-        let q = NTT_RADIX[idx] as u64;
-        while p % q == 0 {
-            exp[idx] += 1;
-            p /= q;
-        }
-        idx += 1;
-    }
-    return exp;
-}
-
-pub(crate) const fn neg_inv_mod_2_64(p: u64) -> u64 {
-    let mut x: u64 = 1;
-    while x.wrapping_mul(p) != u64::MAX {
-        let mut tmp = x.wrapping_mul(p);
-        tmp = tmp.wrapping_add(2);
-        x = x.wrapping_mul(tmp);
-    }
-    return x;
-}
-
-pub(crate) const fn split_mul(a: u64, b: u64) -> (u64, u64) {
-    const MASK: u64 = (1 << 32) - 1;
-    let a0 = a & MASK;
-    let a1 = a >> 32;
-    let b0 = b & MASK;
-    let b1 = b >> 32;
-    let mut r11 = a1 * b1;
-    let mut r00 = a0 * b0;
-    let r10 = a1 * b0;
-    let r01 = a0 * b1;
-    let (mid_sum, c0) = r10.overflowing_add(r01);
-    r11 += mid_sum >> 32;
-    if c0 {
-        r11 += 1 << 32;
-    }
-    let (lo_sum, c1) = r00.overflowing_add(mid_sum << 32);
-    r00 = lo_sum;
-    if c1 {
-        r11 += 1;
-    }
-    (r11, r00)
-}
-
-pub(crate) const fn mod_mul(a: u64, b: u64, p: u64) -> u64 {
-    const MASK: u64 = (1 << 32) - 1;
-    let d = p << 1;
-    let (mut hi, mut lo) = split_mul(a, b);
-    hi = (hi << 1) | (lo >> 63);
-    lo <<= 1;
-    let n1 = lo >> 32;
-    let n0 = lo & MASK;
-    let d1 = d >> 32;
-    let d0 = d & MASK;
-
-    let mut q = hi / d1;
-    let mut r = hi % d1;
-    let mut c0 = q * d0;
-    let mut c1 = (r << 32) + n1;
-    if c0 > c1 {
-        q -= 1;
-        if d < (c0 - c1) {
-            q -= 1;
-        }
-    }
-    q &= MASK;
-
-    let rem = (hi << 32).wrapping_add(n1).wrapping_sub(q.wrapping_mul(d));
-    q = rem / d1;
-    r = rem % d1;
-    c0 = q * d0;
-    c1 = (r << 32) + n0;
-    if c0 > c1 {
-        q -= 1;
-        if d < (c0 - c1) {
-            q -= 1;
-        }
-    }
-    q &= MASK;
-
-    (rem << 32).wrapping_add(n0).wrapping_sub(q.wrapping_mul(d)) >> 1
-}
-
-pub(crate) trait NTTPrime: Send + Sync {
-    const P: u64;
-    const EXP: [usize; NTT_RADIX_CNT] = exp_cnt(Self::P - 1);
-    // The largest transform the prime has: every radix to the power it divides P - 1 by.
-    const MAX_SIZE: u64 = {
-        let (mut n, mut idx) = (1u64, 0);
-        while idx < NTT_RADIX_CNT {
-            n *= (NTT_RADIX[idx] as u64).pow(Self::EXP[idx] as u32);
-            idx += 1;
-        }
-        n
-    };
-    const R: u64 = (u64::MAX % Self::P) + 1;
-    const P_INV: u64 = neg_inv_mod_2_64(Self::P);
-    const R_SQR: u64 = mod_mul(Self::R, Self::R, Self::P);
-    const R_CUB: u64 = mod_mul(Self::R, Self::R_SQR, Self::P);
-}
-
-// MIN_EXP = [46, 3, 2]
-pub(crate) struct P1;
-impl NTTPrime for P1 {
-    const P: u64 = 5937362789990400001;
-    // 2^46 * 3^3 * 5^5 + 1
-}
-
-pub(crate) struct P2;
-impl NTTPrime for P2 {
-    const P: u64 = 8122312296706867201;
-    // 19 * 2^46 * 3^5 * 5^2 + 1
-}
-
-pub(crate) struct P3;
-impl NTTPrime for P3 {
-    const P: u64 = 7552325468867788801;
-    // 53 * 2^46 * 3^4 * 5^2 + 1
-}
-
-// A kernel on this architecture: its asm on x86-64 and AArch64, the portable form elsewhere.
-macro_rules! by_arch {
-    ($x86:ident, $aarch:ident, $plain:ident($($arg:expr),*)) => {{
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            $x86($($arg),*)
-        }
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            $aarch($($arg),*)
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            $plain($($arg),*)
-        }
-    }};
-}
-
-#[repr(transparent)]
-#[derive(Debug)]
-pub(crate) struct Montgomery<P: NTTPrime> {
-    val: u64,
-    _phantom: PhantomData<P>,
-}
-
-#[cfg(target_arch = "x86_64")]
+// The transforms' pool gates at this build's knobs: `mul.ntt_par`, `mul.ntt_par_radix3` and
+// `mul.ntt_par_radix5`. A transform and the scratch sized for it take the same ones.
 #[inline(always)]
-unsafe fn reduce_x86(t: u128, p: u64, p_inv: u64) -> u64 {
-    let t_lo = t as u64;
-    let t_hi = (t >> 64) as u64;
-
-    let val: u64;
-
-    core::arch::asm!(
-        // m = t_lo * p_inv mod 2^64
-        "mov {m}, {t_lo}",
-        "imul {m}, {p_inv}",
-
-        // rdx:rax = m * p
-        "mov rax, {m}",
-        "mul {p}",
-
-        // rdx = high(m*p) + t_hi + carry(low(m*p) + t_lo)
-        "add rax, {t_lo}",
-        "adc rdx, {t_hi}",
-
-        // conditional subtract p
-        "mov {tmp}, rdx",
-        "sub {tmp}, {p}",
-        "cmovnc rdx, {tmp}",
-
-        m = out(reg) _,
-        tmp = out(reg) _,
-
-        t_lo = in(reg) t_lo,
-        t_hi = in(reg) t_hi,
-        p = in(reg) p,
-        p_inv = in(reg) p_inv,
-
-        out("rax") _,
-        out("rdx") val,
-
-        options(nostack, nomem, pure),
-    );
-
-    val
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn reduce_aarch(t: u128, p: u64, p_inv: u64) -> u64 {
-    let t_lo = t as u64;
-    let t_hi = (t >> 64) as u64;
-
-    let val: u64;
-
-    core::arch::asm!(
-        // m = t_lo * p_inv mod 2^64
-        "mul {m}, {t_lo}, {p_inv}",
-
-        // mp_lo = low64(m * p)
-        // mp_hi = high64(m * p)
-        "mul {mp_lo}, {m}, {p}",
-        "umulh {mp_hi}, {m}, {p}",
-
-        // val = t_hi + mp_hi + carry(t_lo + mp_lo)
-        "adds {mp_lo}, {mp_lo}, {t_lo}",
-        "adc {val}, {mp_hi}, {t_hi}",
-
-        // conditional subtract p
-        "subs {tmp}, {val}, {p}",
-        "csel {val}, {tmp}, {val}, hs",
-
-        m = out(reg) _,
-        mp_lo = out(reg) _,
-        mp_hi = out(reg) _,
-        tmp = out(reg) _,
-
-        val = out(reg) val,
-
-        t_lo = in(reg) t_lo,
-        t_hi = in(reg) t_hi,
-        p = in(reg) p,
-        p_inv = in(reg) p_inv,
-
-        options(nostack, nomem, pure),
-    );
-
-    val
-}
-
-#[inline(always)]
-pub fn reduce_no_asm(t: u128, p: u64, p_inv: u64) -> u64 {
-    let t_lo = t as u64;
-    let m = t_lo.wrapping_mul(p_inv);
-    let mp = (m as u128) * (p as u128);
-
-    let mut val = ((t + mp) >> 64) as u64;
-
-    if val >= p {
-        val -= p;
+fn ntt_gates() -> Gates {
+    Gates {
+        par: k::mul::ntt_par(),
+        par_radix3: k::mul::ntt_par_radix3(),
+        par_radix5: k::mul::ntt_par_radix5(),
     }
-
-    val
-}
-
-#[inline]
-pub(crate) fn reduce_mont(t: u128, p: u64, p_inv: u64) -> u64 {
-    by_arch!(reduce_x86, reduce_aarch, reduce_no_asm(t, p, p_inv))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn mul_reduce_x86(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
-    let val: u64;
-
-    core::arch::asm!(
-        // rdx:rax = a * b
-        "mul {b}",
-
-        // Save t_lo and t_hi
-        "mov {t_lo}, rax",
-        "mov {t_hi}, rdx",
-
-        // m = t_lo * p_inv mod 2^64
-        "mov {m}, rax",
-        "imul {m}, {p_inv}",
-
-        // rdx:rax = m * p
-        "mov rax, {m}",
-        "mul {p}",
-
-        // val = t_hi + high(m*p) + carry(t_lo + low(m*p))
-        "add rax, {t_lo}",
-        "adc rdx, {t_hi}",
-
-        // Conditional subtract p
-        "mov {tmp}, rdx",
-        "sub {tmp}, {p}",
-        "cmovnc rdx, {tmp}",
-
-        t_lo = out(reg) _,
-        t_hi = out(reg) _,
-        m = out(reg) _,
-        tmp = out(reg) _,
-
-        inout("rax") a => _,
-        b = in(reg) b,
-        p = in(reg) p,
-        p_inv = in(reg) p_inv,
-
-        out("rdx") val,
-
-        options(nostack, nomem, pure),
-    );
-
-    val
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn mul_reduce_aarch(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
-    let val: u64;
-
-    core::arch::asm!(
-        // t = a * b
-        "mul {t_lo}, {a}, {b}",
-        "umulh {t_hi}, {a}, {b}",
-
-        // m = t_lo * p_inv mod 2^64
-        "mul {m}, {t_lo}, {p_inv}",
-
-        // mp = m * p
-        "mul {mp_lo}, {m}, {p}",
-        "umulh {mp_hi}, {m}, {p}",
-
-        // val = t_hi + mp_hi + carry(t_lo + mp_lo)
-        "adds {mp_lo}, {mp_lo}, {t_lo}",
-        "adc {val}, {mp_hi}, {t_hi}",
-
-        // if val >= p, val -= p
-        "subs {tmp}, {val}, {p}",
-        "csel {val}, {tmp}, {val}, hs",
-
-        t_lo = out(reg) _,
-        t_hi = out(reg) _,
-        m = out(reg) _,
-        mp_lo = out(reg) _,
-        mp_hi = out(reg) _,
-        tmp = out(reg) _,
-
-        val = out(reg) val,
-
-        a = in(reg) a,
-        b = in(reg) b,
-        p = in(reg) p,
-        p_inv = in(reg) p_inv,
-
-        options(nostack, nomem, pure),
-    );
-
-    val
-}
-
-#[inline(always)]
-pub fn mul_reduce_no_asm(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
-    reduce_no_asm((a as u128) * (b as u128), p, p_inv)
-}
-
-#[inline]
-fn mul_reduce_mont(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
-    by_arch!(mul_reduce_x86, mul_reduce_aarch, mul_reduce_no_asm(a, b, p, p_inv))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn add_mod_x86(mut a: u64, b: u64, p: u64) -> u64 {
-    core::arch::asm!(
-        "add {a}, {b}",
-        "mov {tmp}, {a}",
-        "sub {tmp}, {p}",
-        "cmovnc {a}, {tmp}",
-        a = inout(reg) a,
-        b = in(reg) b,
-        p = in(reg) p,
-        tmp = out(reg) _,
-        options(nostack, nomem, pure),
-    );
-    a
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn add_mod_aarch(mut a: u64, b: u64, p: u64) -> u64 {
-    core::arch::asm!(
-        "add {a}, {a}, {b}",
-        "subs {tmp}, {a}, {p}",
-        "csel {a}, {tmp}, {a}, hs",
-        a = inout(reg) a,
-        b = in(reg) b,
-        p = in(reg) p,
-        tmp = out(reg) _,
-        options(nostack, nomem, pure),
-    );
-    a
-}
-
-#[inline(always)]
-pub fn add_mod_no_asm(mut a: u64, b: u64, p: u64) -> u64 {
-    a += b;
-    if a >= p {
-        a -= p;
-    }
-    a
-}
-
-#[inline]
-fn add_mod(a: u64, b: u64, p: u64) -> u64 {
-    by_arch!(add_mod_x86, add_mod_aarch, add_mod_no_asm(a, b, p))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn sub_mod_x86(mut a: u64, b: u64, p: u64) -> u64 {
-    core::arch::asm!(
-        "sub {a}, {b}",
-        "sbb {tmp}, {tmp}",
-        "and {tmp}, {p}",
-        "add {a}, {tmp}",
-        a = inout(reg) a,
-        b = in(reg) b,
-        p = in(reg) p,
-        tmp = out(reg) _,
-        options(nostack, nomem, pure),
-    );
-    a
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn sub_mod_aarch(mut a: u64, b: u64, p: u64) -> u64 {
-    core::arch::asm!(
-        "subs {a}, {a}, {b}",
-        "csel {tmp}, xzr, {p}, hs",
-        "add {a}, {a}, {tmp}",
-        a = inout(reg) a,
-        b = in(reg) b,
-        p = in(reg) p,
-        tmp = out(reg) _,
-        options(nostack, nomem, pure),
-    );
-    a
-}
-
-#[inline(always)]
-pub fn sub_mod_no_asm(a: u64, b: u64, p: u64) -> u64 {
-    let diff = a.wrapping_sub(b);
-    let mask = ((a < b) as u64).wrapping_neg();
-    diff.wrapping_add(p & mask)
-}
-
-#[inline(always)]
-fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
-    by_arch!(sub_mod_x86, sub_mod_aarch, sub_mod_no_asm(a, b, p))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn neg_mod_x86(mut a: u64, p: u64) -> u64 {
-    core::arch::asm!(
-        "test {a}, {a}",
-        "mov {tmp}, {p}",
-        "sub {tmp}, {a}",
-        "cmovnz {a}, {tmp}",
-        a = inout(reg) a,
-        p = in(reg) p,
-        tmp = out(reg) _,
-        options(nostack, nomem, pure),
-    );
-    a
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn neg_mod_aarch(mut a: u64, p: u64) -> u64 {
-    core::arch::asm!(
-        "cmp {a}, #0",
-        "sub {tmp}, {p}, {a}",
-        "csel {a}, xzr, {tmp}, eq",
-        a = inout(reg) a,
-        p = in(reg) p,
-        tmp = out(reg) _,
-        options(nostack, nomem, pure),
-    );
-    a
-}
-
-#[inline(always)]
-pub fn neg_mod_no_asm(a: u64, p: u64) -> u64 {
-    let mask = ((a != 0) as u64).wrapping_neg();
-    p.wrapping_sub(a) & mask
-}
-
-#[inline]
-fn neg_mod(a: u64, p: u64) -> u64 {
-    by_arch!(neg_mod_x86, neg_mod_aarch, neg_mod_no_asm(a, p))
-}
-
-impl<P: NTTPrime> Montgomery<P> {
-    const ZERO: Self = Montgomery {
-        val: 0,
-        _phantom: PhantomData,
-    };
-
-    const ONE: Self = Montgomery {
-        val: P::R,
-        _phantom: PhantomData,
-    };
-
-    const HALF: Self = Self::const_to((P::P + 1) / 2);
-
-    const G: Self = Self::prim_root();
-
-    const G3: Self = Self::G.const_pow((P::P - 1) / 3);
-
-    const INV_G3: Self = Self::G3.const_pow(2);
-
-    const G5: Self = Self::G.const_pow((P::P - 1) / 5);
-
-    const INV_G5: Self = Self::G5.const_pow(4);
-
-    #[inline(always)]
-    const fn const_reduce(t_hi: u64, t_lo: u64) -> u64 {
-        let m = t_lo.wrapping_mul(P::P_INV);
-        let (mp_hi, mp_lo) = split_mul(m, P::P);
-        let (_, c) = mp_lo.overflowing_add(t_lo);
-        let mut val = t_hi + mp_hi + c as u64;
-        if val >= P::P {
-            val -= P::P;
-        }
-        val
-    }
-
-    const fn const_to(a: u64) -> Self {
-        let (t_hi, t_lo) = split_mul(a, P::R_SQR);
-        Montgomery {
-            val: Self::const_reduce(t_hi, t_lo),
-            _phantom: PhantomData,
-        }
-    }
-
-    const fn mul_mut(&mut self, rhs: Self) {
-        let (t_hi, t_lo) = split_mul(self.val, rhs.val);
-        self.val = Self::const_reduce(t_hi, t_lo);
-    }
-
-    const fn const_pow(self, pow: u64) -> Self {
-        if pow == 0 {
-            return Self::ONE;
-        } else if pow == 1 {
-            return self;
-        }
-        let mut val = self.const_pow(pow / 2);
-        val.mul_mut(val);
-        if pow & 1 == 1 {
-            val.mul_mut(self);
-        }
-        return val;
-    }
-
-    const fn add_mut(&mut self, rhs: Self) {
-        self.val += rhs.val;
-        if self.val >= P::P {
-            self.val -= P::P;
-        }
-    }
-
-    const fn prim_root() -> Self {
-        let mut g = Montgomery::ONE;
-        let mut found = false;
-        while !found {
-            g.add_mut(Self::ONE);
-            found = true;
-            let mut idx = 0;
-            while idx < NTT_RADIX_CNT && found {
-                let q = NTT_RADIX[idx] as u64;
-                found &= g.const_pow((P::P - 1) / q).val != P::R;
-                idx += 1;
-            }
-        }
-        return g;
-    }
-
-    pub(crate) fn to(a: u64) -> Self {
-        Montgomery {
-            val: mul_reduce_mont(a, P::R_SQR, P::P, P::P_INV),
-            _phantom: PhantomData,
-        }
-    }
-
-    fn to_mut(&mut self) {
-        self.val = mul_reduce_mont(self.val, P::R_SQR, P::P, P::P_INV);
-    }
-
-    pub(crate) fn from(self) -> u64 {
-        reduce_mont(self.val as u128, P::P, P::P_INV)
-    }
-
-    pub(crate) fn fuse_mul_to(a: u64, b: u64) -> Self {
-        let c = mul_reduce_mont(a, b, P::P, P::P_INV);
-        Montgomery {
-            val: mul_reduce_mont(c, P::R_CUB, P::P, P::P_INV),
-            _phantom: PhantomData,
-        }
-    }
-
-    pub(crate) fn pow(self, mut exp: u64) -> Self {
-        let mut base = self;
-        let mut result = Self::ONE;
-        while exp > 0 {
-            if exp & 1 == 1 {
-                result *= base;
-            }
-            base *= base;
-            exp >>= 1;
-        }
-        result
-    }
-}
-
-impl<P: NTTPrime> Copy for Montgomery<P> {}
-
-impl<P: NTTPrime> Clone for Montgomery<P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<P: NTTPrime> PartialEq for Montgomery<P> {
-    fn eq(&self, other: &Self) -> bool {
-        self.val == other.val
-    }
-}
-
-impl<P: NTTPrime> Eq for Montgomery<P> {}
-
-impl<P: NTTPrime> AddAssign for Montgomery<P> {
-    fn add_assign(&mut self, rhs: Self) {
-        self.val = add_mod(self.val, rhs.val, P::P);
-    }
-}
-
-impl<P: NTTPrime> Add for Montgomery<P> {
-    type Output = Montgomery<P>;
-    fn add(self, rhs: Self) -> Self::Output {
-        Montgomery {
-            val: add_mod(self.val, rhs.val, P::P),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<P: NTTPrime> SubAssign for Montgomery<P> {
-    fn sub_assign(&mut self, rhs: Self) {
-        self.val = sub_mod(self.val, rhs.val, P::P);
-    }
-}
-
-impl<P: NTTPrime> Sub for Montgomery<P> {
-    type Output = Montgomery<P>;
-    fn sub(self, rhs: Self) -> Self::Output {
-        Montgomery {
-            val: sub_mod(self.val, rhs.val, P::P),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<P: NTTPrime> Neg for Montgomery<P> {
-    type Output = Montgomery<P>;
-    fn neg(self) -> Self::Output {
-        Montgomery {
-            val: neg_mod(self.val, P::P),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<P: NTTPrime> Mul for Montgomery<P> {
-    type Output = Montgomery<P>;
-    fn mul(self, rhs: Self) -> Self::Output {
-        Montgomery {
-            val: mul_reduce_mont(self.val, rhs.val, P::P, P::P_INV),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<P: NTTPrime> MulAssign for Montgomery<P> {
-    fn mul_assign(&mut self, rhs: Self) {
-        self.val = mul_reduce_mont(self.val, rhs.val, P::P, P::P_INV);
-    }
-}
-
-// A shared table: a handle cloned out of the cache survives the cache growing it.
-struct DynNTTTwidles<P: NTTPrime> {
-    tw: Arc<Vec<Montgomery<P>>>,
-    max_n: usize,
-    n: usize,
-}
-
-impl<P: NTTPrime> Clone for DynNTTTwidles<P> {
-    fn clone(&self) -> Self {
-        DynNTTTwidles {
-            tw: Arc::clone(&self.tw),
-            max_n: self.max_n,
-            n: self.n,
-        }
-    }
-}
-
-impl<P: NTTPrime> DynNTTTwidles<P> {
-    fn build(n: usize) -> Self {
-        let w = Montgomery::G.pow((P::P - 1) / (n as u64));
-        let mut tw = Vec::<Montgomery<P>>::with_capacity(n);
-        let mut acc = Montgomery::ONE;
-        for _ in 0..n {
-            tw.push(acc);
-            acc *= w;
-        }
-        DynNTTTwidles {
-            tw: Arc::new(tw),
-            max_n: n,
-            n: n,
-        }
-    }
-
-    fn ensure(&mut self, new_n: usize) {
-        if new_n > self.max_n {
-            debug_assert!(new_n % self.max_n == 0);
-            let growth = new_n / self.max_n;
-            debug_assert!(growth.is_power_of_two());
-            let mut new_tw = Vec::<Montgomery<P>>::with_capacity(new_n);
-            let w = Montgomery::G.pow((P::P - 1) / (new_n as u64));
-            for &tw in self.tw.iter() {
-                let mut acc = tw;
-                new_tw.push(acc);
-                for _ in 1..growth {
-                    acc *= w;
-                    new_tw.push(acc);
-                }
-            }
-            self.tw = Arc::new(new_tw);
-            self.max_n = new_n;
-        }
-        self.n = new_n;
-    }
-}
-
-// The static path's table: built for one convolution in limbs its scratch lends.
-struct SliceNTTTwidles<'t, P: NTTPrime> {
-    tw: &'t [Montgomery<P>],
-}
-
-impl<'t, P: NTTPrime> SliceNTTTwidles<'t, P> {
-    // The powers of a primitive buf.len()-th root, written over all of buf.
-    fn build(buf: &'t mut [u64]) -> Self {
-        let n = buf.len();
-        let tw: &mut [Montgomery<P>] = unsafe { std::mem::transmute(buf) };
-        let w = Montgomery::G.pow((P::P - 1) / (n as u64));
-        let mut acc = Montgomery::ONE;
-        for t in tw.iter_mut() {
-            *t = acc;
-            acc *= w;
-        }
-        Self { tw }
-    }
-}
-
-trait NTTDir {
-    const INV: bool;
-    fn advance(idx: usize, step: usize, len: usize) -> usize;
-}
-
-struct NTTForward {}
-
-impl NTTDir for NTTForward {
-    const INV: bool = false;
-    fn advance(idx: usize, step: usize, len: usize) -> usize {
-        add_mod(idx as u64, step as u64, len as u64) as usize
-    }
-}
-
-struct NTTBackward {}
-
-impl NTTDir for NTTBackward {
-    const INV: bool = true;
-    fn advance(idx: usize, step: usize, len: usize) -> usize {
-        sub_mod(idx as u64, step as u64, len as u64) as usize
-    }
-}
-
-struct TwiddleIter<'a, P: NTTPrime, D: NTTDir> {
-    tw: &'a [Montgomery<P>],
-    idx: usize,
-    step: usize,
-    len: usize,
-    _dir: PhantomData<D>,
-}
-
-impl<'a, P: NTTPrime, D: NTTDir> Iterator for TwiddleIter<'a, P, D> {
-    type Item = Montgomery<P>;
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<Self::Item> {
-        debug_assert!(self.idx < self.tw.len());
-        debug_assert!(self.len <= self.tw.len());
-        debug_assert!(self.step <= self.len);
-        let x = unsafe { *self.tw.get_unchecked(self.idx) };
-        self.idx = D::advance(self.idx, self.step, self.len);
-        Some(x)
-    }
-}
-
-trait NTTTwidles<P: NTTPrime>: Send + Sync {
-    fn twidles_iter<'a, const R: usize, D: NTTDir>(
-        &'a self,
-        stride: usize,
-    ) -> [TwiddleIter<'a, P, D>; R];
-}
-
-impl<P: NTTPrime> NTTTwidles<P> for SliceNTTTwidles<'_, P> {
-    fn twidles_iter<'a, const R: usize, D: NTTDir>(
-        &'a self,
-        stride: usize,
-    ) -> [TwiddleIter<'a, P, D>; R] {
-        std::array::from_fn(|r| TwiddleIter {
-            tw: self.tw,
-            idx: 0,
-            step: (r + 1) * stride,
-            len: self.tw.len(),
-            _dir: PhantomData,
-        })
-    }
-}
-
-impl<P: NTTPrime> NTTTwidles<P> for DynNTTTwidles<P> {
-    fn twidles_iter<'a, const R: usize, D: NTTDir>(
-        &'a self,
-        stride: usize,
-    ) -> [TwiddleIter<'a, P, D>; R] {
-        let cache_stride = self.max_n / self.n;
-        debug_assert_eq!(self.tw.len(), self.max_n);
-        debug_assert_eq!(self.max_n % self.n, 0);
-        std::array::from_fn(|r| {
-            let step = (r + 1) * stride * cache_stride;
-            debug_assert!(step <= self.max_n);
-            TwiddleIter {
-                tw: &self.tw,
-                idx: 0,
-                step,
-                len: self.max_n,
-                _dir: PhantomData,
-            }
-        })
-    }
-}
-
-type DynNTTCache<P> = RefCell<HashMap<usize, DynNTTTwidles<P>>>;
-
-thread_local! {
-    static DYN_NTT_CACHE_P1: DynNTTCache<P1> = RefCell::new(HashMap::new());
-    static DYN_NTT_CACHE_P2: DynNTTCache<P2> = RefCell::new(HashMap::new());
-    static DYN_NTT_CACHE_P3: DynNTTCache<P3> = RefCell::new(HashMap::new());
-}
-
-// This thread's table for a transform of n points, kept by n's odd part and grown to n: a handle
-// cloned out of the cache, which holds no borrow of it, as a thread blocked in a join may run
-// another transform that needs the same cache.
-fn dyn_ntt_table<P: NTTPrime>(
-    cache: &'static LocalKey<DynNTTCache<P>>,
-    n: usize,
-) -> DynNTTTwidles<P> {
-    cache.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let tw = cache
-            .entry(n >> n.trailing_zeros())
-            .or_insert_with(|| DynNTTTwidles::build(n));
-        tw.ensure(n);
-        tw.clone()
-    })
 }
 
 // One prime's cyclic convolution of a and b (a squared when b is None) into res,
@@ -3553,14 +2688,15 @@ fn dyn_convolution<P: NTTPrime>(
     res: &mut [u64],
 ) {
     let n = res.len();
+    let gates = ntt_gates();
     let tw = dyn_ntt_table(cache, n);
     let mut g = DynScratch::acquire();
     match b {
         Some(b) => {
-            let [bs, ns] = g.get_splits([n, ntt_convolution_scratch_len(n)]);
-            ntt_convolution::<P>(a, b, res, &tw, bs, ns);
+            let [bs, ns] = g.get_splits([n, ntt_convolution_scratch_len(n, gates)]);
+            ntt_convolution::<P>(a, b, res, &tw, bs, ns, gates);
         }
-        None => ntt_sqr_convolution::<P>(a, res, &tw, g.get(ntt_scratch_len(n))),
+        None => ntt_sqr_convolution::<P>(a, res, &tw, g.get(ntt_scratch_len(n, gates)), gates),
     }
 }
 
@@ -3636,8 +2772,9 @@ type NttScratch<const N: usize> = StaticScratch<N, 4, 8>;
 // or square that fits N limbs; a middle product's sizes follow 2 s + 1 and fit to about s = N / 2.
 // Entries take schoolbook otherwise.
 pub(crate) fn static_ntt_fits<const N: usize>(sizes: [usize; 3]) -> bool {
-    let cap = NttScratch::<N>::LEN;
-    sizes.iter().sum::<usize>() <= cap && sizes.iter().all(|&n| 2 * n + ntt_scratch_len(n) <= cap)
+    let (cap, gates) = (NttScratch::<N>::LEN, ntt_gates());
+    sizes.iter().sum::<usize>() <= cap
+        && sizes.iter().all(|&n| 2 * n + ntt_scratch_len(n, gates) <= cap)
 }
 
 // dyn_convolution on stack scratch, with the twiddles built in it for this one call. Its own
@@ -3645,19 +2782,22 @@ pub(crate) fn static_ntt_fits<const N: usize>(sizes: [usize; 3]) -> bool {
 #[inline(never)]
 fn static_convolution<const N: usize, P: NTTPrime>(a: &[u64], b: Option<&[u64]>, res: &mut [u64]) {
     let n = res.len();
+    let gates = ntt_gates();
     let mut g = NttScratch::<N>::new();
     // SAFETY: build writes every twiddle, and the convolutions write their buffers before reading
     // them, as the pooled scratch needs too.
     let bn = if b.is_some() { n } else { 0 };
     // Enough transform scratch for ntt_convolution's two forward transforms side by side, when
     // that fits beside the twiddles and the second operand.
-    let par = ntt_convolution_scratch_len(n);
-    let ns = if 2 * n + par <= NttScratch::<N>::LEN { par } else { ntt_scratch_len(n) };
+    let par = ntt_convolution_scratch_len(n, gates);
+    let ns = if 2 * n + par <= NttScratch::<N>::LEN { par } else { ntt_scratch_len(n, gates) };
     let [tw, bs, ns] = unsafe { g.get_splits([n, bn, ns]) };
     let tw = SliceNTTTwidles::<P>::build(tw);
     match b {
-        Some(b) => ntt_convolution::<P>(a, b, res, &tw, bs, ns),
-        None => ntt_sqr_convolution::<P>(a, res, &tw, &mut ns[..ntt_scratch_len(n)]),
+        Some(b) => ntt_convolution::<P>(a, b, res, &tw, bs, ns, gates),
+        None => {
+            ntt_sqr_convolution::<P>(a, res, &tw, &mut ns[..ntt_scratch_len(n, gates)], gates)
+        }
     }
 }
 
@@ -3674,465 +2814,6 @@ fn static_convolutions<const N: usize>(
         || static_convolution::<N, P2>(a, b, r2),
         || static_convolution::<N, P3>(a, b, r3),
     );
-}
-
-fn ntt<P: NTTPrime, D: NTTDir>(
-    buf: &mut [Montgomery<P>],
-    stride: usize,
-    tw: &impl NTTTwidles<P>,
-    scratch: &mut [Montgomery<P>],
-) {
-    debug_assert!(scratch.len() >= ntt_scratch_len(buf.len()));
-    if buf.len() % 5 == 0 {
-        ntt_5::<P, D>(buf, stride, tw, scratch);
-    } else if buf.len() % 3 == 0 {
-        ntt_3::<P, D>(buf, stride, tw, scratch);
-    } else {
-        ntt_2::<P, D>(buf, stride, tw, scratch);
-    }
-}
-
-fn ntt_scratch_len(n: usize) -> usize {
-    if n < 2 {
-        return 0;
-    }
-
-    if n % 5 == 0 {
-        ntt_radix_scratch_len(n, 5, k::mul::ntt_par_radix5())
-    } else if n % 3 == 0 {
-        ntt_radix_scratch_len(n, 3, k::mul::ntt_par_radix3())
-    } else {
-        0
-    }
-}
-
-fn ntt_radix_scratch_len(n: usize, radix: usize, par_cutoff: usize) -> usize {
-    let m = n / radix;
-    let shuffle_scratch = (radix - 1) * m;
-    let child_scratch = ntt_scratch_len(m);
-    let recursive_scratch = if n > par_cutoff {
-        radix * child_scratch
-    } else {
-        child_scratch
-    };
-    shuffle_scratch.max(recursive_scratch)
-}
-
-fn ntt_convolution_scratch_len(n: usize) -> usize {
-    let ntt_scratch = ntt_scratch_len(n);
-    if n > k::mul::ntt_par() {
-        2 * ntt_scratch
-    } else {
-        ntt_scratch
-    }
-}
-
-fn ntt_2<P: NTTPrime, D: NTTDir>(
-    buf: &mut [Montgomery<P>],
-    stride: usize,
-    tw: &impl NTTTwidles<P>,
-    _scratch: &mut [Montgomery<P>],
-) {
-    let n = buf.len();
-    if n < 2 {
-        return;
-    }
-    debug_assert!(n.is_power_of_two());
-
-    let log_n = n.trailing_zeros();
-    let shift = usize::BITS - log_n;
-    for i in 1..n {
-        let j = i.reverse_bits() >> shift;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-
-    let mut m_half = 1;
-    while m_half < n {
-        let m = m_half << 1;
-        let stage_stride = stride * (n / m);
-        let mut k = 0;
-        while k < n {
-            let [mut tw0] = tw.twidles_iter::<1, D>(stage_stride);
-            for j in 0..m_half {
-                let t = unsafe { tw0.next().unwrap_unchecked() };
-                let [x0, x1] = unsafe { buf.get_disjoint_unchecked_mut([k + j, k + j + m_half]) };
-                let u = *x0;
-                let v = *x1 * t;
-                *x0 = u + v;
-                *x1 = u - v;
-            }
-            k += m;
-        }
-        m_half = m;
-    }
-}
-
-fn split<const N: usize, P: NTTPrime>(buf: &mut [Montgomery<P>]) -> [&mut [Montgomery<P>]; N] {
-    debug_assert!(
-        buf.len() % N == 0,
-        "length of buf must be evenly divided by N = {N}"
-    );
-    let m = buf.len() / N;
-    let base = buf.as_mut_ptr();
-    let mut offset = 0usize;
-    std::array::from_fn(|_| unsafe {
-        let s = std::slice::from_raw_parts_mut(base.add(offset), m);
-        offset += m;
-        s
-    })
-}
-
-fn shuffle<const N: usize, P: NTTPrime>(buf: &mut [Montgomery<P>], scratch: &mut [Montgomery<P>]) {
-    let m = buf.len() / N;
-    debug_assert!(scratch.len() >= (N - 1) * m);
-    for i in 0..m {
-        buf[i] = buf[N * i];
-        for j in 1..N {
-            scratch[(j - 1) * m + i] = buf[N * i + j];
-        }
-    }
-    for j in 1..N {
-        let start = (j - 1) * m;
-        buf[j * m..(j + 1) * m].copy_from_slice(&scratch[start..start + m]);
-    }
-}
-
-fn ntt_3<P: NTTPrime, D: NTTDir>(
-    buf: &mut [Montgomery<P>],
-    stride: usize,
-    tw: &impl NTTTwidles<P>,
-    scratch: &mut [Montgomery<P>],
-) {
-    let n = buf.len();
-    let m = buf.len() / 3;
-    debug_assert!(scratch.len() >= ntt_scratch_len(n));
-    shuffle::<3, P>(buf, scratch);
-
-    let new_stride = 3 * stride;
-    {
-        let [b0, b1, b2] = split(buf);
-        let child_scratch_len = ntt_scratch_len(m);
-        if n > k::mul::ntt_par_radix3() {
-            let (s0, rest) = scratch.split_at_mut(child_scratch_len);
-            let (s1, rest) = rest.split_at_mut(child_scratch_len);
-            let (s2, _) = rest.split_at_mut(child_scratch_len);
-            let ntt0 = || ntt::<P, D>(b0, new_stride, tw, s0);
-            let ntt1 = || ntt::<P, D>(b1, new_stride, tw, s1);
-            let ntt2 = || ntt::<P, D>(b2, new_stride, tw, s2);
-            join(ntt0, || join(ntt1, ntt2));
-        } else {
-            let child_scratch = &mut scratch[..child_scratch_len];
-            ntt::<P, D>(b0, new_stride, tw, child_scratch);
-            ntt::<P, D>(b1, new_stride, tw, child_scratch);
-            ntt::<P, D>(b2, new_stride, tw, child_scratch);
-        }
-    }
-
-    let g = if D::INV {
-        Montgomery::INV_G3
-    } else {
-        Montgomery::G3
-    };
-
-    let [mut tw0, mut tw1] = tw.twidles_iter::<2, D>(stride);
-    for i in 0..m {
-        let [x0, x1, x2] = unsafe { buf.get_disjoint_unchecked_mut([i, i + m, i + 2 * m]) };
-        let (t0, t1) = unsafe { (tw0.next().unwrap_unchecked(), tw1.next().unwrap_unchecked()) };
-        let a = *x0;
-        let b = *x1 * t0;
-        let c = *x2 * t1;
-        let diff = (b - c) * g;
-        *x0 = a + b + c;
-        *x1 = a - c + diff;
-        *x2 = a - b - diff;
-    }
-}
-
-fn ntt_5<P: NTTPrime, D: NTTDir>(
-    buf: &mut [Montgomery<P>],
-    stride: usize,
-    tw: &impl NTTTwidles<P>,
-    scratch: &mut [Montgomery<P>],
-) {
-    let n = buf.len();
-    let m = buf.len() / 5;
-    debug_assert!(scratch.len() >= ntt_scratch_len(n));
-    shuffle::<5, P>(buf, scratch);
-
-    let new_stride = 5 * stride;
-    {
-        let [b0, b1, b2, b3, b4] = split(buf);
-        let child_scratch_len = ntt_scratch_len(m);
-        if n > k::mul::ntt_par_radix5() {
-            let (s0, rest) = scratch.split_at_mut(child_scratch_len);
-            let (s1, rest) = rest.split_at_mut(child_scratch_len);
-            let (s2, rest) = rest.split_at_mut(child_scratch_len);
-            let (s3, rest) = rest.split_at_mut(child_scratch_len);
-            let (s4, _) = rest.split_at_mut(child_scratch_len);
-            let ntt0 = || ntt::<P, D>(b0, new_stride, tw, s0);
-            let ntt1 = || ntt::<P, D>(b1, new_stride, tw, s1);
-            let ntt2 = || ntt::<P, D>(b2, new_stride, tw, s2);
-            let ntt3 = || ntt::<P, D>(b3, new_stride, tw, s3);
-            let ntt4 = || ntt::<P, D>(b4, new_stride, tw, s4);
-            join(
-                || join(ntt0, ntt1),
-                || join(ntt2, || join(ntt3, ntt4)),
-            );
-        } else {
-            let child_scratch = &mut scratch[..child_scratch_len];
-            ntt::<P, D>(b0, new_stride, tw, child_scratch);
-            ntt::<P, D>(b1, new_stride, tw, child_scratch);
-            ntt::<P, D>(b2, new_stride, tw, child_scratch);
-            ntt::<P, D>(b3, new_stride, tw, child_scratch);
-            ntt::<P, D>(b4, new_stride, tw, child_scratch);
-        }
-    }
-
-    let g = if D::INV {
-        Montgomery::INV_G5
-    } else {
-        Montgomery::G5
-    };
-    let g2 = g * g;
-    let g3 = g2 * g;
-    let g4 = g3 * g;
-    let alpha = (g + g4) * Montgomery::HALF;
-    let beta = (g2 + g3) * Montgomery::HALF;
-    let gamma = (g - g4) * Montgomery::HALF;
-    let delta = (g2 - g3) * Montgomery::HALF;
-
-    let [mut tw0, mut tw1, mut tw2, mut tw3] = tw.twidles_iter::<4, D>(stride);
-    for i in 0..m {
-        let [x0, x1, x2, x3, x4] =
-            unsafe { buf.get_disjoint_unchecked_mut([i, i + m, i + 2 * m, i + 3 * m, i + 4 * m]) };
-        let (t0, t1, t2, t3) = unsafe {
-            (
-                tw0.next().unwrap_unchecked(),
-                tw1.next().unwrap_unchecked(),
-                tw2.next().unwrap_unchecked(),
-                tw3.next().unwrap_unchecked(),
-            )
-        };
-        let a = *x0;
-        let b = *x1 * t0;
-        let c = *x2 * t1;
-        let d = *x3 * t2;
-        let e = *x4 * t3;
-
-        let sum1 = b + e;
-        let dif1 = b - e;
-        let sum2 = c + d;
-        let dif2 = c - d;
-        let as1 = alpha * sum1;
-        let gd1 = gamma * dif1;
-        let bs2 = beta * sum2;
-        let dd2 = delta * dif2;
-        let bs1 = beta * sum1;
-        let dd1 = delta * dif1;
-        let as2 = alpha * sum2;
-        let gd2 = gamma * dif2;
-
-        *x0 = a + sum1 + sum2;
-        *x1 = a + (as1 + gd1) + (bs2 + dd2);
-        *x2 = a + (bs1 + dd1) + (as2 - gd2);
-        *x3 = a + (bs1 - dd1) + (as2 + gd2);
-        *x4 = a + (as1 - gd1) + (bs2 - dd2);
-    }
-}
-
-fn ntt_convolution<P: NTTPrime>(
-    a_buf: &[u64],
-    b_buf: &[u64],
-    res: &mut [u64],
-    tw: &impl NTTTwidles<P>,
-    buf_scratch: &mut [u64],
-    ntt_scratch: &mut [u64],
-) {
-    let n = res.len();
-    let ntt_scratch_len = ntt_scratch_len(n);
-    debug_assert!(buf_scratch.len() >= n);
-    debug_assert!(ntt_scratch.len() >= ntt_scratch_len);
-
-    res[..a_buf.len()].copy_from_slice(a_buf);
-    res[a_buf.len()..].fill(0);
-    buf_scratch[..b_buf.len()].copy_from_slice(b_buf);
-    buf_scratch[b_buf.len()..].fill(0);
-
-    {
-        let (a, b) = (&mut *res, &mut *buf_scratch);
-
-        let ntt_a = move || {
-            let mont_a: &mut [Montgomery<P>] = unsafe { std::mem::transmute(a) };
-            for a in mont_a.iter_mut().take(a_buf.len()) {
-                a.to_mut();
-            }
-            mont_a
-        };
-
-        let ntt_b = move || {
-            let mont_b: &mut [Montgomery<P>] = unsafe { std::mem::transmute(b) };
-            for b in mont_b.iter_mut().take(b_buf.len()) {
-                b.to_mut();
-            }
-            mont_b
-        };
-
-        if n > k::mul::ntt_par() && ntt_scratch.len() >= 2 * ntt_scratch_len {
-            let (a_ntt_scratch, b_ntt_scratch) = ntt_scratch.split_at_mut(ntt_scratch_len);
-            let (mont_a, mont_b) = join(ntt_a, ntt_b);
-            let mont_a_scratch: &mut [Montgomery<P>] =
-                unsafe { std::mem::transmute(a_ntt_scratch) };
-            let mont_b_scratch: &mut [Montgomery<P>] =
-                unsafe { std::mem::transmute(&mut b_ntt_scratch[..ntt_scratch_len]) };
-            join(
-                || ntt::<P, NTTForward>(mont_a, 1, tw, mont_a_scratch),
-                || ntt::<P, NTTForward>(mont_b, 1, tw, mont_b_scratch),
-            );
-        } else {
-            let mont_a = ntt_a();
-            let mont_ntt_scratch: &mut [Montgomery<P>] =
-                unsafe { std::mem::transmute(&mut ntt_scratch[..ntt_scratch_len]) };
-            ntt::<P, NTTForward>(mont_a, 1, tw, mont_ntt_scratch);
-
-            let mont_b = ntt_b();
-            let mont_ntt_scratch: &mut [Montgomery<P>] =
-                unsafe { std::mem::transmute(&mut ntt_scratch[..ntt_scratch_len]) };
-            ntt::<P, NTTForward>(mont_b, 1, tw, mont_ntt_scratch);
-        }
-    }
-
-    let mont_a: &mut [Montgomery<P>] = unsafe { std::mem::transmute(res) };
-    let mont_b: &mut [Montgomery<P>] = unsafe { std::mem::transmute(buf_scratch) };
-    for (a, b) in mont_a.iter_mut().zip(mont_b.iter()) {
-        *a *= *b;
-    }
-
-    ntt::<P, NTTBackward>(mont_a, 1, tw, mont_b);
-}
-
-struct CRT<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> {
-    inv_p1_p2: Montgomery<P2>,
-    inv_p1_p3: Montgomery<P3>,
-    inv_p2_p3: Montgomery<P3>,
-    p1p2_lo: u64,
-    p1p2_hi: u64,
-    _phantom: PhantomData<P1>,
-}
-
-impl<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> CRT<P1, P2, P3> {
-    fn new() -> Self {
-        let inv_p1_p2 = Montgomery::<P2>::to(P1::P).pow(P2::P - 2);
-        let inv_p1_p3 = Montgomery::<P3>::to(P1::P).pow(P3::P - 2);
-        let inv_p2_p3 = Montgomery::<P3>::to(P2::P).pow(P3::P - 2);
-        let p1p2 = (P1::P as u128) * (P2::P as u128);
-        CRT {
-            inv_p1_p2,
-            inv_p1_p3,
-            inv_p2_p3,
-            p1p2_lo: p1p2 as u64,
-            p1p2_hi: (p1p2 >> 64) as u64,
-            _phantom: PhantomData,
-        }
-    }
-
-    // The CRT for residues that carry their transforms' sizes: prime i's is its coefficient
-    // times n_i, in Montgomery form, as a convolution leaves it.
-    fn scaled(&self, n1: usize, n2: usize, n3: usize) -> ScaledCrt<P1, P2, P3> {
-        let inv_n1 = Montgomery::<P1>::to(n1 as u64).pow(P1::P - 2);
-        let inv_n2 = Montgomery::<P2>::to(n2 as u64).pow(P2::P - 2);
-        let inv_n3 = Montgomery::<P3>::to(n3 as u64).pow(P3::P - 2);
-        let inv_p1p2_p3 = self.inv_p1_p3 * self.inv_p2_p3;
-        // A reduction divides by 2^64. A residue comes in Montgomery form, so its constant is
-        // plain (`from`); a digit is plain, so its constant stays in Montgomery form (`val`).
-        ScaledCrt {
-            k1: inv_n1.from(),
-            k2: [(inv_n2 * self.inv_p1_p2).from(), self.inv_p1_p2.val],
-            k3: [
-                (inv_n3 * inv_p1p2_p3).from(),
-                inv_p1p2_p3.val,
-                self.inv_p2_p3.val,
-            ],
-            p1p2: (self.p1p2_lo, self.p1p2_hi),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-// Garner's digits of a coefficient c from its three scaled residues, c = x1 + x2 P1 + x3 P1 P2:
-//   x1 = c mod P1,  x2 = (c - x1) / P1 mod P2,  x3 = ((c - x1) / P1 - x2) / P2 mod P3.
-// Multiplied out, each digit is a sum of products of a residue or an earlier digit with a
-// constant: the sizes' inverses, the primes' and the Montgomery factor are folded into six
-// constants, so a digit costs one reduction a term, six in all, and the residues' three don't
-// wait on one another. A reduction's result is in [0, P), so the digits are the same numbers
-// however the products are grouped.
-struct ScaledCrt<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> {
-    // x1 = r1 k1.
-    k1: u64,
-    // x2 = r2 k2[0] - x1 k2[1].
-    k2: [u64; 2],
-    // x3 = r3 k3[0] - x1 k3[1] - x2 k3[2].
-    k3: [u64; 3],
-    p1p2: (u64, u64),
-    _phantom: PhantomData<(P1, P2, P3)>,
-}
-
-impl<P1: NTTPrime, P2: NTTPrime, P3: NTTPrime> ScaledCrt<P1, P2, P3> {
-    // A coefficient's residues to its three limbs, low first, in place.
-    #[inline(always)]
-    fn crt(&self, r1: &mut u64, r2: &mut u64, r3: &mut u64) {
-        [*r1, *r2, *r3] = self.limbs(*r1, *r2, *r3);
-    }
-
-    // A coefficient's three limbs, low first, from its residues.
-    #[inline(always)]
-    fn limbs(&self, r1: u64, r2: u64, r3: u64) -> [u64; 3] {
-        let x1 = mul_reduce_mont(r1, self.k1, P1::P, P1::P_INV);
-
-        let c2 = mul_reduce_mont(r2, self.k2[0], P2::P, P2::P_INV);
-        let x2 = sub_mod(c2, mul_reduce_mont(x1, self.k2[1], P2::P, P2::P_INV), P2::P);
-
-        let c3 = mul_reduce_mont(r3, self.k3[0], P3::P, P3::P_INV);
-        let c3 = sub_mod(c3, mul_reduce_mont(x1, self.k3[1], P3::P, P3::P_INV), P3::P);
-        let x3 = sub_mod(c3, mul_reduce_mont(x2, self.k3[2], P3::P, P3::P_INV), P3::P);
-
-        let mask = u64::MAX as u128;
-
-        let part1 = x1 as u128;
-
-        let part2 = (x2 as u128) * (P1::P as u128);
-        let part2_lo = part2 & mask;
-        let part2_hi = part2 >> 64;
-
-        let part3_bot = (x3 as u128) * (self.p1p2.0 as u128);
-        let part3_top = (part3_bot >> 64) + (x3 as u128) * (self.p1p2.1 as u128);
-        let part3_lo = part3_bot & mask;
-        let part3_mid = part3_top & mask;
-        let part3_hi = part3_top >> 64;
-
-        let sum1 = part1 + part2_lo + part3_lo;
-        let sum2 = (sum1 >> 64) + part2_hi + part3_mid;
-        let sum3 = (sum2 >> 64) + part3_hi;
-
-        [sum1 as u64, sum2 as u64, sum3 as u64]
-    }
-}
-
-static CRT: LazyLock<CRT<P1, P2, P3>> = LazyLock::new(|| CRT::<P1, P2, P3>::new());
-
-// The CRT's limbs for a coefficient given by its remainders mod the primes, each carried as a
-// convolution of that size leaves it: for the tests.
-#[cfg(test)]
-pub(crate) fn crt_limbs(rem: [u64; 3], sizes: [usize; 3]) -> [u64; 3] {
-    fn carried<P: NTTPrime>(rem: u64, n: usize) -> u64 {
-        (Montgomery::<P>::to(rem) * Montgomery::to(n as u64)).val
-    }
-    CRT.scaled(sizes[0], sizes[1], sizes[2]).limbs(
-        carried::<P1>(rem[0], sizes[0]),
-        carried::<P2>(rem[1], sizes[1]),
-        carried::<P3>(rem[2], sizes[2]),
-    )
 }
 
 #[inline]
@@ -4203,61 +2884,6 @@ fn ntt_sum_limbs(res1: &[u64], res2: &[u64], res3: &[u64], out: &mut [u64]) -> u
     res2_carry + res3_carry + of1 + of2
 }
 
-fn ntt_log_prime_search(
-    init: usize,
-    target: usize,
-    primes: &[usize],
-    max_exps: &[usize],
-) -> Option<usize> {
-    debug_assert_eq!(primes.len(), max_exps.len());
-    if init >= target {
-        return Some(init);
-    }
-
-    let Some((&p, rest_primes)) = primes.split_first() else {
-        return None;
-    };
-
-    let (&max_exp, rest_exps) = max_exps.split_first().unwrap();
-    let mut best: Option<usize> = None;
-    let mut val = init;
-    for exp in 0..=max_exp {
-        let cur = ntt_log_prime_search(val, target, rest_primes, rest_exps);
-        best = match (best, cur) {
-            (Some(b), Some(c)) => Some(b.min(c)),
-            (b, c) => b.or(c),
-        };
-        if best == Some(target) {
-            return best;
-        }
-        if exp < max_exp {
-            match val.checked_mul(p) {
-                Some(next) if best.map_or(true, |b| next < b) => val = next,
-                _ => break,
-            }
-        }
-    }
-
-    best
-}
-
-pub(crate) fn find_ntt_size<P: NTTPrime>(n: usize) -> usize {
-    ntt_log_prime_search(1, n, &NTT_RADIX, &P::EXP).expect("Input Is too large for NTT")
-}
-
-// The three primes' transform sizes for n coefficients.
-fn ntt_sizes(n: usize) -> [usize; 3] {
-    [
-        find_ntt_size::<P1>(n),
-        find_ntt_size::<P2>(n),
-        find_ntt_size::<P3>(n),
-    ]
-}
-
-pub fn find_max_ntt_size(n: usize) -> usize {
-    ntt_sizes(n).into_iter().max().unwrap()
-}
-
 pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if a.is_empty() || b.is_empty() {
         return 0;
@@ -4284,18 +2910,6 @@ fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) -> u64 {
     let (out_core, out_tail) = out.split_at_mut(out_len);
     let overflow = ntt_accumulate(res1, res2, res3, out_core, out_len, n1, n2, n3);
     absorb_overflow(out_tail, overflow)
-}
-
-pub(crate) fn acc_convolution<P: NTTPrime, F>(a_buf: &[u64], b_buf: &[u64], res: &mut [u64], op: F)
-where
-    F: Fn(u64, u64) -> Montgomery<P>,
-{
-    let mont_res: &mut [Montgomery<P>] = unsafe { std::mem::transmute(res) };
-    for (i, &a) in a_buf.iter().enumerate() {
-        for (j, &b) in b_buf.iter().enumerate() {
-            mont_res[i + j] += op(a, b);
-        }
-    }
 }
 
 // ntt_entry_dyn on stack scratch.
@@ -5326,29 +3940,6 @@ pub fn sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
 }
 
 //NTT SQUARE
-
-fn ntt_sqr_convolution<P: NTTPrime>(
-    buf: &[u64],
-    res: &mut [u64],
-    tw: &impl NTTTwidles<P>,
-    ntt_scratch: &mut [u64],
-) {
-    res[..buf.len()].copy_from_slice(buf);
-    res[buf.len()..].fill(0);
-    let mont_res: &mut [Montgomery<P>] = unsafe { std::mem::transmute(res) };
-    for elem in mont_res.iter_mut().take(buf.len()) {
-        elem.to_mut();
-    }
-    let mont_scratch: &mut [Montgomery<P>] = unsafe { std::mem::transmute(ntt_scratch) };
-
-    ntt::<P, NTTForward>(mont_res, 1, tw, mont_scratch);
-
-    for elem in mont_res.iter_mut() {
-        *elem *= *elem;
-    }
-
-    ntt::<P, NTTBackward>(mont_res, 1, tw, mont_scratch);
-}
 
 pub fn ntt_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
@@ -8944,6 +7535,7 @@ fn ntt_batch_spectrum<P: NTTPrime>(
     y: &[u64],
     x: &mut [u64],
     scratch: &mut [u64],
+    gates: Gates,
 ) {
     let x: &mut [Montgomery<P>] = unsafe { std::mem::transmute(x) };
     let scratch: &mut [Montgomery<P>] = unsafe { std::mem::transmute(scratch) };
@@ -8951,7 +7543,7 @@ fn ntt_batch_spectrum<P: NTTPrime>(
         *x = Montgomery::to(limb);
     }
     x[y.len()..].fill(Montgomery::ZERO);
-    ntt::<P, NTTForward>(x, 1, tw, scratch);
+    ntt::<P, NTTForward>(x, 1, tw, scratch, gates);
 }
 
 // One output's cyclic coefficients mod P, into res, n of them: its terms' products summed in the
@@ -8965,6 +7557,7 @@ fn ntt_batch_output<P: NTTPrime, const I: usize>(
     terms: impl Iterator<Item = NttTerm>,
     res: &mut [u64],
     scratch: &mut [u64],
+    gates: Gates,
 ) {
     let spectra: &[Montgomery<P>] = unsafe { std::mem::transmute(spectra) };
     let scratch: &mut [Montgomery<P>] = unsafe { std::mem::transmute(scratch) };
@@ -8995,7 +7588,7 @@ fn ntt_batch_output<P: NTTPrime, const I: usize>(
         }
     }
     if any {
-        ntt::<P, NTTBackward>(y, 1, tw, scratch);
+        ntt::<P, NTTBackward>(y, 1, tw, scratch, gates);
     }
 }
 
@@ -9007,7 +7600,7 @@ fn ntt_batch_output<P: NTTPrime, const I: usize>(
 fn ntt_batch_accumulate(res: [&mut [u64]; 3], sizes: [usize; 3], span: usize, acc: &mut [u64]) {
     // 2^186 as a prime's residue carries it: times the transform's size, in Montgomery form.
     fn bias<P: NTTPrime>(n: usize) -> u64 {
-        (Montgomery::<P>::to(2).pow(186) * Montgomery::to(n as u64)).val
+        (Montgomery::<P>::to(2).pow(186) * Montgomery::to(n as u64)).val()
     }
     // A coefficient at or past acc's top adds nothing to it. What a lower one carries past the
     // top is dropped, with its share of the bias.
@@ -9053,16 +7646,18 @@ fn ntt_batch_dyn_prime<P: NTTPrime, It, const I: usize>(
 {
     let tw = &dyn_ntt_table(cache, n);
     let par = n > ntt_par;
+    let gates = ntt_gates();
+    let scratch_len = ntt_scratch_len(n, gates);
     let mut guard = DynScratch::acquire();
     let spectra = guard.get(used * n);
     let helpers = |tasks: usize| if par { tasks.saturating_sub(1) } else { 0 };
     each_task(helpers(used), spectra.chunks_exact_mut(n).zip(batch_read(slot)), |(x, i), guard| {
-        ntt_batch_spectrum(tw, ys[i], x, guard.get(ntt_scratch_len(n)))
+        ntt_batch_spectrum(tw, ys[i], x, guard.get(scratch_len), gates)
     });
     let spectra = &*spectra;
     let outs = res.chunks_exact_mut(n).enumerate();
     each_task(helpers(outs.len()), outs, |(k, res), guard| {
-        ntt_batch_output(tw, slot, spectra, terms(k), res, guard.get(ntt_scratch_len(n)))
+        ntt_batch_output(tw, slot, spectra, terms(k), res, guard.get(scratch_len), gates)
     });
 }
 
@@ -9187,7 +7782,11 @@ type NttBatchResidues<const N: usize, const O: usize> = StaticScratch<N, O, 0, 4
 // spectrum, and a table with its transforms' scratch (at most 4/5 of a size). A size is at most 15/13 of its target, so they do for any span
 // within N; checked all the same, as the static products check theirs (static_ntt_fits).
 pub(crate) fn ntt_batch_static_fits<const N: usize>(sizes: [usize; 3]) -> bool {
-    let held = |&n: &usize| n <= NttBatchSpectra::<N, 1>::LEN && n + ntt_scratch_len(n) <= NttBatchTable::<N>::LEN;
+    let gates = ntt_gates();
+    let held = |&n: &usize| {
+        n <= NttBatchSpectra::<N, 1>::LEN
+            && n + ntt_scratch_len(n, gates) <= NttBatchTable::<N>::LEN
+    };
     sizes.iter().sum::<usize>() <= NttBatchResidues::<N, 1>::LEN && sizes.iter().all(held)
 }
 
@@ -9221,14 +7820,15 @@ fn ntt_batch_static_prime<const N: usize, P: NTTPrime, It, const I: usize>(
     let (mut spectra, mut work) = (NttBatchSpectra::<N, I>::new(), NttBatchTable::<N>::new());
     // SAFETY: a spectrum is written whole before a term reads it, the table by its build, and the
     // transforms write their scratch before reading it, as the pooled scratch needs too.
+    let gates = ntt_gates();
     let spectra = unsafe { spectra.get(I * n) };
-    let [tw, scratch] = unsafe { work.get_splits([n, ntt_scratch_len(n)]) };
+    let [tw, scratch] = unsafe { work.get_splits([n, ntt_scratch_len(n, gates)]) };
     let tw = SliceNTTTwidles::<P>::build(tw);
     for (i, x) in batch_read(slot).zip(spectra.chunks_exact_mut(n)) {
-        ntt_batch_spectrum(&tw, ys[i], x, scratch);
+        ntt_batch_spectrum(&tw, ys[i], x, scratch, gates);
     }
     for (k, res) in res.chunks_exact_mut(n).enumerate() {
-        ntt_batch_output(&tw, slot, spectra, terms(k), res, scratch);
+        ntt_batch_output(&tw, slot, spectra, terms(k), res, scratch, gates);
     }
 }
 
