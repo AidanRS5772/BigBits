@@ -1159,15 +1159,20 @@ AGM **1.001**.
 
 So the batch's network matches its equations end to end and does not beat them: they lose
 0.24% on unseen shapes against its 0.43%, and their one weakness is one equation (the NTT
-batch's one-thread price past 18,000 limbs). Whether the network stays is the user's word.
+batch's one-thread price past 18,000 limbs). Asked whether it stays, the equations come back, or
+another round first, the user chose **"Keep the network (Recommended)"**: at parity, in every
+build, right where the equations misprice, and the way to retiring `BatchEq`'s 52 constants and
+their tune once rect's block length has a decision of its own. The two near-tie losses are known
+issues (`CLAUDE.md`). No preset section: the schema's default is this tune's network, which a
+`[batch_pick]` would only repeat. The A/B's worktree is removed. **The batch is done.**
 
 **Owed, in order** (`scripts/net_batch.sh batch STEP`, on mains with nothing else running; 1 to
 3 done 2026-12-01):
 
 1. ~~`collect`, then `analyze`~~: done 2026-12-01, above (19 minutes of timing).
 2. ~~The pruning decision, then the default weights from the same file~~: done, above.
-3. ~~`final`~~: done, above: neutral end to end, two losses past the floor. The user's word on
-   what the batch's pick is, and on the preset.
+3. ~~`final`~~: done, above, twice: the second after the fix, at parity end to end. The network
+   stays (the user's word); no preset section, as the default is the tune's.
 
 ## Rerunning it
 

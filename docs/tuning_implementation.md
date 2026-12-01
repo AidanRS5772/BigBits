@@ -1532,7 +1532,8 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
 - The batch's network (2026-12-01), shown the clean thorough run (the summary inputs as good in
   range and best on a form set never timed; the equations better by mean, worse by time on one
   thread): the pruning "Summary only (Recommended)", and for forms no tune has timed "Accept as
-  is".
+  is". Shown the neutral A/B: "Fix, then re-A/B (Recommended)"; shown the re-A/B at parity (ln
+  fixed, two near-tie losses): "Keep the network (Recommended)".
 - Rect's powers (2026-11-20), shown the zero-skipping chain and the rounds timed alone, the
   rounds losing for a short x: "skip zeros and fully use the batch multiplier"; and while it
   was built, "impliment the zero limb optimization and the batch multiplier compleatly".
