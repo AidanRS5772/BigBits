@@ -12,7 +12,8 @@
 #   scripts/net_batch.sh STACK final     the network's section tuned at the thorough level into
 #                                        target/tuning/STACK_final.toml (no build reads it, and
 #                                        the preset is not written; div: its tables measured
-#                                        first, against the network's decision), then this tree
+#                                        first, against the network's decision; rect: the
+#                                        series tuned after it, under its lengths), then this tree
 #                                        under that file against the tree before, item by item,
 #                                        on the pool and on one thread, and the stack's callers.
 #
@@ -53,12 +54,14 @@ rect)
     cmd=rect
     section=rect_len
     base=316339c
+    # The series' table and network time rect at its lengths: tuned after it, into the same file.
+    also=series
     # Rect runs inside the series' items and their callers'.
     own=series
     callers=trans
     ;;
 *)
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
@@ -108,6 +111,10 @@ final)
         sleep 120
     fi
     caffeinate -i "$tune" tune "$section" --level thorough --out "$out/${stack}_final.toml" 2>&1 | tee "$out/${stack}_final_tune.log"
+    if [ -n "${also:-}" ]; then
+        sleep 120
+        caffeinate -i "$tune" tune "$also" --level thorough --out "$out/${stack}_final.toml" 2>&1 | tee "$out/${stack}_final_${also}.log"
+    fi
     # The tree before, built as it builds itself (its preset); this tree under the tune just made.
     before="$out/tree_before_$stack"
     [ -d "$before" ] || git worktree add --detach "$before" "$BASE"
@@ -131,7 +138,7 @@ final)
     echo "(the worktree of the tree before is $before: 'git worktree remove $before' when done)"
     ;;
 *)
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
