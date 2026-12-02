@@ -486,9 +486,8 @@ council").
   of their time), short of rule 3's 1% on the mean and kept on the user's word; its default is a
   replay of the test's timings. The stack's own thorough tune (2026-12-02) reads the same, 1.57%,
   no better than the default, and the series' table and network retuned under its lengths
-  (0.48%) take the series to 0.955 end to end; both wait in `target/tuning/rect_final.toml` for
-  the user's word on the preset (`nn_dispatch.md`, "Rect's block length"). Until then the preset's
-  table and network are those timed at the equations' lengths.
+  (0.48%) take the series to 0.955 end to end; both are in the preset since 2026-12-02 (the
+  user's word; `nn_dispatch.md`, "Rect's block length").
 - `series.pick_net`'s default is the clean thorough run's copy of 2026-11-30; the preset's
   `[series]` is that day's final thorough tune: `nn_dispatch.md`, "The build".
 - A holonomic (matrix) node for joint sin/cos and other D-finite functions is sketched in

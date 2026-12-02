@@ -93,8 +93,8 @@ Static division has no carry.
    the network's decision would be past 5% of the call. A pick that can't take the shape is handed
    on. On the M1 they hold only Knuth cells, with rows at divisors to 38 limbs (quotient only) and
    108 (with remainder): measured when the decision past them was the equations'. Measured
-   against the network's decision (thorough, 2026-12-02; in `target/tuning/div_final.toml`, not
-   the preset) they reach divisors of 558 and 664 limbs (91 and 81 change points), and
+   against the network's decision (thorough, 2026-12-02; in the preset since, with
+   `[div_pick]`) they reach divisors of 558 and 664 limbs (91 and 81 change points), and
    `div_dyn` still reads past 5% at 12 indices they hand on (q 8 and 9, 9.4%).
 3. **The network** `div_pick.net` (its own section, `div_pick`, since 2026-12-01): the greatest
    logit among the algorithms that can take the shape (`dyn_div_pick_at`, `utils::net::pick`), so

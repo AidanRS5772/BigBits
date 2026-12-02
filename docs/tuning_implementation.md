@@ -38,7 +38,7 @@ user's decisions, in their words"); an item they did not take up is marked *unad
    the equations' 5.7%, kept short of rule 3's 1%; the series' equations went with it (below,
    "Rect's block length on a network"). Its own thorough runs and the series' tune under its
    lengths ran on 2026-12-02 (below, "The owed runs"): 1.57% on the unseen, no better than the
-   default; the series 0.955 end to end. What to write into the preset is the user's.
+   default; the series 0.955 end to end. All of it is in the preset (the user, 2026-12-02).
    ~~`BatchEq`~~, read by the batch tuner's baseline alone after that, went the same day on the
    user's word ("remove the equation"), with `hi_mul_buf`'s (below, "The batch's equations
    purged").
@@ -1343,9 +1343,17 @@ preset, and nothing was pruned.
   several left out together cost much more. Nothing to prune by measurement.
 
 The files: `target/tuning/rect_final.toml` (`[rect_len]`, `[series]`), `div_final.toml`
-(`[div]`'s two tables, `[div_pick]`), the logs beside them. Writing them into the preset,
-pruning and merging `nn_div` are the user's. Record: `nn_dispatch.md`, "Division" and "Rect's
-block length".
+(`[div]`'s two tables, `[div_pick]`), the logs beside them. Record: `nn_dispatch.md`, "Division"
+and "Rect's block length".
+
+The user, shown the results: "set those as the preset, but don't retune all of the other neural
+network tunings. That's okay. We'll save that all for the end, and merge NN div into master."
+All four sections went into `presets/aarch64.toml` as the files hold them (`[rect_len]` with
+its REJECTED note, `[series]` whole, `[div]`'s two tables beside its other values,
+`[div_pick]`), every input kept. The new tables move `div`'s hash, so `[sqrt]`, `[agm]`,
+`[bin_split]` and `[series]` warn now as `[exp]` and `[ln]` did: left for the end, with no
+hash moved by hand (their values were tuned on the division before). The schema's defaults
+are unchanged. `nn_div` was then merged into master.
 
 ## Lessons
 

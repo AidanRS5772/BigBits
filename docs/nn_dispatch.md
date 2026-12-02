@@ -1314,7 +1314,7 @@ analyze | final`).
 **The default** (`src/tuning/div_pick_net.in`) is the equations' copy, trained to their prices
 with nothing timed (`--teach`, thorough, before the purge took NR's price and `--teach` with
 it): on the 1,347 held-out candidates it picks as the equations do on 97.6% and loses 0.09% of
-their price (worst 20%, 0.23% of the total); 9 s. The preset has no `[div_pick]`.
+their price (worst 20%, 0.23% of the total); 9 s. The preset had no `[div_pick]` until the thorough tune's (2026-12-02).
 
 **Functional checks** (quick level, a machine in light use: not tunes, nothing written):
 
@@ -1376,6 +1376,11 @@ Parity for division, as expected (the equations lost 0.07% and 0.30% under the 2
 preset): the gain is NR's equation and its 12 knobs gone, one way of dispatching, and nothing
 to refit when NR's internals change. The series' items move because B holds rect's network
 (`c147896` is before it): the A/B of rect's `final` is the one for them.
+
+**In the preset** (the user, 2026-12-02: "set those as the preset, but don't retune all of the
+other neural network tunings. That's okay. We'll save that all for the end"): `[div]`'s two
+tables and `[div_pick]`, every input kept. `[sqrt]`, `[agm]`, `[bin_split]` and `[series]` warn
+that they were tuned on the division before, as `[exp]` and `[ln]` do: retuned at the end.
 
 ## Rect's block length: the test (2026-12-01)
 
@@ -1606,6 +1611,10 @@ series' retune is worth `geo8 w16 t16 x128` 0.866 against 0.999, `geo56 w64 t64 
 against 0.979 and `geo8 w1000 t400 x4000` 0.973 against 1.027. `exp` and `ln` were tuned on the
 series before (their preset sections warn so) and get networks of their own later (the user,
 2026-12-01).
+
+**In the preset** (the user, 2026-12-02, with division's): `[rect_len]`, the tune's copy with
+its REJECTED note, and `[series]`, the table and network retuned under its lengths; every input
+kept. The schema's default `rect_len.net` stays the replay of the test's timings.
 
 ## Rerunning it
 
