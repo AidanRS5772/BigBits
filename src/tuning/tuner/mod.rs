@@ -27,10 +27,10 @@ const USAGE: &str = "usage: cargo tune <command>
   tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset] [--threads N] [--no-gate] [--analyze] [--tables]
       measure the sections' knobs (all registered sections when none are named), and their
       dispatchers' tables after them (mul.kara, div.dyn_small and div.dyn_rem_small,
-      series.small: each index of a table timed, and a row ended where reading the dispatcher's
-      equations is within 5% of the call), and merge them into FILE. A section's equations are
-      fitted again after its tables, from the same timings, on the shapes they are read for
-      (not those the tables decide). --tables measures only the
+      series.small: each index of a table timed, and a row ended where the dispatcher's decision
+      past it, its equations or its network, is within 5% of the call), and merge them into
+      FILE. mul's and the series' equations are fitted again after their tables, from the same
+      timings, on the shapes they are read for (not those the tables decide). --tables measures only the
       tables of the sections named (after a change to a table's layout). --share X on tune,
       dispatch or series puts another number in the rule's place for the run (0.02 for 2%):
       what the tables and the equations would be under it. The default is this machine's own file, the one BIGBITS_TUNING names
@@ -47,7 +47,7 @@ const USAGE: &str = "usage: cargo tune <command>
       machine's own file) and under the layers below it, the preset and the defaults
   dispatch [--level L]
       the rule every dispatcher is held to, checked: for mul_dyn, div_dyn, div_rem_dyn and the
-      series' entry, on indices where each reads its equations under the values in force, what
+      series' entry, on indices where each decides past its table under the values in force, what
       that decision costs against the call (at most 5%: an index past it belongs in a table)
   equations [--level L]
                        Karatsuba against the FFT for dynamic products: the measured time lost by
@@ -56,8 +56,9 @@ const USAGE: &str = "usage: cargo tune <command>
   division [--level L] [--out FILE] [--refit]
                        Knuth, BZ and NR forced over quotient and divisor widths no tune fits the
                        equations to, for div_dyn and div_rem_dyn: timings to FILE, and on the half
-                       held out the measured time lost by the fitted equations' picks (--refit:
-                       fitted now, to the other half) and by the entries themselves
+                       held out the measured time lost by the network's picks and by the entries
+                       themselves, and BZ's top block by its equations (--refit: Knuth's and BZ's
+                       fitted now, to the other half) and by the static cutoff rule
   division --net [--level L] [--analyze] [--timings FILE]
                        division's pick network (div_pick.net) for div_dyn and div_rem_dyn past
                        their tables: a council trained on forced divisions timed over the level's
@@ -67,9 +68,6 @@ const USAGE: &str = "usage: cargo tune <command>
                        as for the series
   division --net --collect FILE [--level L]
                        time every division of the level's range into FILE for --timings to read
-  division --net --teach [--level L]
-                       the network trained to the equations' prices with nothing timed, to
-                       target/tuning/div_pick_net.in: the default until a tune
   series [--level L] [--set 'PATH=VALUE;...'] [--timings FILE]
                        the series equations, rect's guard and the table on synthetic series no tune takes:
                        where the equations are read, the measured time lost by the picks under
@@ -188,9 +186,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let level = ready()?;
             if switch(rest, "--net") {
                 measure::settle_counts();
-                if switch(rest, "--teach") {
-                    return sections::div_net::teach(level);
-                }
                 match flag(rest, "--collect") {
                     Some(file) => sections::div_net::collect(level, &PathBuf::from(file))?,
                     None => sections::div_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,

@@ -2344,71 +2344,19 @@ fn test_div_2_1_short_quotients() {
     }
 }
 
-// div_dyn's and div_rem_dyn's dispatch compares fitted equations (DivEq), at explicit values here:
-// each equation by hand, which shapes each algorithm can take, and the least prediction winning.
+// Dynamic BZ's top block compares Knuth's and BZ's fitted equations (DivEq), at explicit values
+// here: each by hand, and the padded block taken where it is predicted cheaper.
 #[test]
-fn test_dyn_div_alg_compares_equations() {
+fn test_bz_top_block_equations() {
     use crate::utils::mul::MulEq;
     let kara = k::mul::kara();
     let mul = MulEq { school: [0.35, 14.0], kara: [1.5, 0.02], chunk: [1.6, 0.03], fft: 0.6 };
-    let eq = DivEq {
-        knuth: [0.4, 9.5, 0.4, 20.0],
-        nr: [1.8, 1.2, 1.0, 0.9, 4.0],
-        nr_rem: [1.7, 1.1, 0.95, 0.85, 1.0, 4.0, 1.5],
-        bz: [1.04, 0.98],
-        bz_leaf: 100,
-        fft_mid: 109,
-        partial_mul: 312,
-    };
+    let eq = DivEq { knuth: [0.4, 9.5, 0.4, 20.0], bz: [1.04, 0.98], bz_leaf: 100 };
     let close = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-12;
     let m = |l: usize, s: usize| mul.mul_ns(l, s, kara);
 
     // The equations by hand.
     assert!(close(eq.knuth_ns(30, 50), 0.4 * 1500.0 + 9.5 * 30.0 + 0.4 * 50.0 + 20.0));
-
-    // NR's products by tier. A schoolbook middle product with an n-limb short side is
-    // schoolbook's n x n time, an FFT one the FFT's time at its own transform size; a schoolbook
-    // high product into `out` limbs is half a schoolbook product of that window, and a guarded
-    // one the full product of its operands' tops.
-    let mid_school = |n: usize| mul.school_ns(n, n);
-    let mid_fft = |n: usize| mul.fft_ns_at(crate::utils::mul::fft_mid_size(n));
-    let hi_school = |out: usize| 0.5 * 0.35 * (out * out) as f64 + 14.0;
-    let same = |got: [f64; 4], want: [f64; 4]| got.iter().zip(&want).all(|(g, w)| (*w == 0.0 && *g == 0.0) || close(*g, *w));
-    // q = 8: h = 5, l = 3. The chain to h + 2 = 7 limbs steps 1 -> 2 -> 4 -> 7, each from p with a
-    // middle product of short side p + 1 and a high product into p limbs; then the numerator's
-    // top into h + 2 = 7 limbs, the error band (short side h + 1 = 6) and the correction into
-    // l + 2 = 5 limbs. All schoolbook at these sizes.
-    let want = [
-        mid_school(2) + mid_school(3) + mid_school(5) + mid_school(6),
-        0.0,
-        hi_school(1) + hi_school(2) + hi_school(4) + hi_school(7) + hi_school(5),
-        0.0,
-    ];
-    assert!(same(eq.nr_parts(8, &mul, kara), want), "{:?} != {want:?}", eq.nr_parts(8, &mul, kara));
-    // q = 700: h = 351, l = 349. The chain to 353 steps 1, 2, 3, 6, 12, 23, 45, 89, 177 -> 353.
-    // Middle products from 109 limbs take the FFT (178 and the band's 352); the two top high
-    // products pass 312 limbs and are guarded, at their operands' tops of `out` limbs.
-    let want = [
-        [2, 3, 4, 7, 13, 24, 46, 90].iter().map(|&n| mid_school(n)).sum(),
-        mid_fft(178) + mid_fft(352),
-        [1, 2, 3, 6, 12, 23, 45, 89, 177].iter().map(|&o| hi_school(o)).sum(),
-        m(353, 353) + m(351, 351),
-    ];
-    assert!(same(eq.nr_parts(700, &mul, kara), want), "{:?} != {want:?}", eq.nr_parts(700, &mul, kara));
-    // The tier boundaries are the dispatchers' own: with the FFT middle product from 2 limbs and
-    // no guarded tier, q = 8's middle products all move to the FFT tier.
-    let all_fft = DivEq { fft_mid: 2, ..eq };
-    let p = all_fft.nr_parts(8, &mul, kara);
-    assert!(p[0] == 0.0 && close(p[1], mid_fft(2) + mid_fft(3) + mid_fft(5) + mid_fft(6)));
-
-    let dot = |w: &[f64], q: usize| -> f64 { eq.nr_parts(q, &mul, kara).iter().zip(w).map(|(a, b)| a * b).sum() };
-    // Quotient only, NR's time has no term in d: it reads the divisor's top window.
-    assert!(close(eq.nr_ns(300, 500, false, &mul, kara), dot(&eq.nr[..4], 300) + 4.0 * 300.0));
-    assert_eq!(eq.nr_ns(300, 500, false, &mul, kara), eq.nr_ns(300, 5000, false, &mul, kara));
-    // With the remainder: nr_rem_finish's product of d by the quotient's low min(q - 1, d + 1) limbs.
-    assert!(close(eq.nr_ns(300, 500, true, &mul, kara), dot(&eq.nr_rem[..4], 300) + m(500, 299) + 4.0 * 300.0 + 1.5 * 500.0));
-    assert!(close(eq.nr_ns(900, 500, true, &mul, kara), dot(&eq.nr_rem[..4], 900) + m(500, 501) + 4.0 * 900.0 + 1.5 * 500.0));
-    assert!(eq.nr_base_ns(300, 500, false) < eq.nr_ns(300, 500, false, &mul, kara));
 
     // A 2/1 block, as (products, leaves): at or under the leaf it is Knuth alone; past it each
     // level halves the divisor and doubles the count of products and leaves (300 -> 150 -> 75).
@@ -2432,66 +2380,24 @@ fn test_dyn_div_alg_compares_equations() {
     }
     assert!(eq.bz_top_padded(1000, 1000, &mul, kara) && !eq.bz_top_padded(1000, 30, &mul, kara));
     assert!(!eq.bz_top_padded(100, 100, &mul, kara));
-    // The plan: whole blocks and the top block either way, each at its multiple; None where BZ would be Knuth alone
-    // (at the leaf, or a Knuth top over no whole block).
-    for (q, d) in [(1000, 300), (601, 300), (300, 300), (250, 300), (20, 300), (5000, 1000), (700, 1000), (50, 100)] {
-        let (blocks, top) = ((q - 1) / d, (q - 1) % d + 1);
-        let (p, l) = eq.bz_block_parts(d, &mul, kara);
-        let padded = eq.bz_top_padded(d, top, &mul, kara);
-        let top_ns = if padded { 1.04 * eq.bz_padded_top_ns(top, d, &mul, kara) } else { 0.98 * eq.knuth_ns(top, d) };
-        let want = (d > 100 && (blocks > 0 || padded)).then(|| 1.04 * blocks as f64 * (p + l) + top_ns);
-        match (eq.bz_plan(q, d, &mul, kara), want) {
-            (Some(got), Some(want)) => assert!(close(got, want), "q {q} d {d}: {got} != {want}"),
-            (None, None) => {}
-            other => panic!("q {q} d {d}: {other:?}"),
-        }
-    }
-    assert!(eq.bz_plan(20, 300, &mul, kara).is_none() && eq.bz_plan(300, 300, &mul, kara).is_some());
-
-    // The choice: Knuth where nothing else can run (a quotient under NR's 8 limbs at the leaf).
-    for (q, d) in [(1, 5000), (7, 100), (7, 3), (5, 100)] {
-        assert_eq!(dyn_div_alg_at(q, d, false, &eq, &mul, kara), DivAlg::Knuth, "q {q} d {d}");
-    }
-    // Otherwise the least prediction among those that can run, at every shape.
-    for rem in [false, true] {
-        for (q, d) in [(8, 8), (9, 40), (40, 64), (7, 5000), (30, 2000), (200, 150), (150, 150), (120, 150), (2000, 300), (1500, 1400), (4000, 90)] {
-            let mut want = (DivAlg::Knuth, eq.knuth_ns(q, d));
-            if q >= 8 && eq.nr_ns(q, d, rem, &mul, kara) < want.1 {
-                want = (DivAlg::NR, eq.nr_ns(q, d, rem, &mul, kara));
-            }
-            if eq.bz_plan(q, d, &mul, kara).is_some_and(|t| t < want.1) {
-                want.0 = DivAlg::BZ;
-            }
-            assert_eq!(dyn_div_alg_at(q, d, rem, &eq, &mul, kara), want.0, "q {q} d {d} rem {rem}");
-        }
-    }
-    // A free NR takes every shape it can enter, and costly ones leave Knuth.
-    let free_nr = DivEq { nr: [0.0; 5], nr_rem: [0.0; 7], ..eq };
-    let dear = DivEq { nr: [0.0, 0.0, 0.0, 0.0, 1e18], nr_rem: [0.0, 0.0, 0.0, 0.0, 0.0, 1e18, 0.0], bz: [1e18, 1e18], ..eq };
-    for (q, d) in [(8, 4), (50, 50), (3000, 200), (200, 3000)] {
-        assert_eq!(dyn_div_alg_at(q, d, false, &free_nr, &mul, kara), DivAlg::NR);
-        assert_eq!(dyn_div_alg_at(q, d, true, &free_nr, &mul, kara), DivAlg::NR);
-        assert_eq!(dyn_div_alg_at(q, d, false, &dear, &mul, kara), DivAlg::Knuth);
-    }
-    // Free blocks (a zero multiple, with Knuth tops at full price) pad every top block, so BZ
-    // takes every shape past the leaf, a quotient shorter than the divisor included; at or
-    // under the leaf it is never chosen.
+    // Free blocks (a zero multiple, with Knuth tops at full price) pad every top block past the
+    // leaf, and never at it.
     let free_bz = DivEq { bz: [0.0, 1.0], ..eq };
-    for (q, d) in [(3000, 200), (200, 200), (150, 200), (9, 3000)] {
-        assert_eq!(dyn_div_alg_at(q, d, false, &free_bz, &mul, kara), DivAlg::BZ, "q {q} d {d}");
+    for (d, top) in [(200, 200), (200, 150), (3000, 9)] {
+        assert!(free_bz.bz_top_padded(d, top, &mul, kara), "d {d} top {top}");
     }
-    assert_ne!(dyn_div_alg_at(3000, 90, false, &free_bz, &mul, kara), DivAlg::BZ);
+    assert!(!free_bz.bz_top_padded(90, 90, &mul, kara));
 }
 
-// A small division reads a measured table in place of the equations (`div.dyn_small`,
+// A small division reads a measured table in place of the network (`div.dyn_small`,
 // `div.dyn_rem_small`, change points over (d, q)): a lookup at a table made by hand, a pick that
-// can't take the shape handed on to the equations, and the default tables, which keep Knuth at
+// can't take the shape handed on to the network, and the default tables, which keep Knuth at
 // narrow divisors as the guards before them did.
 #[test]
 fn test_dyn_div_small_table() {
     use crate::tuning::table::{row_index, Table2};
-    // Divisors of 8 to 39 limbs: Knuth for quotients to 19 limbs, NR to 99, the equations from
-    // 100. From 40: BZ, which a divisor under the leaf can't take. From 60: the equations.
+    // Divisors of 8 to 39 limbs: Knuth for quotients to 19 limbs, NR to 99, the network from
+    // 100. From 40: BZ, which a divisor under the leaf can't take. From 60: the network.
     let t: &'static [u32] = Box::leak(Box::new([8, 2, 0, 8, 20, 2, 8, 100, 3, 40, 2, 1, 60, 1, 3]));
     let table = Table2 { t, rows: Box::leak(row_index(t).into_boxed_slice()) };
     let leaf = 99;
@@ -2509,7 +2415,7 @@ fn test_dyn_div_small_table() {
     assert!(dyn_div_can(DivAlg::Knuth, 1, 1, leaf) && !dyn_div_can(DivAlg::NR, 7, 50, leaf) && dyn_div_can(DivAlg::NR, 8, 50, leaf));
     assert!(!dyn_div_can(DivAlg::BZ, 50, 99, leaf) && dyn_div_can(DivAlg::BZ, 50, 100, leaf) && !dyn_div_can(DivAlg::BZ, 1, 100, leaf));
     assert!(!dyn_div_has_choice(7, 99, leaf) && dyn_div_has_choice(8, 4, leaf) && dyn_div_has_choice(2, 100, leaf) && !dyn_div_has_choice(1, 5000, leaf));
-    // The defaults: Knuth at divisors to 32 limbs (64 with the remainder), the equations past.
+    // The defaults: Knuth at divisors to 32 limbs (64 with the remainder), the network past.
     use crate::tuning::schema_types::DefaultValue;
     for (path, guard) in [("div.dyn_small", 32usize), ("div.dyn_rem_small", 64)] {
         let DefaultValue::Table(t) = crate::tuning::knob(path).unwrap().default else { panic!("{path} is a table") };

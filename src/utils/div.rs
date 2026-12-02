@@ -74,57 +74,30 @@ pub(crate) fn div_alg_dispatch(r: &DivisionRequest, c: DivCutoffs) -> DivAlg {
     }
 }
 
-/// The fitted runtime equations of the dynamic division algorithms (docs/tuning_system.md,
-/// decision 8): each algorithm's ns over q, the quotient body and its structural limb, and d, the
-/// effective divisor width, in its own structure with constants fitted to its own timings (knobs
-/// `div.*_ns_*`). They are built on mul's equations (`MulEq::mul_ns`) and, for BZ, on Knuth's.
-/// Read once per call, and only by a shape that some algorithm other than Knuth can take.
+/// The fitted runtime equations BZ's top block reads (docs/div.md, "Dispatch"): Knuth's and BZ's
+/// ns over q, the quotient body and its structural limb, and d, the effective divisor width, each
+/// in its own structure with constants fitted to its own timings (knobs `div.knuth_ns_*`,
+/// `div.bz_ns_*`), BZ's built on mul's equations (`MulEq::mul_ns`) and on Knuth's. Dynamic BZ runs
+/// its top block padded where these predict it cheaper than Knuth (`bz_top_padded`): a choice
+/// inside the algorithm, which the division's network (`div_pick.net`) doesn't make.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DivEq {
     /// Knuth, with or without the remainder (it forms it either way): [q d, q, d, 1].
     pub(crate) knuth: [f64; 4],
-    /// NR, quotient only: [school middle products, FFT middle products, school high products,
-    /// guarded high products, q]. The first four multiply `nr_parts`, NR's own products priced
-    /// by tier; its time doesn't depend on d, as it reads the divisor's top window.
-    pub(crate) nr: [f64; 5],
-    /// NR with the remainder: the same four, then [Mul(d, min(q - 1, d + 1)), q, d]; that
-    /// product is nr_rem_finish's, of d by the quotient's low limbs.
-    pub(crate) nr_rem: [f64; 7],
-    /// BZ: [the 2/1 blocks' recursion, a Knuth top block]. See `bz_plan`.
-    /// (NR's term in d and both NR equations' shifts, and BZ's term in q, solved negative on the
-    /// M1's timings and were taken out of the forms on 2026-11-11.)
+    /// BZ: [the 2/1 blocks' recursion, a Knuth top block]. See `bz_top_padded`.
+    /// (BZ's term in q solved negative on the M1's timings and was taken out of the form on
+    /// 2026-11-11.)
     pub(crate) bz: [f64; 2],
     /// div.bz: at or below it a 2/1 block is Knuth, so BZ has nothing of its own to offer.
     pub(crate) bz_leaf: usize,
-    /// mul.fft_mid and mul.dyn_partial_mul: where NR's middle and high products change tier.
-    pub(crate) fft_mid: usize,
-    pub(crate) partial_mul: usize,
 }
 
 impl DivEq {
     pub(crate) fn read() -> Self {
         DivEq {
             knuth: [k::div::knuth_ns_qd(), k::div::knuth_ns_q(), k::div::knuth_ns_d(), k::div::knuth_ns_shift()],
-            nr: [
-                k::div::nr_ns_mid_school(),
-                k::div::nr_ns_mid_fft(),
-                k::div::nr_ns_hi_school(),
-                k::div::nr_ns_hi_guarded(),
-                k::div::nr_ns_q(),
-            ],
-            nr_rem: [
-                k::div::nr_rem_ns_mid_school(),
-                k::div::nr_rem_ns_mid_fft(),
-                k::div::nr_rem_ns_hi_school(),
-                k::div::nr_rem_ns_hi_guarded(),
-                k::div::nr_rem_ns_prod(),
-                k::div::nr_rem_ns_q(),
-                k::div::nr_rem_ns_d(),
-            ],
             bz: [k::div::bz_ns_block(), k::div::bz_ns_top()],
             bz_leaf: k::div::bz(),
-            fft_mid: k::mul::fft_mid(),
-            partial_mul: k::mul::dyn_partial_mul(),
         }
     }
 
@@ -134,76 +107,11 @@ impl DivEq {
         a * q * d + b * q + c * d + e
     }
 
-    /// NR's terms outside its products: a lower bound on its time, which is cheap to form.
-    pub(crate) fn nr_base_ns(&self, q: usize, d: usize, rem: bool) -> f64 {
-        if rem { self.nr_rem[5] * q as f64 + self.nr_rem[6] * d as f64 } else { self.nr[4] * q as f64 }
-    }
-
-    pub(crate) fn nr_ns(&self, q: usize, d: usize, rem: bool, mul: &MulEq, kara: &crate::tuning::table::Table2) -> f64 {
-        let parts = self.nr_parts(q, mul, kara);
-        let tiers = if rem { &self.nr_rem[..4] } else { &self.nr[..4] };
-        let mut products: f64 = parts.iter().zip(tiers).map(|(ns, multiple)| ns * multiple).sum();
-        if rem {
-            products += self.nr_rem[4] * mul.mul_ns(d, (q - 1).min(d + 1), kara);
-        }
-        products + self.nr_base_ns(q, d, rem)
-    }
-
-    /// NR's own products for a q-limb quotient, priced by mul's equations and summed by tier:
-    /// [school middle products, FFT middle products, school high products, guarded high
-    /// products], in ns. They are the ones `nr_quo_est_dyn` runs. The reciprocal chain to h + 2
-    /// limbs (`nr_rcp_schedule`; h = q / 2 + 1) takes, from each precision p, a middle product
-    /// with a (p + 1)-limb short side and a high product of two (p + 1)-limb operands into p
-    /// limbs. `nr_refine_quo` then takes the numerator's top by the reciprocal into h + 2 limbs,
-    /// the error band (a middle product, short side h + 1) and the correction into l + 2 limbs
-    /// (l = q - h). Each product's tier is the dispatchers' own choice (`dyn_mid_dispatch_at`,
-    /// `hi_alg`), so this follows the code: a middle product is schoolbook's n by n time below
-    /// `mul.fft_mid` and the FFT's at `fft_mid_size(n)` from it (there is no Karatsuba middle
-    /// product, which is why M(h, h), a full product's price, missed by up to 7% either way
-    /// between 90 and 720 quotient limbs); a high product is half a schoolbook product of its
-    /// window up to `mul.dyn_partial_mul` and the full product of its operands' tops above. Past
-    /// the FFT middle product's limit the NTT runs; no tuned shape reaches it, and it is priced
-    /// as the FFT. The school tiers are closed forms, so a small division's dispatch reads no
-    /// product equation. Since 2026-11-10; the four multiples are fitted to NR's own timings.
-    pub(crate) fn nr_parts(&self, q: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> [f64; 4] {
-        use crate::utils::mul::{dyn_mid_dispatch_at, fft_mid_size, hi_alg, DynMidDispatch, HiAlg};
-        let h = q / 2 + 1;
-        let l = q - h;
-        // The school tiers are quadratics in a product's size, so they are summed as integers
-        // (sizes squared and a count) and priced once: a small division's dispatch runs this
-        // on every call, and the first version (a closure a product, the schedule in an array)
-        // cost it about 25 ns, 5-9% of a 350-480 ns division.
-        let (mut mid_school, mut hi_school) = ([0usize; 2], [0usize; 2]);
-        let (mut mid_fft, mut hi_guarded) = (0.0f64, 0.0f64);
-        let mut mid = |n: usize| match dyn_mid_dispatch_at(n, self.fft_mid) {
-            DynMidDispatch::School => mid_school = [mid_school[0] + n * n, mid_school[1] + 1],
-            _ => mid_fft += mul.fft_ns_at(fft_mid_size(n)),
-        };
-        let mut hi = |a: usize, b: usize, out: usize| match hi_alg(a + b - 1, out, self.partial_mul) {
-            HiAlg::Full => hi_guarded += mul.mul_ns(a, b, kara),
-            HiAlg::School => hi_school = [hi_school[0] + out * out, hi_school[1] + 1],
-            HiAlg::Guarded => hi_guarded += mul.mul_ns(a.min(out), b.min(out), kara),
-        };
-        // The chain's precisions: nr_rcp_schedule's sizes below its target h + 2, which are the
-        // target halved (rounding up) again and again, down to the one-limb seed.
-        let mut p = h + 2;
-        while p > 1 {
-            p = (p + 1) / 2;
-            mid(p + 1);
-            hi(p + 1, p + 1, p);
-        }
-        mid(h + 1);
-        // The numerator's top by the reciprocal: the numerator has at least 2h + 1 limbs
-        // (nr_split), and a high product reads only its operands' tops.
-        hi(2 * h + 1, h + 3, h + 2);
-        hi(h + 3, h + 1, l + 2);
-        let [scale, shift] = mul.school;
-        [scale * mid_school[0] as f64 + shift * mid_school[1] as f64, mid_fft, 0.5 * scale * hi_school[0] as f64 + shift * hi_school[1] as f64, hi_guarded]
-    }
-
     /// One 2/1 block of d limbs as div_2_1 runs it, as (products, leaves): each level halves the
     /// divisor and makes two products of that half, 2^k M(d / 2^k) at level k, down to 2^L Knuth
-    /// leaves once the width is at most the leaf.
+    /// leaves once the width is at most the leaf. BZ's fit's whole blocks (the top block reads
+    /// only `bz_padded_top_ns`).
+    #[cfg(any(test, feature = "tune"))]
     pub(crate) fn bz_block_parts(&self, d: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> (f64, f64) {
         let (mut n, mut count, mut products) = (d, 1.0, 0.0);
         while n > self.bz_leaf.max(2) {
@@ -244,40 +152,14 @@ impl DivEq {
 
     /// Whether BZ runs a top block of `top` quotient limbs padded (else Knuth): the cheaper of
     /// the two predictions, which is also what bz_div_core_dyn does. Never at or under the leaf.
+    /// The leaves alone, a lower bound on the padded block, settle most shapes with a short top
+    /// without predicting a product.
     pub(crate) fn bz_top_padded(&self, d: usize, top: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> bool {
-        self.bz_top(d, top, mul, kara).0
-    }
-
-    // (padded?, the top block's predicted ns with its multiple). The leaves alone, a lower bound
-    // on the padded block, settle most shapes with a short top without predicting a product.
-    fn bz_top(&self, d: usize, top: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> (bool, f64) {
         let knuth = self.bz[1] * self.knuth_ns(top, d);
         if d <= self.bz_leaf || self.bz[0] * self.bz_leaves_ns(d) >= knuth {
-            return (false, knuth);
+            return false;
         }
-        let padded = self.bz[0] * self.bz_padded_top_ns(top, d, mul, kara);
-        if padded < knuth { (true, padded) } else { (false, knuth) }
-    }
-
-    /// BZ's predicted ns for (q, d), or None where it has no 2/1 block of its own and so is
-    /// Knuth: the quotient body's (q - 1) / d whole blocks, each the block's products and leaves,
-    /// and its top block of (q - 1) % d + 1 quotient limbs, padded or Knuth as `bz_top_padded`.
-    pub(crate) fn bz_plan(&self, q: usize, d: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> Option<f64> {
-        if d <= self.bz_leaf {
-            return None;
-        }
-        let (blocks, top) = ((q - 1) / d, (q - 1) % d + 1);
-        let (padded, top_ns) = self.bz_top(d, top, mul, kara);
-        if blocks == 0 && !padded {
-            return None;
-        }
-        let whole = if blocks == 0 {
-            0.0
-        } else {
-            let (products, leaves) = self.bz_block_parts(d, mul, kara);
-            blocks as f64 * (products + leaves)
-        };
-        Some(self.bz[0] * whole + top_ns)
+        self.bz[0] * self.bz_padded_top_ns(top, d, mul, kara) < knuth
     }
 }
 
@@ -363,34 +245,6 @@ fn dyn_div_contested(q: usize, d: usize, bz_leaf: usize) -> bool {
     q > 1 && (nr_split(d + q - 1, q).is_some() || d > bz_leaf)
 }
 
-// The choice at explicit equations (invariant 6): the least predicted time among the algorithms
-// that can take the shape (the user's rule for a decision with two inputs). Knuth always can;
-// NR needs nr_split's room; BZ a 2/1 block of its own (`bz_plan`).
-pub(crate) fn dyn_div_alg_at(q: usize, d: usize, rem: bool, eq: &DivEq, mul: &MulEq, kara: &crate::tuning::table::Table2) -> DivAlg {
-    dyn_div_best(q, d, rem, eq, mul, kara).0
-}
-
-// dyn_div_alg_at's choice with its predicted ns, which other algorithms' equations are built on
-// (a series' finalize).
-#[inline(always)]
-pub(crate) fn dyn_div_best(q: usize, d: usize, rem: bool, eq: &DivEq, mul: &MulEq, kara: &crate::tuning::table::Table2) -> (DivAlg, f64) {
-    if !dyn_div_contested(q, d, eq.bz_leaf) {
-        return (DivAlg::Knuth, eq.knuth_ns(q, d));
-    }
-    let mut best = (DivAlg::Knuth, eq.knuth_ns(q, d));
-    // NR's products are predicted only if its other terms don't already pass the best.
-    if nr_split(d + q - 1, q).is_some() && eq.nr_base_ns(q, d, rem) < best.1 {
-        let t = eq.nr_ns(q, d, rem, mul, kara);
-        if t < best.1 {
-            best = (DivAlg::NR, t);
-        }
-    }
-    if let Some(t) = eq.bz_plan(q, d, mul, kara).filter(|&t| t < best.1) {
-        best = (DivAlg::BZ, t);
-    }
-    best
-}
-
 /// The ways the division's pick network picks among, in its logits' order (and the tables').
 #[doc(hidden)]
 pub const DIV_WAYS: [DivAlg; 3] = [DivAlg::Knuth, DivAlg::BZ, DivAlg::NR];
@@ -435,8 +289,8 @@ impl DivKnobs {
 
 /// The network's inputs for a division of logical quotient width q by d limbs (DIV_NET_INPUTS):
 /// BZ's whole 2/1 blocks, its top block's share of the divisor and the levels from d to the leaf
-/// (`bz_plan`'s layout); NR's reciprocal precision h + 2 (h = q / 2 + 1) against where its
-/// middle and high products leave schoolbook (`DivEq::nr_parts`' tiers).
+/// (`bz_div_core_dyn`'s layout); NR's reciprocal precision h + 2 (h = q / 2 + 1) against where
+/// its middle and high products leave schoolbook (`dyn_mid_dispatch_at`, `hi_alg`).
 #[doc(hidden)]
 #[inline]
 pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV_NET_IN] {

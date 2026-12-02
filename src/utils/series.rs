@@ -2,7 +2,7 @@ use std::{fmt, marker::PhantomData};
 
 use crate::tuning::k;
 use crate::utils::{
-    div::{div_dyn, div_prim, div_prim2, dyn_div_best, rcp_static, DivEq},
+    div::{div_dyn, div_prim, div_prim2, rcp_static},
     mul::{
         batch_floored, batch_forms_ns, batch_mul_dyn, batch_out_lens, batch_terms_at, hi_mul_dyn,
         hi_mul_static, mul_add_prim, mul_dyn, mul_prim, mul_prim2, mul_static, mul_work, school_at,

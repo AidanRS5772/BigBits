@@ -554,32 +554,14 @@ fn test_every_table_is_a_dispatchers() {
 }
 
 // An equation is fitted on the calls it is read for: a fit after a section's tables leaves out
-// what those tables decide. Division at tables made by hand (the entry's own table, a pick that
-// can't take the shape handed on, past a row's extent), and the series by what its table names
-// for a workload, whatever the workload's own decision costs.
+// what those tables decide. The series by what its table names for a workload, whatever the
+// workload's own decision costs. (Division's equations are BZ's top block's, read wherever BZ
+// runs: fitted on every shape.)
 #[cfg(feature = "tune")]
 #[test]
 fn test_fits_leave_out_what_tables_decide() {
-    use crate::tuning::table::{row_index, Table2};
-    use crate::tuning::tuner::sections::div::read_for;
     use crate::tuning::tuner::sections::series::{Rows, SeriesTiming};
     use crate::utils::series::SeriesAlg;
-    let table = |t: &'static [u32]| Table2 { t, rows: Box::leak(row_index(t).into_boxed_slice()) };
-    // Quotient only: at divisors of 8 to 39 limbs Knuth for quotients to 19 limbs, NR to 99, the
-    // equations from 100; from 40, BZ; from 60, the equations. With remainder: Knuth at every
-    // quotient for divisors to 15 limbs, the equations past.
-    let quo = table(Box::leak(Box::new([8, 2, 0, 8, 20, 2, 8, 100, 3, 40, 2, 1, 60, 1, 3])));
-    let rem = table(Box::leak(Box::new([1, 1, 0, 16, 1, 3])));
-    let (tables, leaf) = ([&quo, &rem], 99);
-    assert!(!read_for(false, 12, 20, tables, leaf), "the table names Knuth");
-    assert!(!read_for(false, 50, 20, tables, leaf), "the table names NR");
-    assert!(read_for(false, 100, 20, tables, leaf), "past the row's extent the equations are read");
-    assert!(read_for(false, 30, 70, tables, leaf), "a row of the equations");
-    assert!(read_for(false, 30, 45, tables, leaf), "BZ under its leaf can't take the shape: handed to the equations");
-    assert!(!read_for(false, 30, 45, tables, 40), "and past its leaf the table's BZ stands");
-    assert!(!read_for(true, 100, 12, tables, leaf) && read_for(true, 100, 16, tables, leaf), "with the remainder, that entry's table");
-    assert!(read_for(true, 12, 20, tables, leaf) && !read_for(false, 12, 20, tables, leaf), "each entry by its own table");
-
     // A series: the faster of Horner and rect takes 1000 ns, and the table names an algorithm or doesn't.
     let timing = |decide: f64, small: Option<SeriesAlg>| SeriesTiming {
         name: String::new(),

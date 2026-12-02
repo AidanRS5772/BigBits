@@ -34,7 +34,7 @@ const DIV_PICK_NET: &[f32] = &include!("div_pick_net.in");
 const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
 
 // div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
-// last hands the division to the equations.
+// last ("model") hands the division to its network (div_pick.net).
 const DIV_SMALL_ALGS: &[Alg] =
     &[Alg { name: "knuth", min: 0 }, Alg { name: "bz", min: 0 }, Alg { name: "nr", min: 0 }, Alg { name: "model", min: 0 }];
 
@@ -460,11 +460,13 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "div",
-        version: 9,
+        // 10: NR's two equations purged (the dynamic pick is div_pick's network since 2026-12-01).
+        version: 10,
         derive: 1,
         after: &["base", "mul"],
-        doc: "Division and reciprocals: Knuth, Burnikel-Ziegler and Newton-Raphson, with \
-              separate BZ-vs-NR cost models for dyn/static and div/div_rem, and BZ's top block.",
+        doc: "Division and reciprocals: Knuth, Burnikel-Ziegler and Newton-Raphson. The dynamic \
+              pick's tables (its network is div_pick's), the static BZ-vs-NR cost models for \
+              div and div_rem, BZ's leaf and its top block's equations.",
         knobs: &[
             Knob::usize("knuth", "DIV_KNUTH_CUTOFF", 68).doc(
                 "Divisor width up to which every division (and every one-limb quotient) is Knuth; \
@@ -495,12 +497,12 @@ pub const SCHEMA: &[Section] = &[
             )
             .kind(Kind::Table)
             .doc(
-                "div_dyn's choice for a division so small that reading its equations would be \
-                 past the tuning system's share of it, by change points over (d, q): Knuth, BZ, \
-                 NR, or the equations. Measured: each algorithm that can take the shape timed \
-                 forced at each index, and the decision beside them (tuner/sections/div.rs, \
-                 small_table). The default keeps Knuth at divisors to 32 limbs and reads the \
-                 equations past them.",
+                "div_dyn's choice for a division so small that its network's decision \
+                 (div_pick.net) would be past the tuning system's share of it, by change points \
+                 over (d, q): Knuth, BZ, NR, or the network. Measured: each algorithm that can \
+                 take the shape timed forced at each index, and the decision beside them \
+                 (tuner/sections/div.rs, small_table). The default keeps Knuth at divisors to 32 \
+                 limbs and reads the network past them.",
             ),
             Knob::new(
                 "dyn_rem_small",
@@ -510,8 +512,8 @@ pub const SCHEMA: &[Section] = &[
             )
             .kind(Kind::Table)
             .doc("div_rem_dyn's counterpart of dyn_small (the default: Knuth at divisors to 64 limbs)."),
-            // The dynamic division algorithms' fitted equations (`DivEq`), compared per call by div_dyn and
-            // div_rem_dyn. Their defaults are the M1's fit.
+            // Knuth's and BZ's fitted equations (`DivEq`), which dynamic BZ's top block compares
+            // (`DivEq::bz_top_padded`). Their defaults are the M1's fit.
             Knob::f64("knuth_ns_qd", "", 0.405)
                 .kind(Kind::Model { work: "Knuth division (div_prepared_dyn forced): q d limb products" })
                 .doc("Knuth's ns per quotient limb times divisor limb."),
@@ -524,43 +526,6 @@ pub const SCHEMA: &[Section] = &[
             Knob::f64("knuth_ns_shift", "", 22.0)
                 .kind(Kind::Model { work: "Knuth division: fixed cost" })
                 .doc("Knuth's fixed cost in ns."),
-            // NR's products are priced one by one, by tier (`DivEq::nr_parts`).
-            Knob::f64("nr_ns_mid_school", "", 2.329)
-                .kind(Kind::Model { work: "NR division, quotient only: its schoolbook middle products, each schoolbook's n x n time (short side below mul.fft_mid)" })
-                .doc("NR's (quotient only) multiple of its schoolbook middle products' predicted time."),
-            Knob::f64("nr_ns_mid_fft", "", 1.66)
-                .kind(Kind::Model { work: "NR division, quotient only: its FFT middle products, each the FFT's time at fft_mid_size(n)" })
-                .doc("Its multiple of its FFT middle products' predicted time."),
-            Knob::f64("nr_ns_hi_school", "", 0.4061)
-                .kind(Kind::Model { work: "NR division, quotient only: its schoolbook high products, each half a schoolbook product of its window (to mul.dyn_partial_mul limbs)" })
-                .doc("Its multiple of its schoolbook high products' predicted time."),
-            Knob::f64("nr_ns_hi_guarded", "", 0.5862)
-                .kind(Kind::Model { work: "NR division, quotient only: its guarded high products, each mul's prediction for its operands' tops" })
-                .doc("Its multiple of its guarded high products' predicted time."),
-            Knob::f64("nr_ns_q", "", 3.231)
-                .kind(Kind::Model { work: "NR division, quotient only: q" })
-                .doc("Its ns per quotient limb."),
-            Knob::f64("nr_rem_ns_mid_school", "", 2.096)
-                .kind(Kind::Model { work: "NR division with remainder: its schoolbook middle products" })
-                .doc("NR's (with remainder) multiple of its schoolbook middle products' predicted time."),
-            Knob::f64("nr_rem_ns_mid_fft", "", 1.476)
-                .kind(Kind::Model { work: "NR division with remainder: its FFT middle products" })
-                .doc("Its multiple of its FFT middle products' predicted time."),
-            Knob::f64("nr_rem_ns_hi_school", "", 0.622)
-                .kind(Kind::Model { work: "NR division with remainder: its schoolbook high products" })
-                .doc("Its multiple of its schoolbook high products' predicted time."),
-            Knob::f64("nr_rem_ns_hi_guarded", "", 0.7064)
-                .kind(Kind::Model { work: "NR division with remainder: its guarded high products" })
-                .doc("Its multiple of its guarded high products' predicted time."),
-            Knob::f64("nr_rem_ns_prod", "", 1.004)
-                .kind(Kind::Model { work: "NR division with remainder: Mul(d, min(q - 1, d + 1)), nr_rem_finish's product" })
-                .doc("Its multiple of the remainder's predicted product."),
-            Knob::f64("nr_rem_ns_q", "", 3.61)
-                .kind(Kind::Model { work: "NR division with remainder: q" })
-                .doc("Its ns per quotient limb."),
-            Knob::f64("nr_rem_ns_d", "", 1.512)
-                .kind(Kind::Model { work: "NR division with remainder: d" })
-                .doc("Its ns per divisor limb."),
             // BZ's constants: the recurrence over mul's and Knuth's equations is nearly exact (about 1.04
             // and 0.98 on the M1).
             Knob::f64("bz_ns_block", "", 1.031)
@@ -708,8 +673,8 @@ pub const SCHEMA: &[Section] = &[
         // 5: the small-series table's layout (octave frames, eight kinds, rows of 16 to a kind). A
         // table of another layout would be misread, so it falls through.
         derive: 5,
-        // The dynamic equations are built on mul's and division's; the static model's mul_work
-        // follows mul's dispatch.
+        // The dynamic equations are built on mul's; the static model's mul_work follows mul's
+        // dispatch, and the finalize divides.
         after: &["base", "mul", "batch", "div", "bin_split"],
         doc: "series_eval's dispatch among reverse Horner, rectangular splitting and binary \
               splitting. A dynamic node reads a measured table for the series short enough that \

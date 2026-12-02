@@ -1,6 +1,7 @@
 // `div_pick.net`'s default (schema.rs includes this): 12-32-4, flat as `utils::net::pick`
-// reads it. The equations' copy (`cargo tune division --net --teach`, thorough), with nothing timed:
-// the picks of the dispatcher before the network, until a tune's network replaces it.
+// reads it. The equations' copy (`cargo tune division --net --teach`, thorough, 2026-12-01; the
+// command went with NR's equation), with nothing timed: the picks of the dispatcher before the
+// network, until a tune's network replaces it (docs/nn_dispatch.md, "Division").
 [
     -2.5854027e-1, -5.446343e-2, 7.376952e-2, -6.042637e-2, -8.643907e-2, -1.3988891e-1, 1.9368066e-1, 1.0211405e-2,
     -1.2831736e-1, -2.470288e-1, 2.5828668e-1, -6.447457e-1, -1.16834976e-1, -2.480424e-2, 1.4782687e-1, 1.4649445e-2,

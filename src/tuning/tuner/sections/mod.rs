@@ -53,12 +53,13 @@ pub const SECTIONS: &[SectionTuner] = &[
     plain("batch", batch::tune),
     // The batch's pick network, timed under batch's floors and engines.
     plain("batch_pick", batch_net::tune),
-    // div's and the series' fit their equations again on the shapes their tables leave them.
-    SectionTuner { name: "div", tune: div::tune, tables: &[("dyn_small", |l| div::small_table(l, false)), ("dyn_rem_small", |l| div::small_table(l, true))], late: Some(div::tune_late) },
+    // div's tables are timed under its sweeps and BZ's equations.
+    SectionTuner { name: "div", tune: div::tune, tables: &[("dyn_small", |l| div::small_table(l, false)), ("dyn_rem_small", |l| div::small_table(l, true))], late: None },
     // Division's pick network, timed under div's tables, sweeps and BZ's equations.
     plain("div_pick", div_net::tune),
     plain("sqrt", sqrt::tune),
     plain("bin_split", bin_split::tune),
+    // The series fits its equations again on the shapes its table leaves them.
     SectionTuner { name: "series", tune: series::tune, tables: &[("small", series::small_table)], late: Some(series::tune_late) },
     plain("theta", trans::tune_theta),
     plain("agm", agm::tune),

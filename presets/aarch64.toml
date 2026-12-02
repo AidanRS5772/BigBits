@@ -114,7 +114,7 @@ version = 2
 derive = 1
 tuned = "2026-11-13"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 div:3bf30250dfa04fdd"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 div:be74c94d2f005ff6"
 leaf = 19                                 # sweep 3-64, 62 sizes: measured time lost mean 0.01%, worst 0.4%; the previous value 19 lost 0.01%, worst 0.4%
 dyn_rem = 19                              # sweep 3-64, 62 sizes: measured time lost mean 0.01%, worst 0.4%; the previous value 19 lost 0.01%, worst 0.4%
 dyn_only = 14                             # sweep 3-64, 62 sizes: measured time lost mean 0.00%, worst 0.0%; the previous value 14 lost 0.00%, worst 0.0%
@@ -125,7 +125,7 @@ static_approx = 14                        # sweep 3-64, 62 sizes: measured time 
 dyn_wrapped_rem = 438                     # sweep 292-655, 57 sizes: measured time lost mean 0.33%, worst 3.3%; the previous value 438 lost 0.33%, worst 3.3%
 
 [div]
-version = 9
+version = 10
 derive = 1
 tuned = "2026-11-13"
 level = "thorough"
@@ -136,18 +136,6 @@ knuth_ns_qd = 0.40369753943177256         # fit: 1568 shapes; relative rms 2.3%,
 knuth_ns_q = 9.405447172770796            # fit: 1568 shapes; relative rms 2.3%, worst 11.2%; held out 2.2% over 788; passes differ 2.6%; condition 3e0; worst at q 4 d 4 with remainder (Knuth forced, both entries, every shape: its equation is also a price in BZ's and in a series' finalize; a q d + b q + c d + e)
 knuth_ns_d = 0.2741212454173566           # fit: 1568 shapes; relative rms 2.3%, worst 11.2%; held out 2.2% over 788; passes differ 2.6%; condition 3e0; worst at q 4 d 4 with remainder (Knuth forced, both entries, every shape: its equation is also a price in BZ's and in a series' finalize; a q d + b q + c d + e)
 knuth_ns_shift = 20.382747995725214       # fit: 1568 shapes; relative rms 2.3%, worst 11.2%; held out 2.2% over 788; passes differ 2.6%; condition 3e0; worst at q 4 d 4 with remainder (Knuth forced, both entries, every shape: its equation is also a price in BZ's and in a series' finalize; a q d + b q + c d + e)
-nr_ns_mid_school = 2.2557048525215606     # fit: 700 shapes; relative rms 2.9%, worst 8.2%; held out 3.0% over 346; passes differ 2.6%; condition 3e1; worst at q 12 d 2360 (NR forced, quotient only, q >= 8, not the 26 of 726 shapes div.dyn_small names an algorithm for; its middle and high products by tier, each a multiple of mul's price at its own shape: school middle, FFT middle, school high, guarded high, + b q)
-nr_ns_mid_fft = 1.586247115553417         # fit: 700 shapes; relative rms 2.9%, worst 8.2%; held out 3.0% over 346; passes differ 2.6%; condition 3e1; worst at q 12 d 2360 (NR forced, quotient only, q >= 8, not the 26 of 726 shapes div.dyn_small names an algorithm for; its middle and high products by tier, each a multiple of mul's price at its own shape: school middle, FFT middle, school high, guarded high, + b q)
-nr_ns_hi_school = 0.4985720189355675      # fit: 700 shapes; relative rms 2.9%, worst 8.2%; held out 3.0% over 346; passes differ 2.6%; condition 3e1; worst at q 12 d 2360 (NR forced, quotient only, q >= 8, not the 26 of 726 shapes div.dyn_small names an algorithm for; its middle and high products by tier, each a multiple of mul's price at its own shape: school middle, FFT middle, school high, guarded high, + b q)
-nr_ns_hi_guarded = 0.6372489322025978     # fit: 700 shapes; relative rms 2.9%, worst 8.2%; held out 3.0% over 346; passes differ 2.6%; condition 3e1; worst at q 12 d 2360 (NR forced, quotient only, q >= 8, not the 26 of 726 shapes div.dyn_small names an algorithm for; its middle and high products by tier, each a multiple of mul's price at its own shape: school middle, FFT middle, school high, guarded high, + b q)
-nr_ns_q = 3.1919105820314626              # fit: 700 shapes; relative rms 2.9%, worst 8.2%; held out 3.0% over 346; passes differ 2.6%; condition 3e1; worst at q 12 d 2360 (NR forced, quotient only, q >= 8, not the 26 of 726 shapes div.dyn_small names an algorithm for; its middle and high products by tier, each a multiple of mul's price at its own shape: school middle, FFT middle, school high, guarded high, + b q)
-nr_rem_ns_mid_school = 1.9703644621986003  # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
-nr_rem_ns_mid_fft = 1.3567858485219126    # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
-nr_rem_ns_hi_school = 0.7607906323789589  # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
-nr_rem_ns_hi_guarded = 0.7850781321632234  # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
-nr_rem_ns_prod = 0.997109298324815        # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
-nr_rem_ns_q = 3.9220911119383315          # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
-nr_rem_ns_d = 1.5125327029437425          # fit: 685 shapes; relative rms 3.5%, worst 25.3%; held out 3.8% over 340; passes differ 2.6%; condition 3e1; worst at q 12 d 4047 with remainder (NR forced, with remainder, q >= 8, not the 41 of 726 shapes div.dyn_rem_small names an algorithm for; the same four tiers + r Mul(d, min(q - 1, d + 1)) + b q + c d)
 bz_ns_block = 1.0306037621237454          # fit: 1086 shapes; relative rms 2.4%, worst 23.2%; held out 2.6% over 536; passes differ 2.6%; condition 1e0; worst at q 16 d 1056 with remainder (BZ forced with its top block padded and Knuth, both entries, divisors past the leaf, not the 0 of 858 shapes the entries' tables name an algorithm for; a (blocks (P + L) + [padded] padded top by its quotient's significant pieces) + b [Knuth top] Knuth(top, d))
 bz_ns_top = 0.9739669464456325            # fit: 1086 shapes; relative rms 2.4%, worst 23.2%; held out 2.6% over 536; passes differ 2.6%; condition 1e0; worst at q 16 d 1056 with remainder (BZ forced with its top block padded and Knuth, both entries, divisors past the leaf, not the 0 of 858 shapes the entries' tables name an algorithm for; a (blocks (P + L) + [padded] padded top by its quotient's significant pieces) + b [Knuth top] Knuth(top, d))
 bz_top_padded_cost_scale = 1.0            # sweep 0.25-16, 49 values over 858 shapes of forced dynamic BZ: kept, measured time lost mean 1.68%, worst 60.3%, within the tie band of the best (1.000: 1.68%)
@@ -159,7 +147,7 @@ version = 2
 derive = 1
 tuned = "2026-11-13"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 div:3bf30250dfa04fdd sqrt:76b4a272e58a1290"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 div:be74c94d2f005ff6 sqrt:76b4a272e58a1290"
 dyn_tail_terms = 10                       # sweep of 10 values over 5 sizes: kept, measured time lost mean 0.38%, worst 0.9%, within the tie band of the best (12: 0.38%); two measurements agree
 static_tail_terms = 6                     # sweep of 10 values over 4 sizes: kept, measured time lost mean 1.25%, worst 3.8%, within the tie band of the best (12: 1.19%); two measurements agree
 
@@ -168,7 +156,7 @@ version = 3
 derive = 1
 tuned = "2026-11-20"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:3bf30250dfa04fdd series:f9396a7c8d924c59 consts:799d742f3faabafc"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:be74c94d2f005ff6 series:f9396a7c8d924c59 consts:799d742f3faabafc"
 dyn_chunk_min_bits = 32                   # sweep of 5 values over 6 sizes: measured time lost mean 4.61%, worst 9.9%; the previous value 32 lost 4.61%, worst 9.9%; two measurements agree
 static_chunk_min_bits = 64                # sweep of 5 values over 5 sizes: measured time lost mean 2.65%, worst 13.3%; the previous value 64 lost 2.65%, worst 13.3%; two measurements agree
 dyn_sqr_bits = 24                         # sweep of 5 values over 6 sizes: kept, measured time lost mean 1.31%, worst 3.7%, within the tie band of the best (12: 1.06%); two measurements agree
@@ -180,7 +168,7 @@ version = 6
 derive = 1
 tuned = "2026-11-20"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:3bf30250dfa04fdd sqrt:76b4a272e58a1290 series:f9396a7c8d924c59 consts:799d742f3faabafc theta:0feae70ff96d576d agm:c03ffb4440d37ba7"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:be74c94d2f005ff6 sqrt:76b4a272e58a1290 series:f9396a7c8d924c59 consts:799d742f3faabafc theta:0feae70ff96d576d agm:c03ffb4440d37ba7"
 dyn_chunk_par_work = 768                  # sweep of 7 values over 8 sizes: measured time lost mean 0.77%, worst 2.3%; the previous value 512 lost 5.14%, worst 23.2%; two measurements agree
 dyn_agm_terms = 5                         # sweep of 6 values over 2 sizes: the highest within the tie band of the best (0.00%), measured time lost mean 0.00%, worst 0.0%; two measurements agree
 dyn_agm_limbs = 32                        # sweep 32-2048, 19 sizes: measured time lost mean 2.81%, worst 13.6% (at the sweep's bottom: the lower side never won); the previous value 1024 lost 6.97%, worst 41.7%; two measurements agree
@@ -201,7 +189,7 @@ version = 5
 derive = 1
 tuned = "2026-11-20"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:3bf30250dfa04fdd"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:be74c94d2f005ff6"
 dyn_bbp_leaf_limbs = 64                   # sweep of 7 values over 7 sizes: kept, measured time lost mean 1.46%, worst 5.7%, within the tie band of the best (96: 1.33%)
 dyn_engel_leaf_limbs = 48                 # sweep of 7 values over 6 sizes: measured time lost mean 1.07%, worst 3.2%; the previous value 128 lost 6.13%, worst 33.2%; two measurements agree
 dyn_hyper_leaf_limbs = 48                 # sweep of 7 values over 9 sizes: measured time lost mean 0.70%, worst 4.0%; the previous value 48 lost 0.70%, worst 4.0%; two measurements agree
@@ -217,7 +205,7 @@ version = 11
 derive = 5
 tuned = "2026-12-01"
 level = "thorough"
-upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:3bf30250dfa04fdd bin_split:cc471fd0c0201819"
+upstream = "base:e15d4450209898e0 mul:f5d37a20b55b0731 batch:b6ebe3c776ee761b div:be74c94d2f005ff6 bin_split:cc471fd0c0201819"
 horner_pass2 = 3.468125229056788          # mul_prim2 at 1.251 ns a limb over mul_prim at 0.361, each timed in place at 64 lengths of 64-1024 limbs and fitted as a L + c (relative rms 1.7% and 5.8%; passes differ 1.0%)
 horner_ns_product = 1.028268791648614     # fit: 467 shapes; relative rms 3.2%, worst 12.8%; held out 3.5% over 228; passes differ 0.9%; condition 6e0 (Horner forced, in its area; the 493 of 960 synthetic series series.small names no algorithm for, where rect's block length is read from these equations: the table takes 102 whose own decision is within 5% of the call and hands on 23 past it; the first fit, on the series within it, read 3.5% held out; the entry's own work taken off; worst at hyper fact w402 t33 x6 (+13%, 5851 ns))
 horner_ns_div1 = 2.9841885813093665       # fit: 467 shapes; relative rms 3.2%, worst 12.8%; held out 3.5% over 228; passes differ 0.9%; condition 6e0 (Horner forced, in its area; the 493 of 960 synthetic series series.small names no algorithm for, where rect's block length is read from these equations: the table takes 102 whose own decision is within 5% of the call and hands on 23 past it; the first fit, on the series within it, read 3.5% held out; the entry's own work taken off; worst at hyper fact w402 t33 x6 (+13%, 5851 ns))

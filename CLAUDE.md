@@ -20,6 +20,7 @@ cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [-
 cargo tune check | dispatch | equations | division | series [--net] | list | status
 cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
 cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach   # the batch's network
+cargo tune division --net [--analyze] [--timings FILE] | --collect FILE          # division's network
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
 cargo bench-utils                             # Criterion (needs _bench_internals)
@@ -49,7 +50,7 @@ scripts/nn_tuner the neural-network dispatch exploration (Python); its collector
                  examples/nn_collect.rs (tune builds) and examples/nn_infer.rs, and
                  examples/nn_check.rs holds the tuner's trainer to it; batch.py reads
                  the batch network's timed rows (target/tuning/batch_net_timed.tsv)
-scripts/net_batch.sh   a pick network's unattended timing steps (series or batch: collect,
+scripts/net_batch.sh   a pick network's unattended timing steps (series, batch or div: collect,
                  analyze, final): docs/nn_dispatch.md, "The end batch"
 ```
 
@@ -57,7 +58,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series or batch
 |---|---|
 | `docs/mul.md` | products, squares, high/middle products, batched products, Karatsuba, FFT, NTT, the residue verifier |
 | `docs/fft_precision.md` | the 16-bit FFT's soundness: balanced digits, fold check, limits, how to remeasure |
-| `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch |
+| `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch (tables, the network, BZ's top block's equations) |
 | `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
 | `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher: its table, its pick network, and the two equations kept for rect's block length |
 | `docs/trans.md` | exp, ln, theta, the AGM, the constant caches |
@@ -69,7 +70,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series or batch
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default, untimed) |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -167,9 +168,9 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
 - **A decision over one number** (a cutoff, a gate, an algorithm parameter) is a swept knob.
 - **A dynamic dispatcher over several inputs** (`mul_dyn`, `div_dyn`, `div_rem_dyn`, the series'
   entry) reads a small measured table at small sizes (`mul.kara`, `div.dyn_small`,
-  `div.dyn_rem_small`, `series.small`) and past it compares fitted runtime equations per call
-  (`MulEq`, `HiEq`, `DivEq`), each algorithm's own equation next to its code. **The series'
-  entry is the first on a network instead** (2026-11-23): past its table `series.pick_net`
+  `div.dyn_rem_small`, `series.small`) and past it decides per call: `mul_dyn` by comparing
+  fitted runtime equations (`MulEq`, `HiEq`), each algorithm's own equation next to its code,
+  the others by a network. **The series' entry is the first on a network** (2026-11-23): past its table `series.pick_net`
   picks among the algorithms that can sum the range, from the shape's inputs and the thread
   count; of its equations Horner's and rect's stay (`SeriesEq`), read for rect's block length
   alone (`docs/series.md`, "Dynamic dispatch"; the other stacks are to follow, `docs/nn_dispatch.md`).
@@ -179,7 +180,11 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
   section) picks among term by term, the shared transform and products apart. `BatchEq`
   (section `batch`) still prices each way, for `batch_forms_ns` (rect's block length) and the
   tuner's baseline. With a window every way runs, and is priced on, the cut inputs, term by
-  term through their high products. Both networks are tuned by `tuner/council.rs`.
+  term through their high products. **Division is the third** (2026-12-01): past its tables
+  `div_pick.net` (its own section) picks Knuth, BZ or NR from the shape (12 inputs, no thread
+  count: nothing a division runs under the FFT's limit reads the pool); `DivEq` keeps Knuth's
+  and BZ's equations for BZ's top block alone, and NR's equations are purged (`docs/div.md`,
+  "Dispatch"). All three networks are tuned by `tuner/council.rs`.
 - **Static dispatchers** keep cutoff rules and the old shared cost model, with approximate values.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
   call. Knobs are read once per call and passed down.
@@ -326,8 +331,8 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   rect's equation (6.3% since its powers are rounds on the batch). The user is replacing the
   fitted equations with small neural networks, stack by stack, and has said to leave fits and
   wrong picks as they are until then (2026-11-20). The series is the first and is built
-  (2026-11-23): `docs/nn_dispatch.md`, "The build". Multiplication, division and the batch
-  are still on their equations.
+  (2026-11-23): `docs/nn_dispatch.md`, "The build"; the batch (2026-11-30) and division
+  (2026-12-01) followed. Multiplication is still on its equations.
 - The batch in its callers (2026-11-19/20: a dynamic merge with P fused, a route with a
   component's products apart, ln's chain pair, the AGM's first step, theta a level a batch,
   rect's powers in rounds), tuned, against master: the gate's series 0.98, `exp_dyn` 0.88 to
@@ -347,7 +352,17 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;
   the user's say, 2026-11-20). Both read 5: on a pool `ln_dyn` takes the AGM only under 129
   limbs, where theta is not threaded (`docs/ln_agm.md`).
-- No x86 preset yet: x86 builds run on the schema's defaults, the M1's two networks among them,
+- **Division's network is untimed** (2026-12-01): `src/tuning/div_pick_net.in` is the equations'
+  copy (`--teach` before NR's equations were purged: it picks as they did on 97.6% of held-out
+  shapes, 0.09% of their price lost), and the preset has no `[div_pick]`. Its thorough
+  collection, analysis and final tune with an A/B against `c147896` (`scripts/net_batch.sh div
+  ...`) wait for the user's go on a free machine. The network's decision costs the same at every
+  shape where the equations' was nearly free at short quotients, so `div`'s tables grow against
+  it (to divisors of 558 and 664 limbs at quick, from 38 and 108): `final` measures them again
+  first. The preset's `[div]` was moved from version 9
+  to 10 by hand when NR's 12 knobs went (values kept), and the six sections downstream of it had
+  their recorded `div:` hash moved with it (`docs/nn_dispatch.md`, "Division").
+- No x86 preset yet: x86 builds run on the schema's defaults, the M1's three networks among them,
   until the i7 is tuned, which waits until the system is done on aarch64 (the user, 2026-12-01).
 
 ## Features and build

@@ -1237,6 +1237,103 @@ tuner's baseline column.
    cannot follow the frame, the coefficients' and x's bits and the pool at once, which is where
    the 8% is.
 
+## Division (2026-12-01): built, waiting on its timing
+
+The user: "Let's go ahead and integrate NN into the divsion stack". Shown the plan (below, as
+built), with six points for their word, they answered "ok go ahead and execute": each point as
+recommended, the three phases built in turn and the timing left for their go. On branch `nn_div`
+off `master` `c147896`, in the `nn_tuner_branch` worktree.
+
+**What a network replaces.** `div_dyn`, `div_rem_dyn`, `hi_div_dyn` and the carry entries (the
+square root's) compared Knuth's, BZ's and NR's fitted equations past their tables
+(`dyn_div_alg_at`). Past the tables they now read `div_pick.net` (`dyn_div_pick_at`). Three
+ways, so the council takes division as it is. One network for both entries, the remainder an
+input; the two tables stay (rule 2 for networks), their last cell now handing on to the network.
+
+**Decided (as recommended, the user's go).**
+
+- *The range by level*, on the larger of the quotient and the divisor: 4,096, 8,192 and 16,384
+  limbs (q and d each from 2). The equations' fits stopped at 4,096 at every level; a series'
+  finalize and the root's divisions at exp's and ln's 16,384-limb precisions go past it. A Knuth
+  division at 16,384² is about 0.1 s; timed once and charged that run where it is past
+  `HOPELESS` times the fastest, as every stack's hopeless ways are.
+- *No thread count*: a division's products are the FFT's to 131,066 output limbs (divisions to
+  about 65,000 limbs) and nothing under them reads the pool, so the input would be 0 throughout
+  the training and untrained past it. `Stack::THREADS` is an `Option` now (the series' and the
+  batch's are `Some`); a stack without one is timed and trained on the pool alone, one row a
+  shape (`council::modes`).
+- *BZ's top block keeps its equations*: a choice inside the algorithm, like rect's block length.
+  Knuth's and BZ's fits stay, on every shape, as the top block reads them wherever BZ runs.
+- *NR's equations are purged* (rule 6): 12 knobs (`div.nr_ns_*`, `div.nr_rem_ns_*`),
+  `DivEq::nr_parts`, `nr_ns`, `nr_base_ns`, `bz_plan`, `dyn_div_best`, `dyn_div_alg_at`, the
+  section's second fit after its tables (`tune_late`, `Rows`, `read_for`) and NR's forced
+  timings in its fits (`cargo tune division` still times NR, for its report). The series had
+  stopped pricing its finalize by `dyn_div_best` when it went on its network: the import was
+  dead. `div` is version 10; the preset's `[div]` was moved to 10 by hand with its 12 NR lines
+  removed (its other values kept, as `[bin_split]`'s were on 2026-11-30), and the six sections
+  that record `div`'s hash (`sqrt`, `agm`, `exp`, `ln`, `bin_split`, `series`) had it moved from
+  `3bf30250dfa04fdd` to `be74c94d2f005ff6`: the values they were tuned on are unchanged but for
+  the knobs that went.
+
+**The inputs** (`DIV_NET_INPUTS`, 12 in six groups; large on purpose, pruned after the thorough
+analysis on the user's word): size (q, d, the numerator, as `plog2`), ratio (log q − log d), the
+remainder, BZ's shape (whole 2/1 blocks as `plog2(b + 1)`, the top block's share of d, the levels
+from d to the leaf), NR's shape (its reciprocal's precision h + 2 against `mul.fft_mid` and
+`mul.dyn_partial_mul`, where its middle and high products leave schoolbook), and where q and d
+sit in their octaves. The exploration's three inputs (q, d, the remainder) picked to 0.13%; the
+octave did nothing there, kept here to be judged by `--analyze`.
+
+**The tuner** (`tuner/sections/div_net.rs`, section `div_pick` after `div`; `cargo tune division
+--net [--analyze] [--timings FILE] | --collect FILE`; `scripts/net_batch.sh div collect |
+analyze | final`).
+
+- *Candidates*: 6,000 points of the R2 sequence over [2, 16,384]² (2,000 from `UNSEEN` for the
+  unseen, less any shape the candidates hold: a name is a shape's timings in a collection),
+  every other one with the remainder, kept where the dispatch has a choice: 5,389 within the
+  thorough range.
+- *Timing*: each way the prepared driver forced (the dispatch in none of them), Knuth's order of
+  allocation kept (`numerator`, `placed_divisor`); a remainder's numerator copy timed beside them
+  as the run's `entry` and taken off each way (`own`). `live` is the live dispatch's pick
+  (`dyn_div_live`).
+- *The reference* is the batch section's product. A Knuth division at 256² was tried first and
+  read 154% over its first in a quick tune: a reference's probe is built anew each reading, and
+  Knuth's time follows where its buffers fall (up to 2.45×, `div.md`), so it measured the
+  allocation, not the machine. With the product: 0.0%.
+
+**The default** (`src/tuning/div_pick_net.in`) is the equations' copy, trained to their prices
+with nothing timed (`--teach`, thorough, before the purge took NR's price and `--teach` with
+it): on the 1,347 held-out candidates it picks as the equations do on 97.6% and loses 0.09% of
+their price (worst 20%, 0.23% of the total); 9 s. The preset has no `[div_pick]`.
+
+**Functional checks** (quick level, a machine in light use: not tunes, nothing written):
+
+- *The loop*: 1,171 shapes timed in 8 s, the council splitting on under 3% after seven rounds;
+  the copy 0.14% on the 160 unseen and 0.28% of their time, the equations' picks 0.25% (in the
+  run before, with the Knuth reference, 0.16% against 0.25%; the peel: a council that timed
+  nothing past 2,048 limbs loses 0.51% there, this one 0.06%). Where the council still splits:
+  10 to 18% of the candidates past 128 limbs at quick, none under 32.
+- *`tune div div_pick`* (to a scratch file, `--no-gate`): the fits as before (Knuth 2.2% held
+  out, BZ 2.3%), and **the tables grow under the network**: `div.dyn_small` to divisors of 558
+  limbs (93 change points) and `div.dyn_rem_small` to 664 (75), against 38 and 108 under the
+  equations. The equations' decision cost next to nothing where only a cheap test ran (a
+  quotient under NR's 8 limbs, BZ's leaves alone settling a short top); the network's costs the
+  same at every shape, so more short calls go to the table, as rule 2 says. The dispatch check
+  after it: `div_dyn` past 5% at 12 indices (q 8 and 9 over divisors of 200 and 400, NR's fast
+  short quotients; 9.5% at worst), `div_rem_dyn` within at all. Pruning inputs would cheapen the
+  decision.
+- *`cargo tune division`*: on its held-out shapes the network's picks lose 0.11% (`div_dyn`) and
+  0.13% (`div_rem_dyn`), worst 4.1% and 4.9%; BZ's top block by its equations 0.00%, by the
+  static rule 2.69%.
+
+**Owed, in order** (the user's go, the machine free): `scripts/net_batch.sh div collect`, then
+`analyze` (the inputs' worth: the pruning is the user's), `final` (`div`'s tables measured
+again, then the thorough tune of `div_pick`, into one file, and the A/B against `c147896`: `div`
+on the pool and on one thread, then `sqrt`, `series`, `trans`), then their word on the preset.
+The preset's tables were measured against the equations' decision, which `final` replaces with
+the network's (`tune div --tables`) so that the A/B is of the network with the tables it needs. Expected: parity, not a gain (the equations lost 0.07% and
+0.30% under the 2026-11-11 preset): the gain is NR's equation and its 12 knobs gone, one way of
+dispatching, and nothing to refit when NR's internals change.
+
 ## Rerunning it
 
 ```bash

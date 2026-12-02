@@ -97,7 +97,7 @@ approximate contracts (different tunings pick different algorithms, which agree 
 11. **The tuner sees nothing a normal build doesn't run.** It times the library's own forced
     entries and public dispatchers, never copies of source or a second implementation of a model.
 12. **An equation changes with its algorithm.** A change to what an algorithm calls, at which sizes,
-    or how many passes it makes updates its parts (`Parts`, `nr_parts`, …) in the same change. A
+    or how many passes it makes updates its parts (`Parts`, `bz_block_parts`, …) in the same change. A
     stale count can't make a result wrong, only a pick slow.
 13. **Every value in a tuning file is measured.** Nothing is derived from other values or written by
     hand; a table is timed at each index.
@@ -260,22 +260,25 @@ cargo tune series --net --collect FILE [--level L]
 cargo tune batch --net [--level L] [--analyze] [--timings FILE]
 cargo tune batch --net --collect FILE [--level L]
 cargo tune batch --net --teach [--level L]
+cargo tune division --net [--level L] [--analyze] [--timings FILE]
+cargo tune division --net --collect FILE [--level L]
 cargo tune list [SECTION]
 cargo tune status [--file FILE]
 ```
 
 - **`tune`** measures the named sections (all, in order, when none are named): each section's
-  sweeps and fits, then its tables, then its fits again on the shapes the tables leave, then the
-  end-to-end gate. `--tables` measures only the tables (after a layout change). `--analyze` prints
+  sweeps and fits, then its tables, then (mul's and the series') its fits again on the shapes the
+  tables leave, then the end-to-end gate. `--tables` measures only the tables (after a layout change). `--analyze` prints
   each fit's form analysis: for whoever writes an equation, never for tuning a machine. `--share X`
   runs under another number than the rule's 5%.
 - **`check`** is the gate alone: public calls timed under FILE's values and under the layers below.
 - **`dispatch`** checks the table rule: for each dispatcher, on indices its table hands on (to
-  its equations, or the series' to its network), what the decision costs against the call. Exits non-zero past 1.25× the share. Every
+  its equations, or division's and the series' to their networks), what the decision costs against the call. Exits non-zero past 1.25× the share. Every
   tune ends with the same lines.
-- **`equations`** and **`division`** report the measured time lost by the equations' picks and
-  by the entries, on shapes no tune fits (`design::UNSEEN`). `division --refit` fits now, to the
-  half not held out. **`series`** reports the two equations the series keeps, Horner's and
+- **`equations`** reports the measured time lost by the equations' picks and by `mul_dyn`, on
+  shapes no tune fits (`design::UNSEEN`); **`division`** the same for its network's picks and
+  the division entries, and BZ's top block by its equations and by the static rule
+  (`--refit`: Knuth's and BZ's fitted now, to the half not held out). **`series`** reports the two equations the series keeps, Horner's and
   rect's (read for rect's block length): fitted now on the half not held out, each one's rms on
   each half under the live prices and the fitted, and the decision's share of the call.
   `series --timings FILE` keeps the timings between runs; `--set` runs under other knob values.
@@ -337,9 +340,10 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   equation may include another's fitted time (a Karatsuba level includes schoolbook's). **Never
   derive a runtime purely from other algorithms' models**: of the first 25 decisions tried that
   way, one held.
-- *Several inputs, the series' entry and the batch's pick: a network* (the series since
-  2026-11-23, the batch since 2026-11-30 as `batch_pick.net`, on 21 inputs; division and products
-  are to follow, `nn_dispatch.md`). Both are tuned by `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
+- *Several inputs, the series' entry, the batch's pick and division's: a network* (the series since
+  2026-11-23, the batch since 2026-11-30 as `batch_pick.net`, on 21 inputs, division since
+  2026-12-01 as `div_pick.net`, on 12; products are to follow, `nn_dispatch.md`). All are tuned by
+  `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
   to 32 ReLU units to a logit an algorithm, the greatest among those that can sum the range. A
   tune trains a council of eight from fixed seeds on the synthetic family's measured times,
   grows the timed set where they pick differently until they split on under 3%, 2% or 1% of

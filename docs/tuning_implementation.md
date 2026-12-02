@@ -42,9 +42,9 @@ user's decisions, in their words"); an item they did not take up is marked *unad
    the transcendental functions after the series code. *Unaddressed.*
 6. **A chunking FFT for mul** (`mul.md`): the user's, who is working on it (2026-12-01).
 7. **mul's fits on unbalanced products.** Schoolbook's equation reads 20% high at a short side of
-   3–9 limbs under a long side of 25–99, and 60% under 25. Division's NR could read `HiEq` for its
-   schoolbook high products in place of its own multiple; that is a retune of div and what is built
-   on it. *Unaddressed.*
+   3–9 limbs under a long side of 25–99, and 60% under 25. (Division's NR reading `HiEq` for its
+   schoolbook high products is moot: NR's equation went on 2026-12-01, when division's pick
+   became a network.) *Unaddressed.*
 8. **Near ties that flip between retunes:** `div_rem_dyn` 1030/1000 (6% apart on the clock).
 9. **Static entries** share `div.bz` and `mul.kara` with the dynamic ones and lose where they cross
    later (`div_rem_static<2048>` 200/100: 10%). Approximate by decision. Their memory handling
@@ -1226,6 +1226,28 @@ code untouched by the crate's move. Checked on the merge: the debug suite (670),
 feature's (685, 1 ignored), the two thread tests, **the whole suite under the schema's defaults
 on Rosetta (670)**, which the crate's move had not run, every example and the bias bench
 building. No timing: the A/Bs of both pieces stand on their own bases.
+
+### Division on a network (2026-12-01)
+
+On the user's go ("Let's go ahead and integrate NN into the divsion stack", then "ok go ahead and
+execute" on the plan), on branch `nn_div` off `master` `c147896`, in three commits:
+
+1. The tuner side: section `div_pick` (`div_pick.net`, 12 inputs), `DivStack`
+   (`tuner/sections/div_net.rs`), `cargo tune division --net`, the council's thread input made
+   optional (division's times don't follow the pool), and the default taught from the equations
+   (97.6% of their picks on held-out candidates).
+2. The entries pick by the network past their tables; the tables and the dispatch check time its
+   decision.
+3. The purge: NR's equations (12 knobs), `bz_plan`, `dyn_div_best`, `dyn_div_alg_at`, the second
+   fit after the tables, `--teach` with them. Knuth's and BZ's fits stay for BZ's top block, on
+   every shape. `div` is version 10; the preset's `[div]` was moved to 10 by hand (values kept)
+   and the six sections downstream had their recorded `div:` hash moved with it.
+
+Quick functional checks (not tunes): the copy 0.14% on unseen shapes against the equations'
+0.25%; the tables grow under the network's decision (divisors to 558 and 664 limbs, from 38 and
+108), as its cost doesn't fall at short quotients the way the equations' did, so the `final`
+step measures them again before the A/B. Checked: the debug suite (671), the `tune` feature's
+(686, 1 ignored). The thorough timing waits for the user. Record: `nn_dispatch.md`, "Division".
 
 ## Lessons
 

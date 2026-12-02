@@ -1,6 +1,6 @@
 #!/bin/bash
 # A pick network's measurements that want the machine to itself, as unattended steps
-# (docs/nn_dispatch.md, "The end batch"). STACK is `series` or `batch`. From the repository's
+# (docs/nn_dispatch.md, "The end batch"). STACK is `series`, `batch` or `div`. From the repository's
 # root, on mains power with nothing else running (no other session building or benchmarking):
 #
 #   scripts/net_batch.sh STACK collect   time every shape of the thorough range, once, into
@@ -11,13 +11,14 @@
 #                                        too. Minutes of training.
 #   scripts/net_batch.sh STACK final     the network's section tuned at the thorough level into
 #                                        target/tuning/STACK_final.toml (no build reads it, and
-#                                        the preset is not written), then this tree under that
-#                                        file against the tree before, item by item, on the pool
-#                                        and on one thread, and the stack's callers.
+#                                        the preset is not written; div: its tables measured
+#                                        first, against the network's decision), then this tree
+#                                        under that file against the tree before, item by item,
+#                                        on the pool and on one thread, and the stack's callers.
 #
 # FORCE=1 runs a timing step on battery or beside other load. BASE is the tree before: the commit
-# the stack's network was built on (series: dc08965; batch: 74a5884, where the equations still
-# picked). Logs go beside the files, under target/tuning/.
+# the stack's network was built on (series: dc08965; batch: 74a5884; div: c147896, where the
+# equations still picked). Logs go beside the files, under target/tuning/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,6 +26,7 @@ stack=${1:-}
 step=${2:-}
 case "$stack" in
 series)
+    cmd=series
     section=series
     base=dc08965
     # The A/B's groups of items: the stack's own, on the pool and on one thread, then its callers'.
@@ -32,13 +34,23 @@ series)
     callers=trans
     ;;
 batch)
+    cmd=batch
     section=batch_pick
     base=74a5884
     own=batch
     callers="series trans"
     ;;
+div)
+    cmd=division
+    section=div_pick
+    # Its tables were measured against the equations' decision: measured again against the network's.
+    tables=div
+    base=c147896
+    own=div
+    callers="sqrt series trans"
+    ;;
 *)
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
@@ -74,15 +86,19 @@ case "$step" in
 collect)
     steady
     cargo build --release --features tune --example tune
-    caffeinate -i "$tune" "$stack" --net --collect "$out/${stack}_net_thorough.tsv" --level thorough 2>&1 | tee -a "$out/${stack}_net_collect.log"
+    caffeinate -i "$tune" "$cmd" --net --collect "$out/${stack}_net_thorough.tsv" --level thorough 2>&1 | tee -a "$out/${stack}_net_collect.log"
     ;;
 analyze)
     cargo build --release --features tune --example tune
-    "$tune" "$stack" --net --timings "$out/${stack}_net_thorough.tsv" --level thorough --analyze 2>&1 | tee "$out/${stack}_net_analyze.log"
+    "$tune" "$cmd" --net --timings "$out/${stack}_net_thorough.tsv" --level thorough --analyze 2>&1 | tee "$out/${stack}_net_analyze.log"
     ;;
 final)
     steady
     cargo build --release --features tune --example tune
+    if [ -n "${tables:-}" ]; then
+        caffeinate -i "$tune" tune "$tables" --tables --level thorough --out "$out/${stack}_final.toml" 2>&1 | tee "$out/${stack}_final_tables.log"
+        sleep 120
+    fi
     caffeinate -i "$tune" tune "$section" --level thorough --out "$out/${stack}_final.toml" 2>&1 | tee "$out/${stack}_final_tune.log"
     # The tree before, built as it builds itself (its preset); this tree under the tune just made.
     before="$out/tree_before_$stack"
@@ -107,7 +123,7 @@ final)
     echo "(the worktree of the tree before is $before: 'git worktree remove $before' when done)"
     ;;
 *)
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

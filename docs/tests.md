@@ -325,11 +325,14 @@ matrix, top-level dispatch, BZ blocks, NR's fallbacks, the reciprocal's < B boun
 - `test_div_2_1_short_quotients`: a 2/1 block at every count of significant quotient limbs.
 - `test_dyn_div_small_table`: the table's lookup at a table made by hand (a pick, a pick that can't
   take the shape handed on, past a row's extent, below the first row). `test_dyn_div_table_and_entries`:
-  live dispatch returns Knuth where nothing else can run and the table's algorithm where it names
-  one.
-- `test_dyn_div_alg_compares_equations`: the equations by hand at explicit constants, NR's product
-  tiers included (`nr_parts` at q = 8 and q = 700), and that the tier boundaries are the
-  dispatchers' own.
+  live dispatch returns Knuth where nothing else can run, the table's algorithm where it names
+  one and the network's past it, and the entries agree with forced Knuth.
+- `test_dyn_div_pick_network`: the network's inputs by hand (q 700 over d 300), and at weights made
+  by hand a pick only among the algorithms that can take the shape (the last layer's biases
+  alone; a hidden unit reading the remainder).
+- `test_bz_top_block_equations`: Knuth's and BZ's equations by hand at explicit constants (a 2/1
+  block's products and leaves, a padded top block by its quotient's significant pieces), and the
+  padded block taken where predicted cheaper, never at the leaf.
 - `test_div_nr.rs`: static NR completes for every R ≤ N through both middle products; NR's outcomes
   and transactional remainder; the reciprocal carry (a chain resumed from one, several or no steps
   back lands as close as one from its one-limb seed; foreign, flipped and zero seeds cost a restart,

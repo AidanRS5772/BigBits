@@ -83,54 +83,64 @@ Static division has no carry.
 
 ## Dispatch
 
-**Dynamic quotient entries** (`div_dyn`, `div_rem_dyn`, `hi_div_dyn`; `dyn_div_alg` →
-`dyn_div_alg_at`, with a `DivEq` and mul's `MulEq`, each read once):
+**Dynamic quotient entries** (`div_dyn`, `div_rem_dyn`, `hi_div_dyn` and the carry entries;
+`dyn_div_alg`, by the logical quotient width q and the divisor's d):
 
-1. No equation is read where nothing else can run. NR needs `nr_split`'s room (q ≥ 8); BZ needs a
-   divisor past `div.bz` and a 2/1 block of its own (`bz_plan`: a whole block, q > d, or a top block
-   predicted cheaper padded than Knuth); Knuth always can.
+1. Knuth, reading nothing, where nothing else can run. NR needs `nr_split`'s room (q ≥ 8); BZ
+   needs a divisor past `div.bz`; Knuth always can (`dyn_div_can`, `dyn_div_ways`).
 2. The measured tables `div.dyn_small` and `div.dyn_rem_small` (rows by the divisor's limbs, change
-   points over the quotient's; a cell is Knuth, BZ, NR or "the equations"; `dyn_div_small`). A pick
-   that can't take the shape is handed on. On the M1 they hold only Knuth cells, with rows at
-   divisors to 38 limbs (quotient only) and 108 (with remainder).
-3. The cheapest fitted prediction among the algorithms that can take the shape.
+   points over the quotient's; a cell is Knuth, BZ, NR or "the network"; `dyn_div_small`), where
+   the network's decision would be past 5% of the call. A pick that can't take the shape is handed
+   on. On the M1 they hold only Knuth cells, with rows at divisors to 38 limbs (quotient only) and
+   108 (with remainder): measured when the decision past them was the equations'. The next tune
+   of `div` measures them against the network's decision.
+3. **The network** `div_pick.net` (its own section, `div_pick`, since 2026-12-01): the greatest
+   logit among the algorithms that can take the shape (`dyn_div_pick_at`, `utils::net::pick`), so
+   any weights are correct. One network for both entries, the remainder an input.
 
-`dyn_div_best` is the same choice with its predicted ns (a series' finalize is priced by it). It is
-`#[inline(always)]`: out of line it cost `div_dyn` 18 ns at 76/64.
+**The network's inputs** (`DIV_NET_INPUTS`, 12 in six groups, to be pruned after a thorough
+tune's analysis): q, d and the numerator as `plog2`; log q − log d; the remainder; BZ's shape
+(whole 2/1 blocks, the top block's share of d, the levels from d to the leaf); NR's shape (its
+reciprocal's precision h + 2 against `mul.fft_mid` and `mul.dyn_partial_mul`, where its middle and
+high products leave schoolbook); where q and d sit in their octaves. No thread count: a
+division's products are the FFT's up to 131,066 output limbs, and nothing under them reads the
+pool. Its tune, its range by level and its default are in `nn_dispatch.md`, "Division".
+
+**BZ's top block** keeps fitted equations: a choice inside the algorithm, which a network that
+picks the algorithm doesn't make (as rect's block length in the series). Dynamic BZ runs a top
+block of (q − 1) % d + 1 quotient limbs padded where Knuth's and BZ's equations predict it
+cheaper than Knuth (`DivEq::bz_top_padded`, `dyn_bz_top_padded`; the tune-only `BZ_TOP_FORCE`
+overrides it for forced timings).
 
 | Equation | Form | Knobs |
 |---|---|---|
 | Knuth | `a·q·d + b·q + c·d + e` | `div.knuth_ns_*` |
-| NR | its products by tier, one fitted multiple a tier, `+ b·q` | `div.nr_ns_*` |
-| NR with remainder | the same, `+ r·Mul(d, min(q − 1, d + 1)) + b·q + c·d` | `div.nr_rem_ns_*` |
 | BZ | `block`·(whole 2/1 blocks) + `top`·(top block) | `div.bz_ns_*` |
 
-- **NR's products** (`DivEq::nr_parts`): the reciprocal chain to h + 2 limbs (h = q/2 + 1; from each
-  precision p a middle product with a (p + 1)-limb short side and a high product into p limbs) and
-  `nr_refine_quo`'s three (the numerator's top by the reciprocal into h + 2 limbs, the error band's
-  middle product, the correction into l + 2 limbs). Each is put in the tier its own dispatcher picks
-  (`dyn_mid_dispatch_at`, `hi_alg`): school middle, FFT middle, school high, guarded high. The
-  school tiers are closed forms, so a small division's dispatch reads no product equation. NR's time
-  has no term in d for a quotient: it reads the divisor's top window. A single multiple of M(h, h)
-  fitted at 4.2–4.7%, because NR runs no Karatsuba.
-- **BZ** as its recursion: (q − 1)/d whole 2/1 blocks, each Σ 2^k M(d/2^k) down to Knuth leaves
-  (`bz_block_parts`), and a top block of (q − 1) % d + 1 quotient limbs that is either Knuth's
-  equation or, on a padded numerator, a block priced by its quotient's significant pieces
-  (`bz_padded_top_ns`). The fitted multiples are near 1: the recurrence over mul's and Knuth's
-  equations is nearly exact. Dynamic BZ's own top-block choice compares the same two predictions
-  (`dyn_bz_top_padded`; the tune-only `BZ_TOP_FORCE` overrides it for forced timings).
+- **BZ** as its recursion: each 2/1 block Σ 2^k M(d/2^k) down to Knuth leaves (`bz_block_parts`),
+  and a top block either Knuth's equation or, on a padded numerator, a block priced by its
+  quotient's significant pieces (`bz_padded_top_ns`). The fitted multiples are near 1: the
+  recurrence over mul's and Knuth's equations is nearly exact. The leaves alone, a lower bound on
+  a padded block, settle most short tops without predicting a product.
 - **Fits.** Shapes are (q, d) scattered over 4 to 4096 limbs each, every other one held out; each
   forced probe times the division alone (a remainder probe's numerator copy is timed separately and
-  taken off). NR's and BZ's fits leave out the shapes the tables decide; Knuth's keeps every shape,
-  as it is also a price inside BZ's equation and a series' finalize. Held out in the preset: Knuth
-  2.2%, NR 3.0%, NR with remainder 3.8%, BZ 2.6%. BZ's and NR's forms count as revised: a miss is
-  marked NOISY, not REJECTED.
-- **What the table rule costs.** An index just past a table pays up to 5% for its decision. The
-  tables replaced guards computed from the equations (`div.dyn_knuth_d`), and 12 of the division
-  grid's 40 shapes run 2.8% slower as a group for it (0.9–7.3%), accepted for one rule everywhere.
-- `cargo tune division` times every algorithm and the entries on shapes no tune takes. Under the
-  2026-11-11 preset the picks lost 0.07% of measured time for `div_dyn` (worst 4.9%) and 0.30% for
-  `div_rem_dyn` (worst 13.2%: NR with remainder at a short quotient over a divisor past 1200 limbs).
+  taken off). Both fits take every shape: the top block is read wherever BZ runs, a table's pick
+  of it included. Held out in the preset (fitted 2026-11-13, BZ then on the shapes the tables
+  left): Knuth 2.2%, BZ 2.6%. BZ's form counts as revised: a miss is marked NOISY, not REJECTED.
+- **NR's equations** (`div.nr_ns_*`, `div.nr_rem_ns_*`, 12 knobs, `DivEq::nr_parts`: NR's
+  products priced by tier), the second fit after the tables and `dyn_div_best` were purged on
+  2026-12-01: nothing reads them once the network picks (the series' finalize had stopped
+  pricing by `dyn_div_best` with the series' network). The preset's `[div]` was moved to version
+  10 by hand, its values kept. They are in git history before `nn_div`.
+- **What the table rule cost under the equations.** An index just past a table pays up to 5% for
+  its decision. The tables replaced guards computed from the equations (`div.dyn_knuth_d`), and 12
+  of the division grid's 40 shapes ran 2.8% slower as a group for it (0.9–7.3%), accepted for one
+  rule everywhere.
+- `cargo tune division` times every algorithm and the entries on shapes no tune takes: what the
+  network's picks lose where the tables leave it, what the entries lose, and BZ's top block by
+  its equations and by the static rule. Under the equations (the 2026-11-11 preset) the picks
+  lost 0.07% of measured time for `div_dyn` (worst 4.9%) and 0.30% for `div_rem_dyn` (worst
+  13.2%: NR with remainder at a short quotient over a divisor past 1200 limbs).
 
 **Static quotient entries** keep the cutoff rule (approximate, like every static decision):
 `div.knuth` is the mandatory Knuth width; a two-regime NR-vs-BZ cost model per family

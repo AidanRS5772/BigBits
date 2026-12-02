@@ -2,33 +2,29 @@
 //! past its tables runs (Knuth, BZ, NR), from `utils::div::DIV_NET_INPUTS`. Candidates are
 //! (q, d) scattered over the thorough range, with and without the remainder, where the dispatch
 //! has a choice, their inputs computed and nothing timed. The council's tune is
-//! `tuner/council.rs`'s; this is division's side of it (`DivStack`), and `teach`, which trains
-//! the network to the equations' prices with nothing timed: the default until a tune.
+//! `tuner/council.rs`'s; this is division's side of it (`DivStack`). The default network is the
+//! equations' copy, taught before NR's equation was purged (docs/nn_dispatch.md, "Division").
 
 use super::div::{copy_probe, numerator, placed_divisor};
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS, K};
 use crate::tuning::tuner::design::{scatter, UNSEEN};
-use crate::tuning::tuner::measure::{dump, less_harness, pad, time_fit, Level, Probe};
-use crate::tuning::tuner::net::{self, Samples};
+use crate::tuning::tuner::measure::{less_harness, pad, time_fit, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::keep;
 use crate::tuning::Value;
 use crate::utils::div::{
-    div_net_inputs, div_prepared_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_has_choice, dyn_div_live, dyn_div_ways, DivAlg, DivEq, DivKnobs,
+    div_net_inputs, div_prepared_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_has_choice, dyn_div_live, dyn_div_ways, DivAlg, DivKnobs,
     DIV_NET_GROUPS, DIV_NET_INPUTS, DIV_WAYS,
 };
-use crate::utils::mul::MulEq;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
-use std::time::Instant;
 
 // The thorough range: the larger of the quotient and the divisor to this many limbs.
 const TOP: f64 = 16384.0;
 // Points drawn over the thorough range before those without a choice are dropped, for the
 // candidates and for the unseen.
 const DRAWN: (usize, usize) = (6000, 2000);
-const F: usize = DIV_NET_INPUTS.len();
 
 /// A level's range: the larger of the quotient and the divisor to this many limbs (the user's
 /// decision: the range and the stop follow the level, nothing else; the stop is the council's).
@@ -199,80 +195,4 @@ pub fn report(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Tra
 /// `cargo tune division --net --collect FILE`.
 pub fn collect(level: Level, path: &Path) -> Result<(), String> {
     council::collect(&DivStack, level, path)
-}
-
-/// `cargo tune division --net --teach`: the network trained to the equations' prices over every
-/// candidate in `level`'s range, with nothing timed: what the dispatcher did before the network,
-/// as weights, for a default until a tune. A quarter of the candidates are held out of training
-/// and the copy's picks reported on them against the equations' own, charged at the equations'
-/// prices. BZ without a 2/1 block of its own is Knuth to the equations, priced a hair over it.
-/// The weights go to target/tuning/div_pick_net.in, in the form `src/tuning/div_pick_net.in` takes.
-pub fn teach(level: Level) -> Result<(), String> {
-    let began = Instant::now();
-    let cands: Vec<Cand<Shape>> = DivStack.candidates(level, false).into_iter().filter(|c| c.inside).collect();
-    let (eq, mul, kara) = (DivEq::read(), MulEq::read(), crate::tuning::k::mul::kara());
-    let price = |c: &Cand<Shape>| -> [f64; K] {
-        let (q, d, rem) = c.id;
-        let knuth = eq.knuth_ns(q, d);
-        [
-            knuth,
-            if c.can[1] { eq.bz_plan(q, d, &mul, kara).unwrap_or(1.01 * knuth) } else { f64::NAN },
-            if c.can[2] { eq.nr_ns(q, d, rem, &mul, kara) } else { f64::NAN },
-        ]
-    };
-    let mut fit = Samples::new(F, K);
-    let (mut fit_rows, mut held_rows) = ((Vec::new(), Vec::new(), Vec::new()), (Vec::new(), Vec::new(), Vec::new()));
-    let (mut all_x, mut all_can) = (Vec::new(), Vec::new());
-    for (i, c) in cands.iter().enumerate() {
-        let ns = price(c);
-        let rows = if i % 4 == 3 { &mut held_rows } else { &mut fit_rows };
-        if i % 4 != 3 {
-            fit.push_times(&c.x, &ns);
-        }
-        rows.0.extend(&c.x);
-        rows.1.extend(c.can);
-        rows.2.extend(ns);
-        all_x.extend(&c.x);
-        all_can.extend(c.can);
-    }
-    let members = net::council(&fit, 0);
-    let copy = net::copy(&members, &all_x, &all_can, 100);
-    let charged = |(x, can, ns): &(Vec<f32>, Vec<bool>, Vec<f64>)| {
-        let picks = net::picks(&copy.logits(x), can, K);
-        let least = |t: &[f64]| (1..K).fold(0, |b, k| if t[k] < t[b] { k } else { b });
-        let same = picks.iter().zip(ns.chunks(K)).filter(|(p, t)| **p == least(t)).count() as f64 / picks.len().max(1) as f64;
-        (net::lost_by(&picks, ns, K), same, picks.len())
-    };
-    let ((lost, same, n_held), (fit_lost, _, _)) = (charged(&held_rows), charged(&fit_rows));
-    let ways: Vec<usize> = (0..K).map(|k| all_can.chunks(K).filter(|c| c[k]).count()).collect();
-    println!(
-        "division's pick network taught the equations' prices ({}): {} candidates of quotients and divisors to {} limbs; BZ can run on {} of them, NR on {}",
-        level.name(),
-        cands.len(),
-        range(level),
-        ways[1],
-        ways[2]
-    );
-    println!(
-        "  held out ({n_held}): the copy picks as the equations do on {:.1}%, and loses {:.2}% of their price (worst {:.0}%, {:.2}% of the total); on those trained on {:.2}%",
-        100.0 * same,
-        100.0 * lost.0,
-        100.0 * lost.1,
-        100.0 * lost.2,
-        100.0 * fit_lost.0
-    );
-    let flat = copy.weights(crate::tuning::schema::DIV_NET.2 as usize);
-    let mut text = format!(
-        "// `div_pick.net`'s default (schema.rs includes this): {F}-{}-{}, flat as `utils::net::pick`\n// reads it. The equations' copy (`cargo tune division --net --teach`, {}), with nothing timed:\n// the picks of the dispatcher before the network, until a tune's network replaces it.\n[\n",
-        net::HIDDEN,
-        crate::tuning::schema::DIV_NET.2,
-        level.name()
-    );
-    for row in flat.chunks(8) {
-        text += &format!("    {},\n", row.iter().map(|w| format!("{w:e}")).collect::<Vec<_>>().join(", "));
-    }
-    text += "]\n";
-    dump("div_pick_net.in", &text);
-    println!("wrote target/tuning/div_pick_net.in; {:.0} s", began.elapsed().as_secs_f64());
-    Ok(())
 }
