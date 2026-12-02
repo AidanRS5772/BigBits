@@ -40,8 +40,8 @@ approximate contracts (different tunings pick different algorithms, which agree 
 - **Knob.** A value that affects only speed: a cutoff, an equation's constant, a parallel gate, an
   algorithm parameter, a dispatcher's table. Written `section.name`.
 - **Section.** Knobs tuned together that go stale together. The unit of the tuner, the file and
-  versioning: `base` (x86 only), `mul`, `batch`, `batch_pick`, `div`, `sqrt`, `bin_split`,
-  `series`, `consts`, `theta`, `agm`, `exp`, `ln`.
+  versioning: `base` (x86 only), `mul`, `batch`, `batch_pick`, `div`, `div_pick`, `sqrt`,
+  `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`, `exp`, `ln`.
 - **Fixed constant.** A soundness limit, guard, capacity or policy: a plain `const`, never tuned.
 - **Kind.** How a knob's value is decided: `Sweep` (a one-input decision timed directly), `Model`
   (a constant of a fitted runtime equation), `Table` (a dispatcher's measured table), `Interim` (an
@@ -254,10 +254,10 @@ cargo tune check [--file FILE] [SECTION ...] [--level L]
 cargo tune dispatch [--level L] [--share X]
 cargo tune equations [--level L]
 cargo tune division [--level L] [--out FILE] [--refit]
-cargo tune series [--level L] [--set 'PATH=VALUE;...'] [--timings FILE] [--share X]
-cargo tune series --net [--level L] [--analyze] [--timings FILE]
+cargo tune series --net [--level L] [--analyze] [--timings FILE] [--set 'PATH=VALUE;...']
 cargo tune series --net --collect FILE [--level L]
-cargo tune series --rect-lengths FILE [--level L] [--shapes N] [--one-thread] [--dry]
+cargo tune rect --net [--level L] [--analyze] [--timings FILE]
+cargo tune rect --net --collect FILE [--level L]
 cargo tune batch --net [--level L] [--analyze] [--timings FILE]
 cargo tune batch --net --collect FILE [--level L]
 cargo tune batch --net --teach [--level L]
@@ -268,8 +268,8 @@ cargo tune status [--file FILE]
 ```
 
 - **`tune`** measures the named sections (all, in order, when none are named): each section's
-  sweeps and fits, then its tables, then (mul's and the series') its fits again on the shapes the
-  tables leave, then the end-to-end gate. `--tables` measures only the tables (after a layout change). `--analyze` prints
+  sweeps and fits, then its tables, then mul's fits again on the shapes its table leaves and the
+  series' network, then the end-to-end gate. `--tables` measures only the tables (after a layout change). `--analyze` prints
   each fit's form analysis: for whoever writes an equation, never for tuning a machine. `--share X`
   runs under another number than the rule's 5%.
 - **`check`** is the gate alone: public calls timed under FILE's values and under the layers below.
@@ -279,10 +279,9 @@ cargo tune status [--file FILE]
 - **`equations`** reports the measured time lost by the equations' picks and by `mul_dyn`, on
   shapes no tune fits (`design::UNSEEN`); **`division`** the same for its network's picks and
   the division entries, and BZ's top block by its equations and by the static rule
-  (`--refit`: Knuth's and BZ's fitted now, to the half not held out). **`series`** reports the two equations the series keeps, Horner's and
-  rect's (read for rect's block length): fitted now on the half not held out, each one's rms on
-  each half under the live prices and the fitted, and the decision's share of the call.
-  `series --timings FILE` keeps the timings between runs; `--set` runs under other knob values.
+  (`--refit`: Knuth's and BZ's fitted now, to the half not held out). The series has no
+  equations since 2026-12-01 (rect's block length is a network's): `series` takes `--net`, and
+  `--set` runs it under other knob values.
 - **`series --net`** trains the series' pick network at the level's range and reports it against
   the live dispatch (`sections/series_net.rs`; `nn_dispatch.md`, "The build"): what a tune of
   the section does last, run alone, and it writes no knob. Its timed set grows until the council of networks picks
@@ -293,11 +292,14 @@ cargo tune status [--file FILE]
   number). Its weights and every timed row go to `target/tuning/` (`series_pick_net.txt`,
   `series_net_timed.tsv`). `--analyze` adds what each group of inputs, and each input, is
   worth (developer analysis, most of such a run's time).
-- **`series --rect-lengths FILE`** is a test, not a tune (`sections/rect_len.rs`): rect forced
-  at each rung of a ladder of block lengths √2 apart near its best, on N of the family's shapes
-  rect can sum (1,500 by default) and a third as many unseen, into FILE for
-  `scripts/nn_tuner/rect.py`; `--dry` times nothing. It writes no knob (`nn_dispatch.md`,
-  "Rect's block length: the test").
+- **`rect --net`** is `series --net` for rect's block length network (`rect_len.net`,
+  `sections/rect_len.rs`): the series' candidates that rect can sum, rect forced at each rung of
+  a ladder of block lengths √2 apart near its best (from the live network's rung outward until
+  two read past 1.3 times the fastest; a rung past that charged the last read, a lower bound),
+  twenty ways where the other stacks have three; the council's members picking neighbouring
+  rungs is not a split (`Stack::NEAR`). `--collect`, `--timings` and `--analyze` are the
+  series' (`nn_dispatch.md`, "Rect's block length"). The test of 2026-12-01 had a collector of
+  its own, `series --rect-lengths`, which this replaced (at `316339c`).
 - **`series --net --collect FILE`** times every shape of the level's range into FILE, and
   **`series --net --timings FILE`** runs the report from it with nothing timed: its loop reads
   each shape's times and spends the seconds they took, so a replay is the tune it would have
@@ -311,15 +313,15 @@ cargo tune status [--file FILE]
   of 64 to 8,192, 16,384 or 32,768 limbs by level, charged against the equations' picks.
   `--collect`, `--timings` and `--analyze` are the series'. **`batch --net --teach`** trains the
   network to the equations' prices with nothing timed (the default until a tune), to
-  `target/tuning/batch_pick_net.in`. Both networks' loop is `tuner/council.rs`'s: a stack gives
-  its candidates, its timing and its reference (`council::Stack`).
+  `target/tuning/batch_pick_net.in`. Every network's loop is `tuner/council.rs`'s: a stack gives
+  its candidates, its ways (`Stack::WAYS`, as many as it has), its timing and its reference
+  (`council::Stack`).
 - **`list`** every knob with its kind, range and live value. **`status`** the layers a build
   resolves and which supplies each section; with `--file`, one file against the schema.
-- `BIGBITS_TUNE_VERBOSE=1` writes developers' TSVs under `target/tuning/` (`series_parts.tsv`,
-  `series_cells.tsv` with `--tables`, `bz_fit.tsv` with `division --refit`).
-  `BIGBITS_SERIES_FROM=K` starts `cargo tune series`'s workloads at point K of their sequences
-  in place of `design::UNSEEN`. (`series_workloads.tsv`, which `scripts/nn_tuner` read, went
-  with binary splitting's equation: the network's own dump is `series_net_timed.tsv`.)
+- `BIGBITS_TUNE_VERBOSE=1` writes developers' TSVs under `target/tuning/` (`series_cells.tsv`
+  with `--tables`, `bz_fit.tsv` with `division --refit`). (`series_workloads.tsv`, which
+  `scripts/nn_tuner` read, went with binary splitting's equation, and `series_parts.tsv` with
+  Horner's and rect's: the networks' own dumps are `*_net_timed.tsv`.)
 
 The tuner runs in the release profile, as that is what ships, and asks for the fastest cores
 (`measure::prefer_fast_cores`): on an efficiency core fits read 2.5× slow.
@@ -346,10 +348,11 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   equation may include another's fitted time (a Karatsuba level includes schoolbook's). **Never
   derive a runtime purely from other algorithms' models**: of the first 25 decisions tried that
   way, one held.
-- *Several inputs, the series' entry, the batch's pick and division's: a network* (the series since
-  2026-11-23, the batch since 2026-11-30 as `batch_pick.net`, on 21 inputs, division since
-  2026-12-01 as `div_pick.net`, on 12; products are to follow, `nn_dispatch.md`). All are tuned by
-  `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
+- *Several inputs, the series' entry, the batch's pick and division's, and rect's block length:
+  a network* (the series since 2026-11-23, the batch since 2026-11-30 as `batch_pick.net`, on 21
+  inputs, division since 2026-12-01 as `div_pick.net`, on 12, and rect's length the same day as
+  `rect_len.net`, on the series' 26 with a way for each of 20 lengths; products are to follow,
+  `nn_dispatch.md`). All are tuned by `tuner/council.rs`. Its pick past the table is `series.pick_net`'s: the shape's inputs
   to 32 ReLU units to a logit an algorithm, the greatest among those that can sum the range. A
   tune trains a council of eight from fixed seeds on the synthetic family's measured times,
   grows the timed set where they pick differently until they split on under 3%, 2% or 1% of
@@ -357,7 +360,7 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   copy their vote. **It is accepted when it loses at most 1% of the time on shapes no round
   chose, as a mean and weighted by time, at the thorough level**; a miss is written marked
   REJECTED, the gate decides whether the section stays, and the developer stops and asks.
-  Horner's and rect's equations are still fitted, for rect's block length.
+  The series' equations went on 2026-12-01 with rect's length on its network.
 - *A table where the decision is dear.* Where reading a dispatcher's equations costs more than
   `tables::SHARE` (5%) of the call, the dispatcher reads a table; past that, its equations. One
   constant for every dispatcher. **The table is measured, never derived:** at every index of its
@@ -535,11 +538,13 @@ base ─► mul ─► div ─► sqrt ─────────────�
                             sqrt, div, mul ─► agm ─► ln
 ```
 
-The tuner runs base (x86 only), mul, batch, batch_pick, div, sqrt, bin_split, series, theta, agm,
-exp, ln. `batch` reads mul's equations, and binary splitting's dynamic merges read its
-dispatcher; `batch_pick` (the batch's network alone) is timed under `batch`'s floors and engines. `consts`
-has no tuner (its gates stay at their defaults). A section's fits read the equations of the
-sections above it (division's on mul's, the series' on both), so tune upstream first and retune
+The tuner runs base (x86 only), mul, batch, batch_pick, div, div_pick, sqrt, bin_split,
+rect_len, series, theta, agm, exp, ln. `batch` reads mul's equations, and binary splitting's
+dynamic merges read its dispatcher; `batch_pick` (the batch's network alone) is timed under
+`batch`'s floors and engines, `div_pick` under `div`'s tables, and `rect_len` (rect's block
+length network) under the batch's, before the series, whose table and network time rect at its
+lengths. `consts` has no tuner (its gates stay at their defaults). A section's fits read the
+equations of the sections above it (division's on mul's), so tune upstream first and retune
 downstream after an upstream change; the upstream hash records which values a section saw.
 `batch` is upstream of `bin_split`, `series`, `consts`, `exp` and `ln` since 2026-11-17, when
 those merges began to ask it for shared transforms, and of `theta` since 2026-11-20, whose

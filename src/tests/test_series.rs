@@ -1251,9 +1251,13 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
         for len in [1, 2, 5, 64, 1000] {
             for zeros in [0, 3, 50] {
                 let ok = N::eligible(ctx, a, b, len, zeros);
-                let costs = N::costs(ctx, a, b, len, zeros, None);
                 let what = format!("{what} [{a}, {b}) len {len} zeros {zeros}");
-                check_costs(costs, ok, max_m.min(b - a), &what);
+                // A static node's model; a dynamic node has none (its pick and rect's length are
+                // networks').
+                let costs = (!N::TABLED).then(|| N::costs(ctx, a, b, len, zeros, None));
+                if let Some(costs) = costs {
+                    check_costs(costs, ok, max_m.min(b - a), &what);
+                }
                 // horner_first skips the model, only for ranges Horner can sum, and only for a
                 // node with no table (a dynamic node reads the small-series table there).
                 let first = N::horner_first(ctx, a, b, len, zeros);
@@ -1268,7 +1272,7 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
                     let (net, len_net) = (crate::tuning::k::series::pick_net(), crate::tuning::k::rect_len::net());
                     assert_eq!((alg, m), s.decide_at(ok, net, len_net, rayon::current_num_threads()), "{what}");
                 } else {
-                    assert_eq!(alg, costs.pick(), "{what}");
+                    assert_eq!(alg, costs.unwrap().pick(), "{what}");
                 }
                 // The small-series table is read ahead of both, and only ever names an
                 // algorithm that can sum the range.
@@ -1276,7 +1280,7 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
                 assert!(small.map_or(true, |(alg, m)| ok.allows(alg) && (alg == SeriesAlg::Rect) == m.is_some()), "{what}: {small:?}");
                 let want = small.map_or(if first { SeriesAlg::Horner } else { alg }, |s| s.0);
                 assert_eq!(N::dispatch(ctx, a, b, len, zeros), want, "{what}");
-                if ok.rect {
+                if ok.rect && !N::TABLED {
                     for m in [1, max_m.min(b - a)] {
                         let at = N::costs(ctx, a, b, len, zeros, Some(m as usize));
                         assert_eq!(at.rect.unwrap().0, m as usize, "{what}");
@@ -1449,34 +1453,6 @@ fn test_shape_inputs_and_the_networks_pick() {
     assert!(buf_len(&d) <= 1 && d[0] <= 1, "rect at m = {m} is {} units off", d[0]);
 }
 
-// A dynamic node's equations, Horner's and rect's, over the same edge shapes: every part finite
-// and non-negative, an algorithm's parts there exactly when it can sum the range, and its
-// prediction those parts under the live prices (rect's at an explicit block length; with none it
-// may read as Horner plus its fixed cost, where it can't win). Binary splitting has none.
-fn check_node_parts<N: SeriesNode>(ctx: &N::Ctx, what: &str) {
-    let (env, eq) = (SeriesEnv::read(), SeriesEq::read());
-    for (a, b) in [(0, 1), (1, 2), (1, 17), (3, 300), (5, 3000)] {
-        for len in [1, 2, 5, 64, 1000] {
-            for zeros in [0, 3, 50] {
-                let what = format!("{what} [{a}, {b}) len {len} zeros {zeros}");
-                let ok = N::eligible(ctx, a, b, len, zeros);
-                let m = ok.rect.then_some(((b - a) as usize).min(3));
-                let parts = N::parts(ctx, a, b, len, zeros, m, &env);
-                let costs = N::costs(ctx, a, b, len, zeros, m);
-                assert_eq!(costs.bin_split, None, "{what}");
-                for (i, alg) in ALGS.into_iter().take(2).enumerate() {
-                    assert_eq!(parts[i].is_some(), ok.allows(alg), "{what}: {alg:?}");
-                    let Some(p) = parts[i] else { continue };
-                    assert!(p.features().iter().all(|v| v.is_finite() && *v >= 0.0), "{what}: {alg:?} {p:?}");
-                    let prices = [&eq.horner, &eq.rect][i];
-                    let (want, got) = (p.ns_with(prices), costs.of(alg).unwrap());
-                    assert!((want - got).abs() <= 1e-9 * want, "{what}: {alg:?} {want} != {got}");
-                }
-            }
-        }
-    }
-}
-
 fn static_costs<const N: usize>(x: &[u64]) {
     // len up to N - 3 and N - 4, the narrow and wide Horner bounds, and past them.
     for k in [0, 1, 8, 130] {
@@ -1498,24 +1474,16 @@ fn test_series_costs_edges() {
         check_node_costs::<DynNodeBBP<SgBbp>>(&Shift(k), u64::MAX, "signed bbp");
         check_node_costs::<DynNodeBBP<WideQ>>(&Shift(k), u64::MAX, "wide bbp");
         check_node_costs::<DynNodeEngel<Exp>>(&Shift(k), u64::MAX, "engel");
-        check_node_parts::<DynNodeBBP<BbpLin>>(&Shift(k), "bbp");
-        check_node_parts::<DynNodeBBP<SgBbp>>(&Shift(k), "signed bbp");
-        check_node_parts::<DynNodeBBP<WideQ>>(&Shift(k), "wide bbp");
-        check_node_parts::<DynNodeEngel<Exp>>(&Shift(k), "engel");
         let ctx = DynHyperCtx::new_shift(k);
         check_node_costs::<DynNodeHyper<Hyp>>(&ctx, u64::MAX, "hyper x = 1");
         check_node_costs::<DynNodeHyper<RBig>>(&ctx, u64::MAX, "hyper r > q");
         check_node_costs::<DynNodeHyper<WideTerms<true>>>(&ctx, u64::MAX, "wide hyper");
-        check_node_parts::<DynNodeHyper<Hyp>>(&ctx, "hyper x = 1");
-        check_node_parts::<DynNodeHyper<RBig>>(&ctx, "hyper r > q");
-        check_node_parts::<DynNodeHyper<WideTerms<true>>>(&ctx, "wide hyper");
     }
     for xl in [1, 2, 3, 256] {
         let x = rand_x(64 * xl as u64, &mut rng);
         for k in [64 * xl as u64, 64 * xl as u64 + 7, 64 * xl as u64 + 4000] {
             let ctx = DynHyperCtx::new(&x, k);
             check_node_costs::<DynNodeHyper<Exp>>(&ctx, u64::MAX, "hyper x");
-            check_node_parts::<DynNodeHyper<Exp>>(&ctx, "hyper x");
         }
         // k below bits(x): bin_split only.
         let ctx = DynHyperCtx::new(&x, 64 * xl as u64 - 1);
@@ -1526,138 +1494,6 @@ fn test_series_costs_edges() {
     static_costs::<8>(&x);
     static_costs::<67>(&x);
     static_costs::<68>(&x);
-}
-
-#[test]
-fn test_horner_cost_grows_with_terms() {
-    // Horner's predicted time grows with its terms, which add frame limbs, divisions and steps:
-    // twice the terms always cost more. One more term can take a little off, as the groups
-    // realign and a first term left alone with q = 1 divides by nothing, but never much.
-    let mut rng = StdRng::seed_from_u64(92);
-    let x = rand_x(192, &mut rng);
-    let (shift, hyper_x) = (Shift(3), DynHyperCtx::new(&x, 200));
-    for len in [1, 8, 100] {
-        let at = |b: u64| {
-            [
-                DynNodeBBP::<BbpQuad>::costs(&shift, 1, b, len, 0, None).horner,
-                DynNodeEngel::<Exp>::costs(&shift, 1, b, len, 0, None).horner,
-                DynNodeHyper::<Hyp>::costs(&DynHyperCtx::new_shift(3), 1, b, len, 0, None).horner,
-                DynNodeHyper::<Exp>::costs(&hyper_x, 1, b, len, 0, None).horner,
-            ]
-            .map(|ns| ns.unwrap())
-        };
-        let mut last = at(2);
-        for b in 3..600 {
-            let (ns, half) = (at(b), at(1 + (b - 1) / 2));
-            for i in 0..4 {
-                assert!(ns[i] >= 0.8 * last[i], "kind {i} len {len} b {b}: {} after {}", ns[i], last[i]);
-                assert!(ns[i] > half[i], "kind {i} len {len} b {b}: {} is not past {} at half the terms", ns[i], half[i]);
-            }
-            last = ns;
-        }
-    }
-}
-
-#[test]
-fn test_horner_products_closed_form() {
-    // Horner's products by a multi-limb x in hi_mul_buf's tier are summed in closed form over the
-    // frames' stretches (the whole accumulator; falling, cut where the frame passes the kernels'
-    // cutoff and where it passes x; one limb). Against the same sum taken term by term: a frame
-    // of L limbs by x of xl costs hi_mul_buf's own equation (`HiEq`), x clipped to the frame.
-    let mut rng = StdRng::seed_from_u64(94);
-    let env = SeriesEnv::read();
-    let hi = crate::utils::mul::HiEq::read();
-    let partial = crate::tuning::k::mul::dyn_partial_mul();
-    for xl in [2usize, 3, 7, 40] {
-        let x = rand_x(64 * xl as u64, &mut rng);
-        for extra in [0u64, 1, 9, 64, 200, 3000] {
-            let shift = 64 * xl as u64 + extra;
-            let ctx = DynHyperCtx::new(&x, shift);
-            for (len, zeros, t) in [(1usize, 0usize, 1u64), (5, 0, 2), (5, 3, 40), (30, 0, 7), (64, 1, 300), (200, 0, 1000)] {
-                let acc = len + 4;
-                if acc > partial {
-                    continue;
-                }
-                let (top, k) = ((len + zeros + 2) as f64, extra as f64);
-                let want: f64 = (1..=t).map(|i| hi.ns((top - k * i as f64 / 64.0).clamp(1.0, acc as f64), xl as f64)).sum();
-                let got = DynNodeHyper::<Exp>::parts(&ctx, 1, 1 + t, len, zeros, None, &env)[0].unwrap().product;
-                assert!((got - want).abs() <= 1e-9 * want, "xl {xl} shift {shift} len {len} zeros {zeros} t {t}: {got} != {want}");
-            }
-        }
-    }
-}
-
-#[test]
-fn test_series_equations_share_horners_kernel_prices() {
-    // Rect runs Horner's kernels, so its equation takes Horner's prices for their passes (the
-    // two-limb divisions, the passes by one- and two-limb multipliers, the fills and copies)
-    // and has its own for what is its own: its products and fixed cost, a term, its term adds
-    // (add_mul passes of a weight over a power), and the one-limb divisions, which its groups
-    // make in every range and Horner's long series hardly make at all. It has no price a call
-    // or a group: its adds' calls and its groups' fixed costs are in its price a term.
-    assert_eq!(SeriesEq::RECT, [0, 2, 6, 8, 11]);
-    for eq in [SeriesEq::read()] {
-        for c in 0..Parts::N {
-            if SeriesEq::RECT.contains(&c) {
-                continue;
-            }
-            assert_eq!(eq.rect[c], if c == 9 || c == 12 { 0.0 } else { eq.horner[c] }, "column {}", Parts::NAMES[c]);
-        }
-        // No price for work an algorithm doesn't do.
-        for c in (0..Parts::N).filter(|c| !SeriesEq::HORNER.contains(c)) {
-            // Horner's price for two-limb passes is its one-limb price times the kernels' ratio.
-            let want = if c == 5 { crate::tuning::k::series::horner_pass2() * eq.horner[4] } else { 0.0 };
-            assert_eq!(eq.horner[c], want, "horner: column {}", Parts::NAMES[c]);
-        }
-    }
-}
-
-// A Hyper series with a 32-bit q and r = 1: rect's narrow accumulator divides by a one-limb Q,
-// so its groups hold exactly two terms.
-struct Q32H;
-impl HyperSeries for Q32H {
-    const START: u64 = 1;
-    fn tail_bits(_: u64, _: i64) -> u64 {
-        0
-    }
-    fn p(_: u64) -> u64 {
-        1
-    }
-    fn q(n: u64) -> u64 {
-        (1 << 31) + 2 * n + 1
-    }
-    fn r(_: u64) -> u64 {
-        1
-    }
-}
-
-// An x of exactly `bits` bits whose limbs are all nonzero.
-fn x_bits(bits: u64) -> Vec<u64> {
-    let len = bits.div_ceil(64) as usize;
-    let mut x = vec![0x9e37_79b9_7f4a_7c15u64; len];
-    let top = bits - 64 * (len as u64 - 1);
-    x[len - 1] = (x[len - 1] >> (64 - top)) | 1 << (top - 1);
-    x
-}
-
-#[test]
-fn test_rect_groups_divide_at_their_own_frames() {
-    // Eight terms in blocks of four, groups of two: the kernel divides after terms 7, 5, 3 and 1
-    // (deepest first), each time over the frame of that term, not twice over each block's
-    // shallowest (which read 1.4x the kernel's limbs on a range of two blocks). 320 bits a term
-    // from the shift: term i's frame is len + 2 - 5 i limbs. The sum a division takes is a q
-    // above its term (the group's other q) in a top limb half full: 31 / 64 - 1 / 2 limbs more.
-    let env = SeriesEnv::read();
-    let (x, len) = (x_bits(128), 60);
-    let ctx = DynHyperCtx::new(&x, 128 + 320);
-    let r = DynNodeHyper::<Q32H>::parts(&ctx, 1, 9, len, 0, Some(4), &env)[1].unwrap();
-    let frame = |i: usize| (len + 2 - 5 * i) as f64 + 31.0 / 64.0 - 0.5;
-    let want = frame(1) + frame(3) + frame(5) + frame(7);
-    assert!((r.div1 - want).abs() < 0.01, "{} limbs divided, the kernel's groups take {want}", r.div1);
-    assert_eq!((r.div2, r.term, r.mul1, r.mul2), (0.0, 8.0, 0.0, 0.0), "{r:?}");
-    // One block: the same four groups, at the same frames.
-    let r = DynNodeHyper::<Q32H>::parts(&ctx, 1, 9, len, 0, Some(8), &env)[1].unwrap();
-    assert!((r.div1 - want).abs() < 0.01, "{} limbs divided in one block", r.div1);
 }
 
 // Rect's powers x'^1..x'^m at a frame of p limbs, from each kernel: the chain (`rect_powers`)
@@ -1732,236 +1568,6 @@ fn test_rect_powers_match_exact_powers() {
             check(&bit, p, m, &format!("frame {p}, a lone top bit, m {m}"));
         }
     }
-}
-
-// The equation's price of rect's powers is the kernel's way of making them (`rect_powers_dyn`):
-// steps of the chain under the batch dispatcher's floor, each a high product of the power's
-// limbs past its zero low ones by x', and rounds on the batch past it, at the dispatcher's own
-// price of the round's forms and windows. One block (so no product of a sum by a power) of a
-// series whose other work is passes:
-//
-// - an x of two limbs, every power far under the floor: m - 1 steps at their mean length;
-// - an x of the frame's length past the floor, every power at the frame: a step for the
-//   square, a round of two, and three rounds of four.
-#[test]
-fn test_rect_powers_are_priced_as_the_kernel_makes_them() {
-    use crate::utils::mul::{batch_floored, batch_forms_ns, BatchKnobs, HiEq};
-    let (env, kn, hi) = (SeriesEnv::read(), BatchKnobs::read(), HiEq::read());
-    let partial = crate::tuning::k::mul::dyn_partial_mul();
-    let product = |x: &[u64], bits: u64, len: usize, m: usize| {
-        let ctx = DynHyperCtx::new(x, bits + 64);
-        DynNodeHyper::<Q32H>::parts(&ctx, 1, 1 + m as u64, len, 0, Some(m), &env)[1].unwrap().product
-    };
-    // Powers of 2, 4, .., 14 limbs by x' of two: under any floor, and in hi_mul_buf's tier.
-    if 14 <= partial && batch_floored(16, 4, 9) && batch_floored(16, 2, 5) {
-        let (got, want) = (product(&x_bits(128), 128, 200, 8), 7.0 * hi.ns(8.0, 2.0));
-        assert!((got - want).abs() <= 1e-9 * want, "steps: {got} != {want}");
-    }
-    let Some(past) = (3..=4000).find(|&l| !batch_floored(l, 2, 5) && !batch_floored(l, 4, 9)) else { return };
-    let (len, m) = (past.max(partial) + 9, 16);
-    let p = len + 3;
-    let round = |j: usize| {
-        let forms = crate::utils::series::rect_forms::<5, 4>(j);
-        batch_forms_ns(&[p; 5], &forms, &[p + 1; 4], &kn)
-    };
-    let two = batch_forms_ns(&[p, p, 0], &crate::utils::series::rect_forms::<3, 2>(2), &[p + 1; 2], &kn);
-    let want = kn.mul_ns(p, p) + two + 3.0 * round(12);
-    let got = product(&x_bits(64 * p as u64), 64 * p as u64, len, m);
-    assert!((got - want).abs() <= 1e-9 * want, "rounds at a frame of {p}: {got} != {want}");
-    // The rounds are no part of the price where the kernel makes none.
-    let chain = 15.0 * kn.mul_ns(p, p);
-    assert!((want - chain).abs() > 1e-3 * chain, "a round's price is not a step's: {want} {chain}");
-}
-
-#[test]
-fn test_rect_powers_are_as_wide_as_x_bits() {
-    // Power j of x' has x's bits j times over, and the kernel skips its zero low limbs: an x of
-    // two limbs and 66 bits makes powers of 2, 3, ..., 9 limbs (ceil(66 j / 64)) where one of
-    // 128 bits makes 2, 4, ..., 16. One block of eight terms in a frame that holds every power
-    // whole, so each term adds its power once, and a second time as often as its weight spills:
-    // the weights are 1 and a 31-bit q by turns, 15.5 of 64 places on average.
-    let env = SeriesEnv::read();
-    let len = 200;
-    let spill = 1.0 + 15.5 / 64.0;
-    for (bits, limbs) in [(128u64, 72.0), (66, 44.0), (70, 44.0), (65, 44.0), (127, 72.0)] {
-        let x = x_bits(bits);
-        let r = DynNodeHyper::<Q32H>::parts(&DynHyperCtx::new(&x, bits + 64), 1, 9, len, 0, Some(8), &env)[1].unwrap();
-        let want = spill * limbs;
-        assert!((r.add - want).abs() < 1e-3 * want, "x of {bits} bits: {} limbs added, its powers have {want}", r.add);
-    }
-}
-
-#[test]
-fn test_rect_adds_closed_form() {
-    // Rect's term adds are summed block by block in closed form: a term adds its power over the
-    // power's limbs or the limbs under its own bit, whichever is fewer, and within a block the
-    // one grows as the other falls. Against the same sum taken term by term.
-    let env = SeriesEnv::read();
-    for bits in [70u64, 128, 200, 1000] {
-        let x = x_bits(bits);
-        for k in [1u64, 20, 64, 300] {
-            let ctx = DynHyperCtx::new(&x, bits + k);
-            for (len, zeros, t, m) in [(40usize, 0usize, 60u64, 7usize), (40, 0, 60, 60), (300, 2, 500, 31), (300, 0, 90, 16), (64, 0, 1000, 5), (500, 1, 40, 40)] {
-                let r = DynNodeHyper::<Q32H>::parts(&ctx, 1, 1 + t, len, zeros, Some(m), &env)[1].unwrap();
-                let (p, xw, under, fall) = ((len + 3) as f64, bits as f64 / 64.0, (len + zeros + 1) as f64, k as f64 / 64.0);
-                let mut want = 0.0;
-                // The blocks from the deep end, each of m terms but the shallowest; the terms of
-                // a block of n are in pairs but for one left over when n is odd.
-                let n_blocks = t.div_ceil(m as u64);
-                let first_len = t - (n_blocks - 1) * m as u64;
-                for b in 0..n_blocks {
-                    let (first, n) = if b == 0 { (1, first_len) } else { (1 + first_len + (b - 1) * m as u64, m as u64) };
-                    let others = (2 * (n / 2)) as f64 / n as f64;
-                    let h = others * 15.5 / 64.0;
-                    for u in 0..n {
-                        let (power, inside) = (((u + 1) as f64 * xw).ceil().min(p), under - fall * (first + u) as f64);
-                        if inside <= 0.0 {
-                            continue;
-                        }
-                        want += if power <= inside.min(p) { (1.0 + h) * power } else { (inside.min(p) - 0.5).max(0.0) + h * (inside.min(p) + 0.5) };
-                    }
-                }
-                assert!((r.add - want).abs() <= 0.03 * want + 2.0, "x {bits} bits, k {k}, len {len}, zeros {zeros}, t {t}, m {m}: {} != {want}", r.add);
-            }
-        }
-    }
-}
-
-// Horner's groups are counted whole for a q of constant size: 32 bits fill a 128-bit group with
-// exactly four terms, so a range of eight makes two divisions, at the frames of its first and
-// its fifth term (an average of 3.63 terms a group counted three, and read 39% high on such a
-// range).
-struct Q32;
-impl EngelSeries for Q32 {
-    const START: u64 = 1;
-    fn tail_bits(_: u64, _: i64) -> u64 {
-        0
-    }
-    fn p(_: u64) -> u64 {
-        1
-    }
-    fn q(n: u64) -> u64 {
-        (1 << 31) + 2 * n + 1
-    }
-}
-
-#[test]
-fn test_horner_groups_are_whole() {
-    type N = DynNodeEngel<Q32>;
-    let env = SeriesEnv::read();
-    // 64 limbs a term from the shift, in a frame of 454 limbs below 64 zero limbs: term i's
-    // frame is 454 + 64 + 2 - 64 i limbs.
-    let (len, zeros) = (454, 64);
-    let frame = |i: usize| len + zeros + 2 - 64 * i;
-    let h = N::parts(&Shift(4096), 1, 9, len, zeros, None, &env)[0].unwrap();
-    assert_eq!((h.div2, h.div1, h.term), ((frame(1) + frame(5)) as f64, 0.0, 8.0), "{h:?}");
-    // Nine terms: the shallowest group holds the one left over.
-    let h = N::parts(&Shift(4096), 1, 10, len + 64, zeros, None, &env)[0].unwrap();
-    assert_eq!(h.div2 + h.div1, (3 * 64 + frame(1) + frame(2) + frame(6)) as f64, "{h:?}");
-    // Nine terms' shallowest group is one term: a one-limb Q, divided by div_prim.
-    assert_eq!((h.div1, h.step), ((64 + frame(1)) as f64, 3.0), "{h:?}");
-    // A q that grows fills groups that grow towards the shallow end: the range's bits over what
-    // a group holds of its 128 (all but the half term it leaves unfilled). q(n) = n over 1000
-    // terms is log2 1000! = 8529 bits, 69 groups.
-    let e = <DynNodeEngel<Exp> as SeriesNode>::parts(&Shift(64), 1, 1001, 100, 1, None, &env)[0].unwrap();
-    let walked = walk_groups(1, 1001, |_| 1, |n| n as u128).len() as f64;
-    assert!((e.step - walked).abs() <= 1.0 && (walked - 69.0).abs() <= 1.0, "{} groups of 1000 terms, the kernel's rule makes {walked}", e.step);
-    // And 32 terms of it, 118 bits in all, are one group: one division, over the first term's
-    // frame, by a two-limb Q.
-    let e = <DynNodeEngel<Exp> as SeriesNode>::parts(&Shift(1152), 1, 33, 564, 18, None, &env)[0].unwrap();
-    assert_eq!((e.step, e.div1, e.div2), (1.0, 0.0, (564 + 18 + 2 - 18) as f64), "{e:?}");
-}
-
-// The kernel's grouping rule (`group` in series.rs) walked term by term from the deep end: a
-// group takes terms while Q = ∏q and p Q stay within 128 bits, 32 at most. Each group's
-// shallowest term and its Q's bits, deepest group first.
-fn walk_groups(a: u64, b: u64, p: impl Fn(u64) -> u128, q: impl Fn(u64) -> u128) -> Vec<(u64, u32)> {
-    let (mut out, mut n) = (Vec::new(), b);
-    while n > a {
-        let (mut m, mut q_all, mut p_max) = (0u64, 1u128, 0u128);
-        for j in (a..n).rev() {
-            let (pj, qj) = (p(j), q(j));
-            let fits = q_all.checked_mul(qj).is_some_and(|nq| p_max.max(pj).checked_mul(nq).is_some());
-            if m != 0 && (m == 32 || !fits) {
-                break;
-            }
-            (q_all, p_max, m) = (q_all * qj, p_max.max(pj), m + 1);
-        }
-        n -= m;
-        out.push((n, 128 - q_all.leading_zeros()));
-    }
-    out
-}
-
-#[test]
-fn test_horner_groups_of_a_growing_q() {
-    // Horner's divisions for a q that grows, against the kernel's rule walked term by term: the
-    // groups' count, the limbs they divide (each at the frame of its shallowest term), and
-    // which of them a one-limb Q divides (div_prim: the shallowest group, when the few terms
-    // the others leave it fit a limb). q(n) = n (exp's) and 4 n + 3, in frames of a few terms to
-    // a limb down to a term in twenty limbs, where a range is one group or two.
-    let env = SeriesEnv::read();
-    let frame = |len: usize, k: u64, i: u64| ((len + 2) as f64 - k as f64 * i as f64 / 64.0).clamp(1.0, (len + 4) as f64);
-    let mut worst = (0.0f64, String::new());
-    for (t, len) in [(27u64, 788usize), (38, 845), (47, 375), (77, 82), (96, 79), (132, 285), (165, 276), (215, 441), (1000, 100), (3000, 900)] {
-        let k = 64 * len as u64 / t;
-        for bbp in [false, true] {
-            let (h, groups) = if bbp {
-                (DynNodeBBP::<BbpLin>::parts(&Shift(k), 1, 1 + t, len, 0, None, &env)[0].unwrap(), walk_groups(1, 1 + t, |_| 1, |n| (4 * n + 3) as u128))
-            } else {
-                (DynNodeEngel::<Exp>::parts(&Shift(k), 1, 1 + t, len, 0, None, &env)[0].unwrap(), walk_groups(1, 1 + t, |_| 1, |n| n as u128))
-            };
-            let limbs = |one: bool| groups.iter().filter(|g| (g.1 <= 64) == one).map(|g| frame(len, k, g.0)).sum::<f64>();
-            let (one, two) = (limbs(true), limbs(false));
-            let what = format!("{} terms of {} in {len} limbs: {} groups, {:.0} + {:.0} limbs; the kernel's rule {} groups, {one:.0} + {two:.0}", t, if bbp { "4 n + 3" } else { "n" }, h.step, h.div1, h.div2, groups.len());
-            assert!((h.step - groups.len() as f64).abs() <= 1.0, "{what}");
-            let off = (h.div1 + h.div2) / (one + two) - 1.0;
-            if off.abs() > worst.0 {
-                worst = (off.abs(), what.clone());
-            }
-            // Within a group's worth at the first term's frame where the count is a group off (a
-            // range a hair from a whole number of groups), and a tenth otherwise.
-            let slack = if h.step == groups.len() as f64 { 0.1 * (one + two) } else { frame(len, k, 1) + 0.1 * (one + two) };
-            assert!((h.div1 + h.div2 - one - two).abs() <= slack, "{what}");
-        }
-    }
-    assert!(worst.0 < 0.5, "{}", worst.1);
-}
-
-// A Hyper series without x whose 8-bit q and r fill a 128-bit group with seventeen terms.
-struct Geo8T;
-impl HyperSeries for Geo8T {
-    no_tail!(1);
-    fn p(_: u64) -> u64 {
-        1
-    }
-    fn q(n: u64) -> u64 {
-        131 + 2 * (n & 31)
-    }
-    fn r(n: u64) -> u64 {
-        129 + 2 * (n & 31)
-    }
-}
-
-#[test]
-fn test_horner_products_by_r_run_over_what_the_group_below_left() {
-    // A group's product by R runs over the sum as the group below left it, so the deepest
-    // group multiplies nothing: one group, no pass at all; and the shallowest group's R is its
-    // own few terms', a one-limb pass when they fit a limb.
-    let env = SeriesEnv::read();
-    let ctx = DynHyperCtx::new_shift(6072);
-    let one = DynNodeHyper::<Geo8T>::parts(&ctx, 1, 10, 760, 0, None, &env)[0].unwrap();
-    assert_eq!((one.step, one.mul1, one.mul2), (1.0, 0.0, 0.0), "{one:?}");
-    // 56 terms at 7.5 limbs a term: the kernel's rule makes groups from the deep end, and each
-    // but the deepest multiplies the frame of the group below it.
-    let (t, len, k) = (56u64, 413usize, 480u64);
-    let h = DynNodeHyper::<Geo8T>::parts(&DynHyperCtx::new_shift(k), 1, 1 + t, len, 0, None, &env)[0].unwrap();
-    let groups = walk_groups(1, 1 + t, |_| 1, |n| (131 + 2 * (n & 31)) as u128);
-    let frame = |i: u64| ((len + 2) as f64 - k as f64 * i as f64 / 64.0).clamp(1.0, (len + 4) as f64);
-    // Deepest first: a group's pass is over the frame of the group before it in this order.
-    let passes: f64 = groups.windows(2).map(|w| frame(w[0].0)).sum();
-    assert_eq!(h.step, groups.len() as f64, "{h:?}");
-    assert!((h.mul1 + h.mul2 - passes).abs() <= 0.1 * passes, "{} limbs multiplied by R, the kernel's groups {passes}", h.mul1 + h.mul2);
 }
 
 // Typed contexts: term counts and zeros from each series' tail bound.

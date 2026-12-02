@@ -3,9 +3,12 @@
 //! the thorough range, their inputs computed and nothing timed; the council's tune is
 //! `tuner/council.rs`'s, this the series' side of it (`SeriesStack`).
 //!
-//! `cargo tune series --net` runs it and reports; `series::tune_late` writes its network.
+//! `cargo tune series --net` runs it and reports; `tune` writes its network, the section's last step.
 
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
+use crate::tuning::tuner::out::Tuned;
+use crate::tuning::tuner::sweep::keep;
+use crate::tuning::Value;
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
 use crate::tuning::tuner::measure::{less_harness, time_fit, Level, Probe};
 use crate::tuning::tuner::sections::series::{along, framed, ALGS};
@@ -530,8 +533,19 @@ impl Stack for SeriesStack {
     }
 }
 
-/// The series' pick network trained at `level`'s range and reported: a tune's last step
-/// (`series::tune_late`), and `cargo tune series --net`.
+/// The section's last step, once `series.small` is in force: the network trained at `level`'s
+/// range (rect at the lengths `rect_len.net` gives, which is tuned before it).
+pub fn tune(level: Level) -> Vec<Tuned> {
+    let mut out = Vec::new();
+    match report(level, false, None) {
+        Ok(t) => keep("series", &mut out, Tuned { key: "pick_net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Err(e) => eprintln!("the series' pick network: {e}"),
+    }
+    out
+}
+
+/// The series' pick network trained at `level`'s range and reported: `tune`, and `cargo tune
+/// series --net`.
 pub fn report(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
     council::report(&SeriesStack, level, analyze, timings)
 }

@@ -63,8 +63,8 @@ pub const SECTIONS: &[SectionTuner] = &[
     // Rect's block length network, timed under the batch's floors, engines and network; before the
     // series, whose table and network time rect at its lengths.
     plain("rect_len", rect_len::tune),
-    // The series fits its equations again on the shapes its table leaves them.
-    SectionTuner { name: "series", tune: series::tune, tables: &[("small", series::small_table)], late: Some(series::tune_late) },
+    // The series' table, then its network (its last step), each under rect_len's lengths.
+    SectionTuner { name: "series", tune: |_| Vec::new(), tables: &[("small", series::small_table)], late: Some(series_net::tune) },
     plain("theta", trans::tune_theta),
     plain("agm", agm::tune),
     plain("exp", trans::tune_exp),

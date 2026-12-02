@@ -2,7 +2,8 @@
 // this file to generate the accessors, the `resolved::` constants and the live store; the crate
 // reads it at run time for `tuning::get`/`set` and the tuner. Uses only `super::schema_types`.
 // `Interim` knobs are old `mod.rs` constants under their own names. Keep sections in dependency
-// order (base, mul, div, sqrt, bin_split, series, consts, theta, agm, exp, ln).
+// order (base, mul, batch, batch_pick, div, div_pick, sqrt, bin_split, rect_len, series, consts,
+// theta, agm, exp, ln).
 
 use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads, Ty};
 
@@ -439,8 +440,8 @@ pub const SCHEMA: &[Section] = &[
         // 2: the network's inputs (utils::mul::BATCH_NET_INPUTS, 21 since 2026-12-01) and widths.
         // A network of other inputs would be misread, so it falls through.
         derive: 2,
-        // Apart from `batch` so that a change to the network leaves its prices and floors, which
-        // rect's block length reads, where they are.
+        // Apart from `batch` so that a change to the network leaves its prices (the tuner's
+        // baseline) and floors where they are.
         after: &["mul", "batch"],
         doc: "batch_mul_dyn's pick for a component past batch's floors: a small network among \
               term by term, the shared transform and products apart, trained on measured times.",
@@ -460,8 +461,8 @@ pub const SCHEMA: &[Section] = &[
              weights are valid. Trained by the tuner on the batch section's form sets' measured \
              times: a council of networks from fixed seeds, the timed set grown where they pick \
              differently, and this one trained to copy their vote \
-             (tuner/sections/batch_net.rs). batch's equations still price a pick for a cost \
-             model (batch_forms_ns: rect's block length).",
+             (tuner/sections/batch_net.rs). batch's equations price each way for the tuner's \
+             baseline alone.",
         )],
     },
     Section {
@@ -707,68 +708,26 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "series",
-        version: 11,
+        // 12: Horner's and rect's equations purged (rect's block length is rect_len's network
+        // since 2026-12-01).
+        version: 12,
         // 5: the small-series table's layout (octave frames, eight kinds, rows of 16 to a kind). A
         // table of another layout would be misread, so it falls through.
         derive: 5,
-        // The dynamic equations are built on mul's; the static model's mul_work follows mul's
-        // dispatch, and the finalize divides.
+        // The table and the network time the dynamic kernels on mul's products and the batch;
+        // the static model's mul_work follows mul's dispatch, and the finalize divides.
         after: &["base", "mul", "batch", "div", "bin_split"],
         doc: "series_eval's dispatch among reverse Horner, rectangular splitting and binary \
               splitting. A dynamic node reads a measured table for the series short enough that \
               a decision is past the tuning system's share of the call (series.small), and past \
               it a small network picks among the algorithms that can sum the range \
-              (series.pick_net), trained on measured times. Horner's and rect's fitted runtime \
-              equations (SeriesEq over Parts, products priced by mul's equations) stay for one \
-              thing: rect's block length. Static nodes keep the shared ns per unit of work \
+              (series.pick_net), trained on measured times; rect's block length is rect_len's \
+              network. Static nodes keep the shared ns per unit of work \
               (approximate), and the small ranges that go to Horner without it. Everything is \
               measured on a synthetic family of series scattered over frame, terms, x's width \
               and the coefficients' size (tuner/synth.rs, tuner/sections/series_net.rs): the \
               evaluators are general, and nothing here is fitted to a caller's series.",
         knobs: &[
-            Knob::f64("horner_ns_product", "", 1.034)
-                .kind(Kind::Model { work: "Horner (series_eval_dyn_at forced, the entry's own work taken off): its high products by a multi-limb x, by mul's equations" })
-                .doc("Horner's multiple of its high products' predicted time (x of 3 limbs or more)."),
-            Knob::f64("horner_ns_div1", "", 2.987)
-                .kind(Kind::Model { work: "Horner: limbs of div_prim passes" })
-                .doc("Horner's ns per limb of a division by a one-limb Q."),
-            Knob::f64("horner_ns_div2", "", 3.891)
-                .kind(Kind::Model { work: "Horner: limbs of div_prim2 passes" })
-                .doc("Horner's ns per limb of a division by a two-limb Q."),
-            Knob::f64("horner_ns_mul1", "", 0.3928)
-                .kind(Kind::Model { work: "Horner: limbs of mul_prim and add_mul passes" })
-                .doc("Horner's ns per limb of a pass by a one-limb multiplier."),
-            Knob::f64("horner_ns_light", "", 0.1579)
-                .kind(Kind::Model { work: "Horner: limbs zero-filled or copied" })
-                .doc("Horner's ns per limb zero-filled or copied."),
-            Knob::f64("horner_ns_term", "", 9.349)
-                .kind(Kind::Model { work: "Horner: terms" })
-                .doc("Horner's ns per term, for its coefficients and weights."),
-            Knob::f64("horner_ns_call", "", 2.753)
-                .kind(Kind::Model { work: "Horner: calls of its linear kernels" })
-                .doc("Horner's ns per call of a linear kernel."),
-            Knob::f64("horner_ns_step", "", 17.82)
-                .kind(Kind::Model { work: "Horner: groups" })
-                .doc("Horner's ns per group: its division's fixed cost and the scan that forms it."),
-            Knob::f64("horner_pass2", "", 3.463)
-                .float_range(1.0, 16.0)
-                .kind(Kind::Model { work: "mul_prim2's ns a limb over mul_prim's, each timed in place over 64-1024 limbs and fitted as a L + c" })
-                .doc("What a limb of a pass by a two-limb multiplier costs in Horner's kernels, in limbs of a pass by a one-limb one: Horner's price for such passes is this times horner_ns_mul1."),
-            Knob::f64("rect_ns_product", "", 1.019)
-                .kind(Kind::Model { work: "rect (forced, on Horner's prices for the kernels they share): its powers' and blocks' high products, by mul's equations (hi_mul_buf's own within mul.dyn_partial_mul limbs)" })
-                .doc("Rect's multiple of its high products' predicted time."),
-            Knob::f64("rect_ns_div1", "", 3.404)
-                .kind(Kind::Model { work: "rect: limbs of div_prim passes (its groups end at its blocks, so it makes them in every range; Horner's long series hardly make one)" })
-                .doc("Rect's ns per limb of a division by a one-limb Q."),
-            Knob::f64("rect_ns_add", "", 0.3965)
-                .kind(Kind::Model { work: "rect: limbs of its term adds (each term's weight times its power, an add_mul pass into the frame)" })
-                .doc("Rect's ns per limb of a term's weighted power added into the accumulator."),
-            Knob::f64("rect_ns_term", "", 17.55)
-                .kind(Kind::Model { work: "rect: terms" })
-                .doc("Rect's ns per term, for its coefficients, its weight and its adds' calls."),
-            Knob::f64("rect_ns_one", "", 657.5)
-                .kind(Kind::Model { work: "rect: 1" })
-                .doc("Rect's fixed ns a call (its three scratch acquisitions among it)."),
             Knob::f64("ns_div", "SERIES_NS_DIV", 3.574)
                 .doc("Static nodes: ns per limb of div_prim/div_prim2 passes and reciprocal limbs."),
             Knob::f64("ns_scalar", "SERIES_NS_SCALAR", 0.1574)

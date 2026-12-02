@@ -33,11 +33,13 @@ user's decisions, in their words"); an item they did not take up is marked *unad
 2. **A lower bound from binary splitting's own equation** (its finalize and its root's products)
    would spare the decision the tree's walk where it can't win: 0.3% of the time on unseen series
    past 100 µs. A shortcut computed from the equations, so proposed and not built. *Unaddressed.*
-3. **Rect's block length** is the best of three candidates; the best of the lengths timed is 8%
-   faster on average. Undecided (the user, 2026-12-01, asking whether a network could pick it):
-   four ways proposed in `nn_dispatch.md`, "The user's word of 2026-12-01". The first tested the
-   same day (below, "Rect's block length on a classifier"): 1.6% lost against the equations'
-   5.7%, short of rule 3's 1%. *For the user's word.*
+3. ~~**Rect's block length**~~: a network's since 2026-12-01 (`rect_len.net`, the user's word:
+   "I think the performance of the block length NN is ok"), 1.46% lost on the unseen against
+   the equations' 5.7%, kept short of rule 3's 1%; the series' equations went with it (below,
+   "Rect's block length on a network"). Its own thorough collection, analysis and final tune,
+   and the series' tune under its lengths, wait for the user's go on a free machine.
+   **`BatchEq` is read by the batch tuner's baseline alone now** (`--teach` and its live line):
+   whether it goes is *for the user's word*.
 4. **Binary splitting's `div1` and `div2` prices** rest on a few series a half at the quick and
    normal levels (it passes as judged at every level; with the halves swapped it reads about 8%).
 5. **exp's chunk width** wants a serial and a parallel value (`trans.md`). Proposed; the user put
@@ -755,15 +757,14 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     user, 2026-12-01); the round wins
     where x is a third of the frame or more, and on a pool from 1,000 limbs. Proposed, not
     built: take a round only where the batch's price of it (`batch_forms_ns`, as the equation
-    already reads) is under its steps' (`HiEq`, `MulEq`), read once a round; the best of the
+    then read; both went on 2026-12-01) is under its steps' (`HiEq`, `MulEq`), read once a round; the best of the
     two measured is 0.85 to 1.00 of the tree before at every shape timed. It is a decision
     read from equations in a kernel, which is why it is put to the user and not added (rule
     2). The other ways: a swept cutoff on x's share of the frame, which a pool would want a
     second value of; or leaving it to the retune, whose `series.small` table and block
-    lengths then choose around the rounds but cannot turn one off. Beside it: the equation
-    prices up to five rounds a candidate block length, which took the series' decision from
-    3.7 to 4.0% of a call; the rounds at the frame cost the same at every candidate and could
-    be priced once a call.
+    lengths then choose around the rounds but cannot turn one off. (The block length is a
+    network's since 2026-12-01, trained on rect's times with the rounds as they are: it chooses
+    around them as the table does.)
 
 19. **Regressions of the batch in its callers, each with a fix proposed** (kept at the
     user's word, 2026-11-20: "record any regressions you encounter and a proposed solution so
@@ -789,7 +790,7 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     | h | Past theta's plan gate on one thread, T from 6 (found in phase 4; no loss at T = 5) | theta 1.04 to 1.20 | The in-order path runs the `PARALLEL` plan, which does more work than `SERIAL` | The in-order path takes `SERIAL`: its bits are the batch's now, so nothing ties it to the threaded run's plan. Matters once a count past 5 is in force | The counts are 5 on one thread and on a pool: nothing to gain yet |
     | i | `ln_dyn` at 128 and 256 limbs on one thread (found in phase 4; older than the batch) | the series is 0.89 of the AGM's time, and the AGM is taken | `ln.dyn_agm_limbs` = 32 is one cut, and the AGM loses again in a band above it | `ln`'s retune reads the cut again. If the band stays, a second bound (the AGM from a size, the series between) is the shape `ln.dyn_agm_par_until` has | As it was: the cut reads 32 again (the AGM never loses at the sweep's lowest size), losing 2.8% over its sweep and 13.6% at worst. `ln_dyn` at 100 to 300 limbs reads 1.02 to 1.03 of master on one thread |
     | k | The FFT batch's price past its pool gate, on the callers' batches (the `batch` retune, 2026-11-20: the fit reads 5.6% held out, marked NOISY as it was at 5.3% before) | the family's shapes 4.9%, the callers' 7.0%: a round of rect's powers 8.1% over its price on average (rms 10.3%), a Hyper merge 3.6% over (6.7%), the AGM's step 4.6% over (6.2%), a BBP merge 7.4% rms | Not established. The misses are on the batches with five and six inputs, where a stage hands the pool more transforms than the four performance cores; the family's have four at most. The equation counts the tasks handed over, not how many run at once | Time a stage of four, five and six transforms side by side against one. If the step is there, a term for the tasks past the performance cores (an equation's terms: the user's call). The pick leans to this route by that much on those batches until then | Kept as found |
-    | l | Rect's equation (the `series` retune, 2026-11-20) | 6.3% held out over 42 shapes, worst 25.6%, written marked NOISY; 2.7% in the preset, before the powers were rounds | Not broken down yet. The powers' part was a count of high products, fitted with rect's other counts; it is now the batch dispatcher's own price of each round, in ns, and a round's price past the pool gate is the FFT batch's, which reads 8% under on rounds (k) | The report's dump by shape (`cargo tune series`, verbose) with rounds and without, first. Then, by what it shows: a price of rect's own on the rounds' ns (one more constant in the equation: the user's call), or (g), which takes most rounds out of the shapes the equation is read for | Kept as found |
+    | l | Rect's equation (the `series` retune, 2026-11-20) | 6.3% held out over 42 shapes, worst 25.6%, written marked NOISY; 2.7% in the preset, before the powers were rounds | Not broken down yet. The powers' part was a count of high products, fitted with rect's other counts; it is now the batch dispatcher's own price of each round, in ns, and a round's price past the pool gate is the FFT batch's, which reads 8% under on rounds (k) | The report's dump by shape (`cargo tune series`, verbose) with rounds and without, first. Then, by what it shows: a price of rect's own on the rounds' ns (one more constant in the equation: the user's call), or (g), which takes most rounds out of the shapes the equation is read for | Gone with the equation (2026-12-01): rect's block length is a network's |
     | m | A binary-splitting tree of wide terms built on its own: a Hyper series with a 32-limb x at shift 2 bits(x), exp's chunk shape (found in the A/B after the retune) | 1.46 at 8,000 limbs and 1.23 at 30,000 on one thread; 2.46 and 1.33 from outside the pool. `exp_dyn` and `ln_dyn` themselves are not slower | Confirmed, each by a build that differs in one value. `bin_split`'s version went to 4 with the purge of `dyn_merge_par`, so its tune began from the schema's defaults and not the M1's values. `dyn_hyper_leaf_terms` was then kept at the default 64 inside the tie band (32, the M1's, was 0.4% better on the sweep's narrow-term trees): the one-thread loss. `dyn_par_work` was kept at the default 1,048,576 after an unstable sweep (the M1's was 524,288), which stops the root's split at 8,000 limbs: the rest of the pool's. With both put back the tree reads 1.00 and 0.98 on one thread and 0.96 and 1.10 (±20%) on the pool | Three, the user's to choose among. (1) Put the two values back in the machine's file. (2) A tune of a bumped section starts from the preset's values for the knobs that survive the bump, so a tie keeps the machine's own value: a change to how a bump is resolved (`build.rs`, the tuner). (3) A wide-term tree among the workloads of both sweeps (rule 7), so the choice is measured and not a tie. After (1) or (2) the sections after `bin_split` want their tune again | (1), on the user's word (2026-11-20), by hand in the preset: the tree reads 1.00 and 0.98 of master on one thread and 0.96 and 1.10 (±20%) from outside the pool. The sections after `bin_split` were not tuned again, and `series` says so at every build |
     | n | The gate's `batch_mul_dyn pair 2500` (a b and a c, operands of 2,500 and 1,875 limbs) on one thread, after the retune | 1.09 [1.07, 1.11]; 1.00 from outside the pool | Not looked into. The code for it is master's but for the pick, so it is the pick under the equations as refitted | Time the three routes for the pair at that size on one thread before anything else | |
     | j | The first fit of a freshly built tuner (seen 2026-11-20, quick level) | `batch.sqr_school_scale` read with passes 24.5% apart, and term by term's small shapes with squares then 18 to 48% off | The first seconds of a new binary's first launch are disturbed (item 13), and the squares' prices are the first thing the section fits | Item 13's warm-up before the first measurement. Until then: launch a new tuner once before the tune that is kept | Launched once before each tune kept here |
@@ -1265,6 +1266,33 @@ close the gap to rule 3's 1% (it flattens from 4,000). The equations' decision c
 1.9% of rect's call where rect runs, past 5% on 29%; a network about 55 ns. Record and what
 building it would take: `nn_dispatch.md`, "Rect's block length: the test".
 
+### Rect's block length on a network; the series' equations purged (2026-12-01)
+
+On the user's word ("I think the performance of the block length NN is ok. Use the standard 32
+single hidden layer, and integrate it with the other NN tuner by allowing larger output
+classifications then 3 as you said"), on `nn_div`:
+
+- **The council takes a stack's own number of ways** (`Stack::WAYS`, a slice; a run and a
+  collection's line by its length) and **counts no split between neighbouring ways where a stack
+  says so** (`Stack::NEAR`, `net::split_by`). The three stacks of three ways are as they were:
+  the series' clean collection replayed through the tuner before and after reads the same line
+  for line.
+- **`rect_len.net`** (section `rect_len`): 26-32-20, the series' inputs, a logit a rung of a ladder
+  √2 apart (`RECT_LADDER`), read wherever a dynamic rect runs without a length. Its stack times
+  a shape at the rungs near its best, from the live network's rung outward. The default is a
+  thorough tune replayed on the test's timings (`rect.py council` converts them): 1.46% on the
+  unseen, 0.92% of their time, against the equations' 5.70% and 6.19% to the nearest rung.
+  REJECTED by rule 3 on the mean, kept on the user's word.
+- **Purged** (rule 6, nothing reads them): Horner's and rect's equations with their 14 knobs and
+  the series section's fits, `cargo tune series` without `--net`, `batch_forms_ns` and the
+  batch's priced pick. `series` is version 12; the preset's `[series]` moved to 12 by hand
+  (its table, network and static prices kept). `BatchEq` stays for the batch tuner's baseline,
+  for the user's word.
+
+Record: `nn_dispatch.md`, "Rect's block length". Untimed beyond the test: the stack's own
+collection and final tune, and the series' tune under the network's lengths, wait for the
+user's go.
+
 ## Lessons
 
 Each is from something that went wrong.
@@ -1310,10 +1338,11 @@ Each is from something that went wrong.
 The rule: a fit above the 5% line is reported with a proposed form and waits for approval, once. A
 model already revised once that still misses is accepted noisy, marked NOISY, and recorded here.
 
-**Two are marked: the FFT batch's price past its pool gate**, which reads at the line (5.3% and
-4.9%; 5.6% in the retune of 2026-11-20, with its callers' batches among its shapes), **and
-rect's equation** since that retune (6.3% held out, 2.7% before its powers were rounds on the
-batch). What is known of each is in "What is left", 19 (k and l); neither is being looked into,
+**One is marked: the FFT batch's price past its pool gate**, which reads at the line (5.3% and
+4.9%; 5.6% in the retune of 2026-11-20, with its callers' batches among its shapes). **Rect's
+equation** was the other (6.3% held out since that retune, 2.7% before its powers were rounds on
+the batch) until it went on 2026-12-01 with rect's block length on a network. What is known of
+each is in "What is left", 19 (k and l); neither is being looked into,
 on the user's word of that day ("Noisy runs are acceptable for now I'm considering doing a
 substantial overhaul of the tuner"). The FFT batch's price on one thread was marked on
 2026-11-17 and is inside the line since the same day; its record is kept below. The other records are kept so that what was tried isn't tried

@@ -107,7 +107,8 @@ division's products are the FFT's up to 131,066 output limbs, and nothing under 
 pool. Its tune, its range by level and its default are in `nn_dispatch.md`, "Division".
 
 **BZ's top block** keeps fitted equations: a choice inside the algorithm, which a network that
-picks the algorithm doesn't make (as rect's block length in the series). Dynamic BZ runs a top
+picks the algorithm doesn't make (rect's block length in the series was one too, until it got a
+network of its own on 2026-12-01). Dynamic BZ runs a top
 block of (q − 1) % d + 1 quotient limbs padded where Knuth's and BZ's equations predict it
 cheaper than Knuth (`DivEq::bz_top_padded`, `dyn_bz_top_padded`; the tune-only `BZ_TOP_FORCE`
 overrides it for forced timings).

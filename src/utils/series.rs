@@ -4,9 +4,8 @@ use crate::tuning::k;
 use crate::utils::{
     div::{div_dyn, div_prim, div_prim2, rcp_static},
     mul::{
-        batch_floored, batch_forms_ns, batch_mul_dyn, batch_out_lens, batch_terms_at, hi_mul_dyn,
-        hi_mul_static, mul_add_prim, mul_dyn, mul_prim, mul_prim2, mul_static, mul_work, school_at,
-        BatchKnobs, Coef, Form, HiEq, MulEq,
+        batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn,
+        mul_prim, mul_prim2, mul_static, mul_work, Coef, Form,
     },
     utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul, trim_lz},
     in_section, join, CapacityError, DynScratch, StaticScratch,
@@ -1943,20 +1942,13 @@ pub trait SeriesNode: Node + Send {
     // What the cost model sees of the range.
     #[doc(hidden)]
     fn shape(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Shape;
-    // Each eligible algorithm's predicted work, rect's at block length m (None: the model's). A
-    // dynamic node has none for binary splitting.
+    // A static node's predicted ns for each eligible algorithm, rect's at block length m (None:
+    // its model's). A dynamic node has no cost model (it panics): its pick and rect's block
+    // length are networks'.
     #[doc(hidden)]
     fn costs(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize, m: Option<usize>) -> Costs {
         let ok = Self::eligible(ctx, a, b, len, zeros);
         Self::shape(ctx, a, b, len, zeros).costs(ok, m)
-    }
-    // The equations' parts for Horner and for rect at block length m (dynamic nodes): None
-    // where the algorithm can't sum the range. Binary splitting has no equation: the pick is the
-    // network's, and the two that stay are read for rect's block length.
-    #[doc(hidden)]
-    fn parts(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize, m: Option<usize>, env: &SeriesEnv) -> [Option<Parts>; 2] {
-        let ok = Self::eligible(ctx, a, b, len, zeros);
-        Self::shape(ctx, a, b, len, zeros).parts(ok, m, env)
     }
     // Whether the node reads the small-series table: the dynamic nodes. A static node has no
     // table (its model is approximate) and keeps `horner_first` in its place.
@@ -1987,7 +1979,7 @@ pub trait SeriesNode: Node + Send {
         if (alg == SeriesAlg::Rect && !Self::RECT) || !Self::eligible(ctx, a, b, len, zeros).allows(alg) {
             return None;
         }
-        // Rect's block length is still the model's: it is what the table's cell was timed at.
+        // Rect's block length is its network's, as wherever a dynamic rect runs without one.
         let m = (alg == SeriesAlg::Rect).then(|| Self::shape(ctx, a, b, len, zeros).rect_m());
         Some((alg, m))
     }
@@ -2753,7 +2745,7 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
 
 // A round's products as one batch reads them, over [x'^j, x'^1, .., x'^O]: output k is x'^j by
 // x'^(k + 1), which is x'^j's own square where k + 1 = j (its slot is then left empty). The
-// kernel and its price in the series' equations (`rect_powers_parts`) take the same ones.
+// batch section's fits and its network's candidates take the same ones.
 pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; O] {
     let mut forms = [Form::<I>::zero(); O];
     for (k, form) in forms.iter_mut().enumerate() {
@@ -2917,10 +2909,11 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
 }
 
 // series_eval's dispatch. A dynamic node's pick is a network's (`series.pick_net`, read by
-// `Shape::decide_at`), trained on measured times; of the fitted runtime equations it had until
-// 2026-11-23, Horner's and rect's stay (`SeriesEq` over `Parts`, further down), read for rect's
-// block length alone. Static nodes predict each eligible algorithm's time and take the
-// fastest, by the older model, approximate like every static decision: each
+// `Shape::decide_at`), and so is rect's block length (`rect_len.net`), both trained on measured
+// times; the fitted runtime equations they replaced went on 2026-11-23 (the pick's) and
+// 2026-12-01 (Horner's and rect's, read for the length). Static nodes predict each eligible
+// algorithm's time and take the fastest, by the older model, approximate like every static
+// decision: each
 // algorithm's kernel primitive counts (`Work`), read off the kernels, times one ns constant per
 // primitive shared by the three (`series.ns_*`), with products as mul_work's schoolbook limb
 // products along mul_static's tiers. See docs/series.md, "Static nodes".
@@ -3006,8 +2999,7 @@ impl Work {
     }
 }
 
-// Each eligible algorithm's predicted ns, and rect's block length. Binary splitting's is a
-// static node's alone: a dynamic node has equations for Horner and rect only.
+// A static node's predicted ns for each eligible algorithm, and rect's block length.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Costs {
@@ -3039,18 +3031,18 @@ impl Costs {
 }
 
 /// The small-series table, `series.small` (a measured table, as `mul.kara` is): what to run for a
-/// short series without reading an equation. It is a two-input table whose row key is
+/// short series without reading the network. It is a two-input table whose row key is
 /// `kind * SMALL_ROWS + the frame's bucket` (`small_frame`: the octave of its limbs, to 65535)
 /// and whose other input is the terms; a cell is an index into `SMALL_PICKS`, the last of which
-/// hands the range to the equations. A kind (`SMALL_KINDS`, the table's class) is the family and
+/// hands the range to the network. A kind (`SMALL_KINDS`, the table's class) is the family and
 /// x's width: BBP, Engel, and Hyper with no x, an x of up to a limb, of 2 limbs, of 3-16, of
 /// 17-32, or of more. The tuner measures it (since 2026-11-12, the user's decision: a table
 /// comes from timings at each of its indices, never from the fits): at each index it times a
 /// spread of synthetic series of the kind (coefficients of 8, 16, 32 and 62 bits, with and
 /// without an r, at one or two widths of x), each summed by every algorithm that can, with the
-/// decision itself. The cell is the pick that costs them least together, and reading the
-/// equations is one of the picks: where no one algorithm serves the kind's spread, the cell is
-/// the equations' and the row goes on. A row ends where the decision is within the tuning
+/// decision itself. The cell is the pick that costs them least together, and handing the range
+/// to the network is one of the picks: where no one algorithm serves the kind's spread, the cell
+/// hands it on and the row goes on. A row ends where the decision is within the tuning
 /// system's share of every one of them (`tuner/tables.rs`, `tuner/sections/series.rs`).
 ///
 /// The layout is the table's size, and the user's choice (2026-11-12: kinds alone, with no
@@ -3096,9 +3088,9 @@ pub fn small_class(kind: usize, q_bits: u64, r_bits: u64) -> Option<usize> {
 
 /// A frame's bucket in the table, the octave of its limbs: 1, 2-3, 4-7, ... to 32768-65535
 /// (`SMALL_ROWS` buckets). None from 65536 limbs. Every series whose decision is past the rule's
-/// share has to have a bucket: the equations read at run time are fitted to the longer ones, and
-/// are far off on a short one (a 3-term series in 648 limbs, when the buckets stopped at 255,
-/// ran 66% slow by their pick).
+/// share has to have a bucket: what decides past the table learns the longer ones, and is far
+/// off on a short one (under the equations it had before the network, a 3-term series in 648
+/// limbs, when the buckets stopped at 255, ran 66% slow by their pick).
 #[doc(hidden)]
 pub fn small_frame(len: usize) -> Option<usize> {
     match len {
@@ -3114,7 +3106,7 @@ pub fn small_frame_span(bucket: usize) -> (usize, usize) {
 }
 
 /// The table's pick for a class, a frame and a term count, at an explicit table: None where it
-/// hands the range to the equations (and for a frame past the table's buckets).
+/// hands the range to the network (and for a frame past the table's buckets).
 #[doc(hidden)]
 pub fn small_pick(table: &crate::tuning::table::Table2, class: usize, len: usize, terms: u64) -> Option<SeriesAlg> {
     let pick = table.pick(class * SMALL_ROWS + small_frame(len)?, terms.min(u32::MAX as u64) as usize);
@@ -3194,19 +3186,6 @@ pub struct Shape {
 // A pass by a `limbs`-limb scalar, per limb: mul_prim2 costs about four mul_prim passes.
 fn scalar_units(limbs: usize) -> f64 {
     (limbs * limbs) as f64
-}
-
-// Horner's groups (`Shape::groups`): their number, the limbs their divisions run over, and those
-// of them divided by a one-limb Q.
-struct Groups {
-    n: f64,
-    tops: f64,
-    one: f64,
-    // The terms of the shallowest group, the frame the group below it leaves (its product by R
-    // runs over that), and the terms of a whole group.
-    left: f64,
-    next: f64,
-    size: f64,
 }
 
 struct RectFixed {
@@ -3305,11 +3284,6 @@ impl Shape {
             cap,
             leaf: (N::leaf_limbs(), N::leaf_terms()),
         }
-    }
-
-    /// Every eligible algorithm's predicted ns for the shape (`costs`, for the tuner).
-    pub fn predictions(&self, ok: Eligible) -> Costs {
-        self.costs(ok, None)
     }
 
     /// rho: x's bits over the bits a term fixes (the frame's bits over the terms). It is what
@@ -3441,60 +3415,20 @@ impl Shape {
         crate::utils::net::pick::<NET_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(net, x, std::array::from_fn(|i| i < n))
     }
 
-    /// Horner's and rect's predicted ns under `eq` (a dynamic node's shape), rect's at the block
-    /// length the run takes, which is the live equations' whatever `eq` is: what the tuner's
-    /// fits read for prices other than the live ones.
-    pub fn predictions_at(&self, ok: Eligible, eq: &SeriesEq) -> Costs {
-        let env = SeriesEnv::read();
-        Costs {
-            horner: ok.horner.then(|| self.horner_parts(&env).ns_with(&eq.horner)),
-            rect: ok.rect.then(|| {
-                let m = self.rect_m();
-                (m, self.rect_parts(m, &env).ns_with(&eq.rect))
-            }),
-            bin_split: None,
-        }
-    }
-
-    // Every eligible algorithm's prediction: what the tests and the tuner read. A static node's
-    // dispatch takes the least of them; a dynamic node's reads none (its network picks) but
-    // rect's, for its block length.
-    //
-    // Dynamic nodes: the fitted equations of each algorithm (`SeriesEq` over its `Parts`).
-    // Static nodes keep the shared prices over `Work` (approximate, like every static decision).
+    // A static node's prediction of every eligible algorithm, rect's at block length m (None: its
+    // model's), by the shared prices over `Work` (approximate, like every static decision): its
+    // dispatch takes the least. A dynamic node has none: its pick and rect's length are networks'.
     fn costs(&self, ok: Eligible, m: Option<usize>) -> Costs {
-        if self.stat() {
-            let model = SeriesModel::read();
-            let rect = |m| match m {
-                Some(m) => (m, self.rect(&self.rect_fixed(), m)),
-                None => self.rect_best(),
-            };
-            return Costs {
-                horner: ok.horner.then(|| self.horner().ns_with(&model)),
-                rect: ok.rect.then(|| rect(m)).map(|(m, w)| (m, w.ns_with(&model))),
-                bin_split: Some(self.bin_split().ns_with(&model)),
-            };
-        }
-        self.costs_with(ok, m, &SeriesEnv::read(), &SeriesEq::read())
-    }
-
-    // A dynamic node's costs at explicit equations.
-    fn costs_with(&self, ok: Eligible, m: Option<usize>, env: &SeriesEnv, eq: &SeriesEq) -> Costs {
-        let horner = ok.horner.then(|| self.horner_parts(env));
-        // Rect can only save Horner's products by x (it divides in a narrower accumulator, so
-        // more often), and pays its fixed cost for it: where those products cost less than
-        // that, its block lengths aren't worth predicting, and it reads as Horner plus the
-        // fixed cost, at block length 1.
-        let by_x = horner.map_or(f64::INFINITY, |w| w.product * eq.horner[0] + w.mul2 * eq.horner[5]);
-        let horner = horner.map(|w| w.ns_with(&eq.horner));
+        assert!(self.stat(), "a dynamic node has no cost model");
+        let model = SeriesModel::read();
+        let rect = |m| match m {
+            Some(m) => (m, self.rect(&self.rect_fixed(), m)),
+            None => self.rect_best(),
+        };
         Costs {
-            horner,
-            rect: ok.rect.then(|| match (m, horner) {
-                (Some(m), _) => (m, self.rect_parts(m, env).ns_with(&eq.rect)),
-                (None, Some(h)) if by_x <= eq.rect[11] => (1, h + eq.rect[11]),
-                (None, _) => self.rect_len(env, eq),
-            }),
-            bin_split: None,
+            horner: ok.horner.then(|| self.horner().ns_with(&model)),
+            rect: ok.rect.then(|| rect(m)).map(|(m, w)| (m, w.ns_with(&model))),
+            bin_split: Some(self.bin_split().ns_with(&model)),
         }
     }
 
@@ -3749,800 +3683,6 @@ impl Shape {
             // reciprocal and product (unfilled scratch now, priced as arrays: as horner's).
             fill: self.fill(leaves * leaf_arrays + merge_n * (parts + 1.0) + 4.0),
         }
-    }
-}
-
-// The dynamic nodes' runtime equations (rebuilt 2026-11-10, the user's decision): an
-// algorithm's time as its own parts, read off its kernel, with multi-limb products priced by
-// mul's fitted equations, and one set of fitted prices an algorithm (`SeriesEq`). Horner's and
-// rect's: binary splitting's went with the comparison of predictions (2026-11-23), when the
-// pick became a network's, and these two are what rect's block length is chosen by.
-
-/// An algorithm's predicted work by kind of operation: the regressors of its runtime equation.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Parts {
-    /// Products of operands of three limbs or more, in ns by mul's equations (`MulEq`).
-    pub product: f64,
-    /// Unused since binary splitting's equation went (finalize's division); a column still, so
-    /// the fitted ones keep their places.
-    pub division: f64,
-    /// Limbs of div_prim passes, and of div_prim2 passes.
-    pub div1: f64,
-    pub div2: f64,
-    /// Limbs of passes by a one-limb multiplier (mul_prim, add_mul, and a product with a
-    /// one-limb side), and by a two-limb one (mul_prim2).
-    pub mul1: f64,
-    pub mul2: f64,
-    /// Limbs of additions and bit shifts; for rect, of its term adds (each term's weight times
-    /// its power, an add_mul pass into the frame).
-    pub add: f64,
-    /// Limbs zero-filled or copied.
-    pub light: f64,
-    /// Terms: their coefficients and bookkeeping.
-    pub term: f64,
-    /// Calls of the linear kernels above, for their fixed cost. For Horner, only those a term's
-    /// own step makes besides its add (three for a step by a one-limb x, one by a wider x, one
-    /// for BBP): its divisions' fixed cost is the groups' (`step`).
-    pub call: f64,
-    /// Heap allocations and scratch acquisitions.
-    pub alloc: f64,
-    /// The call's fixed cost.
-    pub one: f64,
-    /// Steps of an algorithm's outer loop with a fixed cost of their own: Horner's groups (each
-    /// one division, with its reciprocal and the scan that forms the group).
-    pub step: f64,
-}
-
-impl Parts {
-    /// The fitted columns' count.
-    pub const N: usize = 13;
-    pub const NAMES: [&'static str; Parts::N] =
-        ["product", "division", "div1", "div2", "mul1", "mul2", "add", "light", "term", "call", "alloc", "one", "step"];
-
-    /// The fitted columns, in `NAMES`' order.
-    pub fn features(&self) -> [f64; Parts::N] {
-        [
-            self.product,
-            self.division,
-            self.div1,
-            self.div2,
-            self.mul1,
-            self.mul2,
-            self.add,
-            self.light,
-            self.term,
-            self.call,
-            self.alloc,
-            self.one,
-            self.step,
-        ]
-    }
-
-    /// The predicted ns under `prices`.
-    pub fn ns_with(&self, prices: &[f64; Parts::N]) -> f64 {
-        let f = self.features();
-        f.iter().zip(prices).map(|(x, p)| x * p).sum::<f64>()
-    }
-
-    // c passes over `limbs` limbs each by a multiplier of `by` limbs (one or two).
-    #[inline(always)]
-    fn pass(&mut self, by: usize, limbs: f64, c: f64) {
-        self.passes(by, c * limbs, c);
-    }
-
-    // `calls` passes over `limbs` limbs in all by a multiplier of `by` limbs.
-    #[inline(always)]
-    fn passes(&mut self, by: usize, limbs: f64, calls: f64) {
-        if by >= 2 {
-            self.mul2 += limbs;
-        } else {
-            self.mul1 += limbs;
-        }
-        self.call += calls;
-    }
-}
-
-/// Horner's and rect's fitted runtime equations: each one's prices over its `Parts`, in
-/// `Parts::NAMES`' order, with 0 where it has no such work (knobs `series.horner_ns_*`,
-/// `series.rect_ns_*`). Rect runs Horner's kernels, so it takes
-/// Horner's prices for their passes (the products by R, the copies) and has its own for what
-/// is its own: its products, its fixed cost, a term (its coefficients, its weight and its
-/// adds' calls: it has no price a call), its term adds, which are add_mul passes of a weight
-/// over a power where Horner's one-limb passes are mul_prim's, and divisions by a one-limb Q:
-/// its groups end at its blocks, so it makes those in every range, where Horner's groups fill
-/// two limbs and its long series hardly make one (1 of 67 on the M1), which leaves Horner's fit
-/// no price for them. Read once per decision.
-///
-/// There is one set, fitted on the series the small-series table names no algorithm for.
-/// Horner's form is of 2026-11-13, when it came under the 5% line (`Shape::horner_parts` has
-/// what changed). They are read for rect's block length (`rect_len`), not for the pick.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SeriesEq {
-    pub horner: [f64; Parts::N],
-    pub rect: [f64; Parts::N],
-}
-
-impl SeriesEq {
-    /// The columns each algorithm's fit has a price for; rect's own are `RECT`, the rest of its
-    /// prices Horner's. Horner's fixed costs are a term, a group (`step`) and the calls of a
-    /// term's own step. (Horner has no fixed cost a call of the entry: it solved 0 in the form
-    /// analysis of 2026-11-11 and again on 2026-11-13.)
-    ///
-    /// Horner's price for a pass by a two-limb multiplier (`mul_prim2`, and the guarded product
-    /// by a two-limb x) is not among them: it is `series.horner_pass2` times its price for
-    /// one-limb passes, the ratio of the two kernels' ns a limb, which the tuner measures on the
-    /// kernels themselves (3.2-3.4 on the M1; the fit is the same from 3.0 to 3.6). Fitted on
-    /// its own it rested on the few series that make long two-limb passes: with none of them in
-    /// a tune's fitted half it read 2.0 ns a limb for 1.4, and the held-out half 5.0% for 4.1%.
-    pub const HORNER: [usize; 8] = [0, 2, 3, 4, 7, 8, 9, 12];
-    pub const RECT: [usize; 5] = [0, 2, 6, 8, 11];
-
-    pub fn read() -> Self {
-        use k::series as s;
-        let horner = [
-            s::horner_ns_product(),
-            0.0,
-            s::horner_ns_div1(),
-            s::horner_ns_div2(),
-            s::horner_ns_mul1(),
-            s::horner_pass2() * s::horner_ns_mul1(),
-            0.0,
-            s::horner_ns_light(),
-            s::horner_ns_term(),
-            s::horner_ns_call(),
-            0.0,
-            0.0,
-            s::horner_ns_step(),
-        ];
-        let mut rect = horner;
-        (rect[0], rect[2], rect[6], rect[8]) = (s::rect_ns_product(), s::rect_ns_div1(), s::rect_ns_add(), s::rect_ns_term());
-        (rect[9], rect[11], rect[12]) = (0.0, s::rect_ns_one(), 0.0);
-        SeriesEq { horner, rect }
-    }
-}
-
-/// What the equations read besides the shape: mul's equations (the full product's and the high
-/// product's) and the batch dispatcher's (a round of rect's powers past its floor).
-#[doc(hidden)]
-pub struct SeriesEnv {
-    mul: MulEq,
-    hi: HiEq,
-    batch: BatchKnobs<'static>,
-    kara: &'static crate::tuning::table::Table2,
-    /// `mul.dyn_partial_mul`: where a high product changes tier.
-    partial_mul: usize,
-}
-
-impl SeriesEnv {
-    pub fn read() -> Self {
-        // (The batch dispatcher's knobs hold mul's equations and table: read once.)
-        let batch = BatchKnobs::read();
-        SeriesEnv {
-            mul: batch.mul,
-            hi: batch.hi,
-            batch,
-            kara: batch.kara,
-            partial_mul: k::mul::dyn_partial_mul(),
-        }
-    }
-
-    // hi_mul_dyn's predicted ns for an l-limb operand by an s-limb one (2 or more) into l limbs:
-    // hi_mul_buf's own equation up to `mul.dyn_partial_mul` limbs (`HiEq`, at l as it is: a
-    // mean over several windows needn't be whole), mul's for the guarded product of the tops
-    // above.
-    fn hi_ns(&self, l: f64, s: f64) -> f64 {
-        if l <= self.partial_mul as f64 {
-            return self.hi.ns(l.max(1.0), s.max(1.0));
-        }
-        let l = l.ceil() as usize;
-        self.mul.mul_ns(l, (s.ceil().max(1.0) as usize).min(l), self.kara)
-    }
-
-    // c high products of an l-limb accumulator by an s-limb operand, as hi_mul_dyn takes them: a
-    // mul_prim pass for one limb (the whole product fits); hi_mul_buf up to
-    // `mul.dyn_partial_mul` limbs; above it the guarded product, a mul_prim2 pass for two limbs,
-    // which is made in scratch and its window copied out.
-    #[inline(always)]
-    fn hi(&self, l: f64, s: f64, c: f64, w: &mut Parts) {
-        if s <= 1.0 {
-            return w.pass(1, l, c);
-        }
-        if l <= self.partial_mul as f64 {
-            return w.product += c * self.hi_ns(l, s);
-        }
-        if s <= 2.0 {
-            w.pass(2, l, c);
-        } else {
-            w.product += c * self.hi_ns(l, s);
-        }
-        w.light += c * l;
-    }
-
-}
-
-// POWER_LIMBS[a][r]: the sum of ceil(j a / 64) over j = 1..=r, for a bits past whole limbs and
-// up to 64 powers (`Shape::power_limbs`, which the dispatch reads several times a decision).
-const POWER_LIMBS: [[u16; 65]; 64] = {
-    let mut t = [[0u16; 65]; 64];
-    let mut a = 0;
-    while a < 64 {
-        let mut r = 1;
-        while r <= 64 {
-            t[a][r] = t[a][r - 1] + ((r * a + 63) / 64) as u16;
-            r += 1;
-        }
-        a += 1;
-    }
-    t
-};
-
-// The sum of f(i) over i = 1..=n: exactly up to 8 terms, from 8 midpoints past that (exact
-// where f is linear, as a schoolbook product is in one side).
-fn sum_sampled(n: u64, mut f: impl FnMut(f64, f64)) {
-    if n <= 8 {
-        return (1..=n).for_each(|i| f(i as f64, 1.0));
-    }
-    let step = n as f64 / 8.0;
-    (0..8).for_each(|j| f((j as f64 + 0.5) * step + 0.5, step))
-}
-
-impl Shape {
-    fn parts(&self, ok: Eligible, m: Option<usize>, env: &SeriesEnv) -> [Option<Parts>; 2] {
-        [ok.horner.then(|| self.horner_parts(env)), ok.rect.then(|| self.rect_parts(m.unwrap_or_else(|| self.rect_m()), env))]
-    }
-
-    // The accumulator's active limbs at term i of the range (from 1), as `frame` sums them.
-    fn active(&self, i: f64, acc: usize) -> f64 {
-        self.active_lifted(i, acc, 0.0)
-    }
-
-    // `active` with the frame `lift` limbs higher: the accumulator's own length at a point of a
-    // step is a fraction of a limb off the term's frame, which a short frame feels.
-    fn active_lifted(&self, i: f64, acc: usize, lift: f64) -> f64 {
-        let top = (self.len + self.zeros + HORNER_GUARD + 1) as f64 + lift;
-        (top - self.k as f64 * i / 64.0).clamp(1.0, acc as f64)
-    }
-
-    // `frame` over the terms first, first + stride, ... up to t, for a real first and stride
-    // (groups hold a whole number of terms each, but not the same number).
-    fn frame_from(&self, first: f64, acc: usize, stride: f64) -> f64 {
-        self.frame_from_lifted(first, acc, stride, 0.0)
-    }
-
-    // `frame_from` with every frame `lift` limbs higher (see `active_lifted`).
-    fn frame_from_lifted(&self, first: f64, acc: usize, stride: f64, lift: f64) -> f64 {
-        let (t, top, cap) = (self.t as f64, (self.len + self.zeros + HORNER_GUARD + 1) as f64 + lift, acc as f64);
-        if first > t {
-            return 0.0;
-        }
-        let per = 1.0 / stride;
-        let count = |i: f64| if i < first { 0.0 } else { ((i.min(t) - first) * per).floor() + 1.0 };
-        if self.k == 0 {
-            return cap.min(top) * count(t);
-        }
-        let s = self.k as f64 / 64.0;
-        let full = count((top - cap) / s);
-        let n = count((top - 1.0 / 64.0) / s) - full;
-        let linear = n * (top - s * first) - s * stride * (2.0 * full + n - 1.0) * n / 2.0;
-        full * cap + linear.max(0.0)
-    }
-
-    // The frames at the shallowest term of each group when the terms are taken g at a time (on
-    // average) from the deep end, as the kernels group them: the shallowest group holds what is
-    // left over, so the second starts after that.
-    fn tops(&self, acc: usize, g: f64) -> f64 {
-        let (t, top) = (self.t as f64, self.active(1.0, acc));
-        // One group: its frame is the first term's.
-        if g >= t {
-            return top;
-        }
-        top + self.frame_from(1.0 + Self::top_group(t, g), acc, g)
-    }
-
-    // The terms in the shallowest group when t terms are taken g at a time from the deep end:
-    // what the others leave, or a whole group.
-    fn top_group(t: f64, g: f64) -> f64 {
-        let left = t - g * (t / g).floor();
-        if left < 0.5 {
-            g
-        } else {
-            left
-        }
-    }
-
-    // The bits a group's Q may take in an acc-limb accumulator, as the kernel's `group` stops:
-    // Q within the accumulator's budget, and p Q within 128 bits (a p of one bit takes none of
-    // them).
-    fn group_room(&self, acc: usize) -> f64 {
-        (group_budget(acc, self.len) as f64).min(129.0 - self.pb as f64)
-    }
-
-    // The whole number of terms a group holds, for a q whose size is the same across the range
-    // (the same number fits at both of its Gauss points): the kernel's groups are whole, and a
-    // 32-bit q fills a 128-bit group with exactly 4 terms. None for a q that grows.
-    fn whole_group(&self, room: f64) -> Option<f64> {
-        let whole = |bits: f64| (room / bits.max(0.5)).floor();
-        (whole(self.gq[0]) == whole(self.gq[1])).then(|| whole(self.lq).clamp(1.0, (GROUP_MAX as f64).min(self.t.max(1) as f64)))
-    }
-
-    // The groups a range of a growing q makes, the last a part of one: the range's bits of ∏q
-    // (`qs`) over what a whole group holds of its room, all but the half term it leaves unfilled
-    // on average; and no group holds more than GROUP_MAX terms.
-    fn group_count(&self, room: f64) -> f64 {
-        (self.qs / (room - self.lq / 2.0).max(1.0)).max(self.t as f64 / GROUP_MAX as f64)
-    }
-
-    // Terms per division in an acc-limb accumulator, one number for the range: the whole number
-    // for a q of one size, and for a q that grows the mean, the terms over `group_count`. It is
-    // rect's count (its groups end at its blocks, and it takes one size for all of them);
-    // Horner's is `groups`, on the same room, whole number and count. (Until 2026-11-11 a mean
-    // stood for every q, and read 3.63 terms a group for a 32-bit q: three divisions for a range
-    // of 8 terms that makes two, 39% high on a few terms in a wide frame. Whole numbers at each
-    // Gauss point, averaged, were tried for every q and are wrong the other way for a growing
-    // one: 32 terms of q(n) = n, 118 bits in all and one group, read as two, 70% high. And until
-    // 2026-11-13 this was a model of its own beside `groups`, with the mean of q's bits at the
-    // two Gauss points for the range's and 127 bits of room for p Q.)
-    fn group_of(&self, acc: usize) -> f64 {
-        let room = self.group_room(acc);
-        let most = (GROUP_MAX as f64).min(self.t.max(1) as f64);
-        self.whole_group(room).unwrap_or_else(|| (self.t as f64 / self.group_count(room).max(1.0)).clamp(1.0, most))
-    }
-
-    // Limbs of a product of g coefficients of `bits` bits each: one or two.
-    fn coefs(g: f64, bits: f64) -> usize {
-        1 + usize::from(g * bits > 64.0)
-    }
-
-    // Horner's groups in an acc-limb accumulator: how many, the limbs their divisions run over
-    // (each at the frame of the group's shallowest term), and how many of those limbs are divided
-    // by a Q of one limb.
-    //
-    // A q whose size is the same across the range (the same whole number of terms fits at both
-    // Gauss points) makes whole groups from the deep end, and the shallowest holds what is left
-    // over: `tops`, and that last group's Q is one limb when its few terms' bits fit one.
-    //
-    // A q that grows makes groups that grow towards the shallow end, where the frames are
-    // widest: with g(i) terms a group around term i, the range holds the sum of 1 / g(i) groups
-    // and their divisions the sum of F(i) / g(i) limbs, F(i) the frame at the top of the group
-    // term i is in (half a group above the term's own), each taken at the two Gauss points. The
-    // shallowest group is what the others leave, so its Q fits one limb as often as a 64-bit
-    // group is of a full one there. (Until 2026-11-13 a growing q had groups of one mean size,
-    // left over at the shallow end: 37% more division limbs than the kernel's for 132 terms of
-    // q(n) = n in 285 limbs, and every one of them priced as a two-limb division.)
-    fn groups(&self, acc: usize) -> Groups {
-        let (t, cap) = (self.t as f64, self.group_room(acc));
-        let top = self.active(1.0, acc);
-        if let Some(g) = self.whole_group(cap) {
-            let (n, tops) = (if g >= t { 1.0 } else { (t / g).ceil() }, self.tops(acc, g));
-            let left = Self::top_group(t, g).min(t);
-            // The shallowest group holds the first term alone, with q = 1: it divides by nothing.
-            let free = if self.q1 && left.round() == 1.0 { top } else { 0.0 };
-            let one = if g * self.lq <= 64.0 {
-                tops
-            } else if left * self.lq <= 64.0 {
-                top
-            } else {
-                0.0
-            };
-            let next = if n > 1.0 { self.active(1.0 + left, acc) } else { 0.0 };
-            return Groups { n, tops: tops - free, one: (one - free).max(0.0), left, next, size: g };
-        }
-        // What a whole group holds of its room, and the range's groups, the last a part of one.
-        let (room, real) = ((cap - self.lq / 2.0).max(1.0), self.group_count(cap));
-        if real <= 1.0 {
-            // One group: its frame is the first term's.
-            let one = if self.qs <= 64.0 { top } else { 0.0 };
-            return Groups { n: 1.0, tops: top, one, left: t, next: 0.0, size: t };
-        }
-        // The terms of a group around a term of `bits` bits.
-        let size = |bits: f64| (room / bits.max(0.5)).clamp(1.0, GROUP_MAX as f64);
-        let (mut count, mut tops) = (0.0, 0.0);
-        for (x, bits) in [(0.211_324_865, self.gq[0]), (0.788_675_135, self.gq[1])] {
-            let g = size(bits);
-            let i = 1.0 + x * (t - 1.0);
-            // The frame at the group's top: its shallowest term, (g - 1) / 2 terms above.
-            let f = self.active((i - (g - 1.0) / 2.0).max(1.0), acc);
-            count += t / (2.0 * g);
-            tops += t * f / (2.0 * g);
-        }
-        // The two points' own count of the groups is a few percent off the range's bits.
-        let tops = tops * real / count;
-        // The shallowest group is what the whole ones leave: a whole division at the first
-        // term's frame however few its terms, where the sums above count it as the part of a
-        // group it is. Within a few hundredths of a whole number of groups the range's bits
-        // can't say whether there is one: half of it is counted.
-        let part = real - real.floor();
-        const NEAR: f64 = 0.03;
-        // How much of a whole division at the first term's frame is still to count.
-        let rest = if part < NEAR {
-            (0.5 + 0.5 * part / NEAR) * (1.0 - part)
-        } else if part > 1.0 - NEAR {
-            (1.0 - part) + 0.5 * (part - (1.0 - NEAR)) / NEAR
-        } else {
-            1.0 - part
-        };
-        let left = (part * size(self.gq[0])).max(1.0);
-        // Its Q is one limb while its bits fit one, with the same doubt at the line.
-        let one = top * ((64.0 + NEAR * room - part * room) / (2.0 * NEAR * room)).clamp(0.0, 1.0);
-        Groups { n: real.ceil(), tops: (tops + rest * top).max(top), one, left, next: self.active(1.0 + left, acc), size: t / real }
-    }
-
-    // Horner in the wide accumulator: per group one division by Q (div_prim2 once Q passes 64
-    // bits: `groups`) and, by family, BBP's numerator cleared, summed and added, or Hyper's
-    // product by R; with x, per term a product by r(n), a high product by x' and its copy back.
-    //
-    // A product by R, and with x a term's product by r, runs over the sum as the step below left
-    // it: the frame of the next deeper group or term, and nothing for the deepest. (Until
-    // 2026-11-13 they were counted at the step's own frame: a one-group range of 9 terms in 760
-    // limbs was charged a two-limb pass over all of them, 28% of its time, that the kernel
-    // never makes.)
-    //
-    // Its fixed costs are three: a term (its coefficients, its weight and its add), a group (its
-    // division's reciprocal and the scan that forms it: `step`), and the calls a term's own
-    // step makes besides (`call`): three for a step by a one-limb x (the product through
-    // mul_dyn: a copy, the pass and the copy back), one by a wider x (the copy back: the
-    // product's own fixed cost is in its equation), one for BBP (its weights' second pass). A
-    // price a call over every kernel call alike, as it was until 2026-11-13, read 5.0% fitted
-    // and 5.8% held out on the kernel's own counts, and this 3.1% and 3.3%.
-    fn horner_parts(&self, env: &SeriesEnv) -> Parts {
-        let acc = horner_room(self.len, true, usize::MAX);
-        let t = self.t as f64;
-        let (steps, top, gr) = (self.frame(self.t, acc, 1), self.active(1.0, acc), self.groups(acc));
-        let mut w = Parts {
-            term: t,
-            step: gr.n,
-            alloc: 1.0,
-            one: 1.0,
-            light: (acc + self.len) as f64,
-            div1: gr.one,
-            div2: gr.tops - gr.one,
-            ..Parts::default()
-        };
-        // Limbs of passes by a multiplier of `by` limbs.
-        let pass = |w: &mut Parts, by: usize, limbs: f64| {
-            if by >= 2 {
-                w.mul2 += limbs;
-            } else {
-                w.mul1 += limbs;
-            }
-        };
-        match (self.family, self.xl) {
-            (Family::BBP, _) => {
-                // The numerator is cleared, divided and added; its weights take a second pass
-                // over the group's terms.
-                w.light += gr.tops;
-                w.mul1 += gr.tops;
-                w.call = t;
-            }
-            (Family::Engel, _) => (),
-            (Family::Hyper, 0) if self.rb > 1 => {
-                // Every group but the deepest multiplies what the one below it left; the
-                // shallowest by the R of its own few terms, which may fit a limb.
-                pass(&mut w, Self::coefs(gr.left, self.lr), gr.next);
-                pass(&mut w, Self::coefs(gr.size, self.lr), (gr.tops - top - gr.next).max(0.0));
-            }
-            (Family::Hyper, 0) => (),
-            (Family::Hyper, xl) => {
-                if self.rb > 1 {
-                    pass(&mut w, Self::coefs(1.0, self.lr), (steps - top).max(0.0));
-                }
-                if xl == 1 {
-                    w.mul1 += steps;
-                } else if acc <= env.partial_mul {
-                    w.product = self.school_products(acc, xl, env);
-                } else {
-                    sum_sampled(self.t, |i, c| env.hi(self.active(i, acc), xl as f64, c, &mut w));
-                }
-                w.light += steps;
-                w.call = if xl == 1 { 3.0 * t } else { t };
-            }
-        }
-        // A signed term usually flips the sum's sign, a pass over the active limbs.
-        if self.signed {
-            w.mul1 += if self.family == Family::BBP { gr.tops } else { steps };
-        }
-        w
-    }
-
-    // Horner's high products by x' where every frame is hi_mul_buf's (an accumulator within
-    // `mul.dyn_partial_mul` limbs), summed over the range in closed form, as the sum is taken
-    // on every dispatch. A frame of L limbs by an x of xl costs hi_mul_buf's equation (`HiEq`)
-    // with x clipped to the frame, a polynomial in L of degree two at most whose constants turn
-    // on the kernel (rows for a frame past `mul.hi_mul_row`) and on whether the frame holds x
-    // whole. The frames are the whole accumulator for the first terms, then top - s i limbs
-    // (s = k / 64) down to one limb, then one limb: the falling stretch is cut where the frame
-    // passes the kernels' cutoff and where it passes x, and each piece summed from the sums of
-    // its frames and of their squares.
-    fn school_products(&self, acc: usize, xl: usize, env: &SeriesEnv) -> f64 {
-        let (t, cap) = (self.t as f64, acc as f64);
-        let top = (self.len + self.zeros + HORNER_GUARD + 1) as f64;
-        let x = (xl as f64).min(cap);
-        if self.k == 0 {
-            // Every frame is the same.
-            return t * env.hi.ns(cap.min(top), x);
-        }
-        let s = self.k as f64 / 64.0;
-        // How many terms' frames are `frame` limbs or more, and how many are past `frame`, within
-        // lo..=t.
-        let reach = |frame: f64, lo: f64| ((top - frame) / s).floor().clamp(lo, t);
-        let past = |frame: f64, lo: f64| (((top - frame) / s).ceil() - 1.0).clamp(lo, t);
-        let i0 = reach(cap, 0.0);
-        let i2 = reach(1.0, i0);
-        // The sums of i and of i^2 over lo < i <= hi.
-        let sum = |lo: f64, hi: f64| (hi * (hi + 1.0) - lo * (lo + 1.0)) / 2.0;
-        let sum2 = |lo: f64, hi: f64| (hi * (hi + 1.0) * (2.0 * hi + 1.0) - lo * (lo + 1.0) * (2.0 * lo + 1.0)) / 6.0;
-        // The terms lo < i <= hi, whose frames top - s i all take the kernel `rows` names and
-        // hold x `whole` or not.
-        let piece = |lo: f64, hi: f64, rows: bool, whole: bool| {
-            let (n, [q2, q1, q0]) = (hi - lo, env.hi.poly(rows, whole, x));
-            let frames = n * top - s * sum(lo, hi);
-            let squares = n * top * top - 2.0 * top * s * sum(lo, hi) + s * s * sum2(lo, hi);
-            q2 * squares + q1 * frames + q0 * n
-        };
-        // The falling stretch's cuts: where the frame is no longer past the kernels' cutoff, and
-        // where it no longer holds x whole.
-        let (ir, ix) = (past(env.hi.row, i0).min(i2), reach(x, i0).min(i2));
-        let (a, b) = (ir.min(ix), ir.max(ix));
-        let falling = piece(i0, a, true, true) + piece(a, b, ir > ix, ix > ir) + piece(b, i2, false, false);
-        i0 * env.hi.ns(cap, x) + falling + (t - i2) * env.hi.ns(1.0, x)
-    }
-
-    // How often a term's weight takes a second pass over its power. add_term splits the weight
-    // at the term's bit within a limb, into the part that stays in its limbs and the part that
-    // spills into the limb above, and skips a part that is zero: a weight of b bits spills at
-    // about b of the 64 places. `fac` is the mean, over the terms, of the other terms in a
-    // term's group: its weight is its own p times a q or an r for each of them.
-    fn spill(&self, fac: f64) -> f64 {
-        ((self.pb as f64 - 1.0 + fac * (self.lq + self.lr) / 2.0) / 64.0).clamp(0.0, 1.0)
-    }
-
-    // The limbs a step of x' adds to a power: x's bits over 64, since a power is exact and the
-    // kernel skips its zero low limbs. (An x of two limbs has anything from 65 to 128 bits.)
-    fn power_step(&self) -> f64 {
-        (self.xb as f64 / 64.0).max(1.0 / 64.0)
-    }
-
-    // The limbs of the first n powers of x' together: the sum of ceil(j xb / 64) over j = 1..=n,
-    // exactly (a ceiling adds half a limb only on average, and nearly a whole one to each of the
-    // first powers of an x a few bits past its limbs). x's whole limbs give n (n + 1) / 2 each;
-    // its a bits past them give ceil(j a / 64), which goes up by a every 64 powers and is
-    // tabled within them (`POWER_LIMBS`).
-    fn power_limbs(&self, n: f64) -> f64 {
-        let n = n.max(0.0);
-        let (a, q) = ((self.xb % 64) as usize, (n / 64.0).floor());
-        let r = n - 64.0 * q;
-        let past = a as f64 * (32.0 * q * (q - 1.0) + r * q) + q * POWER_LIMBS[a][64] as f64 + POWER_LIMBS[a][r as usize] as f64;
-        (self.xb / 64) as f64 * n * (n + 1.0) / 2.0 + past
-    }
-
-    // Rect's candidate block lengths: the balance of block products against powers and term
-    // adds (time ~ a / m + b m), 1, and the length whose power first fills the accumulator.
-    fn rect_cands(&self, env: &SeriesEnv, eq: &SeriesEq) -> [usize; 3] {
-        let hi = usize::try_from(self.t).unwrap_or(usize::MAX).max(1);
-        let (p, xl, xw) = (horner_acc_len(self.len, true), self.xl.max(1), self.power_step());
-        let (pf, steps) = (p as f64, self.frame(self.t, p, 1));
-        let a = eq.rect[0] * steps / pf * env.hi_ns(pf, pf) + eq.rect[2] * steps;
-        // A power more costs its product, and each term's add half of x's limbs more.
-        let adds = eq.rect[6] * self.t as f64 * xw * (1.0 + self.spill(self.group_of(p) - 1.0)) / 2.0;
-        let b = eq.rect[0] * env.hi_ns(pf, xl as f64) + adds;
-        [(a / b).sqrt().round() as usize, 1, (pf / xw).ceil() as usize].map(|m| m.clamp(1, hi))
-    }
-
-    // Rect's block length and predicted ns: the fastest of `rect_cands`.
-    fn rect_len(&self, env: &SeriesEnv, eq: &SeriesEq) -> (usize, f64) {
-        let ms = self.rect_cands(env, eq);
-        let mut best = (0, f64::INFINITY);
-        for (i, &m) in ms.iter().enumerate() {
-            if ms[..i].contains(&m) {
-                continue;
-            }
-            let ns = self.rect_parts(m, env).ns_with(&eq.rect);
-            // The first candidate always stands, so a prediction that isn't a number (a price
-            // at its maximum) still gives a valid block length.
-            if best.0 == 0 || ns < best.1 {
-                best = (m, ns);
-            }
-        }
-        best
-    }
-
-    // Rect at block length m, as rect_hyper runs it (each count read against counters in the
-    // kernel on 2026-11-12: docs/tuning_implementation.md, "Rect: everything tried"):
-    //
-    // - m - 1 powers, as `rect_powers_parts` counts them (the chain's steps on a power's limbs
-    //   past its zero low ones, and rounds on the batch past its floor), a copy and a scan for
-    //   its zero low limbs;
-    // - per block but the deepest, a high product of the sum so far by the block's power, at
-    //   that power's significant limbs: `power_step` limbs a term of the block, and the
-    //   shallowest block holds what the others leave;
-    // - per group (a block's terms, deepest first, as many as one division by a one-limb Q
-    //   covers: the narrow accumulator's budget) a division and a product by R, each at the
-    //   frame of the group's own shallowest term, not the block's;
-    // - per term its weight times its power added into the frame: over the power's limbs or
-    //   the frame's, whichever is shorter (within a block the powers grow as the frames shrink,
-    //   so the two cross), once and `spill` of a second time.
-    //
-    // The accumulator's own length sits a fraction of a limb off a term's frame: the sum a
-    // division takes is Q / q times a term, and what it leaves, which the next product by R and
-    // the next block's product take, is a q below the frame, in a top limb half full on average.
-    fn rect_parts(&self, m: usize, env: &SeriesEnv) -> Parts {
-        let p = horner_acc_len(self.len, true);
-        let (pf, mf) = (p as f64, m as f64);
-        let xw = self.power_step();
-        // What the ceiling adds to a power's limbs on average.
-        let half = if self.xb % 64 == 0 { 0.0 } else { 0.5 };
-        let sig = |j: f64| (j * xw).ceil().min(pf);
-        let g = self.group_of(p).min(mf);
-        let n_blocks = self.t.div_ceil(m as u64);
-        let tb = (self.t - (n_blocks - 1) * m as u64) as f64;
-        // A block of n terms: its groups, what the shallowest holds, the mean offset of their
-        // shallowest terms from the block's, and the mean over its terms of the other terms in
-        // a term's group (`spill`'s).
-        let groups_in = |n: f64| {
-            let ng = (n / g - 1e-9).ceil().max(1.0);
-            let left = n - g * (ng - 1.0);
-            (ng, left, (ng - 1.0) * (n - g * ng / 2.0) / ng, ((ng - 1.0) * g * (g - 1.0) + left * (left - 1.0)) / n)
-        };
-        let (before, after) = (-0.5 + (g - 1.0) * self.lq / 64.0, -0.5 - self.lq / 64.0);
-        let (ng0, left0, off0, fac0) = groups_in(tb);
-        let (ng, _, off, fac) = groups_in(mf);
-        let mut div = ng0 * self.active_lifted(1.0 + off0, p, before);
-        let mut by_r = ng0 * self.active_lifted(1.0 + off0 + tb / ng0, p, after);
-        let mut n_groups = ng0;
-        if n_blocks > 1 {
-            div += ng * self.frame_from_lifted(1.0 + tb + off, p, mf, before);
-            by_r += ng * self.frame_from_lifted(1.0 + tb + off + mf / ng, p, mf, after);
-            n_groups += (n_blocks - 1) as f64 * ng;
-        }
-        // The first term alone in its group, with q = 1, divides by nothing.
-        if self.q1 && left0.round() == 1.0 {
-            div -= self.active_lifted(1.0, p, before);
-        }
-        let mut w = Parts { term: self.t as f64, alloc: 3.0, one: 1.0, div1: div.max(0.0), ..Parts::default() };
-        if self.rb > 1 {
-            w.passes(1, by_r, n_groups);
-        }
-        // The term adds of a block of n terms whose shallowest is term `first`: term u of it
-        // (from 0) adds power u + 1, of (u + 1) xw limbs, into the limbs under its own bit,
-        // which fall by k / 64 a term.
-        let (under, fall) = ((self.len + self.zeros + HORNER_GUARD) as f64, self.k as f64 / 64.0);
-        // (The divisions are taken once: the sum below is sampled at up to nine blocks, on every
-        // decision that predicts rect.)
-        let (per_cross, cap_whole, per_fall) = (1.0 / (xw + fall), (pf - xw - half) / xw, if fall == 0.0 { 0.0 } else { 1.0 / fall });
-        let adds = |first: f64, n: f64, h: f64| {
-            let in0 = under - fall * first;
-            // The terms whose power lies whole inside the frame.
-            let n1 = (((in0 - xw - half) * per_cross).min(cap_whole) + 1.0).floor().clamp(0.0, n);
-            let whole = (1.0 + h) * self.power_limbs(n1);
-            // The rest are cut to the frame: the whole accumulator while the frame is longer,
-            // then in0 - fall u limbs while that is positive.
-            let n2 = if fall == 0.0 { if in0 > 0.0 { n } else { n1 } } else { (in0 * per_fall).ceil().clamp(n1, n) };
-            let nf = if fall == 0.0 { if in0 >= pf { n2 } else { n1 } } else { ((in0 - pf) * per_fall).ceil().clamp(n1, n2) };
-            let inside = (nf - n1) * pf + ((n2 - nf) * in0 - fall * (nf + n2 - 1.0) * (n2 - nf) / 2.0).max(0.0);
-            // Of a cut power's two passes the first is a limb shorter.
-            let cut = n2 - n1;
-            whole + (inside - 0.5 * cut).max(0.0) + h * (inside + 0.5 * cut)
-        };
-        // The blocks past the shallowest that reach into the frame at all: a range that runs on
-        // below the frame adds nothing there, and the sums below are sampled over these alone.
-        let live = if fall == 0.0 { n_blocks - 1 } else { (((under * per_fall - tb) / mf).ceil().max(0.0) as u64).min(n_blocks - 1) };
-        w.add = adds(1.0, tb, self.spill(fac0));
-        if live > 0 {
-            let h = self.spill(fac);
-            // The shallowest of them hold every power whole (a block does while the limbs under
-            // its first term are `need` or more) and add the same; the rest are sampled.
-            let need = (mf - 1.0) * (xw + fall) + xw + half;
-            let whole = if cap_whole + 1.0 < mf {
-                0
-            } else if fall == 0.0 {
-                if under >= need { live } else { 0 }
-            } else {
-                ((((under - need) * per_fall - 1.0 - tb) / mf).floor() + 1.0).clamp(0.0, live as f64) as u64
-            };
-            w.add += whole as f64 * (1.0 + h) * self.power_limbs(mf);
-            if fall == 0.0 {
-                w.add += (live - whole) as f64 * adds(1.0 + tb, mf, h);
-            } else if live > whole {
-                sum_sampled(live - whole, |j, c| w.add += c * adds(1.0 + tb + (whole as f64 + j - 1.0) * mf, mf, h));
-            }
-        }
-        if self.signed {
-            w.mul1 += self.frame(self.t, p, 1);
-        }
-        // The powers, then each block's product on the sum of the blocks below it, whose length
-        // is what the division at the next block's shallowest term left.
-        self.rect_powers_parts(m, env, &mut w);
-        let mut back = 0.0;
-        if n_blocks > 1 {
-            let l = self.active_lifted(1.0 + tb, p, after);
-            env.hi(l, sig(tb).min(l), 1.0, &mut w);
-            back += l;
-        }
-        if live.min(n_blocks.saturating_sub(2)) > 0 {
-            sum_sampled(live.min(n_blocks - 2), |j, c| {
-                let l = self.active_lifted(1.0 + tb + j * mf, p, after);
-                env.hi(l, sig(mf).min(l), c, &mut w);
-                back += c * l;
-            });
-        }
-        // Copies: a power's fill or its window out of scratch, the accumulator's fill and the
-        // result, each block product's back into the sum; and the scan of each power for its
-        // zero low limbs, which the first jc powers have.
-        let jc = ((pf - half) / xw).floor().min(mf);
-        let scan = jc * pf - self.power_limbs(jc);
-        w.light += mf * pf + (p + self.len) as f64 + back + scan.max(0.0);
-        w
-    }
-
-    // The m - 1 powers past the first as rect_powers_dyn makes them, power j of
-    // min(p, ceil(j xw)) limbs past its zero low ones. The kernel steps up the chain, a power at
-    // a time by x', while a round would be one power or under the batch dispatcher's floor by
-    // x'^j's limbs; from there it makes rounds of up to RECT_ROUND on the batch.
-    //
-    // - The steps are high products of a power by x': those short of the frame at their mean
-    //   length (a product's time is close to linear in its longer side), the rest at the frame.
-    // - A round is priced by the batch dispatcher, as it would pick it, at the round's lengths
-    //   and windows (`batch_forms_ns`). That is a decision of the batch's a round, so of the
-    //   full rounds only the first and last short of the frame are priced, the ones between
-    //   read off them, and one at the frame for all that are; a round of two or three (the
-    //   first of a long x, the last of any) is priced as it is.
-    fn rect_powers_parts(&self, m: usize, env: &SeriesEnv, w: &mut Parts) {
-        let (p, xl, xw) = (horner_acc_len(self.len, true), self.xl.max(1) as f64, self.power_step());
-        let pf = p as f64;
-        let sig = |j: usize| ((j as f64 * xw).ceil().min(pf) as usize).max(1);
-        let floors = (env.batch.terms_to, env.batch.sparse_to);
-        // A round of O powers from x'^j, as rect_round runs it.
-        fn round<const I: usize, const O: usize>(j: usize, p: usize, sig: impl Fn(usize) -> usize, kn: &BatchKnobs) -> f64 {
-            let lens: [usize; I] = std::array::from_fn(|i| match i {
-                0 => sig(j),
-                i if i != j => sig(i),
-                _ => 0,
-            });
-            let outs: [usize; O] = std::array::from_fn(|k| match sig(j) + sig(k + 1) > p {
-                true => p + 1,
-                false => usize::MAX,
-            });
-            batch_forms_ns(&lens, &rect_forms::<I, O>(j), &outs, kn)
-        }
-        let (mut steps, mut short) = (0.0, 0.0);
-        // The full rounds short of the frame (the first's and the last's j, and how many) and at it.
-        let (mut ramp, mut at_frame, mut ns) = ((0, 0, 0.0), (0, 0.0), 0.0);
-        let mut j = 1;
-        while j < m {
-            let n = j.min(RECT_ROUND).min(m - j);
-            if n == 1 || batch_terms_at(sig(j), n, 2 * n + 1, floors) {
-                // A step on x'^j's limbs: short of the frame, or the frame's.
-                if sig(j) < p {
-                    (steps, short) = (steps + 1.0, short + sig(j) as f64);
-                } else {
-                    env.hi(pf, xl, 1.0, w);
-                }
-                j += 1;
-                continue;
-            }
-            match n {
-                2 => ns += round::<3, 2>(j, p, sig, &env.batch),
-                3 => ns += round::<4, 3>(j, p, sig, &env.batch),
-                _ if sig(j) >= p => at_frame = (j, at_frame.1 + 1.0),
-                _ if ramp.2 == 0.0 => ramp = (j, j, 1.0),
-                _ => ramp = (ramp.0, j, ramp.2 + 1.0),
-            }
-            j += n;
-        }
-        if steps > 0.0 {
-            env.hi((short / steps).max(xl), xl, steps, w);
-        }
-        if ramp.2 > 0.0 {
-            let first = round::<5, 4>(ramp.0, p, sig, &env.batch);
-            let last = if ramp.1 == ramp.0 { first } else { round::<5, 4>(ramp.1, p, sig, &env.batch) };
-            ns += ramp.2 * (first + last) / 2.0;
-        }
-        if at_frame.1 > 0.0 {
-            ns += at_frame.1 * round::<5, 4>(at_frame.0, p, sig, &env.batch);
-        }
-        w.product += ns;
     }
 }
 

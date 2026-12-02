@@ -249,9 +249,10 @@ the static engine but for its three primes.
 
 **The cost model** (dynamic; `BatchEq`, read once a call inside `BatchKnobs`). Each path has its
 own equation, fitted to its own timings by section `batch`. Since 2026-11-30 the pick past the
-floors is a network's ("The pick", below); the equations price each way for a cost model
-(`batch_forms_ns`, which rect's block length reads) and are what the network's tuner compares
-its picks with, so they stay fitted:
+floors is a network's ("The pick", below); the equations price each way for what the
+network's tuner compares its picks with (`--teach`, its live line), which since 2026-12-01 is
+all that reads them (rect's block length read them through `batch_forms_ns` until it became a
+network's; whether they go is the user's word):
 
 | Path | Equation |
 |---|---|
@@ -436,8 +437,7 @@ apart shapes' digits, windows, the largest shift, and the thread count, read onl
 pass a pool gate, so a small batch never starts the pool; each input's and each term's lengths
 were pruned on the user's word, 2026-12-01), and the pick is the greatest logit among the ways that can run, whatever the weights. The
 shape computed for the pick is the one the engine runs under. With a window, the floors, the
-shapes and the inputs are the cut inputs' batch's. `batch_forms_ns` prices the network's pick
-by that way's equation (`batch_way_ns`). The default network is the M1's thorough tune of
+shapes and the inputs are the cut inputs' batch's. The default network is the M1's thorough tune of
 2026-12-01, ln's chain with a short multiplier (`CHAIN_SHORT`) among its candidates (accepted at
 0.43% on unseen shapes, the equations 0.24%; held out the equations lose 1.06% of the time, from
 the NTT batch's one-thread price past 18,000 limbs; `nn_dispatch.md`, "The re-A/B"). A network
@@ -472,7 +472,7 @@ its own**, from the inputs' spectra, which every product still shares:
   copy. The equations price it under the fused way and term by term only where a far-shifted
   term makes the fused transform the longer one: a sum whose terms lie together, where the
   fused batch is the same transforms less one, stays fused. Since 2026-11-30 a network picks
-  among the three ("The pick"); this price is what `batch_forms_ns` reads where it picks apart.
+  among the three ("The pick"); this price is what the tuner's baseline reads.
 - *Not offered:* under a window (the cut batch has the fused way and term by term), on the
   NTT (past the FFT's reach a component has the fused NTT batch or term by term, as before),
   and in the static dispatcher.
@@ -530,7 +530,6 @@ and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static
 | `batch_mul_static_at<N>(.., static_ntt)` (crate) | an explicit cutoff, and each output's route |
 | `fft_batch_apart_mul_at(.., fft_par)` (crate) | the FFT with each product on its own inverse, alone, with its checks and redo: for the tests |
 | `batch_pick_at(inputs, forms, out_lens, kn)`, `batch_static_ntt_at`, `batch_terms_at(longest, terms, transforms, (terms_to, sparse_to))` | the predicates |
-| `batch_forms_ns(lens, forms, out_lens, kn)` | the dispatcher's predicted ns of a batch from its inputs' lengths alone, each full to its top limb, into outputs of `out_lens` limbs (`usize::MAX`: in full; under an output's `batch_out_lens`, a window, priced on the cut inputs as the call would run): a single product at its entry's price, or its high product's as a window; any other component at its pick's. For a cost model with no operands yet (the series' equation prices a merge and a round of rect's powers with it: `series.md`) |
 | `batch_facts_at(inputs, forms, out_lens, kn)` (crate; tests and tune builds) | each component past the floors as the dispatcher sees it (`batch_ways`, which the dispatcher reads too): the network's inputs on one thread, whether the pool can matter, the ways that can run, and each way's price by its equation: what the network's tuner trains on and compares with (`nn_dispatch.md`, "The batch") |
 | `batch_floored(longest, terms, transforms)` | `batch_terms_at` at the build's two floors, for a caller with products of its own under the floor: the entry's fixed work (below) is then never paid. A merge of binary splitting asks it before it builds its forms |
 

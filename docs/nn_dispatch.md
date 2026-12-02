@@ -915,12 +915,13 @@ the worktree `target/tuning/tree_before`.
    The same word settled the batch's equations against rect: rect's block length prices its
    rounds by the batch's dispatcher (`batch_forms_ns`, every term of `BatchEq`), and the user
    has deferred rect's length, so whatever picks the batch, `BatchEq` stays fitted until
-   rect's length has a decision of its own.
+   rect's length has a decision of its own (it has, a network's, since 2026-12-01: "Rect's
+   block length"; `BatchEq` is the tuner's baseline alone now).
 4. **The user's words**: ~~`bin_split.dyn_wake_ns`~~ (removed 2026-11-30); ~~rules 1 to 4's
    text~~ and ~~the cutoffs~~ (2026-12-01, below); whether the two equations' rows should follow
    where rect is picked (not taken up on 2026-12-01: open).
-5. Not in this plan: rect's block length as a network of its own, the static side, the other
-   stacks (multiplication, division, the batch), and the i7.
+5. Not in this plan: rect's block length as a network of its own (built 2026-12-01), the
+   static side, the other stacks (multiplication, division, the batch), and the i7.
 
 Found on the way: a series of 2 terms in a frame of 500 to 1,000 limbs is rect's by 2 to 3
 times (rect 0.55 to 0.75 us against binary splitting's 1.1 to 2.4), and the live dispatch
@@ -936,8 +937,9 @@ carries it, and rules 1 to 4 as worded for equations hold for every fit still re
 1. **One input: a sweep. Several inputs: a pick network** (one hidden layer of 32, on every
    machine), trained on the stack's own measured times: a council of eight from fixed seeds,
    the timed set grown where it splits, one network copying its vote, which is what ships. An
-   equation stays only where something needs a price (a cost model: rect's block length reads
-   the batch's), fitted as rule 3 says.
+   equation stays only where something needs a price (a cost model: BZ's top block reads
+   Knuth's and BZ's; the example taken on 2026-12-01 was rect's block length reading the
+   batch's, which went that day), fitted as rule 3 says.
 2. **A dispatcher's table is measured at each index**, and exists only where the network's
    decision costs more than 5% of the call; the network decides past it. The floors under it
    are swept knobs.
@@ -959,8 +961,9 @@ nothing timed, a council trained on those timed, the timed set grown where it sp
 by level, the unseen set and the verdict, the peel, the inputs' analysis, and the collection a
 tune replays. It is `tuner/council.rs` now, behind a trait a stack implements (`Stack`: its
 candidates, its timing where it is called, its reference probe, its range by level and how it
-names things); every stack has three ways (series, batch, division, products). The series is a
-thin `Stack` (`series_net.rs`). Checked by replaying the clean thorough collection through both:
+names things); every stack had three ways (series, batch, division, products) until rect's block
+length, which has twenty (a stack's own count since 2026-12-01: "Rect's block length"). The
+series is a thin `Stack` (`series_net.rs`). Checked by replaying the clean thorough collection through both:
 the copy's weights the same to the bit (`60c49be3...`) and the report the same line for line but
 for the seconds of training. The stop and the cap by level (3%, 2%, 1% since 2026-12-01, 2%, 1%,
 0.5% before; 120, 360, 1200 s) are `council::stop`, the user's numbers for every stack until they
@@ -1239,6 +1242,7 @@ tuner's baseline column.
 
 **Tested (2026-12-01)**: the first option's classifier, at several widths, against the
 equations, the swept scale and the ladder's own floor: "Rect's block length: the test", below.
+**Built** the same day on the user's word: "Rect's block length", below.
 
 ## Division (2026-12-01): built, waiting on its timing
 
@@ -1343,10 +1347,11 @@ The user, before the commit of division's build: "one other thing to add before 
 this is test out using an NN for the block length in rect. The standard classifier at different
 sizes." Read as the proposal's first option put to a test: the standard classifier (one hidden
 layer of ReLU units, the greatest logit among the ways a shape allows) with a way for each rung
-of a ladder of block lengths, at several hidden widths. Nothing in the library changed: rect's
-length is still `Shape::rect_len`'s.
+of a ladder of block lengths, at several hidden widths. Nothing in the library changed then:
+rect's length was still `Shape::rect_len`'s. (Built the same day: "Rect's block length", below.)
 
-**What was timed** (`cargo tune series --rect-lengths FILE`, `tuner/sections/rect_len.rs`).
+**What was timed** (`cargo tune series --rect-lengths FILE`, the test's collector, at `316339c`;
+`rect --net --collect` replaced it).
 The ladder is round(√2^i), 1 to 1,024 (20 rungs). A range of t terms allows the rungs under t
 and the first at or past it, which runs at t: every term in one block, which needs no block
 product (the equations take m = t on 14.5% of the shapes, and a ladder that skipped it lost up
@@ -1409,7 +1414,8 @@ walk's end (charged there at the last rung read, a lower bound).
   calls (the small table's rect cells read it too). A network of 20 outputs is about 55 ns (the
   series' 26-input network and 32 × 17 more multiply-adds, estimated, not timed).
 
-**What building it would take** (the user's word). The proposal's option 1 as tested: a
+**What building it would take** (the user's word; given, and built: "Rect's block length",
+below). The proposal's option 1 as tested: a
 network of its own (its own section, the thread count an input), read wherever rect runs,
 the table's rect cells included; the council's three ways (`council::K`) made a stack's own
 count; the stop's splits counted past a tie band, or neighbouring rungs, near ties by nature,
@@ -1420,6 +1426,85 @@ accept it short of the line or a richer design: a score for each pair of shape a
 rung's own numbers (m, its block count, its last block's length, m against the length whose
 power fills the accumulator) as inputs beside the shape's. That is not the standard classifier,
 and it was not tried.
+
+## Rect's block length (2026-12-01): built on its network
+
+The user, shown the test: "I think the performance of the block length NN is ok. Use the
+standard 32 single hidden layer, and integrate it with the other NN tuner by allowing larger
+output classifications then 3 as you said. More will be needed anyway later." The proposal's
+option 1, as tested, accepted short of rule 3's line on the user's word.
+
+**The council takes a stack's own number of ways.** `Stack::WAYS` is a slice; a candidate's
+`can`, a run's times and a collection's lines go by its length (a run is its live pick, its
+entry, then each way's ns, its first pass and its second: 2 + 3k fields, the lines of before
+for three). Checked by replaying the series' clean thorough collection through the tuner
+before (`316339c`) and after, at quick: the report the same line for line but for seconds.
+
+**Neighbours are one pick to the stop** (`Stack::NEAR`). A council splits on a shape where its
+members' picks lie further apart than `NEAR` ways (`net::split_by`), and the next batch's least
+margins are the vote's between its likeliest way and the likeliest past `NEAR` of it. 0 for
+the three-way stacks (as before), 1 for rect: neighbouring rungs are near ties by nature, and
+counted they keep a council splitting on most shapes.
+
+**The network** (`rect_len.net`, section `rect_len`: version 1, derive 1, upstream `base`,
+`mul`, `batch`; like the other networks upstream of no section). 26-32-20: the series' inputs
+(`Shape::inputs`, the thread count among them) and a logit a rung of `utils::series::RECT_LADDER`,
+round(√2^i) for i from 0 to 20 (1, 2, 3, 4, 6, 8, 11, ..., 1,024; √2 rounds to 1 again, so 20
+rungs). A range of t terms allows the rungs under t and the first at or past t, which runs at
+t, one block (`rect_rungs`, `rect_rung_len`); past 1,024 terms the top rung is 1,024. The
+length is the rung of the greatest logit among those allowed (`Shape::rect_len_at`,
+`rect_rung_at`), so any finite weights are valid. It is read wherever a dynamic rect runs
+without a length given: the series' network's pick (`decide_at` takes both networks and works
+the inputs out once), the small table's rect cells, `SeriesNode::rect` with none. Static rect
+keeps `rect_best`.
+
+**The stack** (`tuner/sections/rect_len.rs`, `RectStack`): the series' network's candidates
+that rect can sum, under the same names. A shape is timed at the rungs near its best: each once
+from the live network's rung down, then up, until two in a row read past 1.3 times the fastest
+(`BAND`), then `time_fit`'s two passes on those within it. A rung the walk did not reach is
+charged the last it read that way, a lower bound (past a walk's end the time rises). From
+128-limb frames a shape is timed on one thread too. `cargo tune rect --net [--analyze]
+[--timings FILE] | --collect FILE`, `cargo tune tune rect_len`, `scripts/net_batch.sh rect
+collect | analyze | final` (`final` A/Bs against `316339c` on the series' items and their
+callers).
+
+**The default is a replay of the test's timings**: nothing was timed for it. `rect.py council`
+writes the test's two files as a collection of this stack (a run's live pick the equations'
+length to the nearest rung; a shape under 128 limbs given the pool's run for one thread too, as
+a collection takes it), and `cargo tune rect --net --timings FILE --level thorough` trained on
+it. The timings are the M1's of 2026-12-01 (8 threads, mains, nothing else running), walked
+from the equations' rung where a collection walks from the network's: the same rungs near the
+best.
+
+| Rows | the copy: mean / by time / worst | the equations' length, to the nearest rung |
+|---|---|---|
+| Unseen (814 shapes, 1,628 rows) | **1.46% / 0.92% / 104%** | 5.70% / 6.19% / 104% |
+| Held out (1,206 shapes, 2,412 rows) | 1.23 / 0.96 / 61 | 5.65 / 7.39 / 77 |
+| Held out on the pool / on one thread | 1.28 / 1.18, 1.18 / 0.75 | 5.78 / 8.35, 5.51 / 6.47 |
+
+The noise alone costs a pick 0.20%; a member of the council loses 1.46% on the unseen (the
+members differ 0.11%), the vote 1.47%. **Rule 3: REJECTED** (1.46% on the mean; by time it is
+under the line), kept on the user's word. Every candidate in range was timed by round 14, the
+timings' seconds (1,127 s) under the cap: the council still split on 2.8 to 3.0% of the untimed
+at rounds 12 and 13, with neighbouring rungs not counted. Peel: on the held-out rows past 2,048
+limbs, a council that timed nothing there loses 3.12%, this one 2.54%. The three kind flags
+never vary (rect sums Hyper series alone): their weights are zero. The decision's own cost is
+not timed (estimated at about 55 ns; the inputs are the series' network's, worked out once).
+
+**What went with it** (rule 6: nothing reads them once the length is a network's): Horner's and
+rect's equations (`SeriesEq`, `Parts`, `SeriesEnv`, `Shape::horner_parts`, `rect_parts`,
+`rect_powers_parts`, `rect_cands`, `rect_len`, `SeriesNode::parts`, a dynamic node's `costs`),
+their 14 knobs (`series.horner_ns_*`, `horner_pass2`, `rect_ns_*`), the series section's two
+fits and `cargo tune series` without `--net` (its report), and `batch_forms_ns` with the
+batch's priced pick (`batch_decide`'s `priced`). `series` is version 12: the preset's `[series]`
+was moved to 12 by hand, its table, network and static prices kept. `BatchEq` stays: the batch
+tuner's baseline (`--teach`, its live line) is all that reads it now, and whether it goes is the
+user's word.
+
+**Not done** (on the user's go, a free machine): this stack's thorough collection
+(`scripts/net_batch.sh rect collect`: the test's took 830 s on the pool and 839 on one thread),
+its analysis and `final`; and the series section's own tune under the network's lengths (its
+table's rect cells and its network were timed at the equations').
 
 ## Rerunning it
 
@@ -1437,14 +1522,15 @@ for s in 0a 0b 1a 2a 3a 4a; do                      # set k starts at 1000000 (k
   cp target/tuning/series_workloads.tsv $D/series_$s.tsv
 done
 target/release/examples/nn_infer
-target/release/examples/tune series --rect-lengths $D/rect_pool.tsv --level thorough --shapes 100000
-target/release/examples/tune series --rect-lengths $D/rect_one.tsv --level thorough --shapes 100000 --one-thread
+# rect_pool.tsv and rect_one.tsv: `series --rect-lengths FILE --level thorough --shapes 100000`
+# (and --one-thread), the test's collector, in a worktree at 316339c
 
 cd scripts/nn_tuner && uv sync                      # numpy, scikit-learn, matplotlib
 NN_FEATS=out uv run explore.py capacity mul         # also landscape, losses, data, active, floor,
 uv run series.py capacity                           #   extrapolate, machines, transfer; series.py
 NN_FEATS=out uv run plots.py map mul                #   baseline, data, losses, entry, hybrid, active
-uv run rect.py data/rect_pool.tsv data/rect_one.tsv # rect's block length; also `modes`, `curve`
+uv run rect.py data/rect_pool.tsv data/rect_one.tsv # rect's block length; also `modes`, `curve`,
+                                                    #   `council` (the two as rect_len's collection)
 ```
 
 `NN_FEATS=out` adds the octave input. Collect with nothing else running: the series tuner's

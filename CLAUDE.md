@@ -17,11 +17,11 @@ ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the sa
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
-cargo tune check | dispatch | equations | division | series [--net] | list | status
+cargo tune check | dispatch | equations | division | series --net | list | status
 cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
 cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach   # the batch's network
 cargo tune division --net [--analyze] [--timings FILE] | --collect FILE          # division's network
-cargo tune series --rect-lengths FILE [--one-thread] [--dry]   # a test: rect at each block length
+cargo tune rect --net [--analyze] [--timings FILE] | --collect FILE              # rect's block length network
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
 cargo bench-utils                             # Criterion (needs _bench_internals)
@@ -51,8 +51,9 @@ scripts/nn_tuner the neural-network dispatch exploration (Python); its collector
                  examples/nn_collect.rs (tune builds) and examples/nn_infer.rs, and
                  examples/nn_check.rs holds the tuner's trainer to it; batch.py reads
                  the batch network's timed rows (target/tuning/batch_net_timed.tsv); rect.py
-                 the test of rect's block length on a classifier (`series --rect-lengths`)
-scripts/net_batch.sh   a pick network's unattended timing steps (series, batch or div: collect,
+                 the test of rect's block length on a classifier, and (`council`) its timings
+                 as rect_len's collection, which the default network was replayed from
+scripts/net_batch.sh   a pick network's unattended timing steps (series, batch, div or rect: collect,
                  analyze, final): docs/nn_dispatch.md, "The end batch"
 ```
 
@@ -62,7 +63,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series, batch o
 | `docs/fft_precision.md` | the 16-bit FFT's soundness: balanced digits, fold check, limits, how to remeasure |
 | `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch (tables, the network, BZ's top block's equations) |
 | `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
-| `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher: its table, its pick network, and the two equations kept for rect's block length |
+| `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher: its table, its pick network, and rect's block length network |
 | `docs/trans.md` | exp, ln, theta, the AGM, the constant caches |
 | `docs/ln_agm.md` | the theta–AGM logarithm's mathematics |
 | `docs/tuning_system.md` | knobs, accessors, `build.rs`, the tuner, the method, invariants, validation |
@@ -72,7 +73,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series, batch o
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default, untimed); rect's block length tested on the standard classifier (2026-12-01: 1.6% lost against the equations' 5.7%, short of 1%; undecided) |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default, untimed); rect's block length tested on the standard classifier, then built on it on the user's word (2026-12-01: 1.46% lost on the unseen against the equations' 5.7%, short of 1%; the council takes a stack's own number of ways; the series' equations purged; untimed beyond the test) |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -157,7 +158,8 @@ harnesses still run in a worktree at `faa9971`.
 - **`net.rs`** — a dispatch network at run time: how a size is shown to one (`plog2`,
   `octave`), and its `logits` and `pick` (one hidden layer of ReLU units; the pick is the
   greatest logit among the algorithms allowed, so any finite weights are valid). The dynamic
-  series entry reads it (`Shape::inputs`, `Shape::decide_at`).
+  series entry reads it (`Shape::inputs`, `Shape::decide_at`), and rect's block length
+  (`Shape::rect_len_at`, a way a rung of `RECT_LADDER`).
 
 `src/bit_nums/` compiles `UBitInt`, `BitInt`, `UBitIntStatic<N>`, `BitIntStatic<N>` and
 `traits.rs` (`Sqr`, `DivRem`, `PowI`, `LogI`, `Abs`, the `impl_commutative*` macros).
@@ -174,19 +176,21 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
   fitted runtime equations (`MulEq`, `HiEq`), each algorithm's own equation next to its code,
   the others by a network. **The series' entry is the first on a network** (2026-11-23): past its table `series.pick_net`
   picks among the algorithms that can sum the range, from the shape's inputs and the thread
-  count; of its equations Horner's and rect's stay (`SeriesEq`), read for rect's block length
-  alone (`docs/series.md`, "Dynamic dispatch"; the other stacks are to follow, `docs/nn_dispatch.md`).
+  count, and rect's block length is a second network's from the same inputs (`rect_len.net`,
+  2026-12-01: a rung of a ladder √2 apart; the series' equations are purged; `docs/series.md`,
+  "Dynamic dispatch").
   `batch_mul_dyn` is the second on a network (2026-11-30) and has no table: under a swept floor
   (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
   transforms) a sparse batch goes term by term unpriced; past it `batch_pick.net` (its own
   section) picks among term by term, the shared transform and products apart. `BatchEq`
-  (section `batch`) still prices each way, for `batch_forms_ns` (rect's block length) and the
-  tuner's baseline. With a window every way runs, and is priced on, the cut inputs, term by
-  term through their high products. **Division is the third** (2026-12-01): past its tables
+  (section `batch`) still prices each way, for the tuner's baseline alone since 2026-12-01
+  (whether it goes is the user's word). With a window every way runs, and is priced on, the
+  cut inputs, term by term through their high products. **Division is the third** (2026-12-01): past its tables
   `div_pick.net` (its own section) picks Knuth, BZ or NR from the shape (12 inputs, no thread
   count: nothing a division runs under the FFT's limit reads the pool); `DivEq` keeps Knuth's
   and BZ's equations for BZ's top block alone, and NR's equations are purged (`docs/div.md`,
-  "Dispatch"). All three networks are tuned by `tuner/council.rs`.
+  "Dispatch"). All four networks are tuned by `tuner/council.rs`, each stack with its own
+  number of ways (rect's length has twenty).
 - **Static dispatchers** keep cutoff rules and the old shared cost model, with approximate values.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
   call. Knobs are read once per call and passed down.
@@ -246,7 +250,7 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - **1.** One input: a sweep. **Several inputs: a pick network** (one hidden layer of 32, on every
   machine) trained on the stack's own measured times: a council of eight from fixed seeds, the
   timed set grown where it splits, and one network copying its vote, which is what ships. An
-  equation stays only where something needs a price (rect's block length reads the batch's),
+  equation stays only where something needs a price (BZ's top block reads Knuth's and BZ's),
   fitted as rule 3 says.
 - **2.** A table is measured at each index and exists only where the network's decision costs
   more than 5% of the call; the network decides past it. The floors under it are swept knobs.
@@ -297,19 +301,22 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   the schema's defaults, which the sweeps kept). There is to be no full retune before the fits
   are replaced (the user, 2026-11-20; `docs/tuning_implementation.md`, "The retune").
 - **The preset's `[series]` is the thorough tune of 2026-11-30** (version 11, the entry on its
-  network), written on the user's word: accepted at 0.37% on the unseen, A/B'd against the
+  network; moved to 12 by hand on 2026-12-01 when the equations' 14 knobs went, values kept),
+  written on the user's word: accepted at 0.37% on the unseen, A/B'd against the
   tree before at 0.986 on the pool and 0.989 on one thread, exp/ln 1.001, no output changed
   (`docs/nn_dispatch.md`, "The final tune"). The schema's default `series.pick_net`
   (`src/tuning/series_pick_net.in`) is the clean `collect` run's copy, every input kept.
   `[exp]` and `[ln]` warn that they were tuned on the older series, and stay that way: they get
   networks of their own once the other stacks are on networks (the user, 2026-12-01).
-- **Rect's block length prices its rounds by the batch's equations** (`batch_forms_ns`, all of
-  `BatchEq`), so the batch's fits stay while rect's length is decided by equations, whatever
-  picks the batch (settled 2026-11-30: the user deferred rect's length; `docs/nn_dispatch.md`).
-  Tested on 2026-12-01, nothing built: the standard classifier over a ladder of lengths √2 apart
-  loses 1.6% on unseen series (1.2% by time) where the equations' length loses 5.7% (5.4 to 7.2%),
-  short of rule 3's 1%, and its decision costs ~55 ns where the equations' costs a median 1.9% of
-  rect's call (`docs/nn_dispatch.md`, "Rect's block length: the test").
+- **Rect's block length is a network's** (`rect_len.net`, built 2026-12-01 on the user's word
+  after the test): it loses 1.46% on unseen series (0.92% of their time) where the equations'
+  length lost 5.7%, REJECTED by rule 3 on the mean and kept. Its default is a thorough tune
+  replayed on the test's timings (`rect.py council`): nothing was timed for it. Its own thorough
+  collection, analysis and final (`scripts/net_batch.sh rect ...`, A/B against `316339c`), and
+  the series' tune under its lengths (the table's rect cells and the pick network were timed at
+  the equations'), wait for the user's go on a free machine. The series' equations went with it
+  (`series` version 12), and `BatchEq` is read by the batch tuner's baseline alone: whether it
+  goes is the user's word (`docs/nn_dispatch.md`, "Rect's block length").
 - **The batch's network** (`src/tuning/batch_pick_net.in`, 21 inputs) is the M1's thorough tune
   of 2026-12-01, kept on the user's word at parity with the equations end to end (against
   `74a5884`: the batch's items 1.008 on the pool and 1.003 on one thread, the series' 0.999,
@@ -333,8 +340,8 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   each fit after its light ones until its reference probe reads within 5% of its first (at most
   300 s at thorough, 60 s otherwise); no thorough tune has run with it yet
   (`docs/tuning_implementation.md`, "What is left", 16).
-- Two fits are marked NOISY and written: the FFT batch's price past its pool gate (5.6%) and
-  rect's equation (6.3% since its powers are rounds on the batch). The user is replacing the
+- One fit is marked NOISY and written: the FFT batch's price past its pool gate (5.6%; rect's
+  equation, 6.3%, was the other until it went on 2026-12-01). The user is replacing the
   fitted equations with small neural networks, stack by stack, and has said to leave fits and
   wrong picks as they are until then (2026-11-20). The series is the first and is built
   (2026-11-23): `docs/nn_dispatch.md`, "The build"; the batch (2026-11-30) and division
@@ -351,8 +358,8 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - On a frame past the batch's floor dynamic theta's and rect's last bits follow the pool: a
   window's low bits are the engine's the dispatcher picks, which reads the thread count
   (`docs/trans.md`, `docs/series.md`).
-- The series' decision past its table is its network's (and, where it picks rect, a round of
-  rect's powers priced at three block lengths). The thorough tune of 2026-11-30 read it at 2.6%
+- The series' decision past its table is its network's (and, where it picks rect, its length's
+  network, from the same inputs). The thorough tune of 2026-11-30 read it at 2.6%
   of a call on average, past 5% at 12 indices, BBP series in frames of 2 to 4 limbs that the
   table hands on (`docs/series.md`).
 - `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;

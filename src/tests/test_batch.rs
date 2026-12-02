@@ -245,8 +245,8 @@ fn forced_net(prefer: [f32; 3]) -> &'static [f32] {
 }
 
 // The equations' way for a batch of one component (0 term by term, 1 the shared transform, 2
-// products apart; term by term under a floor): the price `batch_forms_ns` reads, and what the
-// network's tuner compares its picks with.
+// products apart; term by term under a floor): what the network's tuner compares its picks
+// with.
 fn eq_way<const I: usize, const O: usize>(inputs: &[&[u64]; I], forms: &[Form<I>; O], out_lens: &[usize; O], kn: &BatchKnobs) -> usize {
     let facts = batch_facts_at(inputs, forms, out_lens, kn);
     assert_eq!(facts.len(), 1, "one component");
@@ -2489,41 +2489,10 @@ fn test_batch_pick_takes_products_apart_where_they_are_shorter() {
     assert_eq!(pick_full(&three, &sum, &knobs(f64::MAX)), BatchPick::Terms);
 }
 
-// `batch_forms_ns`, a batch's price from its inputs' lengths: products that share nothing at
-// their own entries' prices, and a component at its pick's, which is a transform's with them
-// free and term by term's with them past any price. `batch_floored` is the floors' predicate at
-// the build's own.
+// `batch_floored`, for a caller with products of its own under the floor, is the floors'
+// predicate at the build's own.
 #[test]
-fn test_batch_forms_ns_is_the_picks_price() {
-    let (free, dear) = (knobs(0.0), knobs(f64::MAX));
-    let lens = [300usize, 120, 310, 140];
-    let apart = [Form::<4>::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<2, 2>(c(70, true))];
-    let own = free.mul_ns(300, 120) + free.sqr_ns(310);
-    assert_eq!(batch_forms_ns(&lens, &apart, &[usize::MAX; 2], &free), own);
-    assert_eq!(batch_forms_ns(&lens, &apart, &[usize::MAX; 2], &dear), own);
-    // A merge's P and Q: one component, at the transforms' price or at term by term's.
-    let merge = [
-        Form::<4>::zero().with::<0, 3>(c(640, false)).with::<1, 2>(Coef::ONE),
-        Form::zero().with::<1, 3>(Coef::ONE),
-    ];
-    let (shared, terms) = (batch_forms_ns(&lens, &merge, &[usize::MAX; 2], &free), batch_forms_ns(&lens, &merge, &[usize::MAX; 2], &dear));
-    assert!(terms.is_finite() && terms > 0.0 && shared < terms, "{shared} {terms}");
-    // Under a floor it is term by term's price, which the floor spares the dispatcher alone.
-    let floored = BatchKnobs { sparse_to: 310, ..free };
-    assert_eq!(batch_forms_ns(&lens, &merge, &[usize::MAX; 2], &floored), terms);
-    // An input that is zero takes its terms with it.
-    assert_eq!(batch_forms_ns(&[300, 0, 310, 140], &merge, &[usize::MAX; 2], &dear), dear.mul_ns(300, 140));
-    // A window is the cut batch's price: under the batch's in full, as its products are high
-    // products of what the window needs; and one product as a window is its high product's,
-    // under the product's own.
-    let full = batch_out_lens(&[&vec![0; 300][..], &vec![0; 120], &vec![0; 310], &vec![0; 140]], &merge);
-    let top = [full[0] / 4, full[1]];
-    let windowed = batch_forms_ns(&lens, &merge, &top, &dear);
-    assert!(windowed.is_finite() && windowed > 0.0 && windowed < terms, "{windowed} {terms}");
-    let one = [Form::<4>::zero().with::<0, 2>(Coef::ONE), Form::zero()];
-    let (high, whole) = (batch_forms_ns(&lens, &one, &[100, usize::MAX], &dear), dear.mul_ns(300, 310));
-    assert_eq!(batch_forms_ns(&lens, &one, &[usize::MAX; 2], &dear), whole);
-    assert!(high > 0.0 && high < whole, "{high} {whole}");
+fn test_batch_floored_is_the_floors_predicate() {
     let live = (crate::tuning::k::batch::terms_to(), crate::tuning::k::batch::sparse_to());
     for (longest, terms, transforms) in [(1, 2, 5), (live.0, 5, 5), (live.0 + 1, 5, 5), (live.1, 3, 6), (live.1 + 1, 3, 6), (1, 7, 6)] {
         assert_eq!(batch_floored(longest, terms, transforms), batch_terms_at(longest, terms, transforms, live));
@@ -2589,7 +2558,7 @@ fn test_batch_floor_is_its_predicate() {
 // The dynamic dispatcher's pick and its prices: a network that takes the shared transform is
 // handed the FFT's shape wherever that is sound and the NTT's wherever only that is, one that
 // takes term by term goes term by term, and the shape is the one its engine would compute. The
-// equations price what each way runs (`batch_forms_ns` and the tuner read them): products once,
+// equations price what each way runs (the tuner reads them): products once,
 // passes, the FFT's two equations by the way the engine will run it, the NTT's counts. Nothing is
 // multiplied here, so the sizes are the ones the choice is about.
 #[test]

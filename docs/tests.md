@@ -193,12 +193,10 @@ leaves every output untouched.
   products fused and one shifted far past the other, beside Q and R): every engine and both
   dispatchers by the schoolbook oracle, at each sign of P's terms, shifts on each side of a
   digit and of a limb and far past the products, parts that are zero, all ones or a power of
-  two, and a P that cancels to nothing or to one part's length. A batch's price from lengths
-  (`test_batch_forms_ns_is_the_picks_price`): products that share nothing at their entries'
-  prices, a component at a transform's price with transforms free and at term by term's with
-  them dear or under a floor, a zero input's terms gone, a window under the batch in full and
-  one product as a window under the product; and `batch_floored` against
-  `batch_terms_at` at the build's floors. The products apart (`BatchPick::Apart`): the
+  two, and a P that cancels to nothing or to one part's length.
+  `test_batch_floored_is_the_floors_predicate`: `batch_floored` against `batch_terms_at` at the
+  build's floors (a batch's price from lengths, `batch_forms_ns`, and its test went on
+  2026-12-01 with rect's block length on a network). The products apart (`BatchPick::Apart`): the
   engine alone runs beside the others in every case the file's `check` helper takes (the same
   outputs as the fused FFT's, by its own route, with no transform on the pool and with every
   one there); `test_batch_pick_takes_products_apart_where_they_are_shorter` has the pick, with
@@ -274,8 +272,8 @@ tests and tune builds only) to `batch_pick_at`: the network's pick from the fact
 dispatcher's on six one-component form sets from 60 to 30,000 limbs, in full and under windows, at
 the live knobs, with both floors at 0, and with forced networks (`forced_net`: every weight 0 but
 the last biases, which `knobs(transform)` sets to match its prices); every way and the NTT's shape
-must be reached. The equations still price each way for `batch_forms_ns` and the tuner's
-baseline: `eq_way` reads their pick, which `test_batch_pick_and_its_prices` (the pool gate),
+must be reached. The equations still price each way for the tuner's baseline: `eq_way` reads
+their pick, which `test_batch_pick_and_its_prices` (the pool gate),
 `test_batch_pick_takes_products_apart_where_they_are_shorter` and
 `test_batch_pick_reads_the_cut_inputs` hold to what each way runs.
 
@@ -372,30 +370,26 @@ u128 coefficient boundaries, exact cancellation, zero multipliers, and the eligi
   floor, at block lengths whose rounds are of two, three and four powers: an x of the frame's
   length, a third of it and longer, with zero low limbs and a zero limb inside, all ones, a
   lone top bit; signed and not); `test_rect_zero_limb_powers` (an x with zero limbs, every
-  block length, both kernels).
+  block length, both kernels); `test_rect_ladder` (the block lengths a dynamic rect's network
+  picks among: round(√2^i), and for every range from 1 to 1,100 terms and past them the rungs
+  it allows, in order, each within 1 and its terms, the last its terms while the ladder
+  reaches them).
 - *Contexts:* each in-crate tail bound (`Exp`, `ATanh`, `Ln2S`, `Pi`) against the exact tail,
   `zeros()`, `Hyper::new`'s errors, the 2^40-term cap.
-- *The two equations' counts by hand* (Horner's and rect's: binary splitting's equation and
-  its tests went on 2026-11-23): `test_horner_products_closed_form`; `test_horner_groups_are_whole` and
-  `test_horner_groups_of_a_growing_q` (the kernel's grouping rule walked term by term, the model
-  within one group of it); `test_horner_products_by_r_run_over_what_the_group_below_left`;
-  `test_rect_groups_divide_at_their_own_frames`, `test_rect_powers_are_as_wide_as_x_bits`,
-  `test_rect_adds_closed_form`; `test_rect_powers_are_priced_as_the_kernel_makes_them` (one
-  block, so the products are the powers': the chain's steps at their mean length under the
-  batch dispatcher's floor, and past it a step, a round of two and three of four at
-  `batch_forms_ns` of the kernel's own forms and windows);
-  `test_series_equations_share_horners_kernel_prices`.
-- *Dispatch:* every prediction finite and positive with an eligible pick over edge shapes (a
-  static node's three, a dynamic node's two: it has none for binary splitting), and over the
-  same shapes a dynamic node's decision is `decide_at` under the live network on this pool and
-  a static node's its model's least; `test_small_series_table_layout` (buckets, kinds, a lookup
+- *The equations' counts by hand* went with the equations: binary splitting's on 2026-11-23,
+  Horner's and rect's on 2026-12-01 (their tests are in git history at `316339c`).
+- *Dispatch:* over edge shapes a static node's every prediction finite and positive with an
+  eligible pick, its decision its model's least (a dynamic node has no model), and a dynamic
+  node's decision `decide_at` under the live networks on this pool; `test_small_series_table_layout` (buckets, kinds, a lookup
   at a table made by hand); `test_shape_inputs_and_the_networks_pick` (a shape's two ratios;
   `Shape::inputs`, a network's view of it: its names and groups, sizes as `plog2(v + 1)`, and
   the thread count the only input a pool changes; `decide_at` at weights made by hand: a bias
   alone picks its algorithm where that can sum the range and never where it can't, rect comes
   with a block length within the range, weights that overflow every logit still pick one that
-  can run; the live dispatch is `decide_at` under the live network past the table; and rect at
-  the decision's block length sums the range).
+  can run; `rect_len_at` at weights made by hand: a bias alone picks its rung where the range
+  allows it and length 1 where it doesn't, and `decide_at`'s length is the same; the live
+  dispatch is `decide_at` under the live networks past the table; and rect at the decision's
+  block length sums the range).
 
 **`test_trans.rs`** — `exp_dyn_entry` against a naive fixed-point Taylor oracle; `exp_dyn` against
 `exp_full_oracle` (squares e^(X/2^j) j times; uses neither ln 2 nor division); `ln_*` against
@@ -448,7 +442,7 @@ on made-up rounds (`test_check_gate_verdicts`); fit marks and recovered coeffici
 network's adds (a p of some size, alternating signs)
 (`test_synthetic_series_converge_and_agree`); the table rule on made-up timings
 (`test_table_rule_on_made_up_timings`); `test_every_table_is_a_dispatchers`;
-`test_fits_leave_out_what_tables_decide`; `test_series_table_cells_are_of_their_class`; the
+`test_series_table_cells_are_of_their_class`; the
 network trainer on a made-up boundary (`test_net_trainer_learns_repeats_and_folds`: it learns it,
 the same seed gives the same weights, an input that never varies has none, the flat weights
 computed by hand and through the run-time kernel give the trainer's logits and picks, a council

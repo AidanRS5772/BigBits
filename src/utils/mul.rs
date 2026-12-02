@@ -5592,8 +5592,7 @@ fn batch_tops<const I: usize>(inputs: &[&[u64]; I], lens: &[usize; I]) -> [u64; 
     })
 }
 
-// batch_shape_for from the inputs' lengths (in `live`) and top limbs: a caller with no operands
-// yet prices a batch at top limbs of its own choosing (`batch_forms_ns`).
+// batch_shape_for from the inputs' lengths (in `live`) and top limbs.
 fn batch_shape_tops<const I: usize, const O: usize>(
     e: &BatchDigits,
     tops: &[u64; I],
@@ -7162,51 +7161,6 @@ pub fn batch_floored(longest: usize, terms: usize, transforms: usize) -> bool {
     batch_terms_at(longest, terms, transforms, (k::batch::terms_to(), k::batch::sparse_to()))
 }
 
-/// `batch_mul_dyn`'s predicted ns for a batch of inputs of these lengths, each full to its top
-/// limb, into outputs of `out_lens` limbs (usize::MAX: in full; under an output's
-/// [`batch_out_lens`], a window): a single product at its entry's price, or its high product's
-/// as a window; any other component at its pick's, which is the dispatcher's own up to the top
-/// limbs' bits, on the cut inputs where there is a window. For a cost model with no operands yet
-/// (binary splitting's merges, rect's powers).
-pub fn batch_forms_ns<const I: usize, const O: usize>(
-    lens: &[usize; I],
-    forms: &[Form<I>; O],
-    out_lens: &[usize; O],
-    kn: &BatchKnobs,
-) -> f64 {
-    // A batch as it is run: its components, each output computed from its limb `floor`.
-    let price = |forms: &[Form<I>; O], live: &BatchLive<I, O>, floor: &[usize; O]| {
-        let (group, lens) = (batch_components(live), &live.lens);
-        let mut ns = 0.0;
-        for c in 0..I {
-            match batch_group(live, &group, c) {
-                None => {}
-                Some((_, first, true)) if floor[first] == 0 => {
-                    let (a, b, _) = live.of(first)[0];
-                    ns += match a == b {
-                        true => kn.sqr_ns(lens[a]),
-                        false => kn.mul_ns(lens[a], lens[b]),
-                    };
-                }
-                // One product as a window is its high product, which term by term makes.
-                Some((member, _, true)) => ns += kn.terms_ns_of(forms, lens, &member, floor),
-                Some((member, _, false)) => {
-                    let part = &*live.only(&member);
-                    ns += batch_decide(&[u64::MAX; I], forms, &member, part, kn, true, floor).1;
-                }
-            }
-        }
-        ns
-    };
-    let live = BatchLive::new(forms, lens);
-    let cut = batch_call_cuts(lens, &live, forms, out_lens);
-    if cut == [0; O] {
-        return price(forms, &live, &[0; O]);
-    }
-    let (win, cut_live) = batch_cut_lens(lens, forms, &cut);
-    price(&win.forms, &cut_live, &win.floor)
-}
-
 // A component that is one product: ±2^sh x_a x_b from the product or square entry, straight into
 // out above the shift's limbs. Returns its sign, which is the term's, as the product isn't zero.
 fn batch_single<const I: usize>(
@@ -8508,36 +8462,19 @@ fn batch_pick<const I: usize, const O: usize>(
     kn: &BatchKnobs,
     floor: &[usize; O],
 ) -> BatchPick<I, O> {
-    batch_decide(&batch_tops(inputs, &live.lens), forms, which, live, kn, false, floor).0
-}
-
-// batch_pick from the inputs' lengths and top limbs, with the equations' price of what it picks
-// (`priced`, for a cost model: batch_forms_ns). Under the floors term by term is taken unpriced
-// unless `priced` asks: the floor is there to spare that. Past them the pick is the network's
-// (`batch_pick.net`) among the ways that can run, whatever its weights are.
-fn batch_decide<const I: usize, const O: usize>(
-    tops: &[u64; I],
-    forms: &[Form<I>; O],
-    which: &[bool; O],
-    live: &BatchLive<I, O>,
-    kn: &BatchKnobs,
-    priced: bool,
-    floor: &[usize; O],
-) -> (BatchPick<I, O>, f64) {
-    let ways = batch_ways(tops, forms, which, live, kn, floor);
+    // Under the floors term by term, unpriced: the floor is there to spare the decision. Past
+    // them the pick is the network's (`batch_pick.net`) among the ways that can run, whatever
+    // its weights are.
+    let ways = batch_ways(&batch_tops(inputs, &live.lens), forms, which, live, kn, floor);
     if ways.floored {
-        let ns = if priced { kn.terms_ns_from(kn.terms_parts_of(forms, &live.lens, which, floor)) } else { 0.0 };
-        return (BatchPick::Terms, ns);
+        return BatchPick::Terms;
     }
     let x = batch_net_inputs(&ways, live, floor, kn, rayon::current_num_threads);
-    let k = crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 3>(kn.net, &x, ways.can());
-    let ns = if priced { batch_way_ns(&ways, kn, k) } else { 0.0 };
-    let pick = match (k, &ways.shared, &ways.apart) {
+    match (crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 3>(kn.net, &x, ways.can()), &ways.shared, &ways.apart) {
         (1, Some((shared, _)), _) => *shared,
         (2, _, Some((apart, _, _))) => BatchPick::Apart(*apart),
         _ => BatchPick::Terms,
-    };
-    (pick, ns)
+    }
 }
 
 // What a component's ways need, worked out once: its counts as the floors read them, and past the

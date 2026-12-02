@@ -553,42 +553,6 @@ fn test_every_table_is_a_dispatchers() {
     }
 }
 
-// An equation is fitted on the calls it is read for: a fit after a section's tables leaves out
-// what those tables decide. The series by what its table names for a workload, whatever the
-// workload's own decision costs. (Division's equations are BZ's top block's, read wherever BZ
-// runs: fitted on every shape.)
-#[cfg(feature = "tune")]
-#[test]
-fn test_fits_leave_out_what_tables_decide() {
-    use crate::tuning::tuner::sections::series::{Rows, SeriesTiming};
-    use crate::utils::series::SeriesAlg;
-    // A series: the faster of Horner and rect takes 1000 ns, and the table names an algorithm or doesn't.
-    let timing = |decide: f64, small: Option<SeriesAlg>| SeriesTiming {
-        name: String::new(),
-        held: false,
-        ns: [1000.0, f64::INFINITY],
-        entry: 0.0,
-        decide,
-        parts: [None; 2],
-        small,
-        area: [true; 2],
-        rho: 0.0,
-        beta: 0.0,
-        dials: [0.0; 13],
-        class: None,
-    };
-    // By its own decision (a first fit, before a table): within the share or not.
-    assert!(timing(40.0, Some(SeriesAlg::Horner)).fitted(Rows::Share(0.05)) && !timing(60.0, None).fitted(Rows::Share(0.05)));
-    assert!(timing(60.0, None).fitted(Rows::Share(0.10)));
-    // By the table in force: a series it names an algorithm for is out though its decision is
-    // within the share (its kind's row goes on for another member), and one it hands to the
-    // network is in though its decision is past it.
-    assert!(!timing(40.0, Some(SeriesAlg::Horner)).fitted(Rows::Table), "the table decides: no equation is read");
-    assert!(!timing(40.0, Some(SeriesAlg::Rect)).fitted(Rows::Table));
-    assert!(timing(60.0, None).fitted(Rows::Table), "handed on: rect's block length is the equations'"); 
-    assert!(timing(10.0, None).fitted(Rows::Table));
-}
-
 // Every class of the small-series table that a series can have is measured on a synthetic
 // series of that class: the algorithms that can sum it (binary splitting always, rect with an x
 // of two limbs or more) and the decision.

@@ -29,10 +29,11 @@ const USAGE: &str = "usage: cargo tune <command>
       dispatchers' tables after them (mul.kara, div.dyn_small and div.dyn_rem_small,
       series.small: each index of a table timed, and a row ended where the dispatcher's decision
       past it, its equations or its network, is within 5% of the call), and merge them into
-      FILE. mul's and the series' equations are fitted again after their tables, from the same
-      timings, on the shapes they are read for (not those the tables decide). --tables measures only the
+      FILE. mul's equations are fitted again after its table, from the same timings, on the
+      shapes they are read for (not those the table decides), and the series' network is trained
+      after its table. --tables measures only the
       tables of the sections named (after a change to a table's layout). --share X on tune,
-      dispatch or series puts another number in the rule's place for the run (0.02 for 2%):
+      or dispatch puts another number in the rule's place for the run (0.02 for 2%):
       what the tables and the equations would be under it. The default is this machine's own file, the one BIGBITS_TUNING names
       (presets/local.toml in a checkout), which the next build layers over the target's preset;
       --write-preset writes the target's preset itself (the file a build resolves:
@@ -68,13 +69,8 @@ const USAGE: &str = "usage: cargo tune <command>
                        as for the series
   division --net --collect FILE [--level L]
                        time every division of the level's range into FILE for --timings to read
-  series [--level L] [--set 'PATH=VALUE;...'] [--timings FILE]
-                       the series equations, rect's guard and the table on synthetic series no tune takes:
-                       where the equations are read, the measured time lost by the picks under
-                       the live prices and under refitted ones, and by the entry itself; where
-                       the table decides, the time its picks lose (--set: with those knob values)
-  series --net [--level L] [--analyze] [--timings FILE]
-                       the series' pick network, which no entry reads yet: a council of networks
+  series --net [--level L] [--analyze] [--timings FILE] [--set 'PATH=VALUE;...']
+                       the series' pick network (series.pick_net): a council of networks
                        trained on synthetic series timed over the level's range (frames to 1,024,
                        2,048 or 4,096 limbs), the timed set grown where the council splits, and one
                        network trained to copy its vote; the time its picks lose against the live
@@ -211,21 +207,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         "series" => {
             let level = ready()?;
+            if !switch(rest, "--net") {
+                return Err("series: only `series --net ...` (the series has no equations since 2026-12-01; the section is tuned by `tune series`)".into());
+            }
             // --set 'path=value;...': knob values for this run.
             if let Some(set) = flag(rest, "--set") {
                 tuning::apply(&set).map_err(|e| e.to_string())?;
             }
             measure::settle_counts();
-            let cache = flag(rest, "--timings").map(PathBuf::from);
-            if switch(rest, "--net") {
-                match flag(rest, "--collect") {
-                    Some(file) => sections::series_net::collect(level, &PathBuf::from(file))?,
-                    None => sections::series_net::report(level, switch(rest, "--analyze"), cache.as_deref()).map(|_| ())?,
-                }
-                fit_line();
-                return Ok(());
+            match flag(rest, "--collect") {
+                Some(file) => sections::series_net::collect(level, &PathBuf::from(file))?,
+                None => sections::series_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
             }
-            sections::series::report(level, cache.as_deref());
             fit_line();
             Ok(())
         }
@@ -360,8 +353,8 @@ fn tune(args: &[String]) -> Result<(), String> {
             out::merge_into(&out, fs, threads).map_err(|e| e.to_string())?;
         }
         // The tables are measured once the section's other values are in force, and are in force for
-        // its second phase (its equations fitted again on the shapes the tables leave them), for the
-        // gate and for the sections built on it.
+        // its second phase (mul's equations fitted again on the shapes its table leaves them, the
+        // series' network), for the gate and for the sections built on it.
         for &(key, table) in tuner.tables {
             let (table, evidence) = table(level);
             let tuned = [out::Tuned { key, value: Value::Table(table), evidence }];
