@@ -73,7 +73,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series, batch, 
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default, untimed); rect's block length tested on the standard classifier, then built on it on the user's word (2026-12-01: 1.46% lost on the unseen against the equations' 5.7%, short of 1%; the council takes a stack's own number of ways; the series' equations purged; untimed beyond the test) |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default; timed 2026-12-02: 0.21% on the unseen, ACCEPTED, parity end to end); rect's block length tested on the standard classifier, then built on it on the user's word (2026-12-01: 1.46% lost on the unseen against the equations' 5.7%, short of 1%; the council takes a stack's own number of ways; the series' equations purged; timed 2026-12-02: 1.57%, REJECTED at parity with its default, where its loss sits; the series retuned under it, 0.955 end to end) |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -312,9 +312,12 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   after the test): it loses 1.46% on unseen series (0.92% of their time) where the equations'
   length lost 5.7%, REJECTED by rule 3 on the mean and kept. Its default is a thorough tune
   replayed on the test's timings (`rect.py council`): nothing was timed for it. Its own thorough
-  collection, analysis and final (`scripts/net_batch.sh rect ...`, A/B against `316339c`), and
-  the series' tune under its lengths (the table's rect cells and the pick network were timed at
-  the equations'), wait for the user's go on a free machine. The series' equations went with it
+  runs (2026-12-02, `scripts/net_batch.sh rect ...`) read the same: the tune's copy 1.57% on the
+  unseen, 0.97% by time, REJECTED, no better than the default (1.51%); it loses 1.34% on its own
+  training rows, so the 32 units, not the timing, hold it over 1%. The series retuned under its
+  lengths (accepted at 0.48%), the two A/B'd against `316339c`: the series 0.955 on the pool and
+  0.961 on one thread, `trans` 0.997 (`exp_dyn` 16 1.019). Both are in
+  `target/tuning/rect_final.toml`, not the preset: writing them is the user's word. The series' equations went with it
   (`series` version 12), and then, on the user's word, the batch's and `hi_mul_buf`'s (`batch`
   version 10, `mul` 19; the preset's sections moved by hand, values kept, and every recorded
   `mul:` and `batch:` hash with them) (`docs/nn_dispatch.md`, "Rect's block length").
@@ -367,14 +370,16 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;
   the user's say, 2026-11-20). Both read 5: on a pool `ln_dyn` takes the AGM only under 129
   limbs, where theta is not threaded (`docs/ln_agm.md`).
-- **Division's network is untimed** (2026-12-01): `src/tuning/div_pick_net.in` is the equations'
+- **Division's network** (2026-12-01): `src/tuning/div_pick_net.in` is the equations'
   copy (`--teach` before NR's equations were purged: it picks as they did on 97.6% of held-out
-  shapes, 0.09% of their price lost), and the preset has no `[div_pick]`. Its thorough
-  collection, analysis and final tune with an A/B against `c147896` (`scripts/net_batch.sh div
-  ...`) wait for the user's go on a free machine. The network's decision costs the same at every
-  shape where the equations' was nearly free at short quotients, so `div`'s tables grow against
-  it (to divisors of 558 and 664 limbs at quick, from 38 and 108): `final` measures them again
-  first. The preset's `[div]` was moved from version 9
+  shapes, 0.09% of their price lost), and the preset has no `[div_pick]`. Its thorough runs
+  (2026-12-02, `scripts/net_batch.sh div ...`): the tune's copy 0.21% on the unseen, 0.15% by
+  time, ACCEPTED (the default 0.26%); against `c147896`, `div` 0.992 on the pool and 0.996 on one
+  thread, `sqrt` 1.001. The network's decision costs the same at every shape where the
+  equations' was nearly free at short quotients, so `div`'s tables grow against it (to divisors
+  of 558 and 664 limbs, from 38 and 108), and `div_dyn` still reads past 5% at 12 indices the
+  table hands on (q 8 and 9, 9.4%). The tables and the network are in
+  `target/tuning/div_final.toml`, not the preset: writing them is the user's word. The preset's `[div]` was moved from version 9
   to 10 by hand when NR's 12 knobs went (values kept), and the six sections downstream of it had
   their recorded `div:` hash moved with it (`docs/nn_dispatch.md`, "Division").
 - No x86 preset yet: x86 builds run on the schema's defaults, the M1's three networks among them,

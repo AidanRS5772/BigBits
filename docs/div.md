@@ -92,14 +92,17 @@ Static division has no carry.
    points over the quotient's; a cell is Knuth, BZ, NR or "the network"; `dyn_div_small`), where
    the network's decision would be past 5% of the call. A pick that can't take the shape is handed
    on. On the M1 they hold only Knuth cells, with rows at divisors to 38 limbs (quotient only) and
-   108 (with remainder): measured when the decision past them was the equations'. The next tune
-   of `div` measures them against the network's decision.
+   108 (with remainder): measured when the decision past them was the equations'. Measured
+   against the network's decision (thorough, 2026-12-02; in `target/tuning/div_final.toml`, not
+   the preset) they reach divisors of 558 and 664 limbs (91 and 81 change points), and
+   `div_dyn` still reads past 5% at 12 indices they hand on (q 8 and 9, 9.4%).
 3. **The network** `div_pick.net` (its own section, `div_pick`, since 2026-12-01): the greatest
    logit among the algorithms that can take the shape (`dyn_div_pick_at`, `utils::net::pick`), so
    any weights are correct. One network for both entries, the remainder an input.
 
-**The network's inputs** (`DIV_NET_INPUTS`, 12 in six groups, to be pruned after a thorough
-tune's analysis): q, d and the numerator as `plog2`; log q − log d; the remainder; BZ's shape
+**The network's inputs** (`DIV_NET_INPUTS`, 12 in six groups; the thorough analysis of
+2026-12-02 found none but the remainder worth more than the seeds' spread alone, and four groups
+together worth 154%: pruning is the user's word): q, d and the numerator as `plog2`; log q − log d; the remainder; BZ's shape
 (whole 2/1 blocks, the top block's share of d, the levels from d to the leaf); NR's shape (its
 reciprocal's precision h + 2 against `mul.fft_mid` and `mul.dyn_partial_mul`, where its middle and
 high products leave schoolbook); where q and d sit in their octaves. No thread count: a

@@ -811,7 +811,7 @@ limbs; the machine busy: the fit probes' passes 7.1% rms apart).
 ### The end batch (`scripts/net_batch.sh STACK STEP`)
 
 Every measurement that wants the machine to itself, as three unattended steps for a stack
-(`series` or `batch`; until 2026-11-30 the series' own `scripts/series_net_batch.sh`):
+(`series`, `batch`, `div` or `rect`; until 2026-11-30 the series' own `scripts/series_net_batch.sh`):
 
 - `collect`: every shape of the thorough range timed once into
   `target/tuning/STACK_net_thorough.tsv` (the series' about 40 minutes; resumable). On mains,
@@ -822,7 +822,11 @@ Every measurement that wants the machine to itself, as three unattended steps fo
   `target/tuning/STACK_final.toml` (no build reads it and the preset is not written), then
   `tuning_bias --compare` of this tree under that file against the tree before (a worktree of
   the commit the stack's network was built on, at its own preset: the series' `dc08965`, the
-  batch's `74a5884`), on the stack's items on the pool and on one thread, and on its callers'.
+  batch's `74a5884`, division's `c147896`, rect's `316339c`), on the stack's items on the pool
+  and on one thread, and on its callers'. Division's tables are measured first into the same
+  file (`tables`: they hand on to the network), and rect's `final` tunes the series after its
+  own section, into the same file (`also`: the series' table and network were timed at the
+  lengths before).
 
 ### The first clean thorough run (2026-11-30): ACCEPTED
 
@@ -1244,7 +1248,7 @@ tuner's baseline column.
 equations, the swept scale and the ladder's own floor: "Rect's block length: the test", below.
 **Built** the same day on the user's word: "Rect's block length", below.
 
-## Division (2026-12-01): built, waiting on its timing
+## Division (2026-12-01): built; timed 2026-12-02, ACCEPTED
 
 The user: "Let's go ahead and integrate NN into the divsion stack". Shown the plan (below, as
 built), with six points for their word, they answered "ok go ahead and execute": each point as
@@ -1332,14 +1336,46 @@ their price (worst 20%, 0.23% of the total); 9 s. The preset has no `[div_pick]`
   0.13% (`div_rem_dyn`), worst 4.1% and 4.9%; BZ's top block by its equations 0.00%, by the
   static rule 2.69%.
 
-**Owed, in order** (the user's go, the machine free): `scripts/net_batch.sh div collect`, then
-`analyze` (the inputs' worth: the pruning is the user's), `final` (`div`'s tables measured
-again, then the thorough tune of `div_pick`, into one file, and the A/B against `c147896`: `div`
-on the pool and on one thread, then `sqrt`, `series`, `trans`), then their word on the preset.
-The preset's tables were measured against the equations' decision, which `final` replaces with
-the network's (`tune div --tables`) so that the A/B is of the network with the tables it needs. Expected: parity, not a gain (the equations lost 0.07% and
-0.30% under the 2026-11-11 preset): the gain is NR's equation and its 12 knobs gone, one way of
-dispatching, and nothing to refit when NR's internals change.
+**The thorough runs (2026-12-02, 00:00 to 01:40)**, unattended after rect's collection and
+analysis (`scripts/net_batch.sh div collect`, `analyze`, `final`), on mains with nothing else
+running (checked before each step). The machine read steady by the reference (0.0% over its
+first, 2 to 5 s of waiting), but division's timings are noisier than the series': the fit
+probes' passes differ 4.3% rms in the collection, 2.7 to 3.9% in `final` (the series' 0.7%), and
+73 of the 204 timings taken again for passes over 10% apart stayed so after three (the
+buffers' placement, `div.md`).
+
+- *Collect*: 7,171 shapes (5,389 candidates and 1,782 unseen) in 367 s of timing.
+- *Analyze* (the collection replayed): stopped on the 0.5% split at round 10, 2,285 shapes
+  timed. **The copy 0.12% on the 1,280 unseen rows, 0.17% of their time** (the noise alone
+  0.06%); the default (the equations' copy) 0.14% and 0.16%; held out 0.35% (0.54%) against
+  0.40% (0.50%). ACCEPTED. The inputs: without the remainder flag 190% (it says which entry),
+  every other group no worse alone (size, ratio, BZ's shape, the octaves: within the seeds'
+  spread of 0.11 to 0.12%), and those four left out together 154%. No single input stands
+  out as dead weight; nothing was pruned (the user's word).
+- *Final*: `div`'s tables against the network's decision first: `div.dyn_small` 91 change
+  points to divisors of 558 limbs, `div.dyn_rem_small` 81 to 664 (the quick check's extents),
+  its check 0.9963 over 182 workloads. Then `div_pick`, stopped on the 0.5% split at round 10:
+  **the copy 0.21% on the unseen and 0.15% of their time**, the default 0.26% and 0.16%; held
+  out 0.27% (0.50%) against 0.46% (0.38%); worst 80% on both, a shape the default misses too.
+  ACCEPTED. Peel: past 8,192 limbs a council that timed nothing there loses 1.57%, this one
+  0.34%. The dispatch check after it: `div_dyn` past 5% at 12 indices (q 8 and 9 over divisors
+  of 400 to 1,000, 9.4%), `div_rem_dyn` within at every one: the table hands on rows the
+  check reads past 5%, as in the quick run.
+- *The A/B* (`tuning_bias`, this tree under `div_final.toml` against `c147896` at its preset;
+  every output hash the same):
+
+| Items | after / before |
+|---|---|
+| `div` on the pool (22) | **0.9916**: `div_rem_dyn` 200/100 0.958, the rest 0.98 to 1.00 |
+| `div` on one thread (22) | **0.9955**: `div_rem_dyn` 200/100 0.958; `div_dyn` 120/60 1.009 [1.007, 1.010] |
+| `sqrt` (42) | 1.0009 |
+| `series` (26) | 0.9657 (rect's network in B: its default, under the preset's series) |
+| `trans` (48) | 0.9969 |
+
+Parity for division, as expected (the equations lost 0.07% and 0.30% under the 2026-11-11
+preset): the gain is NR's equation and its 12 knobs gone, one way of dispatching, and nothing
+to refit when NR's internals change. The series' items move because B holds rect's network
+(`c147896` is before it): the A/B of rect's `final` is the one for them.
 
 ## Rect's block length: the test (2026-12-01)
 
@@ -1427,7 +1463,7 @@ rung's own numbers (m, its block count, its last block's length, m against the l
 power fills the accumulator) as inputs beside the shape's. That is not the standard classifier,
 and it was not tried.
 
-## Rect's block length (2026-12-01): built on its network
+## Rect's block length (2026-12-01): built on its network; timed 2026-12-02, REJECTED and kept
 
 The user, shown the test: "I think the performance of the block length NN is ok. Use the
 standard 32 single hidden layer, and integrate it with the other NN tuner by allowing larger
@@ -1508,10 +1544,68 @@ passes and products); the stack's live line is the live network's picks. `batch`
 its sweeps alone, and `mul` 19; the preset's sections and every recorded `mul:` and `batch:`
 hash were moved by hand (`tuning_implementation.md`, "The batch's equations purged").
 
-**Not done** (on the user's go, a free machine): this stack's thorough collection
-(`scripts/net_batch.sh rect collect`: the test's took 830 s on the pool and 839 on one thread),
-its analysis and `final`; and the series section's own tune under the network's lengths (its
-table's rect cells and its network were timed at the equations').
+**The thorough runs (2026-12-01, 23:18, to 2026-12-02, 01:10)**, unattended
+(`scripts/net_batch.sh rect collect`, `analyze`, `final`; division's after them), on mains with
+nothing else running (checked before each step). Steady: the fit probes' passes differ 0.7 to
+0.8% rms, the reference read 0.0% over its first, 4 s of waiting for the machine in each run, and
+of 9 timings taken again for passes over 10% apart none stayed so.
+
+- *Collect*: 5,641 shapes (4,827 candidates, every one in range, and 814 unseen) in 1,215 s of
+  timing, 22 minutes.
+- *Analyze* (the collection replayed): every candidate in range timed by round 14, as in the
+  test's replay. The copy 1.98% on the 1,628 unseen rows and 0.96% of their time; the default
+  (the test's replay) 2.07% and 0.90%; held out 1.39% (0.86%) against 1.29% (0.72%). One unseen
+  shape costs every pick 851%, the default's too: one rung from the best where a rung is a
+  large step. **The inputs**: no group and no single input is worth more than the seeds' spread
+  (1.90 to 1.98% on the unseen), but five groups left out together cost 2.74%; the kind flags
+  are zero already (they never vary). Nothing was pruned (the user's word).
+- *Final, rect_len*: every candidate timed by round 14. **The copy 1.57% on the unseen and 0.97%
+  of their time** (worst 87%; the noise alone 0.12%), the vote 1.29% and 0.85%, the default
+  1.51% and 0.89%; held out 1.64% (0.98%) against the default's 1.51% (0.86%). **REJECTED by
+  rule 3 on the mean**, as the default was, and no better than it: on the two runs' unseen rows
+  the two networks are within 0.1% of each other either way. The copy loses 1.34% on its own
+  training rows (a replay of its picks through `net::pick`'s rule from the timed rows, which
+  gives the tune's figures to the hundredth): what keeps it over 1% is what a 32-unit network
+  can hold of a 20-way choice, not too few timed shapes.
+- *Final, series* (the table and the pick network under the network's lengths, into the same
+  file): `series.small` 208 change points over 8 kinds; the pick network stopped on the 0.5%
+  split at round 15, 6,971 shapes timed: **the copy 0.48% on the unseen and 0.62% of their
+  time**, the preset's network (timed at the equations' lengths) 1.44% and 0.17%; held out
+  0.72% (1.01%) against 1.59% (0.87%). ACCEPTED. By time the preset's network still reads lower
+  on both sets of rows: its losses fall on short calls. The section's check 0.9982 over 78
+  workloads; the reference read up to 3.8% over its first.
+
+**Where rect's loss sits** (the final's copy, mean loss by frame):
+
+| Frame (limbs) | unseen: rows / mean / by time | held out: mean / by time |
+|---|---|---|
+| 4–8 | 100 / 2.25% / 1.07% | 0.30% / 0.33% |
+| 9–32 | 256 / 0.76 / 0.51 | 0.98 / 1.26 |
+| 33–128 | 306 / 1.46 / 1.39 | 1.23 / 0.53 |
+| 129–512 | 364 / 1.41 / 1.08 | 1.32 / 0.85 |
+| 513–2,048 | 390 / 1.46 / 0.61 | 1.75 / 0.62 |
+| 2,049–4,096 | 212 / **2.84 / 1.26** | **4.28 / 1.47** |
+
+Spread over every size, heaviest in the top octave (a quarter of the unseen loss on an eighth
+of the rows, a third of the held-out). The worst picks are one or two rungs from the best on
+short ranges, where a rung is a large step: m3 for m4 at 4 terms (+87%), m6 for m4 at 27 terms
+(+83%), m64 for m32 at 1,610 (+68%); the default picks the same rung at each.
+
+**The A/B** (`tuning_bias`, this tree under `rect_final.toml`, rect's network and the series'
+tune together, against `316339c` at its preset, the equations' lengths; every output hash the
+same):
+
+| Items | after / before |
+|---|---|
+| `series` on the pool (26) | **0.9550**: 0.80 to 0.91 on 7 items (`fact w120 t600 x7680` 0.804), the slowest `geo8 w64 t256 x64` 1.004 |
+| `series` on one thread (26) | **0.9607**: the same items; the slowest `geo8 w1000 t256 x128` 1.006 [1.002, 1.010] |
+| `trans` (48, on the pool) | 0.9970; `exp_dyn` 16 **1.019** [1.017, 1.021], `exp_dyn` 4 1.010, the rest within 1% |
+
+Against division's A/B, where B held rect's default network under the preset's series, the
+series' retune is worth `geo8 w16 t16 x128` 0.866 against 0.999, `geo56 w64 t64 x256` 0.897
+against 0.979 and `geo8 w1000 t400 x4000` 0.973 against 1.027. `exp` and `ln` were tuned on the
+series before (their preset sections warn so) and get networks of their own later (the user,
+2026-12-01).
 
 ## Rerunning it
 

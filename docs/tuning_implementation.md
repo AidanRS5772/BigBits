@@ -36,8 +36,9 @@ user's decisions, in their words"); an item they did not take up is marked *unad
 3. ~~**Rect's block length**~~: a network's since 2026-12-01 (`rect_len.net`, the user's word:
    "I think the performance of the block length NN is ok"), 1.46% lost on the unseen against
    the equations' 5.7%, kept short of rule 3's 1%; the series' equations went with it (below,
-   "Rect's block length on a network"). Its own thorough collection, analysis and final tune,
-   and the series' tune under its lengths, wait for the user's go on a free machine.
+   "Rect's block length on a network"). Its own thorough runs and the series' tune under its
+   lengths ran on 2026-12-02 (below, "The owed runs"): 1.57% on the unseen, no better than the
+   default; the series 0.955 end to end. What to write into the preset is the user's.
    ~~`BatchEq`~~, read by the batch tuner's baseline alone after that, went the same day on the
    user's word ("remove the equation"), with `hi_mul_buf`'s (below, "The batch's equations
    purged").
@@ -1242,7 +1243,8 @@ execute" on the plan), on branch `nn_div` off `master` `c147896`, in three commi
 1. The tuner side: section `div_pick` (`div_pick.net`, 12 inputs), `DivStack`
    (`tuner/sections/div_net.rs`), `cargo tune division --net`, the council's thread input made
    optional (division's times don't follow the pool), and the default taught from the equations
-   (97.6% of their picks on held-out candidates).
+   (97.6% of their picks on held-out candidates; replaced in no build yet: the thorough tune of
+   2026-12-02 is in `target/tuning/div_final.toml`, below, "The owed runs").
 2. The entries pick by the network past their tables; the tables and the dispatch check time its
    decision.
 3. The purge: NR's equations (12 knobs), `bz_plan`, `dyn_div_best`, `dyn_div_alg_at`, the second
@@ -1254,7 +1256,8 @@ Quick functional checks (not tunes): the copy 0.14% on unseen shapes against the
 0.25%; the tables grow under the network's decision (divisors to 558 and 664 limbs, from 38 and
 108), as its cost doesn't fall at short quotients the way the equations' did, so the `final`
 step measures them again before the A/B. Checked: the debug suite (671), the `tune` feature's
-(686, 1 ignored). The thorough timing waits for the user. Record: `nn_dispatch.md`, "Division".
+(686, 1 ignored). The thorough timing ran on 2026-12-02 (below, "The owed runs"). Record:
+`nn_dispatch.md`, "Division".
 
 ### Rect's block length on a classifier (2026-12-01): a test
 
@@ -1293,9 +1296,8 @@ classifications then 3 as you said"), on `nn_div`:
   (its table, network and static prices kept). `BatchEq` stays for the batch tuner's baseline,
   for the user's word.
 
-Record: `nn_dispatch.md`, "Rect's block length". Untimed beyond the test: the stack's own
-collection and final tune, and the series' tune under the network's lengths, wait for the
-user's go.
+Record: `nn_dispatch.md`, "Rect's block length". The stack's own runs and the series' tune
+under the network's lengths: below, "The owed runs".
 
 ### The batch's equations purged (2026-12-01)
 
@@ -1313,6 +1315,37 @@ shapes. `batch` is version 10 (its sweeps alone: the FFT batch's pool gate, the 
 static cutoff), `mul` 19; the preset's two sections moved by hand with their values kept, and
 every recorded `mul:` and `batch:` hash moved with them, as division's was. The marked FFT
 batch price went with it: no fit is marked NOISY now.
+
+### The owed runs: rect's block length and division timed (2026-12-01/02, night)
+
+On the user's word ("remove the equation and compleate the list of things still to do"), after
+the purge: `scripts/net_batch.sh` for rect and then division, `collect`, `analyze`, `final`,
+unattended from 23:18 to 01:39 (a driver in the scratchpad, two to five idle minutes between
+the timing steps), on mains with nothing else running, checked before each step. Rect's `final`
+tunes the series after `rect_len`, into the same file (`9f45683`). Nothing was written into the
+preset, and nothing was pruned.
+
+- **Rect's block length: REJECTED again, at parity with its default.** The copy 1.57% on the
+  unseen and 0.97% of their time (the default 1.51% and 0.89%; in the analysis's replay 1.98%
+  against 2.07%). It loses 1.34% on its own training rows: the 32-unit network, not the timing,
+  holds it over 1%. The loss is spread over every frame, heaviest from 2,049 limbs (2.84% there
+  on the unseen).
+- **The series under the network's lengths: ACCEPTED**, 0.48% on the unseen, 0.62% by time,
+  where the preset's network now loses 1.44% (0.17% by time). End to end, against `316339c`:
+  the series 0.955 on the pool and 0.961 on one thread, `trans` 0.997 (`exp_dyn` 16 1.019).
+- **Division: ACCEPTED**, 0.21% on the unseen and 0.15% by time (the default, the equations'
+  copy, 0.26% and 0.16%), the tables re-measured against it to divisors of 558 and 664 limbs.
+  `div_dyn` still reads past 5% at 12 indices the table hands on (9.4%). End to end, against
+  `c147896`: `div` 0.992 on the pool and 0.996 on one thread, `sqrt` 1.001, `trans` 0.997.
+  Its timings are noisier than the series' (the probes' passes 2.7 to 4.3% apart against 0.7%).
+- **The inputs** (both analyses): beyond the remainder flag for division and the kind flags for
+  rect (zero already), no input or group is worth more than the spread between seeds, while
+  several left out together cost much more. Nothing to prune by measurement.
+
+The files: `target/tuning/rect_final.toml` (`[rect_len]`, `[series]`), `div_final.toml`
+(`[div]`'s two tables, `[div_pick]`), the logs beside them. Writing them into the preset,
+pruning and merging `nn_div` are the user's. Record: `nn_dispatch.md`, "Division" and "Rect's
+block length".
 
 ## Lessons
 
