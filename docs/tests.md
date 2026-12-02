@@ -185,10 +185,9 @@ leaves every output untouched.
   batch from any span and from none), all against the oracle and each other (`check_dispatch`).
   Components: two unrelated products are two singles; a single beside a shared group; a chain
   of outputs tied through inputs is one group; a zero input makes no term; a small group beside a
-  large one keeps its own transform size. The pick at explicit equations (`batch_pick_at`), at
-  sizes nothing is multiplied at: the FFT while sound, the NTT where only that is, term by term
-  when transforms are dear; and what the term-by-term equation counts (a product once, no pass
-  for the output it is made in, a pass for each other use). A merge of binary splitting as
+  large one keeps its own transform size. The pick at explicit networks (`batch_pick_at`,
+  `test_batch_pick_and_its_shapes`), at sizes nothing is multiplied at: the FFT's shape while
+  sound, the NTT's where only that is, term by term for a network that takes it. A merge of binary splitting as
   the batch takes it (`test_batch_merge_forms_match_the_oracle`: the series' own forms, P's two
   products fused and one shifted far past the other, beside Q and R): every engine and both
   dispatchers by the schoolbook oracle, at each sign of P's terms, shifts on each side of a
@@ -199,11 +198,10 @@ leaves every output untouched.
   2026-12-01 with rect's block length on a network). The products apart (`BatchPick::Apart`): the
   engine alone runs beside the others in every case the file's `check` helper takes (the same
   outputs as the fused FFT's, by its own route, with no transform on the pool and with every
-  one there); `test_batch_pick_takes_products_apart_where_they_are_shorter` has the pick, with
-  the transforms nearly free and the passes free so that sizes and counts decide: apart for
-  a merge's P with a term 300 limbs past the other, on one thread and past the gate, with the
-  route and the oracle's outputs through the dispatcher; fused for the same terms together and
-  for a batch with no sum; never under a window; and apart where three equal terms pass the
+  one there); `test_batch_pick_takes_products_apart` has the pick: apart for a merge's P with a
+  term 300 limbs past the other, on a transform shorter than the fused one, on one thread and
+  past the gate, with the route and the oracle's outputs through the dispatcher; for the same
+  terms together on one no shorter; not for a batch with no sum; never under a window; and apart where three equal terms pass the
   FFT's bound in one output and each is within it alone. The floor
   (`test_batch_floor_is_its_predicate`): `batch_terms_at`, the pick at floors on either side of
   a batch's own length, the longest input a term reads and not an idle one, a batch of more
@@ -215,16 +213,10 @@ leaves every output untouched.
   outputs have, at limb shifts and with bits; a first term with bits; buffers of
   `batch_tight_lens`, a limb short of a product whose top limb is zero, where the product goes
   by scratch; on each kind of operand, alone and through the dispatcher. The FFT batch's pool gate
-  counts the points handed over (`batch_handed`, `fft_batch_par_at`); each transform equation's
-  counts at a complex product (`BatchCounts`, `batch_fft_parts` with its transforms' work under
-  the price of the size's odd part, one price for each of the five, and the inputs' points apart
-  from the outputs', `batch_fft_pool_parts`,
-  `batch_ntt_parts` under and past `mul.ntt_par`); a batch past the gate is priced at the lesser
-  of its one-thread price and the wait, and its side-by-side price (`batch_fft_pool_ns`); and
-  the pick reads the price of the way the engine will run: with the side-by-side equation and
-  the wait past any price it takes the transform at a gate that keeps the batch on one thread
-  and refuses it at a gate one point lower, and with the wait free takes it there too. A refused FFT output is
-  redone on the NTT (`NttRedo`). Route assertions pin the equations, never read the preset's.
+  counts the points handed over (`batch_handed`, `fft_batch_par_at`, `BatchCounts` at a complex
+  product). (The equations' counts and prices, and the pick by them, went with the batch's
+  equations on 2026-12-01.) A refused FFT output is redone on the NTT (`NttRedo`). Route
+  assertions pin the networks, never read the preset's.
 - *Windows* (outputs shorter than `batch_out_lens`; `check_windows` runs the dispatcher under
   the build's knobs, with transforms free on the pool and off it, which must agree to the bit,
   and with them past any price, and `assert_window` holds each window to the oracle's top limbs
@@ -244,17 +236,13 @@ leaves every output untouched.
   keeping its inputs whole, a term under the floor dropped with its inputs, shifts moved by
   whole limbs. A cancelled sum (`test_batch_windows_of_a_cancelled_sum`): a c − b d equal to −a
   and to zero. The pick (`test_batch_pick_reads_the_cut_inputs`): the transform's digits are the
-  cut inputs', the floor reads their lengths, the route is the pick, and term by term is priced
-  at the cut inputs' high products, less the pass of the output each is made in (a transform
-  priced a part in a thousand either side of that flips the pick). The NTT (`test_batch_windows_on_the_ntt`): a form that leaves a term eight bits to
+  cut inputs', the floor reads their lengths, and the route is the pick. The NTT (`test_batch_windows_on_the_ntt`): a form that leaves a term eight bits to
   scale, on the NTT at windows of 500 of its 1201 limbs and back on the FFT at 100. A wrong FFT
-  (`test_batch_window_redone_after_a_wrong_fft`): `NttRedo` into a window's scratch. The prices'
-  counts (`test_batch_window_prices_count_the_kernels`): `hi_products` and `hi_sqr_products`
-  by counting, `hi_mul_ns` / `hi_sqr_ns` at each of `hi_alg`'s three, and the two parts
-  `terms_parts_of` gives the tuner for a guarded product (the cores' product among the
-  products, its guard limbs among the passes with bits), with its passes: none for the output
-  a product is made in, one over its limbs for every other use, and over what it reads for an
-  output that reads from higher. Term by term from a floor, alone
+  (`test_batch_window_redone_after_a_wrong_fft`): `NttRedo` into a window's scratch. Term by
+  term's counts, which the network reads (`test_batch_terms_counts`, `terms_counts_of`): a
+  guarded product's guard limbs among the passes with bits and none for a product read whole or
+  a schoolbook window; no pass for the output a product is made in, one over its limbs for every
+  other use, and over what it reads for an output that reads from higher. Term by term from a floor, alone
   (`test_batch_terms_from_a_floor`, the entry the tuner times for a window's price,
   `batch_mul_terms_from_dyn`): each output's limbs from its floor up within two limbs of the
   oracle's and its limbs under the floor untouched, at floors that leave the products whole, read them as high products and drop a
@@ -271,11 +259,7 @@ leaves every output untouched.
 tests and tune builds only) to `batch_pick_at`: the network's pick from the facts' inputs is the
 dispatcher's on six one-component form sets from 60 to 30,000 limbs, in full and under windows, at
 the live knobs, with both floors at 0, and with forced networks (`forced_net`: every weight 0 but
-the last biases, which `knobs(transform)` sets to match its prices); every way and the NTT's shape
-must be reached. The equations still price each way for the tuner's baseline: `eq_way` reads
-their pick, which `test_batch_pick_and_its_prices` (the pool gate),
-`test_batch_pick_takes_products_apart_where_they_are_shorter` and
-`test_batch_pick_reads_the_cut_inputs` hold to what each way runs.
+the last biases, which `knobs(free)` sets); every way and the NTT's shape must be reached.
 
 **`src/tests.rs` of `bigbits-ntt`** (the NTT crate's own repository: `cargo test` in its
 checkout, or `cargo test --manifest-path ../bigbits-ntt/Cargo.toml` from here, which tests that
@@ -315,8 +299,6 @@ boundary finders for algorithm transitions.
   one past it.
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
   folded NTT square at and past its limit.
-- *Equations:* `test_hi_window_products_counts_the_kernels` counts the limb products directly;
-  `test_hi_equation_polynomial_is_the_equation` checks `HiEq::poly` against `HiEq::ns`.
 
 **`test_div.rs`, `test_div_nr.rs`** — `div_prim`/`div_buf_of`, the forced dynamic/static entry
 matrix, top-level dispatch, BZ blocks, NR's fallbacks, the reciprocal's < B bound.

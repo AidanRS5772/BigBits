@@ -3,8 +3,7 @@
 //! `utils::mul::BATCH_NET_INPUTS`. Candidates are the batch section's form sets but the one
 //! product (its family, the family's windows, and its callers' batches as they hand them),
 //! scattered over the thorough range, their inputs computed and nothing timed. The council's tune
-//! is `tuner/council.rs`'s; this is the batch's side of it (`BatchStack`), and `teach`, which
-//! trains the network to the equations' prices with nothing timed: the default until a tune.
+//! is `tuner/council.rs`'s; this is the batch's side of it (`BatchStack`).
 
 use super::batch::{case, Engine, Shape, CALLERS, FULL, TOPS, WINDOW_SETS};
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
@@ -88,7 +87,7 @@ impl Stack for BatchStack {
     const DUMP: &'static str = "batch";
     // Apart from the inputs' names (which have a `terms`, a `shared` and an `apart`): the dump's columns.
     const WAYS: &'static [&'static str] = &["ns_terms", "ns_shared", "ns_apart"];
-    const LIVE: &'static str = "the equations' picks";
+    const LIVE: &'static str = "the live network's picks";
     const SIZE: (&'static str, &'static str) = ("longest inputs", "longest input");
     const SPAN: (f64, f64) = (64.0, TOP);
     const SHAPES: &'static str = "batches";
@@ -126,11 +125,12 @@ impl Stack for BatchStack {
     }
 
     // Each way of a shape once (twice where it reads hopeless), and those within `HOPELESS` of
-    // the fastest, with the dispatcher, through `time_fit`. `live` is the equations' pick on the
-    // pool the call is on.
+    // the fastest, with the dispatcher, through `time_fit`. `live` is the live network's pick on
+    // the pool the call is on.
     fn time_here(&self, level: Level, shapes: &[(Point, Vec<bool>)], entry: bool) -> Vec<Run> {
         let built: Vec<(Shape, BatchFacts)> = shapes.iter().map(|(at, _)| build(*at)).map(|(s, f)| (s, f.expect("a candidate has a choice"))).collect();
         let (mut runs, mut keep) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let net = BatchKnobs::read().net;
         for (shape, facts) in &built {
             let mut ns = [f64::NAN; K];
             let mut probes: Vec<(usize, Probe)> = (0..K).filter_map(|k| way(shape, facts, k, 0).map(|p| (k, p))).collect();
@@ -146,7 +146,7 @@ impl Stack for BatchStack {
             }
             let best = least(&ns);
             keep.push([0, 1, 2].map(|k| ns[k] <= HOPELESS * best));
-            runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: f64::NAN, live: facts.eq_pick() });
+            runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: f64::NAN, live: facts.net_pick(net, rayon::current_num_threads()) });
         }
         let timed = time_fit(level, |pass| {
             let mut probes = Vec::new();
@@ -212,81 +212,4 @@ pub fn report(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Tra
 /// `cargo tune batch --net --collect FILE`.
 pub fn collect(level: Level, path: &Path) -> Result<(), String> {
     council::collect(&BatchStack, level, path)
-}
-
-/// `cargo tune batch --net --teach`: the network trained to the equations' prices over every
-/// candidate in `level`'s range, on the pool and on one thread, with nothing timed: what the
-/// dispatcher did before the network, as weights, for a default until a tune. A quarter of the
-/// candidates are held out of training and the copy's picks reported on them against the
-/// equations' own, charged at the equations' prices. The weights go to
-/// target/tuning/batch_pick_net.in, in the form `src/tuning/batch_pick_net.in` takes.
-pub fn teach(level: Level) -> Result<(), String> {
-    let began = Instant::now();
-    let threads = rayon::current_num_threads();
-    let cands: Vec<Cand<Point>> = BatchStack.candidates(level, false).into_iter().filter(|c| c.inside).collect();
-    let ats: Vec<Point> = cands.iter().map(|c| c.id).collect();
-    // The equations' prices in each mode: on the pool here, and on one thread.
-    let prices = |ats: &[Point]| -> Vec<[f64; K]> { ats.iter().map(|&at| build(at).1.expect("a candidate has a choice").ns).collect() };
-    let pool = prices(&ats);
-    let one = on_one_thread(|| prices(&ats));
-    // Rows a candidate a mode: trained on, or held out (x, can, the equations' ns).
-    let mut fit = Samples::new(F, K);
-    let (mut fit_rows, mut held_rows) = ((Vec::new(), Vec::new(), Vec::new()), (Vec::new(), Vec::new(), Vec::new()));
-    let (mut all_x, mut all_can) = (Vec::new(), Vec::new());
-    for (i, c) in cands.iter().enumerate() {
-        for (t, ns) in [(threads, &pool[i]), (1, &one[i])] {
-            let mut x = c.x.clone();
-            x[F - 1] = BatchStack::threads_input(c, t);
-            let rows = if i % 4 == 3 { &mut held_rows } else { &mut fit_rows };
-            if i % 4 != 3 {
-                fit.push_times(&x, ns);
-            }
-            rows.0.extend(&x);
-            rows.1.extend(&c.can);
-            rows.2.extend(ns);
-            all_x.extend(&x);
-            all_can.extend(&c.can);
-        }
-    }
-    let members = net::council(&fit, 0);
-    let copy = net::copy(&members, &all_x, &all_can, 100);
-    let charged = |(x, can, ns): &(Vec<f32>, Vec<bool>, Vec<f64>)| {
-        let picks = net::picks(&copy.logits(x), can, K);
-        let eq: Vec<usize> = ns.chunks(K).map(|t| (1..K).fold(0, |b, k| if t[k] < t[b] { k } else { b })).collect();
-        let same = picks.iter().zip(&eq).filter(|(a, b)| a == b).count() as f64 / picks.len().max(1) as f64;
-        (net::lost_by(&picks, ns, K), same, picks.len())
-    };
-    let ((lost, same, n_held), (fit_lost, _, _)) = (charged(&held_rows), charged(&fit_rows));
-    let ways: Vec<usize> = (0..K).map(|k| all_can.chunks(K).filter(|c| c[k]).count()).collect();
-    println!(
-        "the batch's pick network taught the equations' prices ({}): {} candidates of longest inputs to {} limbs, on a pool of {threads} and on one thread; the shared transform can run on {} rows of {}, products apart on {}",
-        level.name(),
-        cands.len(),
-        range(level),
-        ways[1],
-        all_can.len() / K,
-        ways[2]
-    );
-    println!(
-        "  held out ({n_held} rows): the copy picks as the equations do on {:.1}%, and loses {:.2}% of their price (worst {:.0}%, {:.2}% of the total); on those trained on {:.2}%",
-        100.0 * same,
-        100.0 * lost.0,
-        100.0 * lost.1,
-        100.0 * lost.2,
-        100.0 * fit_lost.0
-    );
-    let flat = copy.weights(crate::tuning::schema::BATCH_NET.2 as usize);
-    let mut text = format!(
-        "// `batch_pick.net`'s default (schema.rs includes this): {F}-{}-{}, flat as `utils::net::pick`\n// reads it. The equations' copy (`cargo tune batch --net --teach`, {}), with nothing timed:\n// the picks of the dispatcher before the network, until a tune's network replaces it.\n[\n",
-        net::HIDDEN,
-        crate::tuning::schema::BATCH_NET.2,
-        level.name()
-    );
-    for row in flat.chunks(8) {
-        text += &format!("    {},\n", row.iter().map(|w| format!("{w:e}")).collect::<Vec<_>>().join(", "));
-    }
-    text += "]\n";
-    dump("batch_pick_net.in", &text);
-    println!("wrote target/tuning/batch_pick_net.in; {:.0} s", began.elapsed().as_secs_f64());
-    Ok(())
 }

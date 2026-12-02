@@ -38,8 +38,9 @@ user's decisions, in their words"); an item they did not take up is marked *unad
    the equations' 5.7%, kept short of rule 3's 1%; the series' equations went with it (below,
    "Rect's block length on a network"). Its own thorough collection, analysis and final tune,
    and the series' tune under its lengths, wait for the user's go on a free machine.
-   **`BatchEq` is read by the batch tuner's baseline alone now** (`--teach` and its live line):
-   whether it goes is *for the user's word*.
+   ~~`BatchEq`~~, read by the batch tuner's baseline alone after that, went the same day on the
+   user's word ("remove the equation"), with `hi_mul_buf`'s (below, "The batch's equations
+   purged").
 4. **Binary splitting's `div1` and `div2` prices** rest on a few series a half at the quick and
    normal levels (it passes as judged at every level; with the halves swapped it reads about 8%).
 5. **exp's chunk width** wants a serial and a parallel value (`trans.md`). Proposed; the user put
@@ -71,7 +72,8 @@ user's decisions, in their words"); an item they did not take up is marked *unad
 15. **Deferred by the user:** the `cargo-bigbits` driver (Phase 3), `runtime-tuning` (Phase 4).
     Cosmetic and left: clippy's style notes in `src/tuning`, the preset's repeated evidence comments.
 16. **The batch dispatcher's section** (`mul.md`, "The dispatchers"; built 2026-11-16, the
-    user's design). Section `batch` (version 8, after `mul`) holds its kernel prices (`sqr_dyn`'s
+    user's design; **since 2026-12-01 its sweeps alone**, `batch` version 10: the equations below
+    went when nothing read them but the network's tuner). Section `batch` (version 8, after `mul`) held its kernel prices (`sqr_dyn`'s
     three tiers, the NTT product and square, and since version 8 `hi_sqr_buf`'s two kernels),
     the paths' equations (term by term, the FFT batch
     on one thread and past its pool gate, the NTT batch), the FFT batch's pool gate, the
@@ -511,7 +513,8 @@ user's decisions, in their words"); an item they did not take up is marked *unad
       light square fits rests in steps of 5 s while the probe reads over 5% above that
       (`measure::rest`, the council's own wait), at most 300 s at thorough and 60 s
       otherwise, printing each rest. A section tuned after another heavy one starts warm and
-      rests less. Not yet run in a thorough tune.
+      rests less. Not yet run in a thorough tune. (Since 2026-12-01 the section has no fits: it
+      rests before each sweep after the first.)
     - *The FFT batch's price past its gate*, at the line (5.3% and 4.9%) on a machine in use,
       which the user has taken as it is ("Marked problems").
     - *The NTT batch under `mul.ntt_par`*: rule 7 would add batch shapes to that knob's sweep.
@@ -1220,7 +1223,8 @@ of 2026-12-01"). Done before the merge, on `nn_tuner`:
 - The council's stop at 3%, 2% and 1% (`council::stop`).
 - `CHAIN_SHORT` among `batch::CALLERS` and the sparse floor's sets (rule 7), for the section's
   next tune; the pick network's candidates are drawn as before.
-- The batch section rests before each fit after its light ones ("What is left", 16).
+- The batch section rests before each fit after its light ones ("What is left", 16; its sweeps
+  alone since its equations went, 2026-12-01).
 
 Then `master` (`69ef23d`, the NTT core moved to the `bigbits-ntt` crate) merged into `nn_tuner`,
 and `master` fast-forwarded to the merge. One conflict, this file's (both sides added dated
@@ -1293,6 +1297,23 @@ Record: `nn_dispatch.md`, "Rect's block length". Untimed beyond the test: the st
 collection and final tune, and the series' tune under the network's lengths, wait for the
 user's go.
 
+### The batch's equations purged (2026-12-01)
+
+Asked whether `BatchEq` should go once the batch tuner's baseline was all that read it, the
+user: "remove the equation". Gone (rule 6): the batch's 52 fitted constants (term by term past
+its products, the FFT batch on one thread and past its pool gate, the NTT batch, and the
+kernels' prices: `sqr_dyn`'s tiers, the NTT product and square, `hi_sqr_buf`), the section's
+fits, the priced helpers (`BatchKnobs::mul_ns`, `sqr_ns`, `hi_mul_ns`, `terms_ns`,
+`batch_way_ns`, `batch_fft_parts` and the rest), the network tuner's `--teach` and its
+equations' live line (the live network's picks now); and `hi_mul_buf`'s own equation (`HiEq`,
+`mul.hi_rows_*`, `mul.hi_cols_*`), which only the series' and the batch's prices read. What
+the network reads is counts and stays exactly: term by term's passes and products
+(`BatchKnobs::terms_counts_of`, the old count with the prices taken out), the ways and their
+shapes. `batch` is version 10 (its sweeps alone: the FFT batch's pool gate, the two floors, the
+static cutoff), `mul` 19; the preset's two sections moved by hand with their values kept, and
+every recorded `mul:` and `batch:` hash moved with them, as division's was. The marked FFT
+batch price went with it: no fit is marked NOISY now.
+
 ## Lessons
 
 Each is from something that went wrong.
@@ -1338,11 +1359,12 @@ Each is from something that went wrong.
 The rule: a fit above the 5% line is reported with a proposed form and waits for approval, once. A
 model already revised once that still misses is accepted noisy, marked NOISY, and recorded here.
 
-**One is marked: the FFT batch's price past its pool gate**, which reads at the line (5.3% and
-4.9%; 5.6% in the retune of 2026-11-20, with its callers' batches among its shapes). **Rect's
-equation** was the other (6.3% held out since that retune, 2.7% before its powers were rounds on
-the batch) until it went on 2026-12-01 with rect's block length on a network. What is known of
-each is in "What is left", 19 (k and l); neither is being looked into,
+**None is marked since 2026-12-01.** The two that were went with their equations that day:
+**the FFT batch's price past its pool gate**, which read at the line (5.3% and 4.9%; 5.6% in the
+retune of 2026-11-20, with its callers' batches among its shapes), with the batch's equations,
+and **rect's equation** (6.3% held out since that retune, 2.7% before its powers were rounds on
+the batch) with rect's block length on a network. What was known of each is in "What is left",
+19 (k and l); neither was being looked into,
 on the user's word of that day ("Noisy runs are acceptable for now I'm considering doing a
 substantial overhaul of the tuner"). The FFT batch's price on one thread was marked on
 2026-11-17 and is inside the line since the same day; its record is kept below. The other records are kept so that what was tried isn't tried

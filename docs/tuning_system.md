@@ -155,7 +155,7 @@ where the old x86 ratio put it). Section `batch`'s are all the M1's (thorough, 2
 swept `static_ntt` included; the M1 ran on them as well until its preset took a `batch` section
 on 2026-11-20.
 `batch.fft_par`, the FFT batch's pool gate, and the equations of the engines on the pool
-(`fft_pool_*`, `ntt_side_*`) came later the same day (version 4), from the M1's thorough tune of
+(`fft_pool_*`, `ntt_side_*`; every equation of the section went on 2026-12-01) came later the same day (version 4), from the M1's thorough tune of
 the section with them; the FFT batch's five prices by odd part (`fft_transform_o*`), its two
 prices a point (`fft_point_in`, `fft_point_out`) and its price past the gate as the lesser of
 two (`fft_pool_wait`) are versions 5 and 6, from the M1's thorough tune of 2026-11-17. Version 8
@@ -260,7 +260,6 @@ cargo tune rect --net [--level L] [--analyze] [--timings FILE]
 cargo tune rect --net --collect FILE [--level L]
 cargo tune batch --net [--level L] [--analyze] [--timings FILE]
 cargo tune batch --net --collect FILE [--level L]
-cargo tune batch --net --teach [--level L]
 cargo tune division --net [--level L] [--analyze] [--timings FILE]
 cargo tune division --net --collect FILE [--level L]
 cargo tune list [SECTION]
@@ -310,10 +309,9 @@ cargo tune status [--file FILE]
 - **`batch --net`** is `series --net` for the batch's pick network (`batch_pick.net`,
   `sections/batch_net.rs`): the council on the batch section's form sets but the one product
   (its family, the family's windows, and its callers' batches as they hand them), longest inputs
-  of 64 to 8,192, 16,384 or 32,768 limbs by level, charged against the equations' picks.
-  `--collect`, `--timings` and `--analyze` are the series'. **`batch --net --teach`** trains the
-  network to the equations' prices with nothing timed (the default until a tune), to
-  `target/tuning/batch_pick_net.in`. Every network's loop is `tuner/council.rs`'s: a stack gives
+  of 64 to 8,192, 16,384 or 32,768 limbs by level, charged against the live network's picks.
+  `--collect`, `--timings` and `--analyze` are the series'. (`--teach`, which trained the network
+  to the batch's equations with nothing timed, went with them on 2026-12-01.) Every network's loop is `tuner/council.rs`'s: a stack gives
   its candidates, its ways (`Stack::WAYS`, as many as it has), its timing and its reference
   (`council::Stack`).
 - **`list`** every knob with its kind, range and live value. **`status`** the layers a build
@@ -397,19 +395,17 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
    and it stays where a probe put it.
 3. *Solve*: `nalgebra`'s SVD on relative error (`fit::solve`, through `fit::fit_named`). Every
    equation is linear in its constants. `fit_split` solves without the held-out shapes for the rms
-   that is judged, then on all of them for the constants written. One price is the lesser of two
-   such equations, the FFT batch's past its pool gate (`mul.md`, "The pool in the equations"):
-   `sections/batch.rs`'s `fit_lesser` fits each to the shapes it is the lesser for, in turn,
-   until no shape changes sides, and judges the lesser on the held-out shapes under constants
-   found without them.
+   that is judged, then on all of them for the constants written. (One price was the lesser of
+   two such equations, the FFT batch's past its pool gate, fitted each to the shapes it is the
+   lesser for in turn, until the batch's equations went on 2026-12-01.)
 4. *A term that solves negative isn't needed*: it is left out at 0 and the rest solved again
    (`solve_nonneg`). It rejects nothing.
 5. *A fit takes the shapes its equation is read for.* A dispatcher's equations aren't read where
    its table names an algorithm, so a tune fits twice from one set of timings: once to measure the
    tables under, then on what the tables leave (a section's `late` phase). An equation that is also
-   a price inside other equations (schoolbook's, `hi_mul_buf`'s, Knuth's) keeps every shape. The
-   FFT batch's equations take the two sides of its pool gate, which the section sweeps first; the
-   one-thread one starts at transforms of more than 128 points (the user's say, 2026-11-17): the
+   a price inside other equations (schoolbook's, Knuth's) keeps every shape. The
+   FFT batch's equations took the two sides of its pool gate, which the section swept first (until
+   2026-12-01); the one-thread one started at transforms of more than 128 points (the user's say, 2026-11-17): the
    pick reads it under that too, where the batch takes 3 to 10 times term by term's time and no
    smooth form follows its own. A call with windows is priced on other shapes than one in full
    (a product read as its high product, a transform of the cut inputs), so term by term's fit,
@@ -539,7 +535,7 @@ base ─► mul ─► div ─► sqrt ─────────────�
 ```
 
 The tuner runs base (x86 only), mul, batch, batch_pick, div, div_pick, sqrt, bin_split,
-rect_len, series, theta, agm, exp, ln. `batch` reads mul's equations, and binary splitting's
+rect_len, series, theta, agm, exp, ln. `batch`'s sweeps time mul's products, and binary splitting's
 dynamic merges read its dispatcher; `batch_pick` (the batch's network alone) is timed under
 `batch`'s floors and engines, `div_pick` under `div`'s tables, and `rect_len` (rect's block
 length network) under the batch's, before the series, whose table and network time rect at its

@@ -95,13 +95,10 @@ const USAGE: &str = "usage: cargo tune <command>
                        a council trained on the batch section's form sets timed over the level's
                        range (longest inputs to 8,192, 16,384 or 32,768 limbs), grown where it
                        splits, and one network copying its vote; the time its picks lose against
-                       the equations' on held-out and unseen batches. --analyze, --timings: as
+                       the live network's on held-out and unseen batches. --analyze, --timings: as
                        for the series
   batch --net --collect FILE [--level L]
                        time every batch of the level's range into FILE for --timings to read
-  batch --net --teach [--level L]
-                       the network trained to the equations' prices with nothing timed, to
-                       target/tuning/batch_pick_net.in: the default until a tune
   list [SECTION]       every knob: kind, valid range, live value
   status [--file FILE] the layers a build of this checkout resolves (the target's preset, then
                        this machine's file) and which supplies each section; with --file, that
@@ -112,7 +109,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 // The flags that take no value; every other `--flag` is followed by one.
-const SWITCHES: [&str; 7] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net", "--teach"];
+const SWITCHES: [&str; 6] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net"];
 
 fn switch(args: &[String], name: &str) -> bool {
     debug_assert!(SWITCHES.contains(&name), "`positional` must know {name} takes no value");
@@ -228,10 +225,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Err("batch: only `batch --net ...` (the section is tuned by `tune batch`, its network by `tune batch_pick`)".into());
             }
             measure::settle_counts();
-            if switch(rest, "--teach") {
-                sections::batch_net::teach(level)?;
-                return Ok(());
-            }
             match flag(rest, "--collect") {
                 Some(file) => sections::batch_net::collect(level, &PathBuf::from(file))?,
                 None => sections::batch_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,

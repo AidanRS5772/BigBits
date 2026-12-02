@@ -1,5 +1,5 @@
-//! Section `mul`: the schoolbook kernels' equations (the full product's, the high product's
-//! two), fitted where each competes; `mul.kara`, the schoolbook-against-Karatsuba table,
+//! Section `mul`: the schoolbook kernel's equation (the full product's), fitted where it
+//! competes; `mul.kara`, the schoolbook-against-Karatsuba table,
 //! measured (`kara_table`); and under it recursive Karatsuba's and the FFT's equations, which
 //! `mul_dyn` compares past the table, with the one-input cutoffs as sweeps (`tune_late`).
 
@@ -12,7 +12,7 @@ use crate::tuning::tuner::sweep::{cutoff_sweep, dense_around, geo, geo_to, ints,
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::utils::mul::{
     chunking_karatsuba_cost, karatsuba_entry_static, karatsuba_sqr_entry_static, ntt_entry_static, ntt_sqr_entry_static, fft_entry,
-    fft_mul_size, fft_sqr_entry, fft_transform_work, hi_mul_buf_by_rows, hi_mul_buf_cols, hi_window_products, karatsuba_cost,
+    fft_mul_size, fft_sqr_entry, fft_transform_work, karatsuba_cost,
     karatsuba_entry_dyn, karatsuba_sqr_core, karatsuba_sqr_entry_dyn, mul_buf, school_at, sqr_buf,
 };
 use std::hint::black_box;
@@ -156,38 +156,6 @@ pub fn tune(level: Level) -> Vec<Tuned> {
             })
         },
     );
-    // hi_mul_buf's two kernels, each forced on windows of l limbs by an operand of 2 limbs to the
-    // window: the window's limb products, a term a row (rows kernel) or a column, and a shift. The
-    // columns kernel to a third past `mul.hi_mul_row`: a wider range fits it worse where it runs.
-    let cols_to = (4 * crate::tuning::k::mul::hi_mul_row() / 3).clamp(16, 256);
-    let windows = |from: f64, to: f64| {
-        Design::of(0, n, (from, to), (1.0, 2.0), |l, y| {
-            let l = l.round() as usize;
-            Some((l, ((2.0 * (l as f64 / 2.0).powf(y.log2())).round() as usize).clamp(2, l)))
-        })
-    };
-    let window = |f: Mul| {
-        move |(l, s): (usize, usize), pass: usize| binary(format!("hi window {l}x{s}"), f, pad(l, l as u64 * 73, pass), pad(s, s as u64 * 79, pass), pad(l, 37, pass))
-    };
-    fit_lin(
-        level,
-        &mut out,
-        &["hi_rows_scale", "hi_rows_row", "hi_rows_shift"],
-        "hi_mul_buf_by_rows, windows of 12-342 limbs by 2 limbs to the window; W = its limb products, s, 1",
-        &windows(12.0, 342.0),
-        |(l, s)| vec![hi_window_products(l as f64, s as f64), s as f64, 1.0],
-        window(hi_mul_buf_by_rows),
-    );
-    fit_lin(
-        level,
-        &mut out,
-        &["hi_cols_scale", "hi_cols_col", "hi_cols_shift"],
-        &format!("hi_mul_buf_cols, windows of 2-{cols_to} limbs by 2 limbs to the window; W = its limb products, l, 1"),
-        &windows(2.0, cols_to as f64),
-        |(l, s)| vec![hi_window_products(l as f64, s as f64), l as f64, 1.0],
-        window(hi_mul_buf_cols),
-    );
-
     // mul.karatsuba_sqr, a sweep: sqr_buf against one level over sqr_buf leaves, 40 to 140 limbs.
     let sizes: Vec<usize> = (40..=140).collect();
     let saved = crate::tuning::snapshot();

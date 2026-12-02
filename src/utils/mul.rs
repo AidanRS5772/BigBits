@@ -3121,100 +3121,6 @@ impl MulEq {
     }
 }
 
-/// The limb products hi_mul_buf makes for a window of l limbs of an l x s product (2 <= s <= l):
-/// every column of the window, and the two guard columns below it, which carry into it. The
-/// s - 3 columns below those, (s - 2)(s - 3) / 2 products, are the triangle it skips. (For a
-/// short side past the window the kernels read only its top l limbs' worth: s = l.)
-pub fn hi_window_products(l: f64, s: f64) -> f64 {
-    l * s - (s - 2.0) * (s - 3.0) / 2.0
-}
-
-/// The limb products hi_mul_buf makes for an la x lb product read from its limb `from` up: every
-/// column from two under it, its guard columns. `hi_window_products(l, s)` is this at
-/// `from` = s - 1, an l x s product's window of l limbs.
-pub fn hi_products(la: usize, lb: usize, from: usize) -> f64 {
-    // Less its lowest m columns': the pairs i < la, j < lb with i + j < m.
-    let m = from.saturating_sub(2);
-    let below = |x: usize| x as f64 * (x as f64 + 1.0) / 2.0;
-    let low = below(m) - below(m.saturating_sub(la)) - below(m.saturating_sub(lb))
-        + below(m.saturating_sub(la + lb));
-    (la * lb) as f64 - low
-}
-
-/// The multiplications hi_sqr_buf makes for an n-limb square read from its limb `from` up: of
-/// each column's limb products, the ones off the diagonal once (they are doubled), and the
-/// square on the diagonal that a column of even index has.
-pub fn hi_sqr_products(n: usize, from: usize) -> f64 {
-    let low = from.saturating_sub(2);
-    let squares = n.saturating_sub(low.div_ceil(2)) as f64;
-    (hi_products(n, n, from) + squares) / 2.0
-}
-
-/// The fitted runtime equation of `hi_mul_buf`, the high product of windows within
-/// `mul.dyn_partial_mul` limbs (knobs `mul.hi_rows_*` and `mul.hi_cols_*`: a kernel's price
-/// belongs to the kernel). Its two kernels do
-/// the same `hi_window_products` and differ in what their fixed cost attaches to: the rows
-/// kernel takes a pass a limb of the shorter operand, the columns kernel a column a limb of the
-/// window. Read once per decision by what prices a high product (the series' equations).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HiEq {
-    /// hi_mul_buf_by_rows: scale W + row s + shift, as [scale, row, shift].
-    pub rows: [f64; 3],
-    /// hi_mul_buf_cols: scale W + col l + shift, as [scale, col, shift].
-    pub cols: [f64; 3],
-    /// `mul.hi_mul_row`: windows of up to this many limbs go by columns.
-    pub row: f64,
-}
-
-impl HiEq {
-    pub fn read() -> Self {
-        HiEq {
-            rows: [
-                k::mul::hi_rows_scale(),
-                k::mul::hi_rows_row(),
-                k::mul::hi_rows_shift(),
-            ],
-            cols: [
-                k::mul::hi_cols_scale(),
-                k::mul::hi_cols_col(),
-                k::mul::hi_cols_shift(),
-            ],
-            row: k::mul::hi_mul_row() as f64,
-        }
-    }
-
-    /// Whether a window of l limbs (a mean over several, so not whole) goes by rows.
-    pub fn by_rows(&self, l: f64) -> bool {
-        l > self.row
-    }
-
-    /// hi_mul_buf's predicted ns for a window of l limbs by an operand of s (clipped to the
-    /// window).
-    pub fn ns(&self, l: f64, s: f64) -> f64 {
-        let s = s.min(l);
-        let (rows, w) = (self.by_rows(l), hi_window_products(l, s));
-        let [a, b, c] = if rows { self.rows } else { self.cols };
-        a * w + b * if rows { s } else { l } + c
-    }
-
-    /// `ns` as a polynomial in the window, [q2, q1, q0] of q2 l^2 + q1 l + q0, for the kernel
-    /// `rows` names and an operand of x limbs that the window holds `whole`, or that is clipped
-    /// to it (s = l): what a sum over many windows is taken from in closed form.
-    pub fn poly(&self, rows: bool, whole: bool, x: f64) -> [f64; 3] {
-        let [a, b, c] = if rows { self.rows } else { self.cols };
-        if !whole {
-            // W = l^2 - (l - 2)(l - 3) / 2, and the term a row or a column is in l either way.
-            return [a / 2.0, 2.5 * a + b, c - 3.0 * a];
-        }
-        let cut = (x - 2.0) * (x - 3.0) / 2.0;
-        if rows {
-            [0.0, a * x, b * x + c - a * cut]
-        } else {
-            [0.0, a * x + b, c - a * cut]
-        }
-    }
-}
-
 // mul_dyn's choice for l >= s. The table decides small products before the equations are read
 // (constants in a normal build, eleven live values in a tune build).
 pub fn dyn_dispatch(l: usize, s: usize) -> MulDynDispatch {
@@ -3264,8 +3170,7 @@ fn dyn_large_dispatch(l: usize, s: usize, eq: &MulEq) -> MulDynDispatch {
 }
 
 // dyn_large_dispatch with the ns it compared: the choice, and the lesser of the two equations,
-// which is `MulEq::mul_ns` there. For a price that follows the choice (the batch dispatcher's),
-// at one evaluation of the equations.
+// which is `MulEq::mul_ns` there.
 #[inline(always)]
 fn dyn_large_priced(l: usize, s: usize, eq: &MulEq) -> (MulDynDispatch, f64) {
     let (kara, fft) = (eq.kara_ns(l, s), eq.fft_ns(l, s));
@@ -7951,62 +7856,17 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
     Ok(done)
 }
 
-/// The fitted runtime equations the dynamic batch dispatcher compares (knobs `batch.*`): each
-/// path's time in ns, in its own form, with constants fitted to its own timings by `cargo tune`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BatchEq {
-    /// sqr_buf: scale n^2 + row n + shift.
-    pub sqr_school: [f64; 3],
-    /// karatsuba_sqr_entry_dyn: scale n^log2(3) + school n^2.
-    pub sqr_kara: [f64; 2],
-    /// fft_sqr_entry: ns per unit of fft_transform_work at its transform size.
-    pub sqr_fft: f64,
-    /// hi_sqr_buf by rows, then by columns: scale W + row r + shift and scale W + col l + shift,
-    /// for W its multiplications (`hi_sqr_products`), r the rows that reach the window and l the
-    /// window's limbs.
-    pub hi_sqr: [[f64; 3]; 2],
-    /// ntt_entry_dyn and ntt_sqr_entry_dyn: ns a point a stage, as ntt_stages counts them (radix
-    /// 2, 3 and 5, and radix 2 in a power-of-two size).
-    pub ntt: [[f64; 4]; 2],
-    /// Term by term, past its products: ns a limb of a product used at a whole-limb shift, and at
-    /// one with bits; a distinct product; and a call.
-    pub terms: [f64; 4],
-    /// The FFT batch on one thread: ns per unit of a transform's n log2 n at each odd part of its
-    /// size (FFT_ODD_PARTS, in order), a point of an input's transform and of an output's
-    /// outside the transform, a point more a shifted term, a term, and a call.
-    pub fft: [f64; 10],
-    /// The FFT batch with its stages side by side: ns per unit of work of a stage's first
-    /// transform, a point of an input's transform handed to the pool, a point a term, a task
-    /// handed over, and a call.
-    pub fft_pool: [f64; 5],
-    /// What the pool adds to a batch it doesn't speed up: ns over the one-thread price
-    /// (batch_fft_pool_ns).
-    pub fft_pool_wait: f64,
-    /// The NTT batch: ns a point a stage of a transform the call waits for in turn, as ntt_stages
-    /// counts them, and of one that runs beside another; a point a term, a point more a shifted
-    /// term, a coefficient an output, and a call.
-    pub ntt_batch: [f64; 12],
-}
-
-/// Everything the dynamic batch dispatcher reads, once a call: its own equations, the products'
-/// (`MulEq`, `mul.kara`, and `HiEq` for a product read as a window), the square's cutoffs
-/// (`mul.karatsuba_sqr`, `mul.fft_sqr`), the high products' (`hi_alg`'s), and its engines' pool
-/// gates.
+/// Everything the dynamic batch dispatcher reads, once a call: the high products' window
+/// cutoffs (a guarded product's guard limbs are term by term's passes), its engines' pool gates,
+/// its floors and its network. (Its fitted equations went on 2026-12-01: nothing read them but
+/// the tuner's baseline once rect's block length was a network's.)
 #[derive(Debug, Clone, Copy)]
 pub struct BatchKnobs<'a> {
-    pub eq: BatchEq,
-    pub mul: MulEq,
-    pub kara: &'a crate::tuning::table::Table2,
-    pub sqr: (usize, usize),
-    /// hi_mul_buf's equation.
-    pub hi: HiEq,
-    /// `mul.hi_sqr_row`: hi_sqr_buf's windows of up to this many limbs go by columns.
-    pub hi_sqr_row: usize,
     /// `mul.dyn_partial_mul` and `mul.dyn_partial_sqr`: a window past it is a guarded product.
     pub partial: (usize, usize),
     /// The engines' pool gates: `batch.fft_par` (points handed to the pool) and `mul.ntt_par`.
     pub par: (usize, usize),
-    /// `batch.terms_to`: the floor under which a component goes term by term unpriced
+    /// `batch.terms_to`: the floor under which a component goes term by term undecided
     /// (batch_terms_at).
     pub terms_to: usize,
     /// `batch.sparse_to`: that floor for a component with at most half as many terms as
@@ -8016,26 +7876,8 @@ pub struct BatchKnobs<'a> {
     pub net: &'a [f32],
 }
 
-/// The three primes' transforms for n coefficients as points times stages: of radix 2, 3 and 5,
-/// and last of radix 2 in a power-of-two size, priced apart: `ntt` has no odd split to hand
-/// such a size's parts to the pool, and `ntt_2` runs every stage over the whole buffer.
-pub fn ntt_stages(n: usize) -> [f64; 4] {
-    let mut stages = [0.0; 4];
-    for size in ntt_sizes(n) {
-        let mut rest = size;
-        for (i, radix) in NTT_RADIX.iter().enumerate() {
-            let sum = &mut stages[if size.is_power_of_two() { 3 } else { i }];
-            while rest % radix == 0 {
-                rest /= radix;
-                *sum += size as f64;
-            }
-        }
-    }
-    stages
-}
-
-/// What a component's shape gives its transform equations: the inputs transformed, the outputs,
-/// the terms, and the terms shifted by whole digits.
+/// What a component's shape gives its transform: the inputs transformed, the outputs, the terms,
+/// and the terms shifted by whole digits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchCounts {
     pub used: usize,
@@ -8077,195 +7919,39 @@ impl BatchCounts {
     }
 }
 
-fn dot<const K: usize>(prices: &[f64; K], work: [f64; K]) -> f64 {
-    prices.iter().zip(work).map(|(c, w)| c * w).sum()
-}
-
 impl BatchKnobs<'static> {
     pub fn read() -> Self {
-        use k::batch as b;
         BatchKnobs {
-            eq: BatchEq {
-                sqr_school: [
-                    b::sqr_school_scale(),
-                    b::sqr_school_row(),
-                    b::sqr_school_shift(),
-                ],
-                sqr_kara: [b::sqr_kara_scale(), b::sqr_kara_school()],
-                sqr_fft: b::sqr_fft_scale(),
-                hi_sqr: [
-                    [b::hi_sqr_rows_scale(), b::hi_sqr_rows_row(), b::hi_sqr_rows_shift()],
-                    [b::hi_sqr_cols_scale(), b::hi_sqr_cols_col(), b::hi_sqr_cols_shift()],
-                ],
-                ntt: [
-                    [b::ntt_mul_r2(), b::ntt_mul_r3(), b::ntt_mul_r5(), b::ntt_mul_pow2()],
-                    [b::ntt_sqr_r2(), b::ntt_sqr_r3(), b::ntt_sqr_r5(), b::ntt_sqr_pow2()],
-                ],
-                terms: [b::terms_add(), b::terms_add_mul(), b::terms_product(), b::terms_call()],
-                fft: [
-                    b::fft_transform_o1(),
-                    b::fft_transform_o3(),
-                    b::fft_transform_o5(),
-                    b::fft_transform_o7(),
-                    b::fft_transform_o9(),
-                    b::fft_point_in(),
-                    b::fft_point_out(),
-                    b::fft_shifted(),
-                    b::fft_term(),
-                    b::fft_call(),
-                ],
-                fft_pool: [
-                    b::fft_pool_lead(),
-                    b::fft_pool_in(),
-                    b::fft_pool_term(),
-                    b::fft_pool_handed(),
-                    b::fft_pool_call(),
-                ],
-                fft_pool_wait: b::fft_pool_wait(),
-                ntt_batch: [
-                    b::ntt_transform_r2(),
-                    b::ntt_transform_r3(),
-                    b::ntt_transform_r5(),
-                    b::ntt_transform_pow2(),
-                    b::ntt_side_r2(),
-                    b::ntt_side_r3(),
-                    b::ntt_side_r5(),
-                    b::ntt_side_pow2(),
-                    b::ntt_term(),
-                    b::ntt_shifted(),
-                    b::ntt_coef(),
-                    b::ntt_call(),
-                ],
-            },
-            mul: MulEq::read(),
-            kara: k::mul::kara(),
-            sqr: (k::mul::karatsuba_sqr(), k::mul::fft_sqr()),
-            hi: HiEq::read(),
-            hi_sqr_row: k::mul::hi_sqr_row(),
             partial: (k::mul::dyn_partial_mul(), k::mul::dyn_partial_sqr()),
-            par: (b::fft_par(), k::mul::ntt_par()),
-            terms_to: b::terms_to(),
-            sparse_to: b::sparse_to(),
+            par: (k::batch::fft_par(), k::mul::ntt_par()),
+            terms_to: k::batch::terms_to(),
+            sparse_to: k::batch::sparse_to(),
             net: k::batch_pick::net(),
         }
     }
 }
 
 impl BatchKnobs<'_> {
-    /// sqr_dyn's predicted ns for n limbs: the equation of the tier it takes.
-    pub fn sqr_ns(&self, n: usize) -> f64 {
-        let (nf, eq) = (n as f64, &self.eq);
-        match dyn_sqr_dispatch_at(n, self.sqr.0, self.sqr.1) {
-            DynSqrDispatch::School => dot(&eq.sqr_school, [nf * nf, nf, 1.0]),
-            DynSqrDispatch::Karatsuba => {
-                eq.sqr_kara[0] * karatsuba_cost(n, n) + eq.sqr_kara[1] * nf * nf
-            }
-            DynSqrDispatch::FFT => eq.sqr_fft * fft_transform_work(fft_sqr_size(n)),
-            DynSqrDispatch::NTT => dot(&eq.ntt[1], ntt_stages(2 * n - 1)),
-        }
-    }
-
-    /// mul_dyn's predicted ns for l x s, either order: the equation of the algorithm it takes,
-    /// which is the NTT's past the FFT's limit, where `MulEq` has no price.
-    pub fn mul_ns(&self, l: usize, s: usize) -> f64 {
-        let (l, s) = if l >= s { (l, s) } else { (s, l) };
-        if s == 0 {
-            return 0.0;
-        }
-        // (`MulEq::mul_ns` by mul_dyn's own tiers, each equation read once.)
-        match dyn_small_dispatch(l, s, self.kara) {
-            Some(_) => self.mul.school_ns(l, s),
-            None => match dyn_large_priced(l, s, &self.mul) {
-                (MulDynDispatch::NTT, _) => dot(&self.eq.ntt[0], ntt_stages(l + s - 1)),
-                (_, ns) => ns,
-            },
-        }
-    }
-
-    /// hi_mul_dyn's predicted ns for l x s read from the product's limb `from` up (0: the whole
-    /// product, mul_dyn's): the equation of the algorithm it takes (`hi_alg`). hi_mul_buf's is
-    /// its own, at the limb products it makes for this window (`hi_products`); the guarded
-    /// product's is mul_dyn's for the operands' top limbs, and a pass for each guard limb.
-    pub fn hi_mul_ns(&self, l: usize, s: usize, from: usize) -> f64 {
-        let (ns, guards) = self.hi_mul_parts(l, s, from);
-        ns + self.eq.terms[1] * guards
-    }
-
-    // hi_mul_ns as term by term's equation takes it: its ns but for the guard limbs' passes, and
-    // the limbs those passes cover, which are priced with the passes that have bits.
-    fn hi_mul_parts(&self, l: usize, s: usize, from: usize) -> (f64, f64) {
-        let (l, s) = if l >= s { (l, s) } else { (s, l) };
-        let window = (l + s - 1).saturating_sub(from);
-        match hi_alg(l + s - 1, window, self.partial.0) {
-            HiAlg::Full => (self.mul_ns(l, s), 0.0),
-            HiAlg::School => {
-                let rows = self.hi.by_rows(window as f64);
-                let [scale, each, shift] = if rows { self.hi.rows } else { self.hi.cols };
-                let count = if rows { s.min(window) } else { window };
-                (scale * hi_products(l, s, from) + each * count as f64 + shift, 0.0)
-            }
-            HiAlg::Guarded => {
-                let (lc, sc) = (l.min(window), s.min(window));
-                let guards = (l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc;
-                (self.mul_ns(lc, sc), guards as f64)
-            }
-        }
-    }
-
-    /// hi_sqr_dyn's predicted ns for an n-limb square read from its limb `from` up, as
-    /// [`BatchKnobs::hi_mul_ns`] for a product.
-    pub fn hi_sqr_ns(&self, n: usize, from: usize) -> f64 {
-        let (ns, guards) = self.hi_sqr_parts(n, from);
-        ns + self.eq.terms[1] * guards
-    }
-
-    // hi_sqr_ns in hi_mul_parts' two parts.
-    fn hi_sqr_parts(&self, n: usize, from: usize) -> (f64, f64) {
-        let window = (2 * n - 1).saturating_sub(from);
-        match hi_alg(2 * n - 1, window, self.partial.1) {
-            HiAlg::Full => (self.sqr_ns(n), 0.0),
-            HiAlg::School => {
-                let rows = window > self.hi_sqr_row;
-                let [scale, each, shift] = self.eq.hi_sqr[!rows as usize];
-                let count = if rows { n.min(window) } else { window };
-                (scale * hi_sqr_products(n, from) + each * count as f64 + shift, 0.0)
-            }
-            HiAlg::Guarded => {
-                let core = n.min(window);
-                let guards = 2 * (n - core).min(HI_MUL_GUARD_LIMBS) * core;
-                (self.sqr_ns(core), guards as f64)
-            }
-        }
-    }
-
-    // Term by term as its equation counts it, for the outputs `which` selects, each computed from
-    // its limb `floor` up (batch_terms): the ns of its distinct products, each once at its high
-    // product's price, and what `BatchEq::terms` prices: the limbs of the passes at whole-limb
-    // shifts and at shifts with bits, the products, and the call. A pass covers the limbs its
-    // output reads; the output a product is made in (batch_direct) has none. A guarded high
-    // product's guard limbs are counted with the passes that have bits.
-    pub(crate) fn terms_parts_of<const I: usize, const O: usize>(
+    // Term by term's work as the network counts it, for the outputs `which` selects, each
+    // computed from its limb `floor` up (batch_terms): the limbs of the passes at whole-limb
+    // shifts and at shifts with bits, the distinct products, and the call. A pass covers the
+    // limbs its output reads; the output a product is made in (batch_direct) has none. A guarded
+    // high product's guard limbs are counted with the passes that have bits.
+    pub(crate) fn terms_counts_of<const I: usize, const O: usize>(
         &self,
         forms: &[Form<I>; O],
         lens: &[usize; I],
         which: &[bool; O],
         floor: &[usize; O],
-    ) -> (f64, [f64; 4]) {
-        let (mut products, mut passes, mut fresh) = (0.0, [0.0; 4], *which);
+    ) -> [f64; 4] {
+        let (mut passes, mut fresh) = ([0.0; 4], *which);
         for a in (0..I).filter(|&a| lens[a] != 0) {
             for b in (a..I).filter(|&b| lens[b] != 0) {
                 let full = lens[a] + lens[b];
                 let Some((uses, from)) = batch_uses(forms, (a, b), full, which, floor) else {
                     continue;
                 };
-                let (ns, guards) = match (a == b, from) {
-                    (true, 0) => (self.sqr_ns(lens[a]), 0.0),
-                    (false, 0) => (self.mul_ns(lens[a], lens[b]), 0.0),
-                    (true, _) => self.hi_sqr_parts(lens[a], from),
-                    (false, _) => self.hi_mul_parts(lens[a], lens[b], from),
-                };
-                products += ns;
-                passes[1] += guards;
+                passes[1] += self.guards(a == b, (lens[a], lens[b]), from);
                 (passes[2], passes[3]) = (passes[2] + 1.0, 1.0);
                 let direct = batch_direct(&uses, &fresh, from);
                 for k in 0..O {
@@ -8279,33 +7965,32 @@ impl BatchKnobs<'_> {
                 }
             }
         }
-        (products, passes)
+        passes
     }
 
-    /// Term by term's predicted ns for a batch in full.
-    pub fn terms_ns<const I: usize, const O: usize>(
-        &self,
-        forms: &[Form<I>; O],
-        lens: &[usize; I],
-    ) -> f64 {
-        self.terms_ns_of(forms, lens, &[true; O], &[0; O])
-    }
-
-    // terms_ns for the outputs `which` selects, from their floors: terms_parts_of at the
-    // equation's prices.
-    fn terms_ns_of<const I: usize, const O: usize>(
-        &self,
-        forms: &[Form<I>; O],
-        lens: &[usize; I],
-        which: &[bool; O],
-        floor: &[usize; O],
-    ) -> f64 {
-        self.terms_ns_from(self.terms_parts_of(forms, lens, which, floor))
-    }
-
-    // Term by term's ns from terms_parts_of's products' price and passes.
-    fn terms_ns_from(&self, (products, passes): (f64, [f64; 4])) -> f64 {
-        products + dot(&self.eq.terms, passes)
+    // The guard limbs of an la x lb product (a square of la limbs where `square`) read from its
+    // limb `from` up: a guarded high product's (`hi_alg`), none for a product in full or a
+    // schoolbook window.
+    fn guards(&self, square: bool, (la, lb): (usize, usize), from: usize) -> f64 {
+        if from == 0 {
+            return 0.0;
+        }
+        if square {
+            let window = (2 * la - 1).saturating_sub(from);
+            return match hi_alg(2 * la - 1, window, self.partial.1) {
+                HiAlg::Guarded => (2 * (la - la.min(window)).min(HI_MUL_GUARD_LIMBS) * la.min(window)) as f64,
+                _ => 0.0,
+            };
+        }
+        let (l, s) = if la >= lb { (la, lb) } else { (lb, la) };
+        let window = (l + s - 1).saturating_sub(from);
+        match hi_alg(l + s - 1, window, self.partial.0) {
+            HiAlg::Guarded => {
+                let (lc, sc) = (l.min(window), s.min(window));
+                ((l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc) as f64
+            }
+            _ => 0.0,
+        }
     }
 }
 
@@ -8317,88 +8002,6 @@ pub fn batch_fft_counts<const I: usize, const O: usize>(
 ) -> (usize, BatchCounts) {
     let (m, live) = (find_fft_size(shape.digits as usize) / 2, BatchLive::new(forms, lens));
     (m, BatchCounts::of(shape, &live, batch_slots(&live).1, &FFT_DIGITS))
-}
-
-/// The FFT batch's work on one thread, as `BatchEq::fft` prices it: its transforms' n log2 n
-/// under the price of their size's odd part (not FFT_ODD_COST's ratios: a batch's transforms
-/// under its gate are small, where an odd factor costs more); the points of the inputs'
-/// transforms and of the outputs'; a point a shifted term; its terms; and the call.
-pub fn batch_fft_parts(m: usize, c: &BatchCounts) -> [f64; 10] {
-    let points = m as f64;
-    let odd = m >> m.trailing_zeros();
-    let mut parts = [0.0; 10];
-    // (A size of another odd part is not one find_fft_size gives.)
-    parts[FFT_ODD_PARTS.iter().position(|&o| o == odd).unwrap_or(0)] =
-        c.transforms() as f64 * points * points.log2();
-    parts[5] = c.used as f64 * points;
-    parts[6] = c.outs as f64 * points;
-    parts[7] = c.shifted as f64 * points;
-    parts[8] = c.terms as f64;
-    parts[9] = 1.0;
-    parts
-}
-
-/// The FFT batch's work with its stages side by side, as `BatchEq::fft_pool` prices it: the two
-/// stages' first transforms (a stage lasts as long as its first), a point of each input's
-/// transform handed to the pool (its spectrum is read on other cores), a point a term, the tasks
-/// handed over, and the call.
-pub fn batch_fft_pool_parts(m: usize, c: &BatchCounts) -> [f64; 5] {
-    let (points, work) = (m as f64, fft_transform_work(m));
-    [
-        2.0 * work,
-        c.used.saturating_sub(1) as f64 * points,
-        c.terms as f64 * points,
-        c.handed() as f64,
-        1.0,
-    ]
-}
-
-/// The FFT batch's predicted ns past its pool gate: the lesser of its one-thread price and
-/// `fft_pool_wait`, and its side-by-side price. The calling thread takes tasks until none is
-/// left (each_task), so a batch its helpers wake too late for runs as on one thread and then
-/// waits for them to have run; the side-by-side equation alone prices such a batch high.
-pub fn batch_fft_pool_ns(eq: &BatchEq, m: usize, c: &BatchCounts) -> f64 {
-    let alone = dot(&eq.fft, batch_fft_parts(m, c)) + eq.fft_pool_wait;
-    alone.min(dot(&eq.fft_pool, batch_fft_pool_parts(m, c)))
-}
-
-/// A shape's batch on the NTT: its counts.
-pub fn batch_ntt_counts<const I: usize, const O: usize>(
-    shape: &BatchShape<I, O>,
-    forms: &[Form<I>; O],
-    lens: &[usize; I],
-) -> BatchCounts {
-    let live = BatchLive::new(forms, lens);
-    BatchCounts::of(shape, &live, batch_slots(&live).1, &NTT_DIGITS)
-}
-
-/// The NTT batch's work over `span` limbs, as `BatchEq::ntt_batch` prices it: the stages
-/// (ntt_stages) of the transforms the call waits for in turn and of those beside them (past
-/// `ntt_par` it waits for one a stage; under it, for every one), a point a term, a point a
-/// shifted term, a coefficient an output, and the call.
-pub fn batch_ntt_parts(span: usize, c: &BatchCounts, ntt_par: usize) -> [f64; 12] {
-    let points = ntt_sizes(span).into_iter().sum::<usize>() as f64;
-    let (path, side) = match span > ntt_par {
-        true => (2, c.handed()),
-        false => (c.transforms(), 0),
-    };
-    let stages = ntt_stages(span);
-    let [p2, p3, p5, pp] = stages.map(|s| path as f64 * s);
-    let [s2, s3, s5, sp] = stages.map(|s| side as f64 * s);
-    [
-        p2,
-        p3,
-        p5,
-        pp,
-        s2,
-        s3,
-        s5,
-        sp,
-        c.terms as f64 * points,
-        c.shifted as f64 * points,
-        (c.outs * span) as f64,
-        1.0,
-    ]
 }
 
 /// What the dynamic dispatcher does with a component that isn't one product, and the shape its
@@ -8480,15 +8083,15 @@ fn batch_pick<const I: usize, const O: usize>(
 // What a component's ways need, worked out once: its counts as the floors read them, and past the
 // floors term by term's counts and the shapes of the shared transform (the FFT's while sound, else
 // the NTT's while sound: soundness, not a choice) and of its products apart (in full, with a sum
-// to split, on the FFT while sound). Both the pick and its price read it.
+// to split, on the FFT while sound). The pick reads it, and the tuner's facts.
 struct BatchWays<const I: usize, const O: usize> {
     longest: usize,
     used: usize,
     outs: usize,
     count: usize,
     floored: bool,
-    // Term by term: its products' price and its passes (terms_parts_of).
-    terms: (f64, [f64; 4]),
+    // Term by term's passes and products (terms_counts_of).
+    terms: [f64; 4],
     // The shared transform's pick and its counts.
     shared: Option<(BatchPick<I, O>, BatchCounts)>,
     // Products apart: its shape, the distinct products made and their limbs.
@@ -8522,11 +8125,11 @@ fn batch_ways<const I: usize, const O: usize>(
     let longest = (0..I).filter(|&i| read[i]).map(|i| live.lens[i]).max().unwrap_or(0);
     let used = read.iter().filter(|&&read| read).count();
     let floored = batch_terms_at(longest, count, used + outs, (kn.terms_to, kn.sparse_to));
-    let mut ways = BatchWays { longest, used, outs, count, floored, terms: (0.0, [0.0; 4]), shared: None, apart: None };
+    let mut ways = BatchWays { longest, used, outs, count, floored, terms: [0.0; 4], shared: None, apart: None };
     if floored {
         return ways;
     }
-    ways.terms = kn.terms_parts_of(forms, &live.lens, which, floor);
+    ways.terms = kn.terms_counts_of(forms, &live.lens, which, floor);
     let fft = batch_shape_tops(&FFT_DIGITS, tops, live, BatchSplit::Solved, FFT_BATCH_MAX_SIZE as u64);
     if fft.sound {
         ways.shared = Some((BatchPick::Fft(fft), BatchCounts::of(&fft, live, used, &FFT_DIGITS)));
@@ -8546,39 +8149,6 @@ fn batch_ways<const I: usize, const O: usize>(
         }
     }
     ways
-}
-
-// The FFT batch's price at a shape's digits and counts, as the engine will run it: on one thread
-// or side by side (fft_batch_runs_par).
-fn batch_fft_ns(kn: &BatchKnobs, digits: u64, counts: &BatchCounts) -> f64 {
-    let m = find_fft_size(digits as usize) / 2;
-    match fft_batch_runs_par(counts.handed() * m, kn.par.0) {
-        true => batch_fft_pool_ns(&kn.eq, m, counts),
-        false => dot(&kn.eq.fft, batch_fft_parts(m, counts)),
-    }
-}
-
-// Way k's price by its equation (NaN where it can't run): term by term's, the shared transform's
-// on the pool the call is on, and products apart's, which has no equation of its own: the FFT's
-// at that shape (an output a product, none shifted) and term by term's passes for the sums, with
-// one more over each product, which is copied where term by term makes it in place.
-fn batch_way_ns<const I: usize, const O: usize>(ways: &BatchWays<I, O>, kn: &BatchKnobs, k: usize) -> f64 {
-    let passes = ways.terms.1;
-    match (k, &ways.shared, &ways.apart) {
-        (0, _, _) => kn.terms_ns_from(ways.terms),
-        (1, Some((BatchPick::Fft(fft), counts)), _) => batch_fft_ns(kn, fft.digits, counts),
-        (1, Some((BatchPick::Ntt(ntt), counts)), _) => {
-            let (span, gate) = (ntt.digits as usize, kn.par.1);
-            // In turn on a pool of one thread, whatever its gate (each_task): asked past it alone.
-            let gate = if span > gate && rayon::current_num_threads() == 1 { usize::MAX } else { gate };
-            dot(&kn.eq.ntt_batch, batch_ntt_parts(span, counts, gate))
-        }
-        (2, _, Some((apart, made, limbs))) => {
-            let counts = BatchCounts { used: ways.used, outs: *made, terms: *made, shifted: 0 };
-            batch_fft_ns(kn, apart.digits, &counts) + kn.eq.terms[0] * (passes[0] + *limbs as f64) + kn.eq.terms[1] * passes[1]
-        }
-        _ => f64::NAN,
-    }
 }
 
 /// The batch's pick network's inputs (`batch_pick.net`, docs/nn_dispatch.md, "The batch"), in
@@ -8648,8 +8218,8 @@ fn batch_net_inputs<const I: usize, const O: usize>(
     let size = |v: usize| plog2(v as u64);
     let more = |v: f64| plog2(v as u64 + 1);
     x[0..3].copy_from_slice(&[size(ways.longest), size(shortest), size(sum / n.max(1))]);
-    x[3..7].copy_from_slice(&[ways.used as f32, ways.outs as f32, ways.count as f32, ways.terms.1[2] as f32]);
-    x[7..9].copy_from_slice(&[more(ways.terms.1[0]), more(ways.terms.1[1])]);
+    x[3..7].copy_from_slice(&[ways.used as f32, ways.outs as f32, ways.count as f32, ways.terms[2] as f32]);
+    x[7..9].copy_from_slice(&[more(ways.terms[0]), more(ways.terms[1])]);
     if let Some((pick, counts)) = &ways.shared {
         let (ntt, digits) = match pick {
             BatchPick::Ntt(s) => (1.0, s.digits),
@@ -8685,17 +8255,10 @@ pub(crate) struct BatchFacts {
     pub ntt: bool,
     /// The longest input the component reads.
     pub longest: usize,
-    /// Each way's price by its equation, on the pool the call is on (NaN where it can't run).
-    pub ns: [f64; 3],
 }
 
 #[cfg(any(test, feature = "tune"))]
 impl BatchFacts {
-    /// The equations' pick: the least price, the earlier way on a tie.
-    pub fn eq_pick(&self) -> usize {
-        (1..3).fold(0, |best, k| if self.ns[k] < self.ns[best] { k } else { best })
-    }
-
     /// The network's pick on a pool of `threads`.
     pub fn net_pick(&self, net: &[f32], threads: usize) -> usize {
         let mut x: [f32; BATCH_NET_IN] = self.x.as_slice().try_into().expect("the network's inputs");
@@ -8748,8 +8311,7 @@ fn batch_facts<const I: usize, const O: usize>(
         let floored = ways.floored;
         let ntt = matches!(ways.shared, Some((BatchPick::Ntt(_), _)));
         let x = if floored { Vec::new() } else { batch_net_inputs(&ways, part, floor, kn, || 1).to_vec() };
-        let ns = if floored { [f64::NAN; 3] } else { [0, 1, 2].map(|k| batch_way_ns(&ways, kn, k)) };
-        all.push(BatchFacts { x, pool: !floored && batch_net_pool(&ways, kn), can: ways.can(), floored, ntt, longest: ways.longest, ns });
+        all.push(BatchFacts { x, pool: !floored && batch_net_pool(&ways, kn), can: ways.can(), floored, ntt, longest: ways.longest });
     }
     all
 }

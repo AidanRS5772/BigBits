@@ -83,15 +83,13 @@ Every dispatcher has a pure predicate at explicit knobs (invariant 6 of `tuning_
 | Karatsuba, near-square | `a(l^e − (l − s)^e) + q·l·s`, e = log2 3 | `mul.kara_rec_*` |
 | Karatsuba, chunking (s ≤ l/2) | `a·l·s^(e−1) + q·l·s` | `mul.chunk_rec_*` |
 | FFT | `a·ρ(o)·N·log2 N` at `fft_mul_size` | `mul.fft_scale` |
-| `hi_mul_buf`, rows kernel | `scale·W + row·s + shift` | `mul.hi_rows_*` |
-| `hi_mul_buf`, columns kernel | `scale·W + col·l + shift` | `mul.hi_cols_*` |
 
 ρ(o) is `FFT_ODD_COST`, the per-point cost of the transform's odd part, hard-coded per architecture
-(x86's is unmeasured). W = `hi_window_products(l, s)` = l·s − (s − 2)(s − 3)/2, the limb products of
-the window's columns and its two guard columns. `HiEq::poly` gives the high product's equation as a
-polynomial in the window for closed-form sums; its readers are the series' equations. Schoolbook's
-and `hi_mul_buf`'s equations are prices inside other equations, so their fits keep every shape;
-Karatsuba's and the FFT's are fitted on the shapes the table doesn't give to schoolbook.
+(x86's is unmeasured). Schoolbook's equation is also a price inside division's (BZ's top block),
+so its fit keeps every shape; Karatsuba's and the FFT's are fitted on the shapes the table doesn't
+give to schoolbook. `hi_mul_buf` had an equation of its own (`HiEq`, `mul.hi_rows_*` and
+`mul.hi_cols_*`: its window's limb products, a term a row or a column, and a shift), read by the
+series' equations and the batch's prices; it went with them on 2026-12-01 (`mul` version 19).
 
 `mul.kara` on the M1: Karatsuba from 44 limbs for squares and 49 at l = 4s; every row from s = 61
 is Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` boundary. A preset
@@ -121,9 +119,9 @@ falls back to `mid_mul_buf` for a short operand past about N / 2).
 
 **Batches.** `batch_mul_dyn` cuts its inputs to what its outputs' windows need, splits the call
 into components (outputs that share no input) and sends each on its own: a single product to
-`mul_dyn` or `sqr_dyn` (`hi_mul_dyn` or `hi_sqr_dyn` for a window), and any other to shared
-transforms or term by term, whichever the fitted equations of section `batch` price lower
-(`BatchKnobs`, `batch_pick_at`). `batch_mul_static<N>` splits the same way and takes the NTT batch
+`mul_dyn` or `sqr_dyn` (`hi_mul_dyn` or `hi_sqr_dyn` for a window), and any other term by term
+under its floors and past them to shared transforms, products apart or term by term, as its
+network picks (`batch_pick.net`; `BatchKnobs`, `batch_pick_at`). `batch_mul_static<N>` splits the same way and takes the NTT batch
 from one swept span (`batch.static_ntt`, `batch_static_ntt_at`). An engine called alone still
 takes its transform whenever its own soundness predicate holds, at any size. See
 [The dispatchers](#the-dispatchers).
@@ -247,107 +245,23 @@ primes run beside one another as well. In turn, on the calling thread: the compo
 call, term by term's products and its sums, a window's last copy, everything under a gate, and
 the static engine but for its three primes.
 
-**The cost model** (dynamic; `BatchEq`, read once a call inside `BatchKnobs`). Each path has its
-own equation, fitted to its own timings by section `batch`. Since 2026-11-30 the pick past the
-floors is a network's ("The pick", below); the equations price each way for what the
-network's tuner compares its picks with (`--teach`, its live line), which since 2026-12-01 is
-all that reads them (rect's block length read them through `batch_forms_ns` until it became a
-network's; whether they go is the user's word):
-
-| Path | Equation |
-|---|---|
-| term by term | the price of each distinct product, once, + a·(limbs of uses at a whole-limb shift) + b·(limbs of uses at a shift with bits), but for the use a product is made in ("Term by term", below), + d·P + e for its P distinct products and the call |
-| FFT batch on one thread, m points | a_o·(U + O)·m·log2 m + pi·U·m + po·O·m + b·T_s·m + d·T + e, with a_o the price of m's odd part o (1, 3, 5, 7 or 9) |
-| FFT batch past its pool gate | the lesser of the one-thread price + w and a·2·`fft_transform_work(m)` + ci·(U − 1)·m + b·T·m + h·H + e |
-| NTT batch | P·(a2·S2 + a3·S3 + a5·S5 + ap·Sp) + H′·(s2·S2 + s3·S3 + s5·S5 + sp·Sp) + b·T·Σ N + c·T_s·Σ N + d·O·span + e |
-| products apart | no equation of its own: the FFT batch's, on one thread or past its gate, at an output a distinct product and no shift, + term by term's a and b on its passes, with a pass more over each product ("Products apart") |
-
-with U inputs transformed, O outputs, T terms, T_s terms shifted by whole digits and
-H = (U − 1) + (O − 1) the transforms handed to the pool (`BatchCounts`, `batch_fft_parts`,
-`batch_fft_pool_parts`, `batch_ntt_parts`, `terms_parts_of`: the tuner fits the same counts the
-dispatcher reads). On the NTT (P, H′) is (2, H) where a stage's transforms run side by side, past
-`mul.ntt_par` limbs of span, and (U + O, 0) under it. S2, S3 and S5 are the NTT's points times its stages of each radix, summed over the primes
-(`ntt_stages`: a size 2^a·3^b·5^c is a, b and c stages over its points): a stage of radix 3 or 5
-does not cost what log2 3 or log2 5 stages of radix 2 do, and one price for N·log2 N missed by 7%.
-The FFT batch's per-term price a point solved negative and was dropped for a constant a call,
-and a constant a term was added (both 2026-11-16): its misses were all at small transforms. Sp is the stages of a prime whose size is a power of two, counted apart from S2: `ntt`
-has no odd split to hand such a size's parts to the pool, so `ntt_2` runs every stage over the
-whole buffer on one thread, about 40% dearer a point a stage on the M1. A product is priced by the algorithm `mul_dyn` would take (`BatchKnobs::mul_ns`: `MulEq`
-up to the FFT's limit, the NTT price past it) and a square by `sqr_dyn`'s tier
-(`BatchKnobs::sqr_ns`). Squares and NTT-size products had no equation, so the section fits their
-kernels' prices on their forced entries:
-
-| Kernel | Form |
-|---|---|
-| `sqr_buf` | scale·n² + row·n + shift |
-| `karatsuba_sqr_entry_dyn` | scale·n^(log2 3) + school·n² |
-| `fft_sqr_entry` | scale·`fft_transform_work(fft_sqr_size(n))` |
-| `ntt_entry_dyn`, `ntt_sqr_entry_dyn` | a2·S2 + a3·S3 + a5·S5 + ap·Sp (`ntt_stages`), four prices each |
-| `hi_sqr_buf` by rows, by columns | scale·W + row·r + shift; scale·W + col·l + shift (`hi_sqr_products`; "Windows", below) |
-
-They are kept in `batch` so that `mul` needn't be retuned; a kernel's price belongs with its
-kernel, and they can move at `mul`'s next version bump. The section's defaults are the M1's
-thorough fits: the dynamic dispatcher's one-thread side of 2026-11-18, and the pool's side and
-`batch.static_ntt` (3074, swept at N = 8192) of 2026-11-17 (`tuning_system.md`). The aarch64
-preset has carried the section since the retune of 2026-11-20 (`tuning_implementation.md`,
-"The retune"); every other target runs on the defaults.
-
-**The pool in the equations** (2026-11-16). A stage whose transforms run side by side lasts as
-long as its first, which the calling thread runs, and what the ones beside it add: a wake-up
-each, their points crossing from one core's cache to another's, and a share of their work where
-the fast cores are taken. So a transform the call waits for in turn is counted apart from one
-that runs beside another, each at its own price.
-
-- *The FFT batch has an equation for each side of its gate*, each fitted on the shapes the pick
-  reads it for (`fft_batch_par_at`). `BatchEq::fft` is the engine on one thread, fitted with the
-  gate shut on the shapes under it: a transform's m·log2 m at a price of its own for each odd
-  part of the size. `FFT_ODD_COST`'s ratios are a product's medians, and a batch's transforms
-  under its gate are small, where an odd factor costs more: fitted, a size with a 5 costs 1.35
-  times a power of two a point, one with a 7 1.23 and one with a 9 1.26, against 1.21, 1.18 and
-  1.21 (the same to 0.01 over four runs; with the points priced apart, as now, the m·log2 m
-  alone is at 1.56, 1.40 and 1.44). Outside the transform a point of an input's (pi: the
-  split into digits) and a point of an output's (po: the sum over its terms, the unpacking, the
-  check and the write) have a price each, where the form had one for both: a set of three
-  outputs to two inputs read 4-7% short at every size under one price. The fit starts at
-  transforms of more than 128 points (`FFT_FIT_FROM` in the tuner; the user's say,
-  2026-11-17): up to there the batch takes 3 to 10 times term by term's time and its own time
-  follows the exact size (96 points take 14% more than any such form says).
-- *Past the gate a batch is priced at the lesser of two* (`batch_fft_pool_ns`): its one-thread
-  price and a wait w, and the side-by-side equation `BatchEq::fft_pool` (the two stages' first
-  transforms at a for their work; a point of each input's transform handed over at ci, its
-  spectrum being read on other cores than the one that made it; a point a term; h a task handed
-  over). The lesser, because of how a stage runs (`each_task`): the calling thread keeps taking
-  tasks, so a batch whose helpers wake too late runs as it does on one thread, and then waits
-  for them to have run. Just past the gate most batches are like that, and the side-by-side
-  equation alone priced them 5% high and bent everywhere else to make up for it (5.3% held
-  out). The tuner fits the two in turn, each on the shapes it is the lesser for, until no shape
-  changes sides (`fit_lesser`). The price of an output's points handed over solved to nothing
-  under this form and is gone, as the work of the transforms handed over was before it.
-- *The NTT batch has one*, as every shape it is fitted on (where the FFT isn't sound) is past
-  `mul.ntt_par`: the stages of the transforms waited for in turn at the a's, those of the
-  transforms beside them at the s's. Under the gate its counts take every transform as waited
-  for.
-
-*Term by term's constants* (d a product, e a call; version 9, 2026-11-18, the user's pick of
-the form after a rejection). Once a product was made in its output, a batch whose products all
-are had no term in the equation but their own prices, and its fit read 5.5% held out over 356
-shapes: 19.0% over the batches in full under 40 limbs, which it priced 13% low, and within 2.5%
-from 91 limbs. Until then the two prices a limb had carried that fixed work. With the two
-constants: 2.3% and 2.4% held out in two runs, 2.4% under 40 limbs, the worst shape 6.4%;
-d = 19 ns, e = 44 ns, and the passes at 0.27 and 0.64 ns a limb where they were 1.10 and 0.68
-with every use a pass.
-
-The section's fit of 2026-11-17 on these forms (version 6; the M1, thorough, two runs each
-alone, held out): `sqr_buf` 4.2% and 4.2%, the Karatsuba square 2.0% and 1.9%, the FFT square
-3.8% and 3.7%, the NTT square 3.7% and 3.5%, the NTT product 4.1% and 4.0%, term by term 3.6%
-and 3.5%, the NTT batch 4.4% and 4.0%, the FFT batch on one thread 3.1% and 3.3%, and past its
-gate 5.3% and 4.9%. That last one is the section's marked problem: it reads at the line, on
-runs made with the machine in use, where two timings of one pooled shape differ by several
-percent (`tuning_implementation.md`, "Marked problems", which also has how the one-thread
-price got from 6% to 3%).
+**The cost model went on 2026-12-01.** Each path had a fitted equation (`BatchEq`, 52 knobs of
+section `batch`: term by term past its products, the FFT batch on one thread and past its pool
+gate, the NTT batch, and the kernels `mul`'s equations didn't cover, squares and NTT products,
+`hi_sqr_buf`), and the dispatcher took the least price until 2026-11-30, when a network took the
+pick ("The pick", below). After that they priced each way for rect's block length
+(`batch_forms_ns`) and for the network's tuner's baseline (`--teach`, its live line); rect's
+length became a network's on 2026-12-01 and the user had them removed the same day ("remove
+the equation"), with `hi_mul_buf`'s, which only they read (`batch` version 10, `mul` 19; the
+preset's two sections moved by hand, values kept). What the dispatcher still works out of a
+component is counts, not prices: its ways and their shapes, and term by term's passes and
+products (`BatchKnobs::terms_counts_of`), which the network reads. The forms, their fits and
+what was learned fitting them (the pool in the equations, the FFT batch's two sides of its gate,
+the NTT's stages a radix, term by term's constants) are in git history at `e73e409` and in
+`tuning_implementation.md`.
 
 **The floor** (`batch.terms_to`, swept; `batch_terms_at`; the user's say, 2026-11-17, in place
-of a table). A component goes term by term with no shape worked out and no price read when its
+of a table). A component goes term by term with no shape worked out and no network read when its
 longest input in use has at most `batch.terms_to` limbs and it has no more terms than transforms
 (the inputs it reads, and its outputs). Under it a transform never wins on such a batch, and
 working that out was most of a small call. The second condition is what makes the first true: a
@@ -466,13 +380,9 @@ its own**, from the inputs' spectra, which every product still shares:
 - *The checks and the redo* are the fused way's (`fft_batch_checked`): an output with a
   product the fold check refuses is left untouched and redone on the NTT batch or term by
   term, and the residue check reads the summed outputs. Its route reads `BatchRoute::Apart`.
-- *The price* is read, not fitted: the FFT batch's equation of the way it will run (one thread
-  or past its gate) at U inputs, an output and a term a distinct product, none shifted; plus
-  term by term's two pass prices over its passes, with one pass more over each product for the
-  copy. The equations price it under the fused way and term by term only where a far-shifted
-  term makes the fused transform the longer one: a sum whose terms lie together, where the
-  fused batch is the same transforms less one, stays fused. Since 2026-11-30 a network picks
-  among the three ("The pick"); this price is what the tuner's baseline reads.
+- *No price* since the batch's equations went (2026-12-01): a network picks among the three
+  ("The pick"). The equations had priced it under the fused way and term by term only where a
+  far-shifted term makes the fused transform the longer one.
 - *Not offered:* under a window (the cut batch has the fused way and term by term), on the
   NTT (past the FFT's reach a component has the fused NTT batch or term by term, as before),
   and in the static dispatcher.
@@ -530,7 +440,7 @@ and the span is at least `batch.static_ntt` limbs; otherwise `batch_terms_static
 | `batch_mul_static_at<N>(.., static_ntt)` (crate) | an explicit cutoff, and each output's route |
 | `fft_batch_apart_mul_at(.., fft_par)` (crate) | the FFT with each product on its own inverse, alone, with its checks and redo: for the tests |
 | `batch_pick_at(inputs, forms, out_lens, kn)`, `batch_static_ntt_at`, `batch_terms_at(longest, terms, transforms, (terms_to, sparse_to))` | the predicates |
-| `batch_facts_at(inputs, forms, out_lens, kn)` (crate; tests and tune builds) | each component past the floors as the dispatcher sees it (`batch_ways`, which the dispatcher reads too): the network's inputs on one thread, whether the pool can matter, the ways that can run, and each way's price by its equation: what the network's tuner trains on and compares with (`nn_dispatch.md`, "The batch") |
+| `batch_facts_at(inputs, forms, out_lens, kn)` (crate; tests and tune builds) | each component past the floors as the dispatcher sees it (`batch_ways`, which the dispatcher reads too): the network's inputs on one thread, whether the pool can matter, and the ways that can run: what the network's tuner trains on (`nn_dispatch.md`, "The batch") |
 | `batch_floored(longest, terms, transforms)` | `batch_terms_at` at the build's two floors, for a caller with products of its own under the floor: the entry's fixed work (below) is then never paid. A merge of binary splitting asks it before it builds its forms |
 
 **The dispatcher's own cost** (M1, 2026-11-17; five form sets of four inputs; the dispatcher's
@@ -605,23 +515,14 @@ guard limb a side where the call's own inputs gave it two: exact for the cut inp
 the guard limbs' passes.
 
 **The pick** is the tree of outputs in full, on the cut batch: the floors (`batch.terms_to`,
-`batch.sparse_to`) and the soundness predicates read the cut inputs' lengths, and the FFT and NTT
-batches are priced by their equations at the cut batch's shape. Term by term is priced at what it
-runs (`BatchKnobs::terms_parts_of` on the cut batch, from its floors): each product at its high
-product's price, and a pass over the limbs each use reads, but for the use it is made in.
+`batch.sparse_to`) and the soundness predicates read the cut inputs' lengths, and the network
+reads the cut batch's shapes and term by term's counts from its floors
+(`BatchKnobs::terms_counts_of`): a pass over the limbs each use reads, but for the use a product
+is made in, and a guarded high product's guard limbs among the passes that have bits.
 
-| A product read from limb `from` of l + s | Price (`hi_mul_ns`, `hi_sqr_ns`) |
-|---|---|
-| `from` = 0 | `mul_ns`, `sqr_ns` |
-| a schoolbook window (up to `mul.dyn_partial_mul`, `mul.dyn_partial_sqr` limbs) | the kernel's own equation at the window's own count: `HiEq`'s prices at `hi_products(l, s, from)` limb products, and `batch.hi_sqr_*` at `hi_sqr_products(n, from)` multiplications; a term a row that reaches the window (by rows) or a column (by columns) |
-| a guarded product | `mul_ns`, `sqr_ns` of the operands' top limbs, and an `add_mul` pass at `batch.terms_add_mul` for each guard limb |
-
-`hi_products` counts a product's limb products in the columns from two under `from`, for any
-l, s and `from` (`hi_window_products(l, s)` is its value at an l × s product's window of l
-limbs, the one shape `HiEq` was fitted on). A square makes half of them, the pairs off the
-diagonal once, and the diagonal's squares (`hi_sqr_products`). `hi_sqr_buf` had no equation; its
-two kernels' prices are section `batch`'s (version 8), in `hi_mul_buf`'s form, fitted on each
-kernel forced over windows of squares 0.55 to 1.5 times as long (2.9% and 1.9% held out).
+(Until 2026-12-01 term by term was priced there too: each product at its high product's price,
+`hi_mul_buf`'s and `hi_sqr_buf`'s own equations for a schoolbook window, `mul_dyn`'s of the
+operands' top limbs and a pass a guard limb for a guarded one.)
 
 **The pick on windows, timed** (M1 in use, 2026-11-18, outside the tuner, on one thread: both
 pool gates shut; taken while term by term still multiplied the call's own inputs, and again
@@ -727,8 +628,8 @@ product under a minus sign goes in as it is and its output holds its sum negated
 (`flip`): its later terms go in with their signs turned, and the sign comes out turned. An output
 whose first term has bits is cleared and takes an `add_mul` pass, as before, and so does one
 whose buffer is a limb short of the product (an engine called alone may be handed
-`batch_tight_lens`). The equation counts no pass for the use a product is made in
-(`terms_parts_of` and `batch_terms` find it by the one rule).
+`batch_tight_lens`). The counts take no pass for the use a product is made in
+(`terms_counts_of` and `batch_terms` find it by the one rule).
 
 `BatchSplit` forces how the shifts are split: `Solved` is the solver's and what the engines do;
 `Pre(..)` takes the pre-shifts as given (any under a digit's bits are valid, being another split of
@@ -1097,7 +998,7 @@ residue mod B^m − 1; tests compare those with the NTT.
   and 1.2-1.6 times more from its pool stages, and the section was fitted again (version 4):
   from 18,000 to 60,000 limbs the dispatcher had gone term by term at 6 of 36 points where the
   NTT batch was 13-68% faster, and goes so at one, a² + b² + c² + d² at 32,000, where the NTT
-  batch is 9% faster (the median of 60 calls). Its equation prices the NTT batch 12-27% over
+  batch is 9% faster (the median of 60 calls). Its equation (gone since 2026-12-01) priced the NTT batch 12-27% over
   what a rested machine takes, as its fit runs last in a tune that heats this machine
   (`tuning_implementation.md`, "What is left", 16). Where it picks the FFT batch in that range
   (21 points) the call took 0.37-0.56 of what it did on one thread on the stage driver before

@@ -19,7 +19,7 @@ cargo test --test threads --test one_thread   # set_threads, a process for each 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
 cargo tune check | dispatch | equations | division | series --net | list | status
 cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
-cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach   # the batch's network
+cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE             # the batch's network
 cargo tune division --net [--analyze] [--timings FILE] | --collect FILE          # division's network
 cargo tune rect --net [--analyze] [--timings FILE] | --collect FILE              # rect's block length network
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
@@ -173,7 +173,7 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
 - **A dynamic dispatcher over several inputs** (`mul_dyn`, `div_dyn`, `div_rem_dyn`, the series'
   entry) reads a small measured table at small sizes (`mul.kara`, `div.dyn_small`,
   `div.dyn_rem_small`, `series.small`) and past it decides per call: `mul_dyn` by comparing
-  fitted runtime equations (`MulEq`, `HiEq`), each algorithm's own equation next to its code,
+  fitted runtime equations (`MulEq`), each algorithm's own equation next to its code,
   the others by a network. **The series' entry is the first on a network** (2026-11-23): past its table `series.pick_net`
   picks among the algorithms that can sum the range, from the shape's inputs and the thread
   count, and rect's block length is a second network's from the same inputs (`rect_len.net`,
@@ -181,11 +181,11 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
   "Dynamic dispatch").
   `batch_mul_dyn` is the second on a network (2026-11-30) and has no table: under a swept floor
   (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
-  transforms) a sparse batch goes term by term unpriced; past it `batch_pick.net` (its own
-  section) picks among term by term, the shared transform and products apart. `BatchEq`
-  (section `batch`) still prices each way, for the tuner's baseline alone since 2026-12-01
-  (whether it goes is the user's word). With a window every way runs, and is priced on, the
-  cut inputs, term by term through their high products. **Division is the third** (2026-12-01): past its tables
+  transforms) a sparse batch goes term by term undecided; past it `batch_pick.net` (its own
+  section) picks among term by term, the shared transform and products apart. Its fitted
+  equations (`BatchEq`) and `hi_mul_buf`'s (`HiEq`) went on 2026-12-01 (the user's word: nothing
+  read them but the tuner's baseline). With a window every way runs on the cut inputs, term by
+  term through their high products. **Division is the third** (2026-12-01): past its tables
   `div_pick.net` (its own section) picks Knuth, BZ or NR from the shape (12 inputs, no thread
   count: nothing a division runs under the FFT's limit reads the pool); `DivEq` keeps Knuth's
   and BZ's equations for BZ's top block alone, and NR's equations are purged (`docs/div.md`,
@@ -315,8 +315,9 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   collection, analysis and final (`scripts/net_batch.sh rect ...`, A/B against `316339c`), and
   the series' tune under its lengths (the table's rect cells and the pick network were timed at
   the equations'), wait for the user's go on a free machine. The series' equations went with it
-  (`series` version 12), and `BatchEq` is read by the batch tuner's baseline alone: whether it
-  goes is the user's word (`docs/nn_dispatch.md`, "Rect's block length").
+  (`series` version 12), and then, on the user's word, the batch's and `hi_mul_buf`'s (`batch`
+  version 10, `mul` 19; the preset's sections moved by hand, values kept, and every recorded
+  `mul:` and `batch:` hash with them) (`docs/nn_dispatch.md`, "Rect's block length").
 - **The batch's network** (`src/tuning/batch_pick_net.in`, 21 inputs) is the M1's thorough tune
   of 2026-12-01, kept on the user's word at parity with the equations end to end (against
   `74a5884`: the batch's items 1.008 on the pool and 1.003 on one thread, the series' 0.999,
@@ -335,17 +336,18 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   operands) where term by term is 10-20% faster. `batch_mul_static` and the engines called
   alone take no window. `batch.static_ntt` (3074) was swept on the static batch while it
   still wrapped its transforms inside N; it runs them whole since the merge of 2026-11-20 and
-  the cutoff was not swept again. A thorough tune of the section heats this fanless machine, which the
-  NTT batch's fit, its last, reads. Since 2026-12-01 (the user's word) the section rests before
-  each fit after its light ones until its reference probe reads within 5% of its first (at most
-  300 s at thorough, 60 s otherwise); no thorough tune has run with it yet
+  the cutoff was not swept again. The section is its sweeps alone since its equations went
+  (2026-12-01): the FFT batch's pool gate, the two floors and the static cutoff. It rests before
+  each sweep after the first until its reference probe reads within 5% of its first (at most
+  300 s at thorough, 60 s otherwise; the user's word of 2026-12-01, for the heat a pooled run
+  leaves on this fanless machine); no thorough tune has run with it yet
   (`docs/tuning_implementation.md`, "What is left", 16).
-- One fit is marked NOISY and written: the FFT batch's price past its pool gate (5.6%; rect's
-  equation, 6.3%, was the other until it went on 2026-12-01). The user is replacing the
+- No fit is marked NOISY now: the two that were, the FFT batch's price past its pool gate (5.6%)
+  and rect's equation (6.3%), went with their equations on 2026-12-01. The user is replacing the
   fitted equations with small neural networks, stack by stack, and has said to leave fits and
   wrong picks as they are until then (2026-11-20). The series is the first and is built
-  (2026-11-23): `docs/nn_dispatch.md`, "The build"; the batch (2026-11-30) and division
-  (2026-12-01) followed. Multiplication is still on its equations.
+  (2026-11-23): `docs/nn_dispatch.md`, "The build"; the batch (2026-11-30), division and rect's
+  block length (2026-12-01) followed. Multiplication is still on its equations.
 - The batch in its callers (2026-11-19/20: a dynamic merge with P fused, a route with a
   component's products apart, ln's chain pair, the AGM's first step, theta a level a batch,
   rect's powers in rounds), tuned, against master: the gate's series 0.98, `exp_dyn` 0.88 to

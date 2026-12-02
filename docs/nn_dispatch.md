@@ -1002,9 +1002,9 @@ swept, and the network decides past them, as the series' does past its table.
   `batch.fft_par`, the NTT's span or a product's past `mul.ntt_par`: `batch_net_pool`), else it is
   one thread's: the dispatcher's rule that a small batch never starts the pool holds, and the
   tuner computes the input by the same rule.
-- *The prices stay.* `BatchEq` still prices each way (`batch_way_ns`): `batch_forms_ns` prices
-  the network's pick for a cost model (rect's block length reads it: settled, above), and the
-  tuner charges the network against the equations' picks (`LIVE`).
+- *The prices stayed* until 2026-12-01: `BatchEq` priced each way (`batch_way_ns`) for
+  `batch_forms_ns` (rect's block length) and for the tuner's live line, the equations' picks.
+  Both went that day ("Rect's block length", below): the live line is the live network's.
 - *Its own section*, `batch_pick` (version 1, after `batch`), with the one knob `net` (51-32-4 as
   built, 21-32-4 since the pruning, the section's `derive` 2).
   Not in `batch`: a new knob there bumps `batch`'s version, which drops the preset's `[batch]`
@@ -1025,11 +1025,11 @@ swept, and the network decides past them, as the series' does past its table.
   transform that can run (6,963 at the preset's floors). The level's range is 8,192, 16,384 or
   32,768 limbs. Each way is forced (term by term; the FFT or NTT batch alone; products apart
   through `fft_batch_apart_mul_at`, a fourth engine of the section's probes) and the dispatcher
-  beside them. `cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach`.
-- *The tests*: the forced networks of `test_batch.rs` (`forced_net`, set by `knobs(transform)` to
-  pick as its prices would) keep every test of what each way runs; the tests of the prices read
-  the equations' pick (`eq_way`); `test_batch_facts_are_the_pick` holds the facts' network pick
-  to the dispatcher's.
+  beside them. `cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE` (and
+  `--teach` until the equations went).
+- *The tests*: the forced networks of `test_batch.rs` (`forced_net`, set by `knobs(free)`) keep
+  every test of what each way runs; `test_batch_facts_are_the_pick` holds the facts' network
+  pick to the dispatcher's. (The tests of the prices, `eq_way`, went with the equations.)
 
 **A functional run** (2026-11-30, `batch --net --level quick` on battery after the test suites: the
 reference up to 145% over its first, 124 s of waiting, the fit probes' passes 4.7% rms apart; it
@@ -1497,9 +1497,16 @@ rect's equations (`SeriesEq`, `Parts`, `SeriesEnv`, `Shape::horner_parts`, `rect
 their 14 knobs (`series.horner_ns_*`, `horner_pass2`, `rect_ns_*`), the series section's two
 fits and `cargo tune series` without `--net` (its report), and `batch_forms_ns` with the
 batch's priced pick (`batch_decide`'s `priced`). `series` is version 12: the preset's `[series]`
-was moved to 12 by hand, its table, network and static prices kept. `BatchEq` stays: the batch
-tuner's baseline (`--teach`, its live line) is all that reads it now, and whether it goes is the
-user's word.
+was moved to 12 by hand, its table, network and static prices kept.
+
+**Then the batch's equations** (the same day; asked whether `BatchEq` should go once the batch
+tuner's baseline, `--teach` and its live line, was all that read it, the user: "remove the
+equation"). Its 52 constants, the section's fits, the priced helpers and `--teach` went, and
+`hi_mul_buf`'s equation (`HiEq`, `mul.hi_*`), which only the two sets of prices read. The
+network reads counts, which stay as they were (`BatchKnobs::terms_counts_of`: term by term's
+passes and products); the stack's live line is the live network's picks. `batch` is version 10,
+its sweeps alone, and `mul` 19; the preset's sections and every recorded `mul:` and `batch:`
+hash were moved by hand (`tuning_implementation.md`, "The batch's equations purged").
 
 **Not done** (on the user's go, a free machine): this stack's thorough collection
 (`scripts/net_batch.sh rect collect`: the test's took 830 s on the pool and 839 on one thread),
