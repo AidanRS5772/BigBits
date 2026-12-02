@@ -35,7 +35,9 @@ user's decisions, in their words"); an item they did not take up is marked *unad
    past 100 µs. A shortcut computed from the equations, so proposed and not built. *Unaddressed.*
 3. **Rect's block length** is the best of three candidates; the best of the lengths timed is 8%
    faster on average. Undecided (the user, 2026-12-01, asking whether a network could pick it):
-   four ways proposed in `nn_dispatch.md`, "The user's word of 2026-12-01".
+   four ways proposed in `nn_dispatch.md`, "The user's word of 2026-12-01". The first tested the
+   same day (below, "Rect's block length on a classifier"): 1.6% lost against the equations'
+   5.7%, short of rule 3's 1%. *For the user's word.*
 4. **Binary splitting's `div1` and `div2` prices** rest on a few series a half at the quick and
    normal levels (it passes as judged at every level; with the halves swapped it reads about 8%).
 5. **exp's chunk width** wants a serial and a parallel value (`trans.md`). Proposed; the user put
@@ -1248,6 +1250,20 @@ Quick functional checks (not tunes): the copy 0.14% on unseen shapes against the
 108), as its cost doesn't fall at short quotients the way the equations' did, so the `final`
 step measures them again before the A/B. Checked: the debug suite (671), the `tune` feature's
 (686, 1 ignored). The thorough timing waits for the user. Record: `nn_dispatch.md`, "Division".
+
+### Rect's block length on a classifier (2026-12-01): a test
+
+On the user's word ("test out using an NN for the block length in rect. The standard classifier
+at different sizes"), on `nn_div`, nothing in the library changed: `cargo tune series
+--rect-lengths FILE` (`tuner/sections/rect_len.rs`) times rect at each rung of a ladder of block
+lengths √2 apart near its best, over every shape of the series' family rect can sum in the
+thorough range (5,641, on the pool and on one thread, 14 minutes each), and
+`scripts/nn_tuner/rect.py` trains classifiers on it. On the unseen, the standard network (32
+hidden) loses 1.6 to 1.7% (1.2 to 1.3% by time), the equations' length 5.6 to 5.8% (5.4 to 7.2%),
+the ladder's floor 0.5%; past 16 hidden units width hardly matters, and more timed shapes don't
+close the gap to rule 3's 1% (it flattens from 4,000). The equations' decision costs a median
+1.9% of rect's call where rect runs, past 5% on 29%; a network about 55 ns. Record and what
+building it would take: `nn_dispatch.md`, "Rect's block length: the test".
 
 ## Lessons
 

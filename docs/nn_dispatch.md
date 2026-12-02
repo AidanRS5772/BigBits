@@ -1237,6 +1237,9 @@ tuner's baseline column.
    cannot follow the frame, the coefficients' and x's bits and the pool at once, which is where
    the 8% is.
 
+**Tested (2026-12-01)**: the first option's classifier, at several widths, against the
+equations, the swept scale and the ladder's own floor: "Rect's block length: the test", below.
+
 ## Division (2026-12-01): built, waiting on its timing
 
 The user: "Let's go ahead and integrate NN into the divsion stack". Shown the plan (below, as
@@ -1334,6 +1337,90 @@ the network's (`tune div --tables`) so that the A/B is of the network with the t
 0.30% under the 2026-11-11 preset): the gain is NR's equation and its 12 knobs gone, one way of
 dispatching, and nothing to refit when NR's internals change.
 
+## Rect's block length: the test (2026-12-01)
+
+The user, before the commit of division's build: "one other thing to add before the commit on
+this is test out using an NN for the block length in rect. The standard classifier at different
+sizes." Read as the proposal's first option put to a test: the standard classifier (one hidden
+layer of ReLU units, the greatest logit among the ways a shape allows) with a way for each rung
+of a ladder of block lengths, at several hidden widths. Nothing in the library changed: rect's
+length is still `Shape::rect_len`'s.
+
+**What was timed** (`cargo tune series --rect-lengths FILE`, `tuner/sections/rect_len.rs`).
+The ladder is round(√2^i), 1 to 1,024 (20 rungs). A range of t terms allows the rungs under t
+and the first at or past it, which runs at t: every term in one block, which needs no block
+product (the equations take m = t on 14.5% of the shapes, and a ladder that skipped it lost up
+to 27% on short ranges in the first trial). The shapes are every one of the series' family
+(`series_net`'s candidates) that rect can sum in the thorough range, frames to 4,096 limbs and
+a probe's work to 2^21: 4,827 of the training stretch and 814 unseen (`design::UNSEEN`'s), the
+series' network picking rect on 62%. At each, rect forced (`SeriesNode::rect` at an explicit m)
+at the rung nearest the equations' length, then down and up the ladder until two rungs in a row
+read past 1.3 times the fastest (`once`), then `time_fit`'s two passes on the rungs within 1.3
+and on the equations' own length: 9.2 rungs a shape on average, a pass's noise 0.9% at the
+fastest. Once on the pool (8 threads, 830 s) and once on one thread (839 s), on mains with
+nothing else running. The files are `scripts/nn_tuner/data/rect_pool.tsv` and `rect_one.tsv`.
+
+**How it was judged** (`scripts/nn_tuner/rect.py`). A network trains on the first pass (soft
+labels, τ = 0.05, as the tuner's) of three quarters of the training stretch, both modes together
+with the thread count an input (the series' 26, `Shape::inputs`), and is charged at the second
+pass on the unseen and on the quarter held out. A pick's loss is over the fastest of everything
+timed at the shape, the equations' length among them, so the ladder's own coarseness counts
+against the networks. Five seeds a width.
+
+| Unseen: mean / by time | the pool | one thread |
+|---|---|---|
+| The fastest rung by the first pass (the noise and the ladder) | 0.56% / 0.61% | 0.46% / 0.52% |
+| The same on a ladder of powers of two | 3.09 / 2.52 | 3.06 / 2.51 |
+| **The equations' length (today)** | **5.83 / 7.15** | **5.56 / 5.43** |
+| The equations' length to the nearest rung | 6.19 / 7.35 | 6.07 / 5.66 |
+| A swept scale, the rung nearest k·√terms (k = 0.78, the best on the training rows) | 8.69 / 7.65 | 8.47 / 5.63 |
+| A linear classifier | 4.69 / 2.31 | 4.86 / 2.34 |
+| 8 hidden | 2.31 / 1.94 | 2.19 / 1.38 |
+| 16 hidden | 1.94 / 1.35 | 1.81 / 1.23 |
+| **32 hidden (the standard)** | **1.71 / 1.28** | **1.58 / 1.17** |
+| 64 hidden | 1.54 / 1.13 | 1.44 / 1.05 |
+| 32-32 | 1.64 / 1.03 | 1.50 / 1.05 |
+
+The seeds' spread is 0.02 to 0.2 points; under 1% of the networks' picks fell on a rung past a
+walk's end (charged there at the last rung read, a lower bound).
+
+- **The standard network loses under a third of what the equations do**: 1.6 to 1.7% against
+  5.6 to 5.8% on the unseen (by time 1.2 to 1.3% against 5.4 to 7.2%); where the series picks
+  rect, 1.7 to 1.8% against 4.5 to 4.8%; and the quarter held out reads the same. On every frame
+  band, the unseen and held out together: frames to 64 limbs 1.1% against 3.5% (by time 0.8
+  against 8.2), 64 to 256 1.3 against 7.6 (0.8 against 12.2), 256 to 1,024 1.9 against 6.9 (0.9
+  against 8.0), past 1,024 2.5 against 5.2 (1.4 against 4.4).
+- **Width.** Past 16 units it hardly matters: 64 and 32-32 gain 0.1 to 0.3 points over 32; 8
+  loses 0.6 more, and a linear classifier 3. The standard's 32 is enough.
+- **It misses rule 3's line** (1% as a mean and by time) at about 1.6% and 1.2%, and more timed
+  shapes won't close it. Against the shapes trained on (both modes, three seeds): 500 lose 4.2%
+  (2.9% by time), 1,000 2.9 (1.8), 2,000 2.0 (1.3), 4,000 1.7 (1.1), 7,241 1.6 (1.2). The floor is
+  0.5. What is left is the curve's fine structure, which a classifier of the shape alone can't
+  see by rung: lengths that fit the powers' rounds of four on the batch, or a block count, where
+  one rung reads 1.94 times the fastest and the next 1.00 (`hyper geo40 w103`, 2,243 terms).
+- **The ladder.** √2 apart is needed: powers of two lose 3.1% at their best. The one-block rung
+  is the fastest on 5.7% of the shapes. No shape's fastest was past 362, so 17 rungs would do.
+- **The thread count.** The pool and one thread have the same fastest rung on 80% of the shapes
+  (95% within a rung). One mode's fastest run in the other loses about 0.5% to 1,024-limb frames
+  and 1.2 to 1.5% past them (2.1 to 2.6% by time): an input, as the series' network has.
+- **The decision is cheaper.** The equations' length (`rect_len`, which the probe timed with one
+  pricing more: an upper bound) costs a median 0.9 µs and up to 19 µs: where the series picks
+  rect, a median 1.9% of rect's call, 20% on frames to 16 limbs, and past 5% on 29% of rect's
+  calls (the small table's rect cells read it too). A network of 20 outputs is about 55 ns (the
+  series' 26-input network and 32 × 17 more multiply-adds, estimated, not timed).
+
+**What building it would take** (the user's word). The proposal's option 1 as tested: a
+network of its own (its own section, the thread count an input), read wherever rect runs,
+the table's rect cells included; the council's three ways (`council::K`) made a stack's own
+count; the stop's splits counted past a tie band, or neighbouring rungs, near ties by nature,
+keep it from ever stopping. Then `SeriesEq`, `batch_forms_ns` and every reason `BatchEq` is
+fitted but the batch tuner's baseline column go. As tested it is 4 points better than the
+equations and 0.6 and 0.2 points past rule 3's line, so it needs either the user's word to
+accept it short of the line or a richer design: a score for each pair of shape and rung, the
+rung's own numbers (m, its block count, its last block's length, m against the length whose
+power fills the accumulator) as inputs beside the shape's. That is not the standard classifier,
+and it was not tried.
+
 ## Rerunning it
 
 ```bash
@@ -1350,11 +1437,14 @@ for s in 0a 0b 1a 2a 3a 4a; do                      # set k starts at 1000000 (k
   cp target/tuning/series_workloads.tsv $D/series_$s.tsv
 done
 target/release/examples/nn_infer
+target/release/examples/tune series --rect-lengths $D/rect_pool.tsv --level thorough --shapes 100000
+target/release/examples/tune series --rect-lengths $D/rect_one.tsv --level thorough --shapes 100000 --one-thread
 
 cd scripts/nn_tuner && uv sync                      # numpy, scikit-learn, matplotlib
 NN_FEATS=out uv run explore.py capacity mul         # also landscape, losses, data, active, floor,
 uv run series.py capacity                           #   extrapolate, machines, transfer; series.py
 NN_FEATS=out uv run plots.py map mul                #   baseline, data, losses, entry, hybrid, active
+uv run rect.py data/rect_pool.tsv data/rect_one.tsv # rect's block length; also `modes`, `curve`
 ```
 
 `NN_FEATS=out` adds the octave input. Collect with nothing else running: the series tuner's

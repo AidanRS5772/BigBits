@@ -433,7 +433,8 @@ they share, which is why Horner's is still fitted.
   its blocks (`group_of`). **Its block length is the fastest predicted of three candidates**
   (`Shape::rect_len`: the a/m + b·m balance, 1, and the length whose power fills the
   accumulator). That choice is to become a network's own piece later (the user, 2026-11-22: "a
-  more intricate problem that needs more attention").
+  more intricate problem that needs more attention"); a classifier over a ladder of lengths was
+  tested on 2026-12-01 (`nn_dispatch.md`, "Rect's block length: the test").
 - **One model of a group's size** for Horner and rect: `Shape::group_room`, `whole_group`,
   `group_count`.
 
@@ -515,6 +516,9 @@ by distance, `nn_dispatch.md`, "Why a council").
 - Static Hyper binary splitting can panic in `hi_mul_shifted` when an R product is zero (r(n) = 0
   with enough terms to merge).
 - Rect picks among three candidate block lengths; the best timed length is 8% faster on average.
+  Tested 2026-12-01: the standard classifier over a √2 ladder of lengths loses 1.6% on unseen
+  series where the equations' length loses 5.7%, short of rule 3's 1%; undecided
+  (`nn_dispatch.md`, "Rect's block length: the test").
 - `series.pick_net`'s default is the clean thorough run's copy of 2026-11-30; the preset's
   `[series]` is that day's final thorough tune: `nn_dispatch.md`, "The build".
 - Rect's block length prices its rounds by the batch's dispatcher and equations

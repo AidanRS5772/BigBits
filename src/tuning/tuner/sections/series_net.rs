@@ -24,14 +24,14 @@ const THREADS: usize = F - 1;
 // a probe's work (limbs times terms) to this much.
 const TOP: (f64, u64) = (4096.0, 1 << 21);
 // Candidates a unit of a set's weight: about 14,000 in all.
-const PER_UNIT: usize = 90;
+pub(super) const PER_UNIT: usize = 90;
 // A frame or a tree of this many limbs may run on the pool: the shape is timed on one thread too.
 // Under every pool gate (the least is `mul.ntt_par_conv`).
 const POOL_FROM: usize = 128;
 
 /// A level's range: frames to this many limbs and a probe's work to this much (the user's
 /// decision: the range and the stop follow the level, nothing else; the stop is the council's).
-fn range(level: Level) -> (f64, u64) {
+pub(super) fn range(level: Level) -> (f64, u64) {
     match level {
         Level::Quick => (1024.0, 1 << 19),
         Level::Normal => (2048.0, 1 << 20),
@@ -182,12 +182,12 @@ impl<S: BBPSeries, const PB: u32> BBPSeries for Num<S, PB> {
 
 /// A shape of the family: its set and its place in the set's sequence.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Id {
+pub(super) struct Id {
     set: usize,
     at: usize,
 }
 
-trait Visit {
+pub(super) trait Visit {
     fn series<C: Series + 'static>(&mut self, id: Id, name: String, ctx: C, w: usize);
 }
 
@@ -237,7 +237,7 @@ fn plain<S: Synth, C: Series + 'static, V: Visit>(set: usize, kind: &str, make: 
 /// the one shape `only`. The fits' family (`series::family`) with coefficients of every size from
 /// 8 to 62 bits, members of alternating sign and members with a p of 8, 24 and 40 bits, which a
 /// network that reads those needs to see. A new set goes last: a set's place is its sequence.
-fn walk<V: Visit>(from: usize, per: usize, only: Option<Id>, v: &mut V) {
+pub(super) fn walk<V: Visit>(from: usize, per: usize, only: Option<Id>, v: &mut V) {
     let mut set = 0;
     let mut wanted = || {
         set += 1;
@@ -366,7 +366,7 @@ impl Visit for Cands {
 }
 
 // The family's candidates: `per` points a unit of a set's weight from `from`, `inside` the reach.
-fn candidates(from: usize, per: usize, reach: (f64, u64)) -> Vec<Cand<Id>> {
+pub(super) fn candidates(from: usize, per: usize, reach: (f64, u64)) -> Vec<Cand<Id>> {
     let mut c = Cands { reach, list: Vec::new(), seen: HashSet::new() };
     walk(from, per, None, &mut c);
     c.list

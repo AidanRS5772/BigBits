@@ -84,6 +84,11 @@ const USAGE: &str = "usage: cargo tune <command>
   series --net --collect FILE [--level L]
                        time every shape of the level's range into FILE for --timings to read: the
                        one step that wants the machine to itself. Stopped, it resumes where it was
+  series --rect-lengths FILE [--level L] [--shapes N] [--one-thread] [--dry]
+                       a test, not a tune: rect forced at each rung of a ladder of block lengths
+                       about sqrt 2 apart, near its best, on N of the family's shapes rect can sum
+                       (1,500) and a third as many unseen, into FILE for scripts/nn_tuner/rect.py.
+                       --dry: the shapes and the equations' lengths, nothing timed
   batch --net [--level L] [--analyze] [--timings FILE]
                        the batch's pick network (batch_pick.net) for a component past batch's floors:
                        a council trained on the batch section's form sets timed over the level's
@@ -106,7 +111,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 // The flags that take no value; every other `--flag` is followed by one.
-const SWITCHES: [&str; 7] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net", "--teach"];
+const SWITCHES: [&str; 9] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net", "--teach", "--one-thread", "--dry"];
 
 fn switch(args: &[String], name: &str) -> bool {
     debug_assert!(SWITCHES.contains(&name), "`positional` must know {name} takes no value");
@@ -207,6 +212,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             measure::settle_counts();
             let cache = flag(rest, "--timings").map(PathBuf::from);
+            if let Some(file) = flag(rest, "--rect-lengths") {
+                let n = flag(rest, "--shapes").map_or(Ok(1500), |s| s.parse::<usize>().map_err(|e| format!("--shapes: {e}")))?;
+                return sections::rect_len::collect(level, &PathBuf::from(file), n, switch(rest, "--one-thread"), switch(rest, "--dry"));
+            }
             if switch(rest, "--net") {
                 match flag(rest, "--collect") {
                     Some(file) => sections::series_net::collect(level, &PathBuf::from(file))?,

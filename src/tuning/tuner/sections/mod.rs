@@ -10,6 +10,7 @@ pub mod bin_split;
 pub mod div;
 pub mod div_net;
 pub mod mul;
+pub mod rect_len;
 pub mod series;
 pub mod series_net;
 pub mod sqrt;

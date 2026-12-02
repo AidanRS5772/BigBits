@@ -21,6 +21,7 @@ cargo tune check | dispatch | equations | division | series [--net] | list | sta
 cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
 cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE | --teach   # the batch's network
 cargo tune division --net [--analyze] [--timings FILE] | --collect FILE          # division's network
+cargo tune series --rect-lengths FILE [--one-thread] [--dry]   # a test: rect at each block length
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
 cargo bench-utils                             # Criterion (needs _bench_internals)
@@ -49,7 +50,8 @@ docs/            the reference for each area
 scripts/nn_tuner the neural-network dispatch exploration (Python); its collectors are
                  examples/nn_collect.rs (tune builds) and examples/nn_infer.rs, and
                  examples/nn_check.rs holds the tuner's trainer to it; batch.py reads
-                 the batch network's timed rows (target/tuning/batch_net_timed.tsv)
+                 the batch network's timed rows (target/tuning/batch_net_timed.tsv); rect.py
+                 the test of rect's block length on a classifier (`series --rect-lengths`)
 scripts/net_batch.sh   a pick network's unattended timing steps (series, batch or div: collect,
                  analyze, final): docs/nn_dispatch.md, "The end batch"
 ```
@@ -70,7 +72,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (series, batch o
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
-| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default, untimed) |
+| `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default, untimed); rect's block length tested on the standard classifier (2026-12-01: 1.6% lost against the equations' 5.7%, short of 1%; undecided) |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
 harnesses still run in a worktree at `faa9971`.
@@ -304,6 +306,10 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - **Rect's block length prices its rounds by the batch's equations** (`batch_forms_ns`, all of
   `BatchEq`), so the batch's fits stay while rect's length is decided by equations, whatever
   picks the batch (settled 2026-11-30: the user deferred rect's length; `docs/nn_dispatch.md`).
+  Tested on 2026-12-01, nothing built: the standard classifier over a ladder of lengths √2 apart
+  loses 1.6% on unseen series (1.2% by time) where the equations' length loses 5.7% (5.4 to 7.2%),
+  short of rule 3's 1%, and its decision costs ~55 ns where the equations' costs a median 1.9% of
+  rect's call (`docs/nn_dispatch.md`, "Rect's block length: the test").
 - **The batch's network** (`src/tuning/batch_pick_net.in`, 21 inputs) is the M1's thorough tune
   of 2026-12-01, kept on the user's word at parity with the equations end to end (against
   `74a5884`: the batch's items 1.008 on the pool and 1.003 on one thread, the series' 0.999,

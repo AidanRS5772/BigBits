@@ -257,6 +257,7 @@ cargo tune division [--level L] [--out FILE] [--refit]
 cargo tune series [--level L] [--set 'PATH=VALUE;...'] [--timings FILE] [--share X]
 cargo tune series --net [--level L] [--analyze] [--timings FILE]
 cargo tune series --net --collect FILE [--level L]
+cargo tune series --rect-lengths FILE [--level L] [--shapes N] [--one-thread] [--dry]
 cargo tune batch --net [--level L] [--analyze] [--timings FILE]
 cargo tune batch --net --collect FILE [--level L]
 cargo tune batch --net --teach [--level L]
@@ -292,6 +293,11 @@ cargo tune status [--file FILE]
   number). Its weights and every timed row go to `target/tuning/` (`series_pick_net.txt`,
   `series_net_timed.tsv`). `--analyze` adds what each group of inputs, and each input, is
   worth (developer analysis, most of such a run's time).
+- **`series --rect-lengths FILE`** is a test, not a tune (`sections/rect_len.rs`): rect forced
+  at each rung of a ladder of block lengths √2 apart near its best, on N of the family's shapes
+  rect can sum (1,500 by default) and a third as many unseen, into FILE for
+  `scripts/nn_tuner/rect.py`; `--dry` times nothing. It writes no knob (`nn_dispatch.md`,
+  "Rect's block length: the test").
 - **`series --net --collect FILE`** times every shape of the level's range into FILE, and
   **`series --net --timings FILE`** runs the report from it with nothing timed: its loop reads
   each shape's times and spends the seconds they took, so a replay is the tune it would have
