@@ -21,7 +21,7 @@ pub enum RcpAlg {
 // A static division entry's knobs (section `div`), read once per call and passed to its pure
 // predicate (invariants 6 and 7): the mandatory Knuth width, BZ's leaf, and the BZ-vs-NR cutoff
 // rule, whose three values differ between div_static and div_rem_static. (The dynamic entries
-// compare fitted equations instead: DivEq and dyn_div_alg.)
+// pick by a network past their tables instead: dyn_div_alg.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DivCutoffs {
     pub(crate) knuth: usize,
@@ -310,28 +310,28 @@ pub(crate) fn dyn_div_alg(r: &DivisionRequest, rem: bool) -> DivAlg {
 
 #[inline(always)]
 fn dyn_div_choice(q: usize, d: usize, rem: bool) -> DivAlg {
-    // Knuth without reading an equation where nothing else can run.
+    // Knuth without reading the network where nothing else can run.
     let leaf = k::div::bz();
     if !dyn_div_contested(q, d, leaf) {
         return DivAlg::Knuth;
     }
-    // A division so small that reading the equations would be past the tuning system's share
+    // A division so small that the network's decision would be past the tuning system's share
     // of it reads the measured table (as mul.kara's spares small products the comparison).
     let table = if rem { k::div::dyn_rem_small() } else { k::div::dyn_small() };
     match dyn_div_small(table, q, d, leaf) {
         Some(alg) => alg,
-        None => dyn_div_alg_at(q, d, rem, &DivEq::read(), &MulEq::read(), k::mul::kara()),
+        None => dyn_div_pick_at(q, d, rem, &DivKnobs::read()),
     }
 }
 
 /// The picks of `div.dyn_small` and `div.dyn_rem_small`, in order: the last hands the division
-/// to the equations.
+/// to the network (`div_pick.net`).
 #[doc(hidden)]
 pub const DIV_SMALL_PICKS: [Option<DivAlg>; 4] = [Some(DivAlg::Knuth), Some(DivAlg::BZ), Some(DivAlg::NR), None];
 
 /// A small-division table's pick for a logical quotient width q over a divisor of d limbs
 /// (change points over (d, q)), at an explicit table and BZ leaf (invariant 6): None where it
-/// hands the division to the equations, or names an algorithm that can't take the shape (NR
+/// hands the division to the network, or names an algorithm that can't take the shape (NR
 /// needs nr_split's room, BZ a divisor past its leaf), so any valid table is correct.
 #[doc(hidden)]
 pub fn dyn_div_small(table: &crate::tuning::table::Table2, q: usize, d: usize, bz_leaf: usize) -> Option<DivAlg> {

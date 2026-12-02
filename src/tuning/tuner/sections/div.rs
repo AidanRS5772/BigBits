@@ -14,7 +14,7 @@ use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::tuning::{install, prepare};
 use crate::utils::div::{
     div_dyn, div_prepared_dyn, div_rem_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_alg_at, dyn_div_can, dyn_div_has_choice,
-    dyn_div_small, rcp_prepared_dyn, use_bz_for_top_block, use_bz_for_top_block_at, DivAlg, DivEq, RcpAlg, BZ_TOP_FORCE, DIV_SMALL_PICKS,
+    dyn_div_pick_at, dyn_div_small, rcp_prepared_dyn, use_bz_for_top_block, use_bz_for_top_block_at, DivAlg, DivEq, DivKnobs, RcpAlg, BZ_TOP_FORCE, DIV_SMALL_PICKS,
 };
 use crate::utils::mul::MulEq;
 use crate::tuning::table::Table2;
@@ -493,9 +493,9 @@ impl Spec for SmallSpec {
                 black_box(top);
             }));
         }
-        let (eq, mul, kara) = (DivEq::read(), MulEq::read(), crate::tuning::k::mul::kara());
+        let kn = DivKnobs::read();
         probes.push(Probe::new("decide", move || {
-            black_box(dyn_div_alg_at(black_box(q), black_box(d), rem, &eq, &mul, kara));
+            black_box(dyn_div_pick_at(black_box(q), black_box(d), rem, &kn));
         }));
         vec![Plan { harness: rem, picks, decide: true, ..Plan::default() }]
     }

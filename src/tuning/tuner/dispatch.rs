@@ -1,6 +1,6 @@
 //! The rule every dispatcher is held to, checked (`cargo tune dispatch`, and the end of a tune):
-//! where a dispatcher decides past its table (by its fitted equations, or the series' by its
-//! network), that decision is within `tables::SHARE` of the call; an index where it would cost
+//! where a dispatcher decides past its table (mul_dyn by its fitted equations, division and the
+//! series by their networks), that decision is within `tables::SHARE` of the call; an index where it would cost
 //! more belongs in the dispatcher's measured table.
 //! A table whose rows stand for kinds of call (`series.small`) may hand an index past the share
 //! to the decision as its own pick, where no one algorithm serves the kind: the check reports
@@ -15,7 +15,7 @@ use crate::tuning::tuner::sections::div::{copy_probe, numerator, placed_divisor}
 use crate::tuning::tuner::sections::series::{decide_probe, framed};
 use crate::tuning::tuner::synth::{x_static, Den, Fact, Geo, Odd, Synth};
 use crate::tuning::tuner::tables;
-use crate::utils::div::{div_dyn, div_rem_dyn, division_preflight, dyn_div_alg_at, dyn_div_has_choice, dyn_div_small, DivEq};
+use crate::utils::div::{div_dyn, div_rem_dyn, division_preflight, dyn_div_has_choice, dyn_div_pick_at, dyn_div_small, DivKnobs};
 use crate::utils::mul::{dyn_dispatch_at, mul_dyn, school_at, MulEq};
 use crate::utils::series::{series_eval_dyn, Bbp, Engel, Hyper, Series, SeriesNode};
 use std::hint::black_box;
@@ -37,7 +37,7 @@ fn who(name: &str) -> usize {
     TABLES.iter().position(|t| t.0 == name).expect("a dispatcher of TABLES")
 }
 
-// One index where a dispatcher reads its equations: probes for the entry, for the harness's own
+// One index where a dispatcher decides past its table: probes for the entry, for the harness's own
 // work inside it (if any), and for the decision at explicit knobs, in that order.
 struct Index {
     who: usize,
@@ -60,9 +60,9 @@ fn series_index<C: Series + 'static>(name: String, ctx: C, w: usize, rows: &mut 
     rows.push(Index { who: who("series_eval_dyn"), name: format!("{name} ({} terms)", b - a), harness: false });
 }
 
-// The indices tried, over each dispatcher's small sizes, kept where the live dispatch reads its equations.
+// The indices tried, over each dispatcher's small sizes, kept where the live dispatch decides past its table.
 fn indices(pass: usize, rows: &mut Vec<Index>, probes: &mut Vec<Probe<'static>>) {
-    let (mul, div, kara, leaf) = (MulEq::read(), DivEq::read(), k::mul::kara(), k::div::bz());
+    let (mul, div, kara, leaf) = (MulEq::read(), DivKnobs::read(), k::mul::kara(), k::div::bz());
     // Products past the schoolbook table: Karatsuba's equation against the FFT's.
     for s in [8usize, 12, 16, 24, 32, 40, 46, 52, 60, 70, 82, 96, 120, 160, 240, 400] {
         for m in [1.0f64, 1.5, 2.5, 4.0] {
@@ -101,7 +101,7 @@ fn indices(pass: usize, rows: &mut Vec<Index>, probes: &mut Vec<Probe<'static>>)
                     probes.push(copy_probe(q, d, pass));
                 }
                 probes.push(Probe::new("decide", move || {
-                    black_box(dyn_div_alg_at(black_box(q), black_box(d), rem, &div, &mul, kara));
+                    black_box(dyn_div_pick_at(black_box(q), black_box(d), rem, &div));
                 }));
                 rows.push(Index { who: who(entry), name: format!("q {q} d {d}"), harness: rem });
             }
@@ -122,7 +122,7 @@ fn indices(pass: usize, rows: &mut Vec<Index>, probes: &mut Vec<Probe<'static>>)
     }
 }
 
-/// A dispatcher's verdict: the indices where it reads its equations among those tried, the
+/// A dispatcher's verdict: the indices where it decides past its table among those tried, the
 /// decision's mean share of the call there, and the indices past the rule's share, worst first.
 pub struct Verdict {
     pub who: &'static str,
@@ -141,7 +141,7 @@ impl Verdict {
     }
 }
 
-/// Times the check: on the indices where each dispatcher reads its equations under the values
+/// Times the check: on the indices where each dispatcher decides past its table under the values
 /// in force, the decision against the entry's call.
 pub fn check(level: Level) -> Vec<Verdict> {
     let mut rows: Vec<Index> = Vec::new();

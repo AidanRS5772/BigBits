@@ -2521,9 +2521,52 @@ fn test_dyn_div_small_table() {
     }
 }
 
+// Past its table a dynamic division is the network's (`div_pick.net`): its inputs by hand, and
+// whatever the weights, a pick among the algorithms that can take the shape.
+#[test]
+fn test_dyn_div_pick_network() {
+    use crate::utils::net::{octave, plog2};
+    const LEN: usize = crate::utils::net::len(12, 32, 4);
+    let net = |set: &dyn Fn(&mut [f32])| -> &'static [f32] {
+        let mut w = vec![0f32; LEN];
+        set(&mut w);
+        Box::leak(w.into_boxed_slice())
+    };
+    let kn = |net: &'static [f32]| DivKnobs { net, bz_leaf: 100, fft_mid: 109, partial_mul: 312 };
+    // q 700 over d 300: 2 whole 2/1 blocks and a top block of 100 limbs, two levels to the leaf
+    // (300, 150, 75); NR's reciprocal to h + 2 = 353 limbs.
+    let x = div_net_inputs(700, 300, true, &kn(net(&|_| {})));
+    let p = plog2(353);
+    let want = [plog2(700), plog2(300), plog2(999), plog2(700) - plog2(300), 1.0, plog2(3), 100.0 / 300.0, 2.0, p - plog2(109), p - plog2(312), octave(700), octave(300)];
+    assert_eq!(x, want);
+    assert_eq!(div_net_inputs(8, 50, false, &kn(net(&|_| {})))[5..8], [0.0, 8.0 / 50.0, 0.0], "no whole block (a top block of 8 limbs), at the leaf");
+    // The last layer's biases alone: NR over BZ over Knuth, each where it can take the shape.
+    let order = kn(net(&|w| w[LEN - 4..LEN - 1].copy_from_slice(&[0.0, 1.0, 2.0])));
+    for (q, d) in [(8, 4), (3000, 200), (200, 3000), (7, 101), (2, 5000), (7, 99)] {
+        let want = if dyn_div_can(DivAlg::NR, q, d, 100) {
+            DivAlg::NR
+        } else if dyn_div_can(DivAlg::BZ, q, d, 100) {
+            DivAlg::BZ
+        } else {
+            DivAlg::Knuth
+        };
+        for rem in [false, true] {
+            assert_eq!(dyn_div_pick_at(q, d, rem, &order), want, "q {q} d {d} rem {rem}");
+        }
+    }
+    assert_eq!(dyn_div_pick_at(7, 101, false, &order), DivAlg::BZ);
+    // A network that reads the remainder: a hidden unit of it, and NR's logit of that unit.
+    let rem_nr = kn(net(&|w| {
+        w[4 * 32] = 1.0;
+        w[12 * 32 + 32 + 2] = 5.0;
+    }));
+    assert_eq!(dyn_div_pick_at(500, 400, true, &rem_nr), DivAlg::NR);
+    assert_eq!(dyn_div_pick_at(500, 400, false, &rem_nr), DivAlg::Knuth, "logits that tie: the first allowed");
+}
+
 // The live dispatcher: Knuth where nothing else can run, the table's algorithm where it names
-// one, and the public entries exact at divisors across the table and wherever the equations
-// send a shape.
+// one, the network's past it, and the public entries exact at divisors across the table and
+// wherever the network sends a shape.
 #[test]
 fn test_dyn_div_table_and_entries() {
     let leaf = k::div::bz();
@@ -2538,6 +2581,8 @@ fn test_dyn_div_table_and_entries() {
                     assert_eq!(alg, DivAlg::Knuth, "d {d_len} q {q_len} rem {rem}");
                 } else if let Some(want) = dyn_div_small(table, q_len + 1, d_len, leaf) {
                     assert_eq!(alg, want, "d {d_len} q {q_len} rem {rem}");
+                } else {
+                    assert_eq!(alg, dyn_div_pick_at(q_len + 1, d_len, rem, &DivKnobs::read()), "d {d_len} q {q_len} rem {rem}");
                 }
                 // Whatever it picks, the entry agrees with forced Knuth.
                 let (mut want_q, mut want_n) = (vec![0u64; q_len], n.clone());
