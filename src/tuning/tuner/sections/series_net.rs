@@ -5,7 +5,7 @@
 //!
 //! `cargo tune series --net` runs it and reports; `series::tune_late` writes its network.
 
-use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS, K};
+use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
 use crate::tuning::tuner::measure::{less_harness, time_fit, Level, Probe};
 use crate::tuning::tuner::sections::series::{along, framed, ALGS};
@@ -18,6 +18,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 const F: usize = Shape::INPUTS.len();
+// The ways: Horner, rect and binary splitting.
+const K: usize = 3;
 // The thread count's place among the inputs.
 const THREADS: usize = F - 1;
 // The thorough range, which the candidates span at every level: frames to this many limbs, and
@@ -357,7 +359,7 @@ impl Visit for Cands {
             id,
             name,
             x: shape.inputs(1).to_vec(),
-            can: [ok.horner, ok.rect && <C::Dyn as SeriesNode>::RECT, true],
+            can: vec![ok.horner, ok.rect && <C::Dyn as SeriesNode>::RECT, true],
             size: w as f64,
             inside: w as f64 <= self.reach.0 && w as u64 * (b - a) <= self.reach.1,
             pool: len.max(tree) >= POOL_FROM,
@@ -414,10 +416,11 @@ impl Visit for Live {
 
 /// Times shapes where it is called: each algorithm that can sum a shape runs once (twice where
 /// it reads hopeless), and those within `HOPELESS` of the fastest go through `time_fit`.
-fn time_here(level: Level, shapes: &[(Id, [bool; K])], entry: bool) -> Vec<Run> {
+fn time_here(level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::with_capacity(shapes.len());
     let mut keep: Vec<[bool; K]> = Vec::with_capacity(shapes.len());
-    for &(id, can) in shapes {
+    for (id, can) in shapes {
+        let (id, can): (Id, [bool; K]) = (*id, can[..].try_into().expect("three ways"));
         let mut probes = Vec::new();
         walk(0, 0, Some(id), &mut Build { want: can, entry: false, probes: &mut probes });
         let of: Vec<usize> = (0..K).filter(|&i| can[i]).collect();
@@ -438,12 +441,12 @@ fn time_here(level: Level, shapes: &[(Id, [bool; K])], entry: bool) -> Vec<Run> 
         keep.push([0, 1, 2].map(|i| ns[i] <= HOPELESS * best));
         let mut live = Live(0);
         walk(0, 0, Some(id), &mut live);
-        runs.push(Run { ns, pass: [ns; 2], entry: 0.0, live: live.0 });
+        runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: 0.0, live: live.0 });
     }
     let timed = time_fit(level, |_| {
         let mut probes = Vec::new();
-        for (&(id, _), &want) in shapes.iter().zip(&keep) {
-            walk(0, 0, Some(id), &mut Build { want, entry, probes: &mut probes });
+        for ((id, _), &want) in shapes.iter().zip(&keep) {
+            walk(0, 0, Some(*id), &mut Build { want, entry, probes: &mut probes });
         }
         probes
     });
@@ -464,7 +467,7 @@ fn time_here(level: Level, shapes: &[(Id, [bool; K])], entry: bool) -> Vec<Run> 
 // The reference probe: a fixed series, Horner forced. A machine that has warmed reads it slow.
 // Run for 30 ms before it is read: a thread back from a sleep is on an idle core, which reads
 // several times slow by itself (the wait below then never ended).
-fn reference() -> f64 {
+pub(super) fn reference() -> f64 {
     let ctx = Hyper::<Geo<8>>::new(x_once(1000, 7), 1000 + 64).expect("x 2^-shift <= 1/2");
     let mut out = vec![0u64; 128];
     let mut p = Probe::new("reference", move || {
@@ -485,7 +488,7 @@ impl Stack for SeriesStack {
     const WHAT: &'static str = "the series' pick network";
     const TAG: &'static str = "series pick network";
     const DUMP: &'static str = "series";
-    const WAYS: [&'static str; K] = ["horner", "rect", "bin_split"];
+    const WAYS: &'static [&'static str] = &["horner", "rect", "bin_split"];
     const SIZE: (&'static str, &'static str) = ("frames", "frame");
     const SPAN: (f64, f64) = (4.0, TOP.0);
     const SHAPES: &'static str = "synthetic series";
@@ -513,7 +516,7 @@ impl Stack for SeriesStack {
         }
     }
 
-    fn time_here(&self, level: Level, shapes: &[(Id, [bool; K])], entry: bool) -> Vec<Run> {
+    fn time_here(&self, level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> {
         time_here(level, shapes, entry)
     }
 

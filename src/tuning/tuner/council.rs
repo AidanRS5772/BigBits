@@ -13,8 +13,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
-/// The ways a stack picks among: three in every stack (series, batch, division, products).
-pub const K: usize = 3;
 // The first batch timed, and the least a later one adds.
 const FIRST: usize = 240;
 const STEP: usize = 120;
@@ -39,12 +37,13 @@ pub fn stop(level: Level) -> (f64, f64) {
     }
 }
 
-/// A candidate: a shape's inputs on one thread, the ways that can take it, and where it sits.
+/// A candidate: a shape's inputs on one thread, the ways that can take it (one a way of the
+/// stack's `WAYS`), and where it sits.
 pub struct Cand<I> {
     pub id: I,
     pub name: String,
     pub x: Vec<f32>,
-    pub can: [bool; K],
+    pub can: Vec<bool>,
     /// What the range and the reports go by (a series' frame, a batch's longest input).
     pub size: f64,
     /// Within the level's range.
@@ -63,7 +62,12 @@ pub trait Stack: Sync {
     const TAG: &'static str;
     /// Its dumps: target/tuning/{DUMP}_pick_net.txt and {DUMP}_net_timed.tsv.
     const DUMP: &'static str;
-    const WAYS: [&'static str; K];
+    /// The ways it picks among, as many as the stack has (`OUTPUTS` or fewer).
+    const WAYS: &'static [&'static str];
+    /// Ways this close in `WAYS`' order count as one pick to the stop: a council whose members'
+    /// picks lie within it does not split there. 0: every way is its own. For ways in order of a
+    /// size (rect's block lengths), where neighbours are near ties by nature.
+    const NEAR: usize = 0;
     /// What the timings' `live` is.
     const LIVE: &'static str = "the live dispatch's picks";
     /// What `size` is, many and one: ("frames", "frame").
@@ -87,7 +91,7 @@ pub trait Stack: Sync {
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<Self::Id>>;
     /// Times shapes where it is called (on the pool or on one thread): each way of `can`, the
     /// fastest's rivals past `HOPELESS` charged one run, and with `entry` the entry's own time.
-    fn time_here(&self, level: Level, shapes: &[(Self::Id, [bool; K])], entry: bool) -> Vec<Run>;
+    fn time_here(&self, level: Level, shapes: &[(Self::Id, Vec<bool>)], entry: bool) -> Vec<Run>;
     /// A fixed probe a machine that has warmed reads slow.
     fn reference(&self) -> f64;
     /// A way's own ns from its timing and the entry's.
@@ -115,33 +119,39 @@ pub fn once(p: &mut Probe) -> f64 {
     t.elapsed().as_nanos() as f64 / reps as f64
 }
 
-/// One shape timed on the calling thread's pool.
-#[derive(Clone, Copy)]
+/// One shape timed on the calling thread's pool, a number a way of the stack's `WAYS`.
+#[derive(Clone)]
 pub struct Run {
     /// Each way's ns (not a number: it can't take the shape).
-    pub ns: [f64; K],
+    pub ns: Vec<f64>,
     /// The same by each of the two passes, for those timed past their first run.
-    pub pass: [[f64; K]; 2],
+    pub pass: [Vec<f64>; 2],
     pub entry: f64,
     pub live: usize,
 }
 
 impl Run {
-    // A run as a file's fields, and back.
+    /// A run of `k` ways with nothing timed yet.
+    pub fn new(k: usize) -> Run {
+        Run { ns: vec![f64::NAN; k], pass: [vec![f64::NAN; k], vec![f64::NAN; k]], entry: 0.0, live: 0 }
+    }
+
+    // A run as a file's fields (its live pick, its entry, then each way's ns, its first pass's
+    // and its second's: 2 + 3 k), and back.
     fn fields(&self) -> String {
-        let v: Vec<String> = [self.ns, self.pass[0], self.pass[1]].iter().flatten().map(|t| format!("{t}")).collect();
+        let v: Vec<String> = [&self.ns, &self.pass[0], &self.pass[1]].into_iter().flatten().map(|t| format!("{t}")).collect();
         format!("{}\t{}\t{}", self.live, self.entry, v.join("\t"))
     }
 
-    fn of(f: &[&str]) -> Option<Run> {
-        let t: Vec<f64> = f.get(1..11)?.iter().map(|v| v.parse().ok()).collect::<Option<_>>()?;
-        let three = |i: usize| [t[i], t[i + 1], t[i + 2]];
-        Some(Run { live: f[0].parse().ok().filter(|&l: &usize| l < K)?, entry: t[0], ns: three(1), pass: [three(4), three(7)] })
+    fn of(f: &[&str], k: usize) -> Option<Run> {
+        let t: Vec<f64> = f.get(1..2 + 3 * k)?.iter().map(|v| v.parse().ok()).collect::<Option<_>>()?;
+        let ways = |i: usize| t[i..i + k].to_vec();
+        Some(Run { live: f[0].parse().ok().filter(|&l: &usize| l < k)?, entry: t[0], ns: ways(1), pass: [ways(1 + k), ways(1 + 2 * k)] })
     }
 
     // Its two passes within `AGREE` of each other, for every way timed twice.
     fn agrees(&self) -> bool {
-        (0..K).all(|k| !(self.pass[0][k].is_finite() && self.pass[1][k].is_finite()) || (self.pass[0][k] / self.pass[1][k]).ln().abs() <= AGREE.ln())
+        self.pass[0].iter().zip(&self.pass[1]).all(|(a, b)| !(a.is_finite() && b.is_finite()) || (a / b).ln().abs() <= AGREE.ln())
     }
 }
 
@@ -154,18 +164,19 @@ struct Saved {
 }
 
 impl Saved {
-    // The file's timings, or none where there is no file yet.
-    fn load(path: &Path, tag: &str) -> Result<Option<Saved>, String> {
+    // The file's timings for a stack of `k` ways, or none where there is no file yet.
+    fn load(path: &Path, tag: &str, k: usize) -> Result<Option<Saved>, String> {
         let Ok(text) = std::fs::read_to_string(path) else { return Ok(None) };
         let bad = |what: &str| format!("{}: {what}", path.display());
         let mut lines = text.lines();
         let head = format!("# {tag} timings, a pool of ");
         let threads = lines.next().and_then(|l| l.strip_prefix(head.as_str())).and_then(|n| n.parse().ok()).ok_or_else(|| bad("not a file of this network's `--collect`"))?;
         let mut runs = HashMap::new();
+        let w = 2 + 3 * k;
         for l in lines {
             let f: Vec<&str> = l.split('\t').collect();
             // A line cut short by a stop is the last one: left out, and timed again.
-            let row = (|| Some((f.get(1)?.parse::<f64>().ok()?, Run::of(f.get(2..13)?)?, Run::of(f.get(13..24)?)?)))();
+            let row = (|| Some((f.get(1)?.parse::<f64>().ok()?, Run::of(f.get(2..2 + w)?, k)?, Run::of(f.get(2 + w..2 + 2 * w)?, k)?)))();
             if let Some((secs, a, b)) = row {
                 runs.insert(f[0].to_string(), ([a, b], secs));
             }
@@ -218,25 +229,25 @@ impl<'s, S: Stack> Clock<'s, S> {
             }
             if let Some(saved) = &self.saved {
                 for &c in chunk {
-                    if let Some(&(runs, secs)) = saved.runs.get(&cands[c].name) {
+                    if let Some((runs, secs)) = saved.runs.get(&cands[c].name) {
                         self.spent += secs;
-                        out.push((c, runs));
+                        out.push((c, runs.clone()));
                     }
                 }
                 continue;
             }
             self.settle();
             let t = Instant::now();
-            let shapes: Vec<(S::Id, [bool; K])> = chunk.iter().map(|&c| (cands[c].id, cands[c].can)).collect();
+            let shapes: Vec<(S::Id, Vec<bool>)> = chunk.iter().map(|&c| (cands[c].id, cands[c].can.clone())).collect();
             let pool = self.stack.time_here(level, &shapes, true);
             // On one thread, those the pool can change.
             let wide: Vec<usize> = (0..chunk.len()).filter(|&i| modes::<S>(threads) > 1 && cands[chunk[i]].pool).collect();
-            let narrow: Vec<(S::Id, [bool; K])> = wide.iter().map(|&i| shapes[i]).collect();
+            let narrow: Vec<(S::Id, Vec<bool>)> = wide.iter().map(|&i| shapes[i].clone()).collect();
             let stack = self.stack;
             let one = if narrow.is_empty() { Vec::new() } else { on_one_thread(|| stack.time_here(level, &narrow, false)) };
             for (i, &c) in chunk.iter().enumerate() {
-                let alone = wide.iter().position(|&w| w == i).map_or(pool[i], |j| Run { entry: pool[i].entry, ..one[j] });
-                out.push((c, [pool[i], alone]));
+                let alone = wide.iter().position(|&w| w == i).map_or_else(|| pool[i].clone(), |j| Run { entry: pool[i].entry, ..one[j].clone() });
+                out.push((c, [pool[i].clone(), alone]));
             }
             self.spent += t.elapsed().as_secs_f64();
         }
@@ -244,9 +255,10 @@ impl<'s, S: Stack> Clock<'s, S> {
     }
 }
 
-/// Shapes as a network sees and is charged for them, a row a shape a thread count.
+/// Shapes as a network sees and is charged for them, a row a shape a thread count, `k` ways a row.
 struct Rows {
     f: usize,
+    k: usize,
     x: Vec<f32>,
     can: Vec<bool>,
     /// Each way's own ns.
@@ -259,8 +271,8 @@ struct Rows {
 }
 
 impl Rows {
-    fn new(f: usize) -> Rows {
-        Rows { f, x: Vec::new(), can: Vec::new(), ns: Vec::new(), pass: [Vec::new(), Vec::new()], live: Vec::new(), size: Vec::new(), mode: Vec::new() }
+    fn new(f: usize, k: usize) -> Rows {
+        Rows { f, k, x: Vec::new(), can: Vec::new(), ns: Vec::new(), pass: [Vec::new(), Vec::new()], live: Vec::new(), size: Vec::new(), mode: Vec::new() }
     }
 
     fn len(&self) -> usize {
@@ -273,11 +285,11 @@ impl Rows {
             x[at] = S::threads_input(c, if mode == 0 { threads } else { 1 });
         }
         self.x.extend(x);
-        self.can.extend(c.can);
-        let own = |t: f64| if t.is_finite() { S::own(t, run.entry) } else { f64::NAN };
-        self.ns.extend(run.ns.map(own));
+        self.can.extend(&c.can);
+        let own = |&t: &f64| if t.is_finite() { S::own(t, run.entry) } else { f64::NAN };
+        self.ns.extend(run.ns.iter().map(own));
         for p in 0..2 {
-            self.pass[p].extend(run.pass[p].map(own));
+            self.pass[p].extend(run.pass[p].iter().map(own));
         }
         self.live.push(run.live);
         self.size.push(c.size);
@@ -285,7 +297,7 @@ impl Rows {
     }
 
     fn of<'a, S: Stack>(cands: &[Cand<S::Id>], shots: impl Iterator<Item = &'a Shot>, threads: usize) -> Rows {
-        let mut r = Rows::new(S::inputs().len());
+        let mut r = Rows::new(S::inputs().len(), S::WAYS.len());
         for s in shots {
             for mode in 0..modes::<S>(threads) {
                 r.push::<S>(&cands[s.cand], &s.runs[mode], mode, threads);
@@ -295,21 +307,21 @@ impl Rows {
     }
 
     fn samples(&self) -> Samples {
-        let mut s = Samples::new(self.f, K);
-        for (x, ns) in self.x.chunks(self.f).zip(self.ns.chunks(K)) {
+        let mut s = Samples::new(self.f, self.k);
+        for (x, ns) in self.x.chunks(self.f).zip(self.ns.chunks(self.k)) {
             s.push_times(x, ns);
         }
         s
     }
 
     fn only(&self, keep: impl Fn(usize) -> bool) -> Rows {
-        let (f, mut r) = (self.f, Rows::new(self.f));
+        let (f, k, mut r) = (self.f, self.k, Rows::new(self.f, self.k));
         for i in (0..self.len()).filter(|&i| keep(i)) {
             r.x.extend_from_slice(&self.x[f * i..f * (i + 1)]);
-            r.can.extend_from_slice(&self.can[K * i..K * (i + 1)]);
-            r.ns.extend_from_slice(&self.ns[K * i..K * (i + 1)]);
+            r.can.extend_from_slice(&self.can[k * i..k * (i + 1)]);
+            r.ns.extend_from_slice(&self.ns[k * i..k * (i + 1)]);
             for p in 0..2 {
-                r.pass[p].extend_from_slice(&self.pass[p][K * i..K * (i + 1)]);
+                r.pass[p].extend_from_slice(&self.pass[p][k * i..k * (i + 1)]);
             }
             r.live.push(self.live[i]);
             r.size.push(self.size[i]);
@@ -320,9 +332,19 @@ impl Rows {
 
     // The fastest way by one pass, charged at the other: what the noise alone costs a pick.
     fn floor(&self) -> f64 {
-        let fastest = |t: &[f64]| (0..K).filter(|&i| t[i].is_finite()).min_by(|&a, &b| t[a].partial_cmp(&t[b]).unwrap()).unwrap_or(K - 1);
-        let picks: Vec<usize> = self.pass[0].chunks(K).map(fastest).collect();
-        net::lost_by(&picks, &self.pass[1], K).0
+        let k = self.k;
+        let fastest = |t: &[f64]| (0..k).filter(|&i| t[i].is_finite()).min_by(|&a, &b| t[a].partial_cmp(&t[b]).unwrap()).unwrap_or(k - 1);
+        let picks: Vec<usize> = self.pass[0].chunks(k).map(fastest).collect();
+        net::lost_by(&picks, &self.pass[1], k).0
+    }
+
+    // Each row's picks by logits `z` (the vote's or a network's), and what they lose.
+    fn picks(&self, z: &[f32]) -> Vec<usize> {
+        net::picks(z, &self.can, self.k)
+    }
+
+    fn lost(&self, picks: &[usize]) -> (f64, f64, f64) {
+        net::lost_by(picks, &self.ns, self.k)
     }
 }
 
@@ -346,31 +368,29 @@ fn inputs_of<S: Stack>(cands: &[Cand<S::Id>], which: &[usize], threads: usize) -
                 row[at] = S::threads_input(&cands[c], t);
             }
             x.extend(row);
-            can.extend(cands[c].can);
+            can.extend(&cands[c].can);
         }
     }
     (x, can)
 }
 
-// For each of `which`: whether the council splits on it at either thread count, and the least
-// margin of its vote between its two likeliest ways.
+// For each of `which`: whether the council splits on it at either thread count (its members'
+// picks further apart than `S::NEAR`), and the least margin of its vote between its likeliest way
+// and the likeliest past `S::NEAR` of it.
 fn splits<S: Stack>(members: &[Mlp], cands: &[Cand<S::Id>], which: &[usize], threads: usize) -> Vec<(bool, f32)> {
     let (x, can) = inputs_of::<S>(cands, which, threads);
-    let per = modes::<S>(threads);
-    let (split, vote) = (net::split(members, &x, &can), net::vote(members, &x, &can));
+    let (per, k) = (modes::<S>(threads), S::WAYS.len());
+    let (split, vote) = (net::split_by(members, &x, &can, S::NEAR), net::vote(members, &x, &can));
     (0..which.len())
         .map(|i| {
             let rows = per * i..per * (i + 1);
             let margin = rows
                 .clone()
                 .map(|r| {
-                    let mut v: Vec<f32> = (0..K).filter(|&k| can[K * r + k]).map(|k| vote[K * r + k]).collect();
-                    v.sort_by(|a, b| b.partial_cmp(a).unwrap());
-                    if v.len() > 1 {
-                        v[0] - v[1]
-                    } else {
-                        f32::INFINITY
-                    }
+                    let v = |w: usize| vote[k * r + w];
+                    let ways: Vec<usize> = (0..k).filter(|&w| can[k * r + w]).collect();
+                    let Some(&top) = ways.iter().max_by(|&&a, &&b| v(a).partial_cmp(&v(b)).unwrap()) else { return f32::INFINITY };
+                    ways.iter().filter(|&&w| w.abs_diff(top) > S::NEAR).map(|&w| v(top) - v(w)).fold(f32::INFINITY, f32::min)
                 })
                 .fold(f32::INFINITY, f32::min);
             (rows.clone().any(|r| split[r]), margin)
@@ -388,7 +408,7 @@ fn share(v: impl Iterator<Item = bool>) -> f64 {
 }
 
 fn line(label: &str, picks: &[usize], rows: &Rows) {
-    let l = net::lost_by(picks, &rows.ns, K);
+    let l = rows.lost(picks);
     println!("    {label:<28} mean {:>5.2}%, worst {:>6.1}%, {:>5.2}% of the total time", 100.0 * l.0, 100.0 * l.1, 100.0 * l.2);
 }
 
@@ -399,12 +419,12 @@ fn show<S: Stack>(what: &str, rows: &Rows, members: &[Mlp], copy: &Mlp) {
     }
     println!("  {what} ({} rows; the noise alone costs a pick {:.2}%):", rows.len(), 100.0 * rows.floor());
     line(S::LIVE, &rows.live, rows);
-    let each: Vec<f64> = members.iter().map(|m| net::lost_by(&net::picks(&m.logits(&rows.x), &rows.can, K), &rows.ns, K).0).collect();
+    let each: Vec<f64> = members.iter().map(|m| rows.lost(&rows.picks(&m.logits(&rows.x))).0).collect();
     let mean = each.iter().sum::<f64>() / each.len() as f64;
     let sd = (each.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / each.len() as f64).sqrt();
     println!("    {:<28} mean {:>5.2}% (the members differ {:.2}%)", "one member of the council", 100.0 * mean, 100.0 * sd);
-    line("the council's vote", &net::picks(&net::vote(members, &rows.x, &rows.can), &rows.can, K), rows);
-    line("the copy", &net::picks(&copy.logits(&rows.x), &rows.can, K), rows);
+    line("the council's vote", &rows.picks(&net::vote(members, &rows.x, &rows.can)), rows);
+    line("the copy", &rows.picks(&copy.logits(&rows.x)), rows);
 }
 
 /// A tune's network: the copy's weights, flat as its knob holds them, and its evidence (marked
@@ -420,10 +440,10 @@ pub struct Trained {
 /// from a collection.
 pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
     let began = Instant::now();
-    let f = S::inputs().len();
+    let (f, k) = (S::inputs().len(), S::WAYS.len());
     let ((reach, top), (settled, budget)) = (S::reach(level), stop(level));
     let saved = match timings {
-        Some(path) => Some(Saved::load(path, S::TAG)?.ok_or_else(|| format!("{}: no such file (`--collect` writes one)", path.display()))?),
+        Some(path) => Some(Saved::load(path, S::TAG, S::WAYS.len())?.ok_or_else(|| format!("{}: no such file (`--collect` writes one)", path.display()))?),
         None => None,
     };
     let threads = saved.as_ref().map_or(rayon::current_num_threads(), |s| s.threads);
@@ -485,7 +505,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
         let left: Vec<usize> = inside.iter().cloned().filter(|c| !timed.contains(c)).collect();
         let s = splits::<S>(&members, &cands, &left, threads);
         let rows = Rows::of::<S>(&cands, shots.iter().filter(|s| s.held), threads);
-        let lost = |r: &Rows| 100.0 * net::lost_by(&net::picks(&net::vote(&members, &r.x, &r.can), &r.can, K), &r.ns, K).0;
+        let lost = |r: &Rows| 100.0 * r.lost(&r.picks(&net::vote(&members, &r.x, &r.can))).0;
         let open = share(s.iter().map(|s| s.0));
         println!(
             "  round {round}: {} shapes timed in {:.0} s; the council splits on {open:.1}% of the {} untimed in range; its vote loses {:.2}% on the unseen and {:.2}% on the {} held out",
@@ -553,7 +573,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
     let verdict = if fresh.len() == 0 {
         "not judged: no unseen shapes".to_string()
     } else {
-        let l = net::lost_by(&net::picks(&copy.logits(&fresh.x), &fresh.can, K), &fresh.ns, K);
+        let l = fresh.lost(&fresh.picks(&copy.logits(&fresh.x)));
         format!(
             "{}: the copy loses {:.2}% on the unseen and {:.2}% of their time, against {}%{}",
             if l.0 <= net::ACCEPT && l.2 <= net::ACCEPT { "accepted" } else { REJECTED },
@@ -581,7 +601,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
         let t = Instant::now();
         let peeled = net::council(&near.samples(), 0);
         trained += t.elapsed().as_secs_f64();
-        let of = |m: &[Mlp]| net::lost_by(&net::picks(&net::vote(m, &far.x, &far.can), &far.can, K), &far.ns, K).0;
+        let of = |m: &[Mlp]| far.lost(&far.picks(&net::vote(m, &far.x, &far.can))).0;
         println!(
             "  peel: on the {} held-out rows past {} limbs, a council that timed nothing there loses {:.2}%, this one {:.2}%",
             far.len(),
@@ -627,7 +647,8 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
             let held = if unseen_set { 2 } else { s.held as u8 };
             for i in 0..r.len() {
                 let x: Vec<String> = r.x[f * i..f * (i + 1)].iter().map(|v| format!("{v}")).collect();
-                tsv.push(format!("{}\t{held}\t{}\t{}\t{}\t{}\t{}\t{}", of[s.cand].name, r.mode[i], x.join("\t"), r.ns[K * i], r.ns[K * i + 1], r.ns[K * i + 2], r.live[i]));
+                let ns: Vec<String> = r.ns[k * i..k * (i + 1)].iter().map(|v| format!("{v}")).collect();
+                tsv.push(format!("{}\t{held}\t{}\t{}\t{}\t{}", of[s.cand].name, r.mode[i], x.join("\t"), ns.join("\t"), r.live[i]));
             }
         }
     }
@@ -660,7 +681,7 @@ pub fn collect<S: Stack>(stack: &S, level: Level, path: &Path) -> Result<(), Str
     use std::io::Write;
     let (reach, _) = S::reach(level);
     let threads = rayon::current_num_threads();
-    let have = Saved::load(path, S::TAG)?;
+    let have = Saved::load(path, S::TAG, S::WAYS.len())?;
     if let Some(h) = have.as_ref().filter(|h| h.threads != threads) {
         return Err(format!("{}: its timings are a pool of {}'s, and this is one of {threads}", path.display(), h.threads));
     }
@@ -739,7 +760,7 @@ fn groups<S: Stack>(fitted: &Rows, held: &Rows, fresh: &Rows) {
         let mut s = fitted.samples();
         s.x = without(&s.x, out);
         let m = net::council(&s, seed);
-        let of = |r: &Rows| net::lost_by(&net::picks(&net::vote(&m, &without(&r.x, out), &r.can), &r.can, K), &r.ns, K).0;
+        let of = |r: &Rows| r.lost(&r.picks(&net::vote(&m, &without(&r.x, out), &r.can))).0;
         (of(fresh), of(held))
     };
     let row = |what: &str, l: (f64, f64), note: &str| println!("    {what:<34} {:>5.2}%  {:>5.2}%{note}", 100.0 * l.0, 100.0 * l.1);

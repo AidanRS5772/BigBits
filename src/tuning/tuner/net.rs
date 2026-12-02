@@ -345,9 +345,20 @@ pub fn vote(members: &[Mlp], x: &[f32], can: &[bool]) -> Vec<f32> {
 
 /// Whether a council's members pick differently, a shape each.
 pub fn split(members: &[Mlp], x: &[f32], can: &[bool]) -> Vec<bool> {
+    split_by(members, x, can, 0)
+}
+
+/// Whether a council's members' picks lie further apart than `near` ways, a shape each: for ways
+/// in order of a size, where neighbours are near ties.
+pub fn split_by(members: &[Mlp], x: &[f32], can: &[bool], near: usize) -> Vec<bool> {
     let k = members[0].k;
     let all: Vec<Vec<usize>> = members.iter().map(|m| picks(&m.logits(x), can, k)).collect();
-    (0..can.len() / k).map(|i| all.iter().any(|p| p[i] != all[0][i])).collect()
+    (0..can.len() / k)
+        .map(|i| {
+            let (lo, hi) = all.iter().fold((usize::MAX, 0), |(lo, hi), p| (lo.min(p[i]), hi.max(p[i])));
+            hi - lo > near
+        })
+        .collect()
 }
 
 /// One network trained toward a council's vote over the shapes `x`, timed or not.

@@ -7,7 +7,7 @@
 //! trains the network to the equations' prices with nothing timed: the default until a tune.
 
 use super::batch::{case, Engine, Shape, CALLERS, FULL, TOPS, WINDOW_SETS};
-use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS, K};
+use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
 use crate::tuning::tuner::measure::{dump, on_one_thread, time_fit, Level, Probe};
 use crate::tuning::tuner::net::{self, Samples};
@@ -29,6 +29,8 @@ const TOP: f64 = 32768.0;
 // decided (2026-12-01).
 const DRAWN: (usize, usize) = (16000, 4000);
 const F: usize = BATCH_NET_INPUTS.len();
+// The ways: term by term, the shared transform, products apart.
+const K: usize = 3;
 
 /// A level's range: the longest input to this many limbs (the user's decision: the range and the
 /// stop follow the level, nothing else; the stop is the council's).
@@ -85,7 +87,7 @@ impl Stack for BatchStack {
     const TAG: &'static str = "batch pick network";
     const DUMP: &'static str = "batch";
     // Apart from the inputs' names (which have a `terms`, a `shared` and an `apart`): the dump's columns.
-    const WAYS: [&'static str; K] = ["ns_terms", "ns_shared", "ns_apart"];
+    const WAYS: &'static [&'static str] = &["ns_terms", "ns_shared", "ns_apart"];
     const LIVE: &'static str = "the equations' picks";
     const SIZE: (&'static str, &'static str) = ("longest inputs", "longest input");
     const SPAN: (f64, f64) = (64.0, TOP);
@@ -118,7 +120,7 @@ impl Stack for BatchStack {
                 continue;
             }
             let size = facts.longest as f64;
-            out.push(Cand { id: at, name, x: facts.x, can: facts.can, size, inside: size <= top, pool: facts.pool });
+            out.push(Cand { id: at, name, x: facts.x, can: facts.can.to_vec(), size, inside: size <= top, pool: facts.pool });
         }
         out
     }
@@ -126,8 +128,8 @@ impl Stack for BatchStack {
     // Each way of a shape once (twice where it reads hopeless), and those within `HOPELESS` of
     // the fastest, with the dispatcher, through `time_fit`. `live` is the equations' pick on the
     // pool the call is on.
-    fn time_here(&self, level: Level, shapes: &[(Point, [bool; K])], entry: bool) -> Vec<Run> {
-        let built: Vec<(Shape, BatchFacts)> = shapes.iter().map(|&(at, _)| build(at)).map(|(s, f)| (s, f.expect("a candidate has a choice"))).collect();
+    fn time_here(&self, level: Level, shapes: &[(Point, Vec<bool>)], entry: bool) -> Vec<Run> {
+        let built: Vec<(Shape, BatchFacts)> = shapes.iter().map(|(at, _)| build(*at)).map(|(s, f)| (s, f.expect("a candidate has a choice"))).collect();
         let (mut runs, mut keep) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
         for (shape, facts) in &built {
             let mut ns = [f64::NAN; K];
@@ -144,7 +146,7 @@ impl Stack for BatchStack {
             }
             let best = least(&ns);
             keep.push([0, 1, 2].map(|k| ns[k] <= HOPELESS * best));
-            runs.push(Run { ns, pass: [ns; 2], entry: f64::NAN, live: facts.eq_pick() });
+            runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: f64::NAN, live: facts.eq_pick() });
         }
         let timed = time_fit(level, |pass| {
             let mut probes = Vec::new();
@@ -240,10 +242,10 @@ pub fn teach(level: Level) -> Result<(), String> {
                 fit.push_times(&x, ns);
             }
             rows.0.extend(&x);
-            rows.1.extend(c.can);
+            rows.1.extend(&c.can);
             rows.2.extend(ns);
             all_x.extend(&x);
-            all_can.extend(c.can);
+            all_can.extend(&c.can);
         }
     }
     let members = net::council(&fit, 0);

@@ -6,7 +6,7 @@
 //! equations' copy, taught before NR's equation was purged (docs/nn_dispatch.md, "Division").
 
 use super::div::{copy_probe, numerator, placed_divisor};
-use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS, K};
+use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
 use crate::tuning::tuner::design::{scatter, UNSEEN};
 use crate::tuning::tuner::measure::{less_harness, pad, time_fit, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
@@ -20,6 +20,8 @@ use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
 
+// The ways: Knuth, BZ, NR.
+const K: usize = 3;
 // The thorough range: the larger of the quotient and the divisor to this many limbs.
 const TOP: f64 = 16384.0;
 // Points drawn over the thorough range before those without a choice are dropped, for the
@@ -78,7 +80,7 @@ impl Stack for DivStack {
     const WHAT: &'static str = "division's pick network";
     const TAG: &'static str = "division pick network";
     const DUMP: &'static str = "div";
-    const WAYS: [&'static str; K] = ["ns_knuth", "ns_bz", "ns_nr"];
+    const WAYS: &'static [&'static str] = &["ns_knuth", "ns_bz", "ns_nr"];
     const SIZE: (&'static str, &'static str) = ("quotients and divisors", "the larger of quotient and divisor");
     const SPAN: (f64, f64) = (4.0, TOP);
     const SHAPES: &'static str = "divisions";
@@ -111,7 +113,7 @@ impl Stack for DivStack {
                 continue;
             }
             let size = q.max(d) as f64;
-            out.push(Cand { id: at, name: label(at), x: div_net_inputs(q, d, rem, &kn).to_vec(), can: dyn_div_ways(q, d, kn.bz_leaf), size, inside: size <= top, pool: false });
+            out.push(Cand { id: at, name: label(at), x: div_net_inputs(q, d, rem, &kn).to_vec(), can: dyn_div_ways(q, d, kn.bz_leaf).to_vec(), size, inside: size <= top, pool: false });
         }
         out
     }
@@ -119,9 +121,10 @@ impl Stack for DivStack {
     // Each way of a shape once (twice where it reads hopeless), and those within `HOPELESS` of
     // the fastest through `time_fit`, a remainder's numerator copy beside them (`entry`, taken
     // off by `own`). `live` is the live dispatch's pick.
-    fn time_here(&self, level: Level, shapes: &[(Shape, [bool; K])], entry: bool) -> Vec<Run> {
+    fn time_here(&self, level: Level, shapes: &[(Shape, Vec<bool>)], entry: bool) -> Vec<Run> {
         let (mut runs, mut keep) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
-        for &(at, can) in shapes {
+        for (at, can) in shapes {
+            let at = *at;
             let mut ns = [f64::NAN; K];
             let mut probes: Vec<(usize, Probe)> = (0..K).filter(|&k| can[k]).map(|k| (k, way(at, DIV_WAYS[k], 0))).collect();
             for (k, p) in probes.iter_mut() {
@@ -136,7 +139,7 @@ impl Stack for DivStack {
             }
             let best = least(&ns);
             keep.push([0, 1, 2].map(|k| ns[k] <= HOPELESS * best));
-            runs.push(Run { ns, pass: [ns; 2], entry: 0.0, live: way_index(dyn_div_live(at.0, at.1, at.2)) });
+            runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: 0.0, live: way_index(dyn_div_live(at.0, at.1, at.2)) });
         }
         let copies = |at: &Shape| entry && at.2;
         let timed = time_fit(level, |pass| {
