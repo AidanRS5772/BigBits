@@ -3,9 +3,12 @@
     uv run rect.py FILE [FILE ...]          the baselines and the networks of each width, by mode
     uv run rect.py modes POOL ONE           whether the pool and one thread want the same length
     uv run rect.py curve FILE [FILE ...]    the standard network against the shapes it trains on
+    uv run rect.py council POOL ONE OUT     the two files as a collection of rect's block length
+                                            network (`cargo tune rect --net --timings OUT`)
 
-Data: `cargo tune series --rect-lengths FILE --level thorough --shapes 100000` (set 0 the
-training pool, set 1 another stretch of the family, unseen). A way is a rung of the ladder
+Data: `cargo tune series --rect-lengths FILE --level thorough --shapes 100000` at 316339c, the
+test's collector, which `rect --net --collect` replaced (set 0 the training pool, set 1 another
+stretch of the family, unseen). A way is a rung of the ladder
 (round(sqrt(2)^i), 1 to 1,024); the top rung a range allows runs at its term count, every term
 in one block. Rect is timed at each rung near its best: two passes within 1.3 times the fastest
 (a network trains on the first and is charged at the second), one reading past that, nothing
@@ -232,8 +235,66 @@ def curve(paths, seeds=3):
         print(f"  {len(jobs[i][1]):>5} shapes: mean {100 * np.mean([s['mean'] for s in st]):.2f}%  by time {100 * np.mean([s['weighted'] for s in st]):.2f}%")
 
 
+def council(pool, one, out):
+    """The test's two files as a collection of rect's block length network, in `council::collect`'s
+    layout, for `cargo tune rect --net --timings OUT` (the default `rect_len.net` was trained on it).
+
+    A line is a shape's name, the seconds its timing took (the pool's, and one thread's from 128
+    limbs), then its run on the pool and its run on one thread (the pool's again under 128 limbs,
+    as a collection takes them): the live pick, the entry (0: nothing of rect's is the entry's),
+    then each rung's ns (the lesser pass), its first pass and its second. The live pick is the
+    equations' length to the nearest rung. A rung read once has that reading for both passes; a
+    rung the walk did not reach, the last it read that way (a lower bound, as the stack charges
+    it); a rung the range doesn't allow, NaN."""
+    rows = {}
+    for mode, path in enumerate([pool, one]):
+        with open(path) as f:
+            head = f.readline().rstrip("\n").split("\t")
+            # The first of a name: `threads` is the pool's size, then (last) the input.
+            at = {}
+            for i, c in enumerate(head):
+                at.setdefault(c, i)
+            for line in f:
+                r = line.rstrip("\n").split("\t")
+                rows.setdefault(r[at["name"]], [None, None])[mode] = (r, at)
+    fmt = lambda v: "NaN" if not np.isfinite(v) else repr(float(v))
+    threads = None
+    lines = []
+    for name, (p, o) in rows.items():
+        assert p is not None and o is not None, f"{name}: in one file alone"
+
+        def run(row):
+            r, at = row
+            n = int(r[at["rungs"]])
+            a = np.array([float(r[at[f"r{m}_a"]]) for m in LADDER])
+            b = np.array([float(r[at[f"r{m}_b"]]) for m in LADDER])
+            read = [i for i in range(n) if np.isfinite(a[i])]
+            lo, hi = read[0], read[-1]
+            assert read == list(range(lo, hi + 1)), f"{name}: a walk reads its rungs in a row"
+            for i in range(n):
+                j = lo if i < lo else hi if i > hi else i
+                a[i], b[i] = a[j], b[j]
+            a[n:], b[n:] = np.nan, np.nan
+            terms, eq_m = float(r[at["nterms"]]), float(r[at["eq_m"]])
+            m = np.minimum(np.array(LADDER[:n], float), terms)
+            live = int(np.argmin(np.abs(np.log(m) - np.log(eq_m))))
+            ns = np.fmin(a, b)
+            return [str(live), "0"] + [fmt(v) for v in np.concatenate([ns, a, b])], float(r[at["secs"]])
+
+        (rp, sp), (ro, so) = run(p), run(o)
+        wide = int(p[0][p[1]["nlen"]]) >= 128
+        threads = threads or int(p[0][p[1]["threads"]])
+        lines.append("\t".join([name, repr(sp + so if wide else sp)] + rp + (ro if wide else rp)))
+    with open(out, "w") as f:
+        f.write(f"# rect block length network timings, a pool of {threads}\n")
+        f.write("\n".join(lines) + "\n")
+    print(f"{len(lines)} shapes to {out}, a pool of {threads}")
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
+        case ["council", pool, one, out]:
+            council(pool, one, out)
         case ["modes", *paths]:
             modes(paths)
         case ["curve", *paths]:

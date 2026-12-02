@@ -31,6 +31,12 @@ const BATCH_PICK_NET: &[f32] = &include!("batch_pick_net.in");
 pub const DIV_NET: (u16, u16, u16) = (12, 32, 4);
 const DIV_PICK_NET: &[f32] = &include!("div_pick_net.in");
 
+/// Rect's block length network's widths: its inputs (the series' pick network's,
+/// `utils::series::Shape::INPUTS`), its hidden units, and its logits (a rung of
+/// `utils::series::RECT_LADDER` each, which asserts it).
+pub const RECT_LEN_NET: (u16, u16, u16) = (26, 32, 20);
+const RECT_LEN_NET_DEFAULT: &[f32] = &include!("rect_len_net.in");
+
 const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
 
 // div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
@@ -666,6 +672,38 @@ pub const SCHEMA: &[Section] = &[
                  decides. 0 (the default) is the behaviour before 2026-11-10.",
             ),
         ],
+    },
+    Section {
+        name: "rect_len",
+        version: 1,
+        // 1: the network's inputs (utils::series::Shape::INPUTS), widths and ladder
+        // (utils::series::RECT_LADDER). A network of others would be misread, so it falls through.
+        derive: 1,
+        // Rect's products and its powers' rounds on the batch. Apart from `series`, as the other
+        // networks are from their sections, and like them upstream of none.
+        after: &["base", "mul", "batch"],
+        doc: "Rect's block length for a dynamic series: a small network over a ladder of lengths \
+              about sqrt 2 apart, trained on measured times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: RECT_LEN_NET.0, hidden: RECT_LEN_NET.1, outputs: RECT_LEN_NET.2 },
+            DefaultValue::Net(RECT_LEN_NET_DEFAULT),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks a dynamic rect's block length, wherever rect runs without one \
+             given (the series' network's pick, series.small's, a forced rect). The shape's \
+             inputs (utils::series::Shape::inputs, the series' pick network's, the thread count \
+             among them) go to 32 ReLU units and those to a logit a rung of \
+             utils::series::RECT_LADDER (1, 2, 3, 4, 6, 8, 11, ... 1,024: round(sqrt 2^i)); the \
+             length is the rung of the greatest logit among those the range allows, the last of \
+             them clamped to its terms (one block), so any finite weights are valid. Trained by \
+             the tuner on rect forced at each rung near its best on the synthetic family: a \
+             council of networks from fixed seeds, the timed set grown where they pick further \
+             apart than neighbouring rungs, and this one trained to copy their vote \
+             (tuner/sections/rect_len.rs). The default is the M1's.",
+        )],
     },
     Section {
         name: "series",

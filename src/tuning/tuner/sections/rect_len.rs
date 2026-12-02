@@ -1,76 +1,71 @@
-//! A test, not a tune (docs/nn_dispatch.md, "Rect's block length: the test"): rect's time at each
-//! rung of a ladder of block lengths about √2 apart, on the series family's shapes that rect can
-//! sum (`series_net`'s candidates), for `scripts/nn_tuner/rect.py` to train classifiers on.
-//! Nothing in the library reads its output.
-//!
-//! `cargo tune series --rect-lengths FILE [--level L] [--shapes N] [--one-thread] [--dry]`
+//! Rect's block length network (docs/nn_dispatch.md, "Rect's block length"): which rung of
+//! `utils::series::RECT_LADDER` a dynamic rect runs at, from `Shape::inputs` (the series' pick
+//! network's). Candidates are the series family's shapes rect can sum, their inputs computed and
+//! nothing timed; the council's tune is `tuner/council.rs`'s, this rect's side of it
+//! (`RectStack`). A shape is timed at the rungs near its best alone: read once each from the live
+//! network's rung outward, two passes on those within `BAND` of the fastest.
 
-use super::series::{framed, ALGS};
-use super::series_net::{candidates, range, walk, Id, Visit, PER_UNIT};
-use crate::tuning::tuner::council::once;
+use super::series::framed;
+use super::series_net::{range, reference, walk, Id, Visit, PER_UNIT};
+use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained};
 use crate::tuning::tuner::design::UNSEEN;
-use crate::tuning::tuner::measure::{on_one_thread, time_fit, Level, Probe};
-use crate::utils::series::{Eligible, Series, SeriesEq, SeriesNode, Shape};
-use std::fmt::Write as _;
+use crate::tuning::tuner::measure::{time_fit, Level, Probe};
+use crate::tuning::tuner::out::Tuned;
+use crate::tuning::tuner::sweep::keep;
+use crate::tuning::Value;
+use crate::utils::series::{rect_rung_len, rect_rungs, Series, SeriesNode, Shape, RECT_LADDER};
+use std::collections::HashSet;
 use std::hint::black_box;
-use std::io::Write as _;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
 
-/// The ladder: round(√2^i), 1 to 1,024. A range of t terms allows the rungs under t and the
-/// first at or past it, which runs at t: every term in one block, which needs no block product.
-pub const LADDER: [usize; 20] = [1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024];
-const R: usize = LADDER.len();
-// A rung past this many times its shape's fastest is read once, and two in a row end a walk.
+const R: usize = RECT_LADDER.len();
+const F: usize = Shape::INPUTS.len();
+// The thorough range's frames (the series' network's).
+const TOP: f64 = 4096.0;
+// A frame of this many limbs may run its products on the pool: the shape is timed on one thread
+// too. Under every pool gate (the least is `mul.ntt_par_conv`).
+const POOL_FROM: usize = 128;
+/// A rung past this many times its shape's fastest is read once, and two in a row end a walk.
+/// Every rung the walk does not reach is charged the last it read that way: a lower bound.
 const BAND: f64 = 1.3;
-// Shapes whose probes share one `time_fit`'s shuffled rounds.
-const CHUNK: usize = 32;
 
-// A shape as the collection sees it before timing.
-struct Info {
-    name: String,
-    w: usize,
-    terms: u64,
-    x_bits: u64,
-    len: usize,
-    // The series' pick (0 Horner, 1 rect, 2 binary splitting) on the thread that asks.
-    live: usize,
-    // The equations' block length and rect's predicted ns there.
-    eq_m: usize,
-    eq_ns: f64,
-    // The equations' decision of the length: the shape, `rect_len`, and one pricing more.
-    decide_ns: f64,
-    inputs: Vec<f32>,
+// A candidate of the family: rect can sum it.
+struct Cands {
+    reach: (f64, u64),
+    list: Vec<Cand<Id>>,
+    seen: HashSet<String>,
 }
 
-struct Look(Option<Info>);
+impl Visit for Cands {
+    fn series<C: Series + 'static>(&mut self, id: Id, name: String, ctx: C, w: usize) {
+        let Some((zeros, len, (a, b))) = framed(&ctx, w) else { return };
+        let node = ctx.dyn_ctx();
+        if !(<C::Dyn as SeriesNode>::RECT && <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros).rect) || !self.seen.insert(name.clone()) {
+            return;
+        }
+        let shape = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
+        let n = rect_rungs(b - a);
+        self.list.push(Cand {
+            id,
+            name,
+            x: shape.inputs(1).to_vec(),
+            can: (0..R).map(|i| i < n).collect(),
+            size: w as f64,
+            inside: w as f64 <= self.reach.0 && w as u64 * (b - a) <= self.reach.1,
+            pool: len >= POOL_FROM,
+        });
+    }
+}
+
+// A shape's terms and the live network's rung for it on the thread that asks.
+struct Look(u64, usize);
 
 impl Visit for Look {
-    fn series<C: Series + 'static>(&mut self, _: Id, name: String, ctx: C, w: usize) {
+    fn series<C: Series + 'static>(&mut self, _: Id, _: String, ctx: C, w: usize) {
         let (zeros, len, (a, b)) = framed(&ctx, w).expect("a candidate has a frame");
-        let node = ctx.dyn_ctx();
-        let only = Eligible { horner: false, rect: true };
-        let shape: Shape = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
-        let (eq_m, eq_ns) = shape.predictions_at(only, &SeriesEq::read()).rect.expect("rect can sum it");
-        let alg = <C::Dyn as SeriesNode>::dispatch(&node, a, b, len, zeros);
-        let mut p = Probe::new("decide", || {
-            let s = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
-            black_box(s.predictions_at(only, &SeriesEq::read()));
-        });
-        let decide_ns = once(&mut p);
-        self.0 = Some(Info {
-            name,
-            w,
-            terms: b - a,
-            x_bits: shape.dials()[6] as u64,
-            len,
-            live: ALGS.iter().position(|&x| x == alg).expect("one of the three"),
-            eq_m,
-            eq_ns,
-            decide_ns,
-            inputs: shape.inputs(rayon::current_num_threads()).to_vec(),
-        });
+        let shape = <C::Dyn as SeriesNode>::shape(&ctx.dyn_ctx(), a, b, len, zeros);
+        *self = Look(b - a, shape.rect_rung_at(crate::tuning::k::rect_len::net(), rayon::current_num_threads()));
     }
 }
 
@@ -86,16 +81,11 @@ impl Visit for Build<'_> {
         let ctx = Rc::new(ctx);
         for &m in self.ms {
             let (ctx, mut out) = (ctx.clone(), vec![0u64; len]);
-            self.probes.push(Probe::new(format!("rect m {m}"), move || {
+            self.probes.push(Probe::new("rect", move || {
                 black_box(<C::Dyn as SeriesNode>::rect(&ctx.dyn_ctx(), a, b, zeros, &mut out, Some(m)));
             }));
         }
     }
-}
-
-// Rung i's block length on a range of `terms`.
-fn rung(i: usize, terms: u64) -> usize {
-    LADDER[i].min(usize::try_from(terms).unwrap_or(usize::MAX))
 }
 
 fn probes(id: Id, ms: &[usize]) -> Vec<Probe<'static>> {
@@ -104,19 +94,12 @@ fn probes(id: Id, ms: &[usize]) -> Vec<Probe<'static>> {
     probes
 }
 
-// Rungs a range of `terms` allows: those under it and the first at or past it.
-fn allowed(terms: u64) -> usize {
-    (LADDER.iter().take_while(|&&m| (m as u64) < terms).count() + 1).min(R)
-}
-
-// Each rung near the equations' length read once: from the rung nearest it down, then up, until
-// two in a row read past `BAND` times the fastest so far.
-fn walk_rungs(id: Id, info: &Info) -> [f64; R] {
-    let cap = allowed(info.terms);
-    let near = |m: usize| (m as f64).ln();
-    let start = (0..cap).min_by(|&i, &j| (near(LADDER[i]) - near(info.eq_m)).abs().total_cmp(&(near(LADDER[j]) - near(info.eq_m)).abs())).expect("rung 1 is allowed");
+// Each of a shape's `n` rungs near its best read once: from `start` down, then up, until two in a
+// row read past `BAND` times the fastest so far. Those not reached are charged the last read that
+// way (a lower bound: past the walk's end a rung's time rises).
+fn walk_rungs(id: Id, terms: u64, start: usize, n: usize) -> [f64; R] {
     let mut ns = [f64::NAN; R];
-    let time = |i: usize| once(&mut probes(id, &[rung(i, info.terms)])[0]);
+    let time = |i: usize| once(&mut probes(id, &[rect_rung_len(i, terms)])[0]);
     ns[start] = time(start);
     let mut best = ns[start];
     for up in [false, true] {
@@ -124,7 +107,7 @@ fn walk_rungs(id: Id, info: &Info) -> [f64; R] {
         while over < 2 {
             i = match up {
                 false if i > 0 => i - 1,
-                true if i + 1 < cap => i + 1,
+                true if i + 1 < n => i + 1,
                 _ => break,
             };
             ns[i] = time(i);
@@ -132,121 +115,121 @@ fn walk_rungs(id: Id, info: &Info) -> [f64; R] {
             over = if ns[i] > BAND * best { over + 1 } else { 0 };
         }
     }
+    let first = (0..n).find(|&i| ns[i].is_finite()).expect("the start is read");
+    for i in 0..n {
+        if ns[i].is_nan() {
+            ns[i] = ns[if i < first { first } else { i - 1 }];
+        }
+    }
     ns
 }
 
-// 0..n in an order fixed by `seed`: the sets' shapes interleaved, so no set is timed in one stretch.
-fn shuffled(n: usize, seed: u64) -> Vec<usize> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut order: Vec<usize> = (0..n).collect();
-    for i in (1..n).rev() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        order.swap(i, (x % (i as u64 + 1)) as usize);
-    }
-    order
-}
+/// Rect's side of a pick network's tune.
+struct RectStack;
 
-// `n` of the candidates rect can sum within the level's range, evenly over their sequence.
-fn pick(level: Level, from: usize, per: usize, n: usize) -> Vec<Id> {
-    let c: Vec<Id> = candidates(from, per, range(level)).into_iter().filter(|c| c.can[1] && c.inside).map(|c| c.id).collect();
-    let step = (c.len() as f64 / n.max(1) as f64).max(1.0);
-    (0..n.min(c.len())).map(|i| c[(i as f64 * step) as usize]).collect()
-}
+impl Stack for RectStack {
+    type Id = Id;
+    const WHAT: &'static str = "rect's block length network";
+    const TAG: &'static str = "rect block length network";
+    const DUMP: &'static str = "rect_len";
+    // Rect at each rung of RECT_LADDER: the dump's columns.
+    const WAYS: &'static [&'static str] =
+        &["m1", "m2", "m3", "m4", "m6", "m8", "m11", "m16", "m23", "m32", "m45", "m64", "m91", "m128", "m181", "m256", "m362", "m512", "m724", "m1024"];
+    // Neighbouring rungs are near ties by nature: the stop does not count them as a split.
+    const NEAR: usize = 1;
+    const LIVE: &'static str = "the live network's lengths";
+    const SIZE: (&'static str, &'static str) = ("frames", "frame");
+    const SPAN: (f64, f64) = (4.0, TOP);
+    const SHAPES: &'static str = "synthetic series rect can sum";
+    const OUTPUTS: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
+    const THREADS: Option<usize> = Some(F - 1);
 
-fn header() -> String {
-    let mut h = String::from("set\tname\tframe\tnterms\txbits\tnlen\tthreads\trungs\tlive\teq_m\teq_pred_ns\tdecide_ns");
-    for name in Shape::INPUTS {
-        write!(h, "\t{name}").unwrap();
+    fn inputs() -> &'static [&'static str] {
+        &Shape::INPUTS
     }
-    for m in LADDER {
-        write!(h, "\tr{m}_a\tr{m}_b").unwrap();
-    }
-    h.push_str("\teq_a\teq_b\tsecs");
-    h
-}
 
-/// `n` shapes for training and a third as many unseen (another stretch of the family), rect timed
-/// at each rung near its best: two passes of `time_fit` within `BAND` of the fastest (the first
-/// to train on, the second to charge), one reading past it, nothing past the walk's end. With
-/// `dry` nothing is timed. On one thread with `one`, else on the process's pool.
-pub fn collect(level: Level, path: &Path, n: usize, one: bool, dry: bool) -> Result<(), String> {
-    let run = || -> Result<(), String> {
-        let mut shapes: Vec<(usize, Id)> = pick(level, 0, PER_UNIT, n).into_iter().map(|id| (0, id)).collect();
-        shapes.extend(pick(level, UNSEEN, PER_UNIT / 6, n / 3).into_iter().map(|id| (1, id)));
-        let unseen = shapes.iter().filter(|s| s.0 == 1).count();
-        let order = shuffled(shapes.len(), 7);
-        let mut file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        writeln!(file, "{}", header()).map_err(|e| e.to_string())?;
-        let threads = rayon::current_num_threads();
-        eprintln!("rect's block length: {} shapes ({unseen} unseen) on {threads} thread(s), {}", shapes.len(), if dry { "nothing timed" } else { "timing" });
-        let start = Instant::now();
-        let mut done = 0;
-        for chunk in order.chunks(CHUNK) {
-            let t0 = Instant::now();
-            let chunk: Vec<(usize, Id, Info)> = chunk
-                .iter()
-                .map(|&i| {
-                    let (set, id) = shapes[i];
-                    let mut look = Look(None);
-                    walk(0, 0, Some(id), &mut look);
-                    (set, id, look.0.expect("the shape exists"))
-                })
-                .collect();
-            let walked: Vec<[f64; R]> = chunk.iter().map(|(_, id, info)| if dry { [f64::NAN; R] } else { walk_rungs(*id, info) }).collect();
-            // The rungs within the band, and the equations' length last.
-            let ms: Vec<Vec<usize>> = walked
-                .iter()
-                .zip(&chunk)
-                .map(|(ns, (_, _, info))| {
-                    let best = ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
-                    (0..R).filter(|&i| ns[i] <= BAND * best).map(|i| rung(i, info.terms)).chain([info.eq_m]).collect()
-                })
-                .collect();
-            let timed = (!dry).then(|| time_fit(level, |_| chunk.iter().zip(&ms).flat_map(|((_, id, _), ms)| probes(*id, ms)).collect()));
-            let secs = t0.elapsed().as_secs_f64() / chunk.len() as f64;
-            let mut at = 0;
-            for (((set, _, info), ns), ms) in chunk.iter().zip(&walked).zip(&ms) {
-                let mut row = format!(
-                    "{set}\t{}\t{}\t{}\t{}\t{}\t{threads}\t{}\t{}\t{}\t{:.1}\t{:.1}",
-                    info.name,
-                    info.w,
-                    info.terms,
-                    info.x_bits,
-                    info.len,
-                    allowed(info.terms),
-                    info.live,
-                    info.eq_m,
-                    info.eq_ns,
-                    info.decide_ns
-                );
-                for v in &info.inputs {
-                    write!(row, "\t{v}").unwrap();
-                }
-                let pass = |k: usize, j: usize| timed.as_ref().map_or(f64::NAN, |t| t.passes[k][j]);
-                for i in 0..R {
-                    let (a, b) = match ms[..ms.len() - 1].iter().position(|&x| x == rung(i, info.terms)).filter(|_| i < allowed(info.terms)) {
-                        Some(j) => (pass(0, at + j), pass(1, at + j)),
-                        None => (ns[i], ns[i]),
-                    };
-                    write!(row, "\t{a:.1}\t{b:.1}").unwrap();
-                }
-                let e = at + ms.len() - 1;
-                write!(row, "\t{:.1}\t{:.1}\t{secs:.3}", pass(0, e), pass(1, e)).unwrap();
-                at += ms.len();
-                writeln!(file, "{row}").map_err(|e| e.to_string())?;
+    fn groups() -> &'static [(&'static str, usize)] {
+        &Shape::INPUT_GROUPS
+    }
+
+    fn reach(level: Level) -> (String, f64) {
+        let (frames, work) = range(level);
+        (format!("frames to {frames} limbs, a probe's work to 2^{}", work.ilog2()), frames)
+    }
+
+    // The series' network's shapes (the same names, so one stack's collection names the other's)
+    // that rect can sum.
+    fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<Id>> {
+        let (from, per) = if unseen { (UNSEEN, PER_UNIT / 6) } else { (0, PER_UNIT) };
+        let mut c = Cands { reach: range(level), list: Vec::new(), seen: HashSet::new() };
+        walk(from, per, None, &mut c);
+        c.list
+    }
+
+    // Each shape's rungs near its best read once (`walk_rungs`, from the live network's rung),
+    // and those within `BAND` of the fastest through `time_fit`. Nothing is the entry's: a rung's
+    // time is rect forced there.
+    fn time_here(&self, level: Level, shapes: &[(Id, Vec<bool>)], _: bool) -> Vec<Run> {
+        let (mut runs, mut bands) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        for (id, can) in shapes {
+            let mut look = Look(0, 0);
+            walk(0, 0, Some(*id), &mut look);
+            let n = can.iter().filter(|&&c| c).count();
+            let ns = walk_rungs(*id, look.0, look.1.min(n - 1), n);
+            let best = ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+            bands.push((look.0, (0..n).filter(|&i| ns[i] <= BAND * best).collect::<Vec<usize>>()));
+            let mut run = Run::new(R);
+            run.live = look.1;
+            for i in 0..n {
+                (run.ns[i], run.pass[0][i], run.pass[1][i]) = (ns[i], ns[i], ns[i]);
             }
-            file.flush().map_err(|e| e.to_string())?;
-            done += chunk.len();
-            if !dry {
-                eprintln!("  {done}/{} shapes, {:.0} s", shapes.len(), start.elapsed().as_secs_f64());
+            runs.push(run);
+        }
+        let timed = time_fit(level, |_| {
+            let mut all = Vec::new();
+            for ((id, _), (terms, band)) in shapes.iter().zip(&bands) {
+                let ms: Vec<usize> = band.iter().map(|&i| rect_rung_len(i, *terms)).collect();
+                all.extend(probes(*id, &ms));
+            }
+            all
+        });
+        let mut at = 0;
+        for (run, (_, band)) in runs.iter_mut().zip(&bands) {
+            for &i in band {
+                (run.ns[i], run.pass[0][i], run.pass[1][i]) = (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
+                at += 1;
             }
         }
-        Ok(())
-    };
-    match one {
-        true => on_one_thread(run),
-        false => run(),
+        runs
     }
+
+    // The series' own: Horner forced on a fixed series.
+    fn reference(&self) -> f64 {
+        reference()
+    }
+
+    fn own(t: f64, _: f64) -> f64 {
+        t
+    }
+}
+
+/// The section's tune: the network trained at `level`'s range (the batch's floors, engines and
+/// network in force, which rect's powers run on).
+pub fn tune(level: Level) -> Vec<Tuned> {
+    let mut out = Vec::new();
+    match report(level, false, None) {
+        Ok(t) => keep("rect_len", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Err(e) => eprintln!("rect's block length network: {e}"),
+    }
+    out
+}
+
+/// Rect's block length network trained at `level`'s range and reported: `cargo tune rect --net`.
+pub fn report(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
+    council::report(&RectStack, level, analyze, timings)
+}
+
+/// `cargo tune rect --net --collect FILE`.
+pub fn collect(level: Level, path: &Path) -> Result<(), String> {
+    council::collect(&RectStack, level, path)
 }

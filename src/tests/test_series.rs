@@ -345,6 +345,27 @@ fn test_rect_every_block_length() {
     }
 }
 
+// The ladder of block lengths a dynamic rect's network picks among: round(sqrt 2^i) for i from 0
+// to 20 (sqrt 2 rounds to 1 again, so 20 rungs), and for every
+// range the rungs under its terms and the first at or past them, which runs at the terms (one
+// block). Every length a range allows is one it can run, in order, the last the range itself
+// while the ladder reaches it.
+#[test]
+fn test_rect_ladder() {
+    let mut want: Vec<usize> = (0..=20).map(|i| 2f64.sqrt().powi(i).round() as usize).collect();
+    want.dedup();
+    assert_eq!(RECT_LADDER.to_vec(), want);
+    assert_eq!((rect_rungs(1), rect_rungs(2), rect_rungs(3), rect_rungs(5)), (1, 2, 3, 5));
+    assert_eq!((rect_rungs(1024), rect_rungs(1025), rect_rungs(u64::MAX)), (20, 20, 20));
+    for terms in (1..=1100).chain([5000, u64::MAX]) {
+        let n = rect_rungs(terms);
+        let lens: Vec<usize> = (0..n).map(|i| rect_rung_len(i, terms)).collect();
+        assert!(lens.windows(2).all(|w| w[0] < w[1]), "terms {terms}: {lens:?}");
+        assert!(lens.iter().all(|&m| m >= 1 && m as u64 <= terms), "terms {terms}: {lens:?}");
+        assert_eq!(lens[n - 1] as u64, terms.min(1024), "terms {terms}");
+    }
+}
+
 // Rect at frames where its dynamic powers come from rounds on the batch (past the dispatcher's
 // floor, found with its predicate), against the exact sum: block lengths whose rounds are of two,
 // three and four powers and whose last is of each size, and a block that doesn't divide t. An x
@@ -1244,7 +1265,8 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
                 assert!(alg != SeriesAlg::Rect || m.is_some_and(|m| m >= 1 && m as u64 <= b - a), "{what}: rect at {m:?}");
                 if N::TABLED {
                     let s = N::shape(ctx, a, b, len, zeros);
-                    assert_eq!((alg, m), s.decide_at(ok, crate::tuning::k::series::pick_net(), rayon::current_num_threads()), "{what}");
+                    let (net, len_net) = (crate::tuning::k::series::pick_net(), crate::tuning::k::rect_len::net());
+                    assert_eq!((alg, m), s.decide_at(ok, net, len_net, rayon::current_num_threads()), "{what}");
                 } else {
                     assert_eq!(alg, costs.pick(), "{what}");
                 }
@@ -1370,29 +1392,50 @@ fn test_shape_inputs_and_the_networks_pick() {
     // decide_at: a network's pick among what can sum the range. At weights made by hand, a
     // bias alone picks its algorithm where that can run and never where it can't, at any
     // thread count; rect comes with a block length within the range, and nothing else with one.
-    let (i, h, o) = crate::tuning::schema::SERIES_NET;
-    let weights = crate::tuning::schema_types::net_len(i, h, o);
-    let bias = |k: usize| {
+    let biased = |(i, h, o): (u16, u16, u16), k: usize| {
+        let weights = crate::tuning::schema_types::net_len(i, h, o);
         let mut w = vec![0f32; weights];
         w[weights - o as usize + k] = 1.0;
         w
     };
+    let bias = |k: usize| biased(crate::tuning::schema::SERIES_NET, k);
+    let len_net = crate::tuning::k::rect_len::net();
     for (k, alg) in ALGS.into_iter().enumerate() {
         for threads in [1, 8] {
-            let (got, m) = s.decide_at(ok, &bias(k), threads);
+            let (got, m) = s.decide_at(ok, &bias(k), len_net, threads);
             assert_eq!((got, m.is_some()), (alg, alg == SeriesAlg::Rect), "{alg:?}");
-            assert_eq!(s.decide_at(none, &bias(k), threads), (SeriesAlg::BinSplit, None));
-            let got = s.decide_at(horner, &bias(k), threads).0;
+            assert_eq!(s.decide_at(none, &bias(k), len_net, threads), (SeriesAlg::BinSplit, None));
+            let got = s.decide_at(horner, &bias(k), len_net, threads).0;
             assert_eq!(got, if alg == SeriesAlg::Rect { SeriesAlg::Horner } else { alg }, "rect can't run: the first that can");
         }
     }
-    let m = s.decide_at(ok, &bias(1), 1).1.expect("rect's block length");
-    assert!((1..=300).contains(&m), "{m}");
     // Weights that overflow every logit still pick an algorithm that can run.
-    assert!(none.allows(s.decide_at(none, &vec![f32::MAX; weights], 8).0));
-    // The live dispatch is `decide_at` under the live network on this pool, past the table.
-    let live = s.decide_at(ok, crate::tuning::k::series::pick_net(), rayon::current_num_threads());
+    let weights = bias(0).len();
+    assert!(none.allows(s.decide_at(none, &vec![f32::MAX; weights], len_net, 8).0));
+
+    // rect_len_at: the length network's rung among those 300 terms allow (16 under 300, and the
+    // 17th, 362, which runs at 300: one block). A bias alone picks its rung where the range
+    // allows it, and the first (length 1) where it doesn't; decide_at's length is rect_len_at's
+    // from the same inputs.
+    assert_eq!(rect_rungs(300), 17);
+    for (k, &rung) in RECT_LADDER.iter().enumerate() {
+        let w = biased(crate::tuning::schema::RECT_LEN_NET, k);
+        for threads in [1, 8] {
+            let want = if k < 17 { rung.min(300) } else { 1 };
+            assert_eq!(s.rect_len_at(&w, threads), want, "rung {k}");
+            assert_eq!(s.decide_at(ok, &bias(1), &w, threads), (SeriesAlg::Rect, Some(want)), "rung {k}");
+        }
+    }
+    let wild = vec![f32::MAX; crate::tuning::schema_types::net_len(26, 32, 20)];
+    assert!((1..=300).contains(&s.rect_len_at(&wild, 8)));
+    let m = s.decide_at(ok, &bias(1), len_net, 1).1.expect("rect's block length");
+    assert_eq!(m, s.rect_len_at(len_net, 1));
+    // The live dispatch is `decide_at` under the live networks on this pool, past the table.
+    let live = s.decide_at(ok, crate::tuning::k::series::pick_net(), len_net, rayon::current_num_threads());
     assert_eq!(N::decide(&ctx, a, b, len, 0), live);
+    if live.0 == SeriesAlg::Rect {
+        assert_eq!(live.1, Some(s.rect_len_at(len_net, rayon::current_num_threads())));
+    }
     if N::small(&ctx, a, b, len, 0).is_none() {
         assert_eq!(N::dispatch(&ctx, a, b, len, 0), live.0);
     }

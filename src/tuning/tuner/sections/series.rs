@@ -242,14 +242,14 @@ impl Visit for Timer<'_> {
 }
 
 // A probe of the decision for a range: its shape, the network's inputs and its pick (and rect's
-// block length where it picks rect), the network read beforehand. What a decision costs does not
-// follow its weights, so the table is measured before a tune trains them.
+// block length by its own network where it picks rect), the networks read beforehand. What a
+// decision costs does not follow its weights, so the table is measured before a tune trains them.
 pub(crate) fn decide_probe<C: Series + 'static>(node: Rc<<C::Dyn as crate::utils::series::Node>::Ctx>, (a, b): (u64, u64), (len, zeros): (usize, usize)) -> Probe<'static> {
     let ok = <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros);
-    let (net, threads) = (crate::tuning::k::series::pick_net(), rayon::current_num_threads());
+    let (net, len_net, threads) = (crate::tuning::k::series::pick_net(), crate::tuning::k::rect_len::net(), rayon::current_num_threads());
     Probe::new("decide", move || {
         let shape = <C::Dyn as SeriesNode>::shape(black_box(&node), a, b, len, zeros);
-        black_box(shape.decide_at(ok, net, threads));
+        black_box(shape.decide_at(ok, net, len_net, threads));
     })
 }
 

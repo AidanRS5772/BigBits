@@ -1,6 +1,6 @@
 #!/bin/bash
 # A pick network's measurements that want the machine to itself, as unattended steps
-# (docs/nn_dispatch.md, "The end batch"). STACK is `series`, `batch` or `div`. From the repository's
+# (docs/nn_dispatch.md, "The end batch"). STACK is `series`, `batch`, `div` or `rect`. From the repository's
 # root, on mains power with nothing else running (no other session building or benchmarking):
 #
 #   scripts/net_batch.sh STACK collect   time every shape of the thorough range, once, into
@@ -17,8 +17,8 @@
 #                                        on the pool and on one thread, and the stack's callers.
 #
 # FORCE=1 runs a timing step on battery or beside other load. BASE is the tree before: the commit
-# the stack's network was built on (series: dc08965; batch: 74a5884; div: c147896, where the
-# equations still picked). Logs go beside the files, under target/tuning/.
+# the stack's network was built on (series: dc08965; batch: 74a5884; div: c147896; rect: 316339c,
+# where the equations still picked). Logs go beside the files, under target/tuning/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,6 +48,14 @@ div)
     base=c147896
     own=div
     callers="sqrt series trans"
+    ;;
+rect)
+    cmd=rect
+    section=rect_len
+    base=316339c
+    # Rect runs inside the series' items and their callers'.
+    own=series
+    callers=trans
     ;;
 *)
     sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'

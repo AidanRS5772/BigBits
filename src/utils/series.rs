@@ -3127,6 +3127,32 @@ const NET_HIDDEN: usize = crate::tuning::schema::SERIES_NET.1 as usize;
 const NET_OUT: usize = crate::tuning::schema::SERIES_NET.2 as usize;
 const _: () = assert!(NET_IN == crate::tuning::schema::SERIES_NET.0 as usize);
 
+/// Rect's block lengths for a dynamic node, a logit of `rect_len.net` each: round(√2^i) for i
+/// from 0 to 20, 1 to 1,024 (√2 rounds to 1 again: 20 rungs; docs/series.md, "Rect's block
+/// length"). Rect's time is flat near its best length
+/// but for dips where a length fits its powers' rounds or the blocks, so a ladder this fine
+/// loses 0.5% to the best length where powers of two lose 3% (the test of 2026-12-01).
+#[doc(hidden)]
+pub const RECT_LADDER: [usize; 20] = [1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024];
+
+// The block length network's widths (`rect_len.net`): the pick network's inputs, a logit a rung.
+const LEN_HIDDEN: usize = crate::tuning::schema::RECT_LEN_NET.1 as usize;
+const LEN_OUT: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
+const _: () = assert!(NET_IN == crate::tuning::schema::RECT_LEN_NET.0 as usize && LEN_OUT == RECT_LADDER.len());
+
+/// The rungs of `RECT_LADDER` a range of `terms` allows: those under it, and the first at or past
+/// it, which runs at `terms` (every term in one block, which needs no block product).
+#[doc(hidden)]
+pub fn rect_rungs(terms: u64) -> usize {
+    (RECT_LADDER.iter().take_while(|&&m| (m as u64) < terms).count() + 1).min(RECT_LADDER.len())
+}
+
+/// Rung `i`'s block length on a range of `terms`: within 1 and `terms` for every rung it allows.
+#[doc(hidden)]
+pub fn rect_rung_len(i: usize, terms: u64) -> usize {
+    RECT_LADDER[i].min(usize::try_from(terms).unwrap_or(usize::MAX))
+}
+
 // What the cost model sees of a call, O(1) from the series at its midpoint.
 #[doc(hidden)]
 pub struct Shape {
@@ -3376,24 +3402,43 @@ impl Shape {
         ]
     }
 
-    // The algorithm to run and rect's block length: a dynamic node's by its network
-    // (`series.pick_net`) on the pool the call is on, a static node's the least of its model's
-    // predictions.
+    // The algorithm to run and rect's block length: a dynamic node's by its networks
+    // (`series.pick_net`, `rect_len.net`) on the pool the call is on, a static node's the least
+    // of its model's predictions.
     fn decide(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
         if self.stat() {
             let costs = self.costs(ok, None);
             return (costs.pick(), costs.rect.map(|r| r.0));
         }
-        self.decide_at(ok, k::series::pick_net(), rayon::current_num_threads())
+        self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), rayon::current_num_threads())
     }
 
-    /// A dynamic node's decision at an explicit network and thread count (invariant 6): the
-    /// greatest logit among the algorithms that can sum the range, whatever the weights are,
-    /// and rect's block length, which is its equation's still.
-    pub fn decide_at(&self, ok: Eligible, net: &[f32], threads: usize) -> (SeriesAlg, Option<usize>) {
-        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(net, &self.inputs(threads), [ok.horner, ok.rect, true]);
+    /// A dynamic node's decision at explicit networks and thread count (invariant 6): the
+    /// greatest logit of `net` among the algorithms that can sum the range, and where that is
+    /// rect, its block length by `len_net` from the same inputs (`rect_len_at`), whatever the
+    /// weights are.
+    pub fn decide_at(&self, ok: Eligible, net: &[f32], len_net: &[f32], threads: usize) -> (SeriesAlg, Option<usize>) {
+        let x = self.inputs(threads);
+        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(net, &x, [ok.horner, ok.rect, true]);
         let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
-        (alg, (alg == SeriesAlg::Rect).then(|| self.rect_m()))
+        (alg, (alg == SeriesAlg::Rect).then(|| rect_rung_len(self.rung_of(len_net, &x), self.t)))
+    }
+
+    /// A dynamic node's rect block length at an explicit network and thread count (invariant
+    /// 6): the rung of `RECT_LADDER` of the greatest logit among those the range allows
+    /// (`rect_rungs`), whatever the weights are, so within 1 and the range's terms.
+    pub fn rect_len_at(&self, net: &[f32], threads: usize) -> usize {
+        rect_rung_len(self.rect_rung_at(net, threads), self.t)
+    }
+
+    /// The rung `rect_len_at` takes.
+    pub fn rect_rung_at(&self, net: &[f32], threads: usize) -> usize {
+        self.rung_of(net, &self.inputs(threads))
+    }
+
+    fn rung_of(&self, net: &[f32], x: &[f32; NET_IN]) -> usize {
+        let n = rect_rungs(self.t);
+        crate::utils::net::pick::<NET_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(net, x, std::array::from_fn(|i| i < n))
     }
 
     /// Horner's and rect's predicted ns under `eq` (a dynamic node's shape), rect's at the block
@@ -3453,12 +3498,13 @@ impl Shape {
         }
     }
 
-    // Rect's block length, as the run takes it when none is given.
+    // Rect's block length, as the run takes it when none is given: a dynamic node's by its
+    // network on the pool the call is on.
     fn rect_m(&self) -> usize {
         if self.stat() {
             self.rect_best().0
         } else {
-            self.rect_len(&SeriesEnv::read(), &SeriesEq::read()).0
+            self.rect_len_at(k::rect_len::net(), rayon::current_num_threads())
         }
     }
 

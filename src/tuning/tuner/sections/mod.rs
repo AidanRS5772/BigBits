@@ -60,6 +60,9 @@ pub const SECTIONS: &[SectionTuner] = &[
     plain("div_pick", div_net::tune),
     plain("sqrt", sqrt::tune),
     plain("bin_split", bin_split::tune),
+    // Rect's block length network, timed under the batch's floors, engines and network; before the
+    // series, whose table and network time rect at its lengths.
+    plain("rect_len", rect_len::tune),
     // The series fits its equations again on the shapes its table leaves them.
     SectionTuner { name: "series", tune: series::tune, tables: &[("small", series::small_table)], late: Some(series::tune_late) },
     plain("theta", trans::tune_theta),

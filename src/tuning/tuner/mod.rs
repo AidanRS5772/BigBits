@@ -84,11 +84,16 @@ const USAGE: &str = "usage: cargo tune <command>
   series --net --collect FILE [--level L]
                        time every shape of the level's range into FILE for --timings to read: the
                        one step that wants the machine to itself. Stopped, it resumes where it was
-  series --rect-lengths FILE [--level L] [--shapes N] [--one-thread] [--dry]
-                       a test, not a tune: rect forced at each rung of a ladder of block lengths
-                       about sqrt 2 apart, near its best, on N of the family's shapes rect can sum
-                       (1,500) and a third as many unseen, into FILE for scripts/nn_tuner/rect.py.
-                       --dry: the shapes and the equations' lengths, nothing timed
+  rect --net [--level L] [--analyze] [--timings FILE]
+                       rect's block length network (rect_len.net): a council trained on the series
+                       family's shapes rect can sum, rect timed at each rung of a ladder of lengths
+                       about sqrt 2 apart near its best (frames to 1,024, 2,048 or 4,096 limbs),
+                       grown where its members pick further apart than neighbouring rungs, and one
+                       network copying its vote; the time its lengths lose against the live
+                       network's on held-out and unseen series. --analyze, --timings: as for the
+                       series
+  rect --net --collect FILE [--level L]
+                       time every shape of the level's range into FILE for --timings to read
   batch --net [--level L] [--analyze] [--timings FILE]
                        the batch's pick network (batch_pick.net) for a component past batch's floors:
                        a council trained on the batch section's form sets timed over the level's
@@ -111,7 +116,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 }
 
 // The flags that take no value; every other `--flag` is followed by one.
-const SWITCHES: [&str; 9] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net", "--teach", "--one-thread", "--dry"];
+const SWITCHES: [&str; 7] = ["--write-preset", "--refit", "--no-gate", "--analyze", "--tables", "--net", "--teach"];
 
 fn switch(args: &[String], name: &str) -> bool {
     debug_assert!(SWITCHES.contains(&name), "`positional` must know {name} takes no value");
@@ -212,10 +217,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             measure::settle_counts();
             let cache = flag(rest, "--timings").map(PathBuf::from);
-            if let Some(file) = flag(rest, "--rect-lengths") {
-                let n = flag(rest, "--shapes").map_or(Ok(1500), |s| s.parse::<usize>().map_err(|e| format!("--shapes: {e}")))?;
-                return sections::rect_len::collect(level, &PathBuf::from(file), n, switch(rest, "--one-thread"), switch(rest, "--dry"));
-            }
             if switch(rest, "--net") {
                 match flag(rest, "--collect") {
                     Some(file) => sections::series_net::collect(level, &PathBuf::from(file))?,
@@ -241,6 +242,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
             match flag(rest, "--collect") {
                 Some(file) => sections::batch_net::collect(level, &PathBuf::from(file))?,
                 None => sections::batch_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
+            }
+            fit_line();
+            Ok(())
+        }
+        "rect" => {
+            let level = ready()?;
+            if !switch(rest, "--net") {
+                return Err("rect: only `rect --net ...` (its network is tuned by `tune rect_len`)".into());
+            }
+            measure::settle_counts();
+            match flag(rest, "--collect") {
+                Some(file) => sections::rect_len::collect(level, &PathBuf::from(file))?,
+                None => sections::rect_len::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
             }
             fit_line();
             Ok(())
