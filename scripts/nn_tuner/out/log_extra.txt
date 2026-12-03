@@ -1,0 +1,42 @@
+mul/p: trained on s < 64 (1612 shapes), tested on s >= 64 (3123 shapes), network 16, mean of 3 seeds
+    as it is                           mean 196.80%  p99  741.0%  worst   883.3%  >2%: 81.1%
+    inputs held at the trained range   mean 196.80%  p99  741.0%  worst   883.3%  >2%: 81.1%
+mul/p: trained on s < 256 (2448 shapes), tested on s >= 256 (2287 shapes), network 16, mean of 3 seeds
+    as it is                           mean   0.00%  p99    0.0%  worst     4.1%  >2%:  0.1%
+    inputs held at the trained range   mean  12.89%  p99  362.6%  worst   554.0%  >2%:  7.0%
+mul/p: trained on s < 1024 (3286 shapes), tested on s >= 1024 (1449 shapes), network 16, mean of 3 seeds
+    as it is                           mean   0.00%  p99    0.0%  worst     0.0%  >2%:  0.0%
+    inputs held at the trained range   mean   0.00%  p99    0.0%  worst     0.0%  >2%:  0.0%
+mul/p: trained on s < 3000 (3936 shapes), tested on s >= 3000 (799 shapes), network 16, mean of 3 seeds
+    as it is                           mean   0.00%  p99    0.0%  worst     0.0%  >2%:  0.0%
+    inputs held at the trained range   mean   0.00%  p99    0.0%  worst     0.0%  >2%:  0.0%
+div/p: trained on d < 64 (1753 shapes), tested on d >= 64 (3085 shapes), network 16, mean of 3 seeds
+    as it is                           mean 195.81%  p99 3378.1%  worst  6129.5%  >2%: 49.2%
+    inputs held at the trained range   mean 196.48%  p99 3301.4%  worst  7115.2%  >2%: 50.8%
+div/p: trained on d < 256 (2662 shapes), tested on d >= 256 (2176 shapes), network 16, mean of 3 seeds
+    as it is                           mean   4.38%  p99   62.9%  worst   109.9%  >2%: 21.9%
+    inputs held at the trained range   mean  29.53%  p99  449.2%  worst  1215.8%  >2%: 37.5%
+div/p: trained on d < 1024 (3619 shapes), tested on d >= 1024 (1219 shapes), network 16, mean of 3 seeds
+    as it is                           mean   1.08%  p99   20.5%  worst    43.2%  >2%: 10.0%
+    inputs held at the trained range   mean   0.35%  p99    8.1%  worst    40.1%  >2%:  4.4%
+div/p: trained on d < 3000 (4361 shapes), tested on d >= 3000 (477 shapes), network 16, mean of 3 seeds
+    as it is                           mean   0.11%  p99    2.8%  worst     9.2%  >2%:  1.2%
+    inputs held at the trained range   mean   0.06%  p99    1.3%  worst     6.4%  >2%:  0.5%
+series: trained on len < 64 (2468 workloads), tested on len >= 64 (2332), network 32, mean of 3 seeds
+    as it is                           mean   6.01%  p99   92.0%  worst   191.4%  >2%: 19.5%
+    inputs held at the trained range   mean  11.56%  p99  157.2%  worst   271.1%  >2%: 26.1%
+series: trained on len < 200 (3463 workloads), tested on len >= 200 (1337), network 32, mean of 3 seeds
+    as it is                           mean   2.29%  p99   47.9%  worst   120.1%  >2%: 11.6%
+    inputs held at the trained range   mean   6.37%  p99   96.4%  worst   183.8%  >2%: 19.6%
+series: trained on len < 500 (4271 workloads), tested on len >= 500 (529), network 32, mean of 3 seeds
+    as it is                           mean   0.80%  p99   19.1%  worst    37.6%  >2%:  6.7%
+    inputs held at the trained range   mean   1.85%  p99   43.4%  worst    89.2%  >2%:  9.1%
+series: network 32, workloads chosen where the network is unsure against workloads at random, mean of 5 seeds
+    200 chosen           mean  3.14%  p95  18.2%  p99  45.7%  worst  634.7%  >2%: 11.2%  weighted  1.74%  (train 0.00%)
+    200 random           mean  3.14%  p95  18.2%  p99  45.7%  worst  634.7%  >2%: 11.2%  weighted  1.74%  (train 0.00%)
+    400 chosen           mean  1.15%  p95   7.4%  p99  26.8%  worst   76.0%  >2%:  7.6%  weighted  0.65%  (train 0.00%)
+    400 random           mean  1.58%  p95   9.6%  p99  33.0%  worst  122.7%  >2%:  9.1%  weighted  0.95%  (train 0.01%)
+    800 chosen           mean  0.73%  p95   3.6%  p99  19.6%  worst   50.3%  >2%:  5.9%  weighted  0.57%  (train 0.00%)
+    800 random           mean  0.98%  p95   7.1%  p99  22.2%  worst   57.8%  >2%:  7.4%  weighted  0.67%  (train 0.02%)
+   1600 chosen           mean  0.47%  p95   1.3%  p99  13.5%  worst   41.6%  >2%:  4.5%  weighted  0.35%  (train 0.00%)
+   1600 random           mean  0.70%  p95   4.0%  p99  17.8%  worst   43.2%  >2%:  6.0%  weighted  0.45%  (train 0.07%)

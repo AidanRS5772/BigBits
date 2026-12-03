@@ -1,0 +1,59 @@
+the series equations (thorough), on the synthetic family
+960 workloads: the equations are read for 376 (series.small names no algorithm for them), and the table has the other 584; by its own decision alone (5% of the call) the table takes 92 that are within it and hands on 105 past it
+  as the dispatch stands: the small-series table takes 584 and the rect guard 37
+where the equations are read:
+  fitted now, Horner: fit: 348 shapes; relative rms 5.8%, worst 18.6%; held out 6.0% over 170; passes differ 7.7%; condition 6e0; NOISY: rms above 5% after one revision of its model, accepted as it is (a marked problem)
+    product 1.0679, div1 3.0780, div2 3.9492, mul1 0.4109, light 0.1872, term 9.7455, call 2.3208, step 26.1006
+  fitted now, Rect: fit: 79 shapes; relative rms 6.6%, worst 29.8%; held out 7.3% over 39; passes differ 7.7%; condition 4e0; NOISY: rms above 5% after one revision of its model, accepted as it is (a marked problem)
+    product 1.0906, div1 3.7199, add 0.3382, term 25.0413, one 0.0000
+  fitted now, BinSplit: fit: 312 shapes; relative rms 5.8%, worst 18.2%; held out 5.9% over 155; passes differ 7.7%; condition 1e1; NOISY: rms above 5% after one revision of its model, accepted as it is (a marked problem)
+    product 1.0895, division 1.0417, div1 2.3985, div2 8.3817, mul1 0.2631, mul2 0.4240, add 0.1564, light 0.2432, term 0.8851, call 2.0127, alloc 18.4970, step 9.6194
+  trees that split across the pool: gain 0.35 a thread; rms 15.0% over 82 fitted, 14.4% over 28 held out
+  fitted set (188 workloads; fastest: Horner 65, rect 38, bin_split 85):
+    fitted now       picks lose mean 0.42%, worst 15.7%, 0.12% of the total time; rms Horner 5.8%, rect 9.1%, bin_split 9.0%
+      hyper geo8 w307 t2 x703: picks Rect, 16% over; ns H 1455 R 949 B 820 (entry 21, decision 71); predicted 1353 / 761 / 874
+      engel fact w453 t417: picks BinSplit, 14% over; ns H 28461 R inf B 32529 (entry 265, decision 506); predicted 29159 / - / 27783
+      bbp odd w291 t691: picks BinSplit, 14% over; ns H 42142 R inf B 48031 (entry 29, decision 1064); predicted 44341 / - / 43278
+      bbp odd w189 t428: picks BinSplit, 10% over; ns H 17992 R inf B 19808 (entry 27, decision 184); predicted 19015 / - / 18347
+  held-out set (188 workloads; fastest: Horner 60, rect 38, bin_split 90):
+    fitted now       picks lose mean 0.37%, worst 47.8%, 0.07% of the total time; rms Horner 5.7%, rect 9.9%, bin_split 7.6%
+      hyper fact w689 t33 x182: picks Rect, 48% over; ns H 19654 R 29047 B 20612 (entry 169, decision 1917); predicted 22206 / 15884 / 20355
+      bbp big40 w839 t49: picks BinSplit, 9% over; ns H 34231 R inf B 37411 (entry 18, decision 2630); predicted 35062 / - / 34575
+      hyper geo8 w45 t984 x0: picks Horner, 8% over; ns H 31534 R inf B 29209 (entry 35, decision 470); predicted 27536 / - / 28227
+  the rule's number, on these timings (each share's equations fitted to the workloads whose own decision is within it; a table is taken to pick the fastest):
+      1%: read for  58 of 960 workloads; held out Horner 7.4%, rect 6.0%, bin_split 8.6%; their picks lose mean 0.00%, worst 0.0% (0.00% of all the workloads' time)
+      2%: read for 150 of 960 workloads; held out Horner 7.0%, rect 6.1%, bin_split 9.4%; their picks lose mean 0.10%, worst 8.0% (0.01% of all the workloads' time)
+      5%: read for 363 of 960 workloads; held out Horner 5.9%, rect 8.3%, bin_split 5.7%; their picks lose mean 0.41%, worst 25.5% (0.09% of all the workloads' time)
+     10%: read for 562 of 960 workloads; held out Horner 6.0%, rect 9.6%, bin_split 6.7%; their picks lose mean 0.54%, worst 47.8% (0.14% of all the workloads' time)
+     20%: read for 751 of 960 workloads; held out Horner 6.4%, rect 9.8%, bin_split 7.0%; their picks lose mean 0.66%, worst 47.8% (0.20% of all the workloads' time)
+     all: read for 960 of 960 workloads; held out Horner 6.5%, rect 10.7%, bin_split 7.6%; their picks lose mean 0.55%, worst 47.8% (0.19% of all the workloads' time)
+  fitted set:
+    live equations   picks lose mean 0.34%, worst 14.3%, 0.12% of the total time; rms Horner 8.5%, rect 15.9%, bin_split 11.7%
+      engel fact w453 t417: picks BinSplit, 14% over; ns H 28461 R inf B 32529 (entry 265, decision 506); predicted 27817 / - / 26050
+      bbp odd w291 t691: picks BinSplit, 14% over; ns H 42142 R inf B 48031 (entry 29, decision 1064); predicted 42288 / - / 40564
+      bbp odd w189 t428: picks BinSplit, 10% over; ns H 17992 R inf B 19808 (entry 27, decision 184); predicted 18091 / - / 17260
+      hyper fact w656 t6 x4: picks BinSplit, 10% over; ns H 2983 R inf B 3271 (entry 59, decision 75); predicted 2794 / - / 2526
+    the entry itself: mean 7.73%, worst 62.9%, 3.56% of the total time   (its dispatch included)
+      by the fastest algorithm's time: under 1 us 26.4% (10), 1-10 us 11.5% (59), 10-100 us 5.0% (79), past 100 us 3.0% (40)
+      bbp odd w734 t5: the entry 4341 ns against 2664 (the equations); ns H 2664 R inf B 4364
+      bbp odd w818 t27: the entry 6401 ns against 4175 (the equations); ns H 4175 R inf B 14431
+  held-out set:
+    live equations   picks lose mean 0.57%, worst 47.8%, 0.07% of the total time; rms Horner 8.0%, rect 14.9%, bin_split 11.3%
+      hyper fact w689 t33 x182: picks Rect, 48% over; ns H 19654 R 29047 B 20612 (entry 169, decision 1917); predicted 20594 / 14856 / 18965
+      hyper fact w648 t3 x111: picks BinSplit, 31% over; ns H 2746 R 1655 B 2165 (entry 37, decision 78); predicted 2403 / 2157 / 1708
+      bbp big40 w839 t49: picks BinSplit, 9% over; ns H 34231 R inf B 37411 (entry 18, decision 2630); predicted 33468 / - / 32609
+      hyper geo8 w45 t984 x0: picks Horner, 8% over; ns H 31534 R inf B 29209 (entry 35, decision 470); predicted 25507 / - / 26672
+    the entry itself: mean 5.69%, worst 30.0%, 1.86% of the total time   (its dispatch included)
+      by the fastest algorithm's time: under 1 us 18.5% (4), 1-10 us 9.7% (62), 10-100 us 4.7% (76), past 100 us 0.9% (46)
+      hyper fact w689 t33 x182: the entry 25557 ns against 19654 (the equations); ns H 19654 R 29047 B 20612
+      hyper fact w648 t3 x111: the entry 2122 ns against 1655 (the equations); ns H 2746 R 1655 B 2165
+where the table decides (584 workloads):
+    the live table   picks lose mean 2.21%, worst 62.7%, 2.24% of the total time; rms Horner 8.3%, rect 35.3%, bin_split 10.5%
+      hyper den32 w26 t427 x7: picks Horner (the table), 63% over; ns H 3716 R inf B 2283 (entry 29, decision 80); predicted 3303 / - / 2309
+      hyper fact w256 t9 x856: picks Horner (the table), 62% over; ns H 7803 R 5947 B 4805 (entry 91, decision 409); predicted 6842 / 5408 / 4818
+      hyper den32 w448 t118 x82: picks Horner (the table), 57% over; ns H 76891 R 115850 B 49070 (entry 37, decision 1982); predicted 75590 / 79777 / 44545
+      hyper den32 w30 t94 x13: picks Horner (the table), 46% over; ns H 4364 R inf B 2996 (entry 29, decision 85); predicted 4166 / - / 3007
+    the entry itself: mean 3.10%, worst 71.9%, 2.66% of the total time   (its dispatch included)
+      by the fastest algorithm's time: under 1 us 2.2% (278), 1-10 us 3.7% (227), 10-100 us 5.4% (66), past 100 us 0.2% (13)
+      hyper den32 w448 t118 x82: the entry 84367 ns against 49070 (the table: Horner); ns H 76891 R 115850 B 49070
+      hyper fact w410 t7 x70: the entry 3257 ns against 2113 (the table: Horner); ns H 3039 R 4234 B 2113
