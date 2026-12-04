@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-BigBits is a Rust 2021 crate for big integer and big float arithmetic. Core source lives in `src/`. `CLAUDE.md` is the map of the repository and its working rules, and `docs/` holds the reference for each area. The low-level limb-buffer algorithms are in `src/utils/`, using little-endian `Vec<u64>` buffers where index `0` is the least significant limb. The NTT's transform core is the `bigbits-ntt` crate, in its own repository (github.com/AidanRS5772/bigbits-ntt), which `Cargo.toml` pins to one commit; its tests run in its own checkout. Public number types and shared traits live in `src/bit_nums/`. Tests are organized under `src/tests/` and are included from `src/lib.rs` with `#[cfg(test)]`. Criterion benchmarks live in `benches/`. Helper research/tuning scripts are in `scripts/`, with Python utilities under `scripts/python/`.
+BigBits is a Rust 2021 crate for big integer and big float arithmetic. Core source lives in `src/`. `CLAUDE.md` is the map of the repository and its working rules, and `docs/` holds the reference for each area. The low-level limb-buffer algorithms are in `src/utils/`, using little-endian `Vec<u64>` buffers where index `0` is the least significant limb. The NTT's transform core is the `bigbits-ntt` crate, in its own repository (github.com/AidanRS5772/bigbits-ntt), which `Cargo.toml` pins to one commit; its tests run in its own checkout. Public number types and shared traits live in `src/bit_nums/`. Every operation has a dynamic entry (`*_dyn`: the heap, rayon's pool) and a static one (`*_static<N>`: the caller's stack). The static family is what a build without the `std` feature has (`cargo build --no-default-features`, a `#![no_std]` crate): it is on `core` alone, on one thread, and is the same code in both builds. Tests are organized under `src/tests/` and are included from `src/lib.rs` with `#[cfg(all(test, feature = "std"))]`; `tests/` holds the programs that need a process of their own and `tests/no_std.rs`, the static family through its public names. Criterion benchmarks live in `benches/`. Helper research/tuning scripts are in `scripts/`, with Python utilities under `scripts/python/`.
 
 ## Build, Test, and Development Commands
 
@@ -14,6 +14,7 @@ BigBits is a Rust 2021 crate for big integer and big float arithmetic. Core sour
 - `cargo tune tune [SECTION...]`: measure this machine's performance knobs (see `docs/tuning_system.md`).
 - `cargo build --profile prof`: build with profiling symbols and release-like optimization.
 - `scripts/coverage.sh`: generate coverage for multiplication tests; requires `cargo-llvm-cov`.
+- `scripts/no_std.sh [--release]`: build without `std` (warnings denied), check that the NTT crate is the only dependency, and run `tests/no_std.rs` against both builds. Run it after any change to static code or to a `#[cfg(feature = "std")]` fence.
 
 ## Coding Style & Naming Conventions
 
@@ -31,4 +32,4 @@ Recent commit messages are short, imperative or present-participle summaries, fo
 
 ## Agent-Specific Notes
 
-Respect the known issues listed in `CLAUDE.md`; do not repair unrelated known failures while working on a narrow task. With any change, update every reference to what changed (`CLAUDE.md`, `docs/`, comments). Preserve inline assembly architecture gates and feature flags when modifying multiplication or division internals.
+Respect the known issues listed in `CLAUDE.md`; do not repair unrelated known failures while working on a narrow task. With any change, update every reference to what changed (`CLAUDE.md`, `docs/`, comments). Preserve inline assembly architecture gates and feature flags when modifying multiplication or division internals. Static code (`*_static`, `StaticScratch`, the static number types and everything they call) names nothing from `std`, rayon or `DynScratch`, starts no thread, and holds no `cfg(feature = "std")`; an item only the dynamic family uses carries `#[cfg(feature = "std")]` where it stands (`docs/parallel.md`, "Without std").

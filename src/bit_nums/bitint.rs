@@ -3,8 +3,8 @@ use crate::bit_nums::ubitint::UBitInt;
 use crate::utils::{div::*, mul::*, utils::*};
 use crate::{impl_commutative, impl_commutative_div_rem, impl_commutative_peq_pord};
 use core::fmt;
-use std::ops::*;
-use std::str::FromStr;
+use core::ops::*;
+use core::str::FromStr;
 
 #[derive(Debug, Clone, Default)]
 pub struct BitInt {
@@ -234,18 +234,18 @@ impl<T: I> PartialEq<T> for BitInt {
 }
 
 impl PartialOrd for BitInt {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         if self.sign ^ other.sign {
-            return Some(scmp(self.sign, std::cmp::Ordering::Greater));
+            return Some(scmp(self.sign, core::cmp::Ordering::Greater));
         }
         Some(scmp(self.sign, cmp_buf(&self.data, &other.data)))
     }
 }
 
 impl<T: I> PartialOrd<T> for BitInt {
-    fn partial_cmp(&self, other: &T) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &T) -> Option<core::cmp::Ordering> {
         if self.sign ^ other.sign() {
-            return Some(scmp(self.sign, std::cmp::Ordering::Greater));
+            return Some(scmp(self.sign, core::cmp::Ordering::Greater));
         }
         Some(scmp(
             self.sign,
@@ -259,7 +259,7 @@ impl_commutative_peq_pord!(BitInt, i128, i64);
 impl Eq for BitInt {}
 
 impl Ord for BitInt {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.partial_cmp(other).unwrap()
     }
 }
@@ -571,13 +571,13 @@ impl_commutative!(Mul, mul, BitInt, |x| x, i128, i64);
 
 impl MulAssign for BitInt {
     fn mul_assign(&mut self, rhs: Self) {
-        *self = std::mem::take(self).mul(rhs);
+        *self = core::mem::take(self).mul(rhs);
     }
 }
 
 impl MulAssign<&BitInt> for BitInt {
     fn mul_assign(&mut self, rhs: &BitInt) {
-        *self = std::mem::take(self).mul(rhs);
+        *self = core::mem::take(self).mul(rhs);
     }
 }
 
@@ -855,7 +855,7 @@ where
     BitInt: DivRem<T, Q = BitInt>,
 {
     fn div_assign(&mut self, rhs: T) {
-        *self = std::mem::take(self).div_rem(rhs).0;
+        *self = core::mem::take(self).div_rem(rhs).0;
     }
 }
 
@@ -864,7 +864,7 @@ where
     BitInt: DivRem<T, R = BitInt>,
 {
     fn rem_assign(&mut self, rhs: T) {
-        *self = std::mem::take(self).div_rem(rhs).1;
+        *self = core::mem::take(self).div_rem(rhs).1;
     }
 }
 

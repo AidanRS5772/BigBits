@@ -10,6 +10,7 @@ pub mod bin_split;
 pub mod div;
 pub mod div_net;
 pub mod mul;
+pub mod ntt;
 pub mod rect_len;
 pub mod series;
 pub mod series_net;
@@ -48,6 +49,8 @@ pub fn sections() -> Vec<&'static SectionTuner> {
 }
 
 pub const SECTIONS: &[SectionTuner] = &[
+    // The NTT crate's tuning, which every NTT call under the sections below is made with.
+    plain("ntt", ntt::tune),
     // mul's second phase fits recursive Karatsuba's and the FFT's equations, under its table.
     SectionTuner { name: "mul", tune: mul::tune, tables: &[("kara", mul::kara_table)], late: Some(mul::tune_late) },
     // The batch dispatcher's equations read mul's.

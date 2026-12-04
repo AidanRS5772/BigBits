@@ -55,7 +55,7 @@ fn test_nr_reciprocal_static_completes_up_to_capacity() {
     // The NTT middle product starts at a 200-limb short operand: p + 1 >= 200.
     run::<419>(&[415, 416, 417, 418, 419], &tops, &[419], 20_600);
     run::<2048>(&[2045, 2047, 2048], &tops[1..3], &[2048], 20_700);
-    // 2043 isn't 5-smooth, so the padded convolution's transforms pass N.
+    // 2043 was no size of the first NTT's, whose padded convolution's transforms passed N there.
     run::<2043>(&[2042, 2043], &tops[1..3], &[2043], 20_800);
 }
 

@@ -43,7 +43,7 @@ mod measured {
             2 => SqrtOutput::ApproxRoot,
             _ => unreachable!(),
         };
-        assert!(s.len() >= SqrtKnobs::dyn_read(output, usize::MAX).top);
+        assert!(s.len() >= SqrtKnobs::dyn_read(output).top);
         let x_len = x.len();
         let sh = x[x_len - 1].leading_zeros() as u8 & !1_u8;
         shl_buf(x, sh);
@@ -106,6 +106,8 @@ mod measured {
             result
         };
         zimmerman_sqrt_entry(
+            // Classic stages throughout, so the stage timers keep their meaning.
+            &DynWrap { from: usize::MAX },
             x,
             s,
             output,
@@ -115,8 +117,7 @@ mod measured {
                 let mut guard = DynScratch::acquire();
                 finish(guard.get(square_len));
             },
-            // Classic stages throughout, so the stage timers keep their meaning.
-            SqrtKnobs::dyn_read(output, usize::MAX),
+            SqrtKnobs::dyn_read(output),
         );
         if output == SqrtOutput::RootRem {
             if !SKIP_NOOP || sh != 0 {

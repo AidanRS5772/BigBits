@@ -1,7 +1,8 @@
 # The test suite (`src/tests/`)
 
 What each file covers and which oracle it trusts. Tests are included from `lib.rs` under
-`#[cfg(test)]`; `test_div_nr.rs` is included from `div.rs` for private access (check that a
+`#[cfg(all(test, feature = "std"))]` (the unit suite names the dynamic family throughout, so it
+is the build with `std`'s; what a build without it has is held by `tests/no_std.rs`, below); `test_div_nr.rs` is included from `div.rs` for private access (check that a
 `#[path]`-included file still compiles after a large refactor: it was once orphaned for a week).
 
 ## Running
@@ -14,12 +15,17 @@ cargo test test_utils::test_trim_lz_empty          # one test
 cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2
 cargo test --test threads --test one_thread        # set_threads: tests/, a process for each mode
+cargo test --test static_no_pool                   # no static entry starts the pool
+scripts/no_std.sh [--release]                      # the build without std and tests/no_std.rs on both builds
+cargo no-std                                       # tests/no_std.rs against the build without std alone
 ```
 
 - **Verify in debug, never `--release`**: 7 `should_panic` tests in `test_mul` expect
   `debug_assert!` messages that release compiles out, so a release run looks like a regression.
-- `test_ntt_sqr_entry_dyn_parallel_branch` is a known flake under full-suite parallelism. Rerun it
-  alone before suspecting a diff.
+- `test_ntt_sqr_entry_dyn_parallel_branch` was a known flake under full-suite parallelism on the
+  first NTT, its cause never found. It runs on the NTT crate's plans since 2026-12-03 and has not
+  failed in the full-suite runs since, which are too few to say it is gone: rerun it alone
+  before suspecting a diff.
 - Tests read accessors, never literal knob values: a preset moves every boundary. Find a boundary
   with the dispatcher's own predicate (`is_school`, `dyn_div_alg`).
 - The M1 preset is in force for every native run, so a test that depends on tuned values passes
@@ -51,7 +57,29 @@ network's two input functions (`utils/net.rs`) at known values, never falling, a
 of log2. `test_net_logits_and_pick`: the run-time network against b2 + W2 relu(b1 + W1 x)
 computed by hand from its flat weights; its pick the greatest logit among the allowed, under
 every mask; a bias alone picks its algorithm where that may run and never where it may not; and
-weights whose logits overflow still pick one that may run.
+weights whose logits overflow still pick one that may run. `test_adx_is_found_as_std_finds_it`
+(x86-64): `utils::adx_available` and its CPUID probe (`adx_on_cpu`) against
+`is_x86_feature_detected!` for `bmi2` and `adx`, which static code cannot name.
+
+**`test_fmath.rs`** — the float functions static code uses in place of `std`'s
+(`utils/fmath.rs`), each against `std`'s: `trunc`, `floor`, `ceil` and `round` give its value
+at halves, whole numbers, 2^52 and past it; `sqrt` its bits (it is correctly rounded) over
+random mantissas, exact squares, the neighbours of squares and subnormals; `log2` a power of
+two's exponent exactly, for every k from −1074 to 1023; **`log2` and `ln` under `std`'s by at
+most 1.7e-5 and 1.2e-5 and over it by rounding alone** (the side a tail bound needs), never
+falling over the integers to 3,000,000, and with no step an ulp either side of a power of
+two; `exp2` (`powf`'s second half) exact at a whole t and within 1e-5 of the value, at a t
+just under a whole number too; `powf` within 1.2e-5 |y| + 1e-5; over the models' ranges and
+at the edges (0, 1, infinities, NaN). `test_mul`'s `test_dispatch_cost_helpers` holds
+Karatsuba's cost forms under this power to the fitted equations' under `std`'s: within the
+power's error, and the difference of two powers a few limbs apart within 0.5% (the error is
+a smooth polynomial's, so it moves slowly with the argument).
+
+**`test_bit_nums.rs`** — `test_static_display_is_the_decimal_digits`: `UBitIntStatic`'s and
+`BitIntStatic`'s `Display` (on stack rows, no heap) against digits made by dividing the limbs
+by 10, at N = 1, 2, 3, 71, 72 and 150 (each side of a 19-digit chunk and of the two rows'
+room), with 10^19 and 10^38. The static number types have no other unit test:
+`tests/no_std.rs` holds the operators that work and names the ones that do not.
 
 **`test_threads.rs`** — the pool's interface (`parallel.md`): `join` on one thread stays on its
 caller, in order (a test thread is outside the pool, where rayon's own join would run both
@@ -70,26 +98,77 @@ engines (`batch_mul_dyn`, `fft_batch_mul`, `ntt_batch_mul_dyn`) give a², a b an
 schoolbook at 300 and 2,500 limbs, under their pool gates and past them, and a member is back
 at its top level after each (`in_section` false).
 
+**`tests/static_no_pool.rs`** (a process of its own, as above) — no static entry reaches rayon
+in a build that has it. The large static entries run at the sizes their forks and pooled
+transforms began at (products, squares, middle products and batches on the NTT, the three
+forced NTT entries under a tuning with every floor at 0 on both tiers, division, the
+reciprocal, the root, the series, exp, ln, the AGM logarithm, theta in each mode, the AGM, ln 2
+and π past their tables), and the global pool can then still be built
+(`ThreadPoolBuilder::build_global` fails once a pool exists, and one width asked would make
+one). A second build must fail: the check's own check. Slipping one `ntt_tuning` call in fails
+it.
+
+**`tests/no_std.rs`** — the static family through public names alone, an ordinary test program
+that `cargo test --no-default-features --test no_std` links against the crate built
+`#![no_std]`, and the default features against the build with `std` (`scripts/no_std.sh` runs
+both). Every body runs on a thread with a 512 MiB stack (`scratch.md`, "Stack depth"). Its
+arithmetic is its own (schoolbook, add, subtract, shift, compare, a decimal reader), so no
+oracle is the library's. Operands are dense, all ones, a power of two and limbs with runs of
+zeros, each shape on all four.
+- `exact_entries_are_exact_and_the_same_in_every_build`: `mul_static`, `sqr_static` and the
+  four forced engines against schoolbook, into the least output (the top limb returned) and a
+  limb more (stored), at N = 8192 from 1 by 1 to 4090 by 4090 limbs and at N = 407 and 23 (no
+  transform's size), with **`mul_static`'s five tiers each asserted seen** by its public
+  predicates; `batch_mul_static` and `ntt_batch_mul_static` on three forms of four inputs
+  (a product, a negated one, a shifted difference) against schoolbook, signs and all, at
+  N = 23, 256, 407, 600 and 8192; `div_static`, `div_rem_static`, `hi_div_static` and the two
+  prepared entries under each of Knuth, BZ and NR, one quotient and remainder with q d + r = n
+  and r < d, at N = 64, 512 and 4096; the three roots (s² + r = X with r ≤ 2s; the root alone
+  the same; the approximate one it or one more) from a 2-limb root to 1000 limbs, with the
+  binomial and Zimmermann each seen by `sqrt`'s cutoffs; `powi_static_entry`; and the number
+  types' sums, differences, quotients, powers, shifts, order and digits. Every limb written
+  goes into one digest, **pinned** (`EXACT`): the same in both builds, on every target and
+  under every tuning (checked on this machine under the schema's defaults and under the M1
+  preset's values).
+- `approximate_entries_hold_their_bounds`: the four high products within 4 units of the
+  product's window, each side of the partial cutoffs and where the whole product fits;
+  the two middle products from their band up, by at most what the columns under it carry
+  (2n + 2 units of limb 1), each side of `mul.ntt_mid`; `rcp_static` and Newton's reciprocal
+  within a limb of Knuth's; a series by every algorithm that can sum it within 4 units of the
+  dispatcher's; e^(ln 2) = 2, ln(e^X) = X and ln 2 = the constant within 2^16 units, and the
+  theta-AGM logarithm against the series'; theta at q = 2^−s, where every term is one bit,
+  never above its truncated sum and within 2 units under; theta by each plan; the AGM against
+  one step of its own recurrence taken in the test; the constants' first limbs, their tables
+  (a pinned digest), a shorter read the table's top, and the sums past the tables the tables'
+  continuation; and a request an N cannot hold refused with `out` untouched. Their digest is
+  printed, not pinned (it follows the tuning: which tier ran), and the script requires the
+  two builds to print the same one.
+- `number_types_products_sums_and_parsing` is **ignored**: what `UBitIntStatic` and
+  `BitIntStatic` get wrong today (`CLAUDE.md`, "Known issues"), written as the test they
+  should pass.
+
 **`test_static_scratch.rs`** — `StaticScratch` and what rests on it (`scratch.md`).
 - *The guard:* its size and alignment, disjoint buffers in order (across the copies of its rows
   too, for a count that is a parameter), the panic past capacity, the debug fill.
-- *Guard sizes:* no prime's transform size passes 15/13 of its target (walked just past every size
-  to 2^33); a product or square that fits N always fits the static NTT's guards, down to N = 1,
-  and every span within N the static batch's (`test_static_batch_guards_hold_every_span`);
-  Newton's middle products fit and a short operand near N doesn't; `find_karatsuba_scratch` stays
+- *Guard sizes:* the NTT's guards are the crate's lines, so the tests ask the crate's plans: at
+  every pair of lengths a product of N limbs can have, down to N = 1 and under both tiers, the
+  plan's tables and scratch are inside `NttScratch<N>`'s shares
+  (`test_static_ntt_guards_hold_every_product`); every span within N has a 30-bit plan under the
+  batch's widest bound whose tables and spectrum are inside the batch's
+  (`test_static_batch_guards_hold_every_span`); Newton's middle products fit
+  (`static_mid_ntt_lens`) and a short operand near N doesn't; `find_karatsuba_scratch` stays
   within 2N at the live table.
 - *The entries the guards changed*, against schoolbook with random, structured and all-ones
-  operands: static Karatsuba with scratch past N, the static NTT with transforms past N, and
-  `ntt_mid_mul_static` equal to `ntt_mid_mul_dyn` in range and to `mid_mul_buf` past it.
+  operands: static Karatsuba with scratch past N, the static NTT at products whose plans' points
+  pass N, and `ntt_mid_mul_static` equal to `ntt_mid_mul_dyn` where its guard holds the plan and
+  to `mid_mul_buf` past it.
 - *Independence from the scratch's contents* (debug builds only): every static entry, forced
   algorithm and series evaluator runs under four fill patterns and must give identical output. No
   oracle: the test is that the patterns agree, so it covers approximate results limb for limb.
   Removing any of the eight fills listed in `scratch.md` fails it; `powi_static_entry`'s fails
   nothing else in the suite. The static batch is among them
   (`test_static_batches_ignore_scratch_contents`): its dispatcher sent to the NTT batch from any
-  span and term by term, and the engine alone, on shapes whose transforms are within N
-  (N = 600, 256) and ones where a prime's passes it (N = 23, 407; asserted), which run in the
-  limbs a guard has past its first rows.
+  span and term by term, and the engine alone, at N = 600, 256, 23 and 407.
 
 **`test_verify.rs`** — `Residues::of`/`of_with_top` against u128 Horner (every length to 40, and
 around the four-lane path's 128-limb threshold with every leftover count); that
@@ -102,13 +181,14 @@ mod B − 1) and in clusters; `shl_limbs` and `shl_bits` against the shifted lim
 `fft_batch_mul`, the term-by-term entry and, where the batch is sound, the raw FFT on poisoned
 outputs; `check_at` does the same under a forced `BatchSplit`, since every split of the shifts must
 give the same outputs. **Every case runs each dynamic engine twice, with none of its transforms
-on the pool and with every one there** (`batch.fft_par` and `mul.ntt_par` at their two ends,
-through `fft_batch_mul_at`, `fft_batch_mul_raw_par_at`, `ntt_batch_mul_dyn_at` and the
-dispatcher's `BatchKnobs::par`): the outputs and routes must be the same, and the raw FFT's
-roundings the same to the bit. Both end in `check_ntt`, so **every case in the file also runs on
-both NTT engines**: `ntt_batch_mul_dyn_at`, with its route held to its shape, and `ntt_batch_mul_static_at`
-at the least of nine Ns that holds the outputs (2, 5, 7, 23, 70, 127, 520, 1100, 4200; four of them
-sit just above a transform size), which must match the dynamic engine limb for limb. The static
+on the pool and with every one there** (`batch.fft_par` at its two ends and the NTT's tuning at
+one thread and with its pool floor at 0, through `fft_batch_mul_at`, `fft_batch_mul_raw_par_at`,
+`ntt_batch_mul_dyn_at` and the dispatcher's `BatchKnobs::par`): the outputs and routes must be
+the same, and the raw FFT's roundings the same to the bit. Both end in `check_ntt`, so **every
+case in the file also runs on both NTT engines**: `ntt_batch_mul_dyn_at`, with its route held to
+its shape, on one thread, on the pool and on the 60-bit primes (`wide` at 0), which must agree,
+and `ntt_batch_mul_static_at` at the least of nine Ns that holds the outputs (2, 5, 7, 23, 70,
+127, 520, 1100, 4200), which must match the dynamic engine limb for limb. The static
 engine runs on a thread with a 64 MB stack (`run_static_at`), which also checks that an error
 leaves every output untouched.
 - *Kernels (FFT):* unpack then repack is the identity times 2; unpack, a product a slot, repack is
@@ -155,28 +235,30 @@ leaves every output untouched.
   `BatchRoute` from `fft_batch_mul_at`: `Fft` while sound (a right output is never redone), `Terms`
   otherwise, `FoldRedo`/`ResidueRedo` exactly where the raw output is wrong. The process-wide
   reroute counters can't pin this: other tests move them.
-- *NTT shifts:* limb shifts as twiddles at transform sizes of every radix and at spans where the
-  three primes' sizes differ (81, 125), with 0 to 63 bits as scale (`Scaled`) and under the solver,
-  on all-ones operands; exponent-aligned forms leave nothing to scale mod 64 and are exact under
-  any forced pre-shifts under a limb; squares an odd distance apart keep one bit; an output moved
-  down 126 bits, and 158, which is past what two spare limbs hold (a wrong working-sum length
-  passes every other case); the carried limb, nearly a whole one, in the span at lengths where
-  the primes' sizes are the same with it and where they grow, under a limb of twiddle and bits of
-  scale.
-- *The NTT's bound:* a² − 2^ρ·b² on 511 limbs of all ones is inside `NTT_COEF_ROOM` at ρ = 49 and
-  outside at 50, exact both sides and both signs, with coefficients within a part in 500 of 2^186:
-  the one case a bias of the wrong size fails. A term weighs its shorter operand's limbs, and an
-  output's terms add up.
-- *Transforms past N (static):* N = 23, 70, 127 and 4200 with spans from one past the largest
-  size inside N to N, where a prime's transform passes N and runs whole in the guards (`Ntt`;
-  wrapped and unwrapped until 2026-11-19): a term at the transform's last points, one at its
-  first, an input used twice, with and without bits. And each operand's carried limb in its
-  transform with the output moved down 126 bits: on the transforms at N = 23, and term by term
-  at N = 22, where the span is past N. With the spectra's guard cut to one row an input the
-  test panics in the guard (3 inputs at 24 points against 69 limbs).
-- *The NTT's largest batch:* `NTT_BATCH_MAX_SIZE` is the least of the primes' largest transforms
-  (the third's, 2^46·3^4·5^2): a span of exactly that is sound, one limb more is not, and past it
-  the size search has no answer for that prime.
+- *NTT shifts:* limb shifts at spans from one limb to a few hundred (the lengths the first
+  NTT's radices were met at, kept), with 0 to 63 bits as scale (`Scaled`: up to 37 are inside
+  the bound at these lengths and run, more go term by term) and under the solver, on all-ones
+  operands;
+  exponent-aligned forms leave nothing to scale mod 64 and are exact under any forced pre-shifts
+  under a limb; squares an odd distance apart keep one bit; an output moved down 126 bits, and
+  158, which is past what two spare limbs hold (a wrong working-sum length passes every other
+  case); the carried limb, nearly a whole one, in the span at lengths where the plan's size is
+  the same with it and where it grows.
+- *The NTT's bound:* a² − 2^ρ·b² on 511 limbs of all ones is inside `NTT_COEF_ROOM` (2^48) at
+  ρ = 39 and outside at 40, exact both sides and both signs, with coefficients within a part in
+  500 of 2^176: the case a wrong sign pass over the 192-bit coefficients fails. A term weighs its
+  shorter operand's limbs, and an output's terms add up. The room is held to the crate's:
+  `NTT_BATCH_WIDEST` is `Bound::Signed(176)`, both tiers plan at 176 and 177 bits and refuse 178
+  (`TooLarge`).
+- *Transforms past N (static):* N = 23, 70, 127 and 4200 with spans to N, where the plan's
+  points pass N and its tables and spectra sit in the guards' lines: a term at the transform's
+  last points, one at its first, an input used twice, with and without bits. And each operand's
+  carried limb in its transform with the output moved down 126 bits: on the transforms at
+  N = 23, and term by term at N = 22, where the span is past N.
+- *The NTT's largest batch:* `NTT_BATCH_MAX_SIZE` is the crate's reach, 135·2^41
+  (`test_ntt_batch_max_size_is_the_crates`): the 60-bit primes have a plan's tables at exactly
+  that under the widest bound and `TooLarge` a limb past it, and a span of it is sound where one
+  limb more is not.
 - *Static capacity:* an output a limb past N is `CapacityError { min_n }` with nothing written; one
   of exactly N limbs is computed; a batch whose coefficients span past N while its outputs fit goes
   term by term, as does N = 1.
@@ -261,23 +343,12 @@ dispatcher's on six one-component form sets from 60 to 30,000 limbs, in full and
 the live knobs, with both floors at 0, and with forced networks (`forced_net`: every weight 0 but
 the last biases, which `knobs(free)` sets); every way and the NTT's shape must be reached.
 
-**`src/tests.rs` of `bigbits-ntt`** (the NTT crate's own repository: `cargo test` in its
-checkout, or `cargo test --manifest-path ../bigbits-ntt/Cargo.toml` from here, which tests that
-checkout and not the commit pinned here; in `test_mul.rs` until 2026-11-20) — the NTT crate on its own. Its transforms' structured-operand tests are the NTT
-entries', in `test_mul.rs`.
-- *The field:* the portable reductions mod 17 against `%`; `exp_cnt`, `neg_inv_mod_2_64`,
-  `split_mul` and `mod_mul` against u128; `Montgomery`'s operators and `acc_convolution`.
-- *The CRT:* `test_ntt_crt_returns_the_coefficient` picks a coefficient by its Garner digits
-  (each at 0, 1, its prime's two largest and at random, so from 0 to the primes' product less
-  one), hands its remainders in as convolutions of several sizes leave them (`crt_limbs`), and
-  wants its three limbs back, worked out here in u128. The digits' six constants fold the sizes'
-  and the primes' inverses together: a wrong one fails every case.
-- *The convolutions:* `test_convolutions_match_the_cyclic_sum` runs `ntt_convolution` and
-  `ntt_sqr_convolution` for each prime at every size it has to 2,000 points (each radix alone
-  and every mix) against the cyclic sum in u128, on limbs that run past the prime and scratch
-  that comes filled, with no gate open (`Gates::SERIAL`) and with every one at 0, where each
-  step that can split does, on scratch of its own a part.
-- *`find_max_ntt_size`* at sizes that are and aren't 5-smooth.
+**`bigbits-ntt`'s own tests** (the NTT crate's repository: `cargo test` in its checkout, or
+`cargo test --manifest-path ../bigbits-ntt/Cargo.toml` from here, which tests that checkout and
+not the commit pinned here) — the crate on its own: its fields, its transforms, its CRT, its
+plans against schoolbook and the lines its static callers size by. They are the crate's to
+describe (its `README.md`). What BigBits tests is its entries on the crate, in `test_mul.rs`,
+`test_batch.rs` and `test_static_scratch.rs`.
 
 **`test_mul.rs`** — products, squares, high and middle products, dyn and static, against schoolbook;
 boundary finders for algorithm transitions.
@@ -299,6 +370,21 @@ boundary finders for algorithm transitions.
   one past it.
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
   folded NTT square at and past its limit.
+- *The NTT entries* (`ntt_entry_*`, `ntt_sqr_entry_*`, `ntt_mid_mul_*`; the transforms are the
+  `bigbits-ntt` crate's, so these are tests of the glue and of the crate through it). Random
+  products and squares from one limb to a few thousand, unbalanced ones, outputs exactly sized
+  and wider (the tail zeroed), lengths around the crate's odd parts. **Every tuning a call can
+  run under** (`ntt_tunings`: one thread; the pool, with the floors at 0 and every cut as fine
+  as it goes; the 60-bit primes, forced by `wide` at 0, which no product a test can time takes
+  by itself; the 60-bit primes on the pool, side by side and in turn): the four `*_branch`
+  tests on the `_at` twins, and `test_ntt_entries_structured_operands_on_both_tiers`, which runs
+  all ones, a lone bit, a zero half at either end, zeros between two limbs and a run of ones in
+  zeros (`ntt_structured`) through the dynamic product and square, and the static ones at
+  N = la + lb − 1, la + lb and 4200, against schoolbook. Middle products:
+  `test_ntt_mid_mul_structured_operands_on_both_tiers` holds the NTT's band to `mid_mul_buf`'s
+  **by value**, within n + 2 units of limb 1 (it sits above schoolbook's by up to n − 1 of
+  them: `mul.md`, "Entries and contracts"), to the same bits under every tuning, and the static entry
+  to the dynamic one where its guard holds the plan and to schoolbook where it doesn't.
 
 **`test_div.rs`, `test_div_nr.rs`** — `div_prim`/`div_buf_of`, the forced dynamic/static entry
 matrix, top-level dispatch, BZ blocks, NR's fallbacks, the reciprocal's < B bound.
@@ -378,6 +464,11 @@ u128 coefficient boundaries, exact cancellation, zero multipliers, and the eligi
 `ln_oracle` and `ln_full_oracle` (e·ln 2 + ln u with ln 2 = 2 atanh(1/3), precision grown until
 cancellation leaves 3 guard limbs). The cases are helpers taking the function as an `ExpFn`/`LnFn`,
 so the static entries and the theta–AGM logarithm run all of them.
+- `test_exp_tail_bound_is_under_the_factorial`: `exp_log2_fact`, `Exp`'s lower bound on
+  log2 m! read with `fmath`'s quick `log2`, for every m under 300,000: never over the summed
+  log2 m!, under it by less than two bits and what the 16 bits lose, never falling; and
+  `Exp::tail_bits` is m s plus what the function gives when it runs here, each side of the
+  end of the table of it that `tail_bits` reads (made at compile time).
 - exp: top limbs at 2^-192 through 2^64, X near multiples of ln 2 (either neighbouring exponent
   accepted at the 2^(64k) boundary), the overflow bound (n = 2^69 − 1 is the case that catches too
   few reduction guard bits), square counts 0–130, both sides of the parallel gate, the capacity
@@ -395,7 +486,8 @@ so the static entries and the theta–AGM logarithm run all of them.
   within a unit under it, under the floor within a few units either side; θ3 = 1 exactly, θ2
   all ones, of one limb and below zero limbs.
 - `test_agm_wins_shape` and `test_ln_takes_agm_reads_the_bound_for_its_threads` check the dispatch
-  rule at explicit cutoffs; `test_ln_dyn_dispatch_by_threads` on 1, 2 and 8 threads.
+  rule at explicit cutoffs (`ln_agm_serial`, `ln_static`'s whole rule, is its one-thread half
+  whatever the machine); `test_ln_dyn_dispatch_by_threads` on 1, 2 and 8 threads.
 
 **`test_theta.rs`, `test_theta_plan.rs`** — theta within one unit of `theta_oracle` (every power by
 binary powering with schoolbook products, not theta's plans), in each `ThetaMode`, with the two
@@ -417,7 +509,16 @@ exactly; `test_agm_theta_ln_identity` checks 4s·M·ln 2 = π against `pi_dyn` a
 **`test_tuning.rs`** — the schema's checks; `test_accessors_match_resolved` (layering the machine's
 own file as `build.rs` does); the file format; the resolver on a schema of its own (layers,
 `Follows`, a version's fall-through, upstream hashes, a machine layer over a preset, a file tuned on
-another target refused); that `src/utils` never names `resolved::`. With `tune`: the gate's verdicts
+another target refused); that `src/utils` never names `resolved::`. **The NTT's section against
+the crate** (no feature): every field `bigbits_ntt::Tuning` names is one section `ntt` sets or
+one listed as left to the crate's preset, and `NttKnobs::at` sets exactly its fields on a pool
+of the width it was tuned at, only the one-pass load at another, nothing while untuned
+(`test_ntt_knobs_cover_the_crates_fields`); the schema's valid ranges are the crate's clamps
+(`test_ntt_knob_ranges_are_the_crates_clamps`); a call `ntt_tuning` keeps off the pool without
+asking its width reaches no floor, by the crate's own plans
+(`test_ntt_calm_calls_reach_no_pool_floor`). With `tune`: a pool floor's rule on made-up
+timings (`test_roof_sweep_rule`: one past the last size to lose in any reading, each less its
+harness); the gate's verdicts
 on made-up rounds (`test_check_gate_verdicts`); fit marks and recovered coefficients
 (`test_fit_evidence_marks`, `test_fits_recover_coefficients`); fit designs
 (`test_fit_designs_cover_their_area`); the synthetic family, with the members the pick
@@ -433,4 +534,8 @@ agrees away from the boundary and a copy picks as it votes); a network knob's va
 reading back to the same bits for awkward and random weights, `series.pick_net` of its type and
 returned by its accessor; and in `test_resolver_versions_fall_through` a stale `derive` number
 dropping a network as it drops a table); and `random_knobs`, which draws networks too (all
-zero, large of both signs, the largest finite values, and random ones).
+zero, large of both signs, the largest finite values, and random ones). Section `ntt`'s
+`random_knob_check` (`test_mul::ntt_random_knob_check`) runs products, squares, middle products
+and batches on the NTT entries against schoolbook under each vector, through the live entries
+and again with the vector's values put on the pool's row by hand (`NttKnobs { threads: width,
+.. }`), so the pool's fields are read whatever `ntt.threads` drew.

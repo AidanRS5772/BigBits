@@ -1254,3 +1254,14 @@ fn test_plog2_and_octave() {
         last = p;
     }
 }
+
+// The Adx rows' check asks the CPU in core alone (static code has no std to ask): it finds what
+// std's macro finds, the first time and from the byte it keeps.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_adx_is_found_as_std_finds_it() {
+    let std = is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("adx");
+    assert_eq!(crate::utils::adx_on_cpu(), std);
+    assert_eq!(crate::utils::adx_available(), std);
+    assert_eq!(crate::utils::adx_available(), std);
+}

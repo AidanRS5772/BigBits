@@ -1,16 +1,25 @@
-use std::{fmt, marker::PhantomData};
+use core::{fmt, marker::PhantomData};
 
 use crate::tuning::k;
 use crate::utils::{
-    div::{div_dyn, div_prim, div_prim2, rcp_static},
+    div::{div_prim, div_prim2, rcp_static},
     mul::{
-        batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_mul_static, mul_add_prim, mul_dyn,
+        batch_floored, batch_out_lens, hi_mul_static, mul_add_prim,
         mul_prim, mul_prim2, mul_static, mul_work, Coef, Form,
     },
-    utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul, trim_lz},
-    in_section, join, CapacityError, DynScratch, StaticScratch,
+    utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
+    fmath, CapacityError, StaticScratch,
 };
+#[cfg(feature = "std")]
+use crate::utils::{in_section, join, DynScratch};
+#[cfg(feature = "std")]
+use crate::utils::div::div_dyn;
+#[cfg(feature = "std")]
+use crate::utils::mul::{batch_mul_dyn, hi_mul_dyn, mul_dyn};
+#[cfg(feature = "std")]
+use crate::utils::utils::trim_lz;
 
+#[cfg(feature = "std")]
 pub(crate) fn join2<A: Send, B: Send>(
     par: bool,
     a: impl FnOnce() -> A + Send,
@@ -476,7 +485,7 @@ fn hyper_x_leaf_terms<'t, S: WideHyperSeries, const WIDE: bool>(
             make_room(p, &mut p_len, &mut e, top);
         }
         (t_len, et) = t_mul(&t[..t_len], x, et, e, tmp);
-        std::mem::swap(&mut t, &mut tmp);
+        core::mem::swap(&mut t, &mut tmp);
         if t_len != 0 {
             let ts = (&t[..t_len], et);
             add_term_wide(p, &mut p_len, &mut e, &mut pn, ts, w, S::neg(n), S::SIGNED);
@@ -572,6 +581,7 @@ fn fits_u64(a: u64, b: u64, f: impl Fn(u128) -> u128) -> bool {
     (a..b).all(|n| f(n as u128) >> 64 == 0)
 }
 
+#[cfg(feature = "std")]
 fn leaf_lens(narrow: bool, terms: usize, words: usize) -> (usize, usize) {
     if narrow {
         (terms + words, terms)
@@ -580,6 +590,7 @@ fn leaf_lens(narrow: bool, terms: usize, words: usize) -> (usize, usize) {
     }
 }
 
+#[cfg(feature = "std")]
 fn mul_exact(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if a.is_empty() || b.is_empty() {
         return 0;
@@ -589,6 +600,7 @@ fn mul_exact(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     buf_len(&out[..n])
 }
 
+#[cfg(feature = "std")]
 fn product(a: &[u64], b: &[u64]) -> Vec<u64> {
     let mut v = vec![0; a.len() + b.len()];
     let n = mul_exact(a, b, &mut v);
@@ -619,20 +631,6 @@ fn prod_fits(a: u64, b: u64, f: impl Fn(u128) -> u128, cap: u64) -> bool {
         }
     }
     true
-}
-
-// A static split thread's stack: about 1 KiB per limb of N plus 1 MiB, sized for optimized code at
-// its tree's depth. Unoptimized frames are several times larger, which overflowed debug builds'
-// threads on the deepest static trees (one-term Hyper leaves, found by the random-knob test; the
-// release build of the same call fits), so debug builds reserve four times as much. Stacks are
-// reserved lazily, so the unused part costs address space, not memory.
-pub(crate) const fn static_split_stack(n: usize) -> usize {
-    let s = 1024 * n + (1 << 20);
-    if cfg!(debug_assertions) {
-        4 * s
-    } else {
-        s
-    }
 }
 
 // Static nodes keep each part as m 2^e, m in N limbs and e in bits: exact while it fits N
@@ -762,6 +760,7 @@ fn p_sum(
 
 // out = floor(p * 2^(64 out.len() - shift) / q) up to truncation error. Only the top
 // out.len() + 2 limbs of p and q reach out, so the division is sized by out.
+#[cfg(feature = "std")]
 pub fn ratio_to_fraction_dyn(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) {
     let len = out.len();
     out.fill(0);
@@ -850,6 +849,7 @@ fn est_limbs(a: u64, b: u64, f: impl Fn(u128) -> u128, shift: u64) -> u64 {
 type LeafKernel = fn(u64, u64, u64, &mut [u64], &mut [u64]) -> (usize, usize, u64, bool);
 
 // A dynamic BBP or Engel leaf's exact P and Q, and P's sign.
+#[cfg(feature = "std")]
 fn dyn_leaf(a: u64, b: u64, shift: u64, narrow: bool, k: LeafKernel) -> (Vec<u64>, Vec<u64>, bool) {
     let words = split_sh(shift * (b - a)).0 + 1;
     let (pl, ql) = leaf_lens(narrow, (b - a) as usize, words);
@@ -869,7 +869,9 @@ fn dyn_leaf(a: u64, b: u64, shift: u64, narrow: bool, k: LeafKernel) -> (Vec<u64
 // Each family's forms, with the terms they hold, which the floor reads.
 
 // BBP's P = lp rq 2^sh + lq rp and Q = lq rq of [lp, lq, rp, rq], the P terms' signs given.
+#[cfg(feature = "std")]
 pub(crate) const BBP_TERMS: usize = 3;
+#[cfg(feature = "std")]
 pub(crate) fn bbp_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<4>; 2] {
     [
         Form::zero().with::<0, 3>(Coef { sh, neg: ln }).with::<1, 2>(Coef { sh: 0, neg: rn }),
@@ -878,7 +880,9 @@ pub(crate) fn bbp_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<4>; 2] {
 }
 
 // Engel's lp rq 2^sh and Q = lq rq of [lp, lq, rq]: its P adds rp, which is no product.
+#[cfg(feature = "std")]
 pub(crate) const ENGEL_TERMS: usize = 2;
+#[cfg(feature = "std")]
 pub(crate) fn engel_forms(sh: u64) -> [Form<3>; 2] {
     [
         Form::zero().with::<0, 2>(Coef { sh, neg: false }),
@@ -887,7 +891,9 @@ pub(crate) fn engel_forms(sh: u64) -> [Form<3>; 2] {
 }
 
 // Hyper's P = lp rq 2^sh + rp lr, Q = lq rq and R = lr rr of [lp, lq, lr, rp, rq, rr].
+#[cfg(feature = "std")]
 pub(crate) const HYPER_TERMS: usize = 4;
+#[cfg(feature = "std")]
 pub(crate) fn hyper_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<6>; 3] {
     [
         Form::zero().with::<0, 4>(Coef { sh, neg: ln }).with::<2, 3>(Coef { sh: 0, neg: rn }),
@@ -897,7 +903,9 @@ pub(crate) fn hyper_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<6>; 3] {
 }
 
 // Hyper's P and Q of [lp, lq, lr, rp, rq], for a right child that ends the sum and has no R.
+#[cfg(feature = "std")]
 pub(crate) const HYPER_LAST_TERMS: usize = 3;
+#[cfg(feature = "std")]
 pub(crate) fn hyper_last_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<5>; 2] {
     [
         Form::zero().with::<0, 4>(Coef { sh, neg: ln }).with::<2, 3>(Coef { sh: 0, neg: rn }),
@@ -907,6 +915,7 @@ pub(crate) fn hyper_last_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<5>; 2] 
 
 // Whether a merge of these parts into `outs` outputs, `terms` products in all, is under the batch
 // dispatcher's floor: by the parts' lengths alone.
+#[cfg(feature = "std")]
 fn merge_floored<const I: usize>(parts: &[&[u64]; I], terms: usize, outs: usize) -> bool {
     let longest = parts.iter().map(|x| x.len()).max().unwrap_or(0);
     batch_floored(longest, terms, I + outs)
@@ -914,6 +923,7 @@ fn merge_floored<const I: usize>(parts: &[&[u64]; I], terms: usize, outs: usize)
 
 // A merge's forms on the batch dispatcher: each output exact, in a buffer of its full length,
 // trimmed, and its sign.
+#[cfg(feature = "std")]
 fn merge_batch<const I: usize, const O: usize>(
     parts: [&[u64]; I],
     forms: &[Form<I>; O],
@@ -927,6 +937,7 @@ fn merge_batch<const I: usize, const O: usize>(
 // A dynamic merge's exact P = lp rq 2^sh + u and Q = lq rq, and P's sign, for a u that is no
 // product of this merge's (Engel's rp): its two products read rq, and go to the batch dispatcher
 // past its floor.
+#[cfg(feature = "std")]
 fn dyn_merge(
     (lp, lq, ln): (&[u64], &[u64], bool),
     (u, rq, un): (&[u64], &[u64], bool),
@@ -951,6 +962,7 @@ fn dyn_merge(
 
 // A merge under the batch dispatcher's floor: P = lp rq 2^sh + u and Q = lq rq, each product its
 // own and P summed here.
+#[cfg(feature = "std")]
 fn dyn_merge_own(
     (lp, lq, ln): (&[u64], &[u64], bool),
     (u, rq, un): (&[u64], &[u64], bool),
@@ -967,6 +979,7 @@ fn dyn_merge_own(
 }
 
 // A merge's P = t 2^sh + u, from the `tl` limbs of t in `p` at the shift's limbs, and its sign.
+#[cfg(feature = "std")]
 fn dyn_p(
     mut p: Vec<u64>,
     tl: usize,
@@ -984,6 +997,7 @@ fn dyn_p(
 }
 
 // A dynamic node's S = P / (Q 2^bits) into out, and whether it's negative.
+#[cfg(feature = "std")]
 fn dyn_finalize(p: &[u64], q: &[u64], neg: bool, bits: u64, zeros: usize, out: &mut [u64]) -> bool {
     ratio_to_fraction_dyn(p, q, bits as i64 - 64 * zeros as i64, out);
     neg && !p.is_empty()
@@ -997,7 +1011,18 @@ pub trait Node: Sized {
     fn leaf_terms() -> u64 {
         1
     }
-    const PARALLEL: bool = false;
+    // The two halves of a split of `terms` terms and `limbs` estimated limbs: in turn, on the
+    // thread the tree is built on. A static node's, which names no pool; a dynamic node builds
+    // them side by side where its cutoffs say (`pool_fork`).
+    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+    where
+        Self: Send,
+        L: FnOnce() -> Self + Send,
+        R: FnOnce() -> Self + Send,
+    {
+        let _ = (cut, limbs, terms);
+        (l(), r())
+    }
     // Estimated limbs of the largest part of the node [a, b). It only shapes the tree.
     fn limbs(ctx: &Self::Ctx, a: u64, b: u64) -> u64;
     // The terms [a, b) this node sums.
@@ -1009,8 +1034,9 @@ pub trait Node: Sized {
     fn finalize(&self, ctx: &Self::Ctx, zeros: usize, out: &mut [u64]) -> bool;
 }
 
-// Where a tree stops splitting, and from what size a PARALLEL tree builds a split's halves in
-// parallel (on a pool of two or more threads): a tree's knobs, read once and passed down it.
+// Where a tree stops splitting, and from what size a tree of dynamic nodes (`pool_fork`) builds
+// a split's halves in parallel (on a pool of two or more threads): a tree's knobs, read once
+// and passed down it. A static tree reads the first two alone.
 // A split started at a caller's top level, from outside the pool, has to wake it, about 14 us on
 // the M1, so there it also needs `par_work` of limbs times terms: a 2-term tree at 1024 limbs
 // took 15.8 us split against 2.1 us serial. Nested in a section the limb gate alone decides, as
@@ -1035,6 +1061,7 @@ impl SplitCutoffs {
     }
 
     // Whether a node of `limbs` estimated limbs over `terms` terms builds its halves in parallel.
+    #[cfg(feature = "std")]
     fn splits(&self, limbs: u64, terms: u64) -> bool {
         limbs >= self.par_limbs
             && rayon::current_num_threads() > 1
@@ -1058,12 +1085,28 @@ where
         return N::leaf(ctx, a, b, last);
     }
     let m = (a + b) / 2;
-    let (l, r) = join2(
-        N::PARALLEL && cut.splits(limbs, b - a),
+    let (l, r) = N::fork(
+        &cut,
+        limbs,
+        b - a,
         || bin_split_tree_at::<N>(ctx, a, m, false, cut),
         || bin_split_tree_at::<N>(ctx, m, b, last, cut),
     );
     N::merge(ctx, l, r)
+}
+
+/// A dynamic node's [`Node::fork`]: the halves side by side on the pool where the cutoffs say so
+/// (`SplitCutoffs::splits`), in turn otherwise.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn pool_fork<N: Send>(
+    cut: &SplitCutoffs,
+    limbs: u64,
+    terms: u64,
+    l: impl FnOnce() -> N + Send,
+    r: impl FnOnce() -> N + Send,
+) -> (N, N) {
+    join2(cut.splits(limbs, terms), l, r)
 }
 
 pub fn bin_split_tree<N>(ctx: &N::Ctx, a: u64, b: u64, last: bool) -> N
@@ -1157,6 +1200,7 @@ pub struct Shift(pub u64);
 // Summed from n = START, with term n weighted 2^(-k (n - START + 1)).
 series_traits!(BBPSeries, WideBBPSeries, p, q);
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 pub struct DynNodeBBP<S: WideBBPSeries> {
     pub a: u64,
@@ -1168,12 +1212,19 @@ pub struct DynNodeBBP<S: WideBBPSeries> {
     _s: PhantomData<fn() -> S>,
 }
 
+#[cfg(feature = "std")]
 impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
     type Ctx = Shift;
     fn leaf_limbs() -> u64 {
         k::bin_split::dyn_bbp_leaf_limbs()
     }
-    const PARALLEL: bool = true;
+    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+    where
+        L: FnOnce() -> Self + Send,
+        R: FnOnce() -> Self + Send,
+    {
+        pool_fork(cut, limbs, terms, l, r)
+    }
 
     fn range(&self) -> (u64, u64) {
         (self.a, self.b)
@@ -1351,6 +1402,7 @@ impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
 // Summed from n = START, with the product from r = START.
 series_traits!(EngelSeries, WideEngelSeries, p, q);
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 pub struct DynNodeEngel<S: WideEngelSeries> {
     pub(crate) a: u64,
@@ -1362,12 +1414,19 @@ pub struct DynNodeEngel<S: WideEngelSeries> {
     _s: PhantomData<fn() -> S>,
 }
 
+#[cfg(feature = "std")]
 impl<S: WideEngelSeries> Node for DynNodeEngel<S> {
     type Ctx = Shift;
     fn leaf_limbs() -> u64 {
         k::bin_split::dyn_engel_leaf_limbs()
     }
-    const PARALLEL: bool = true;
+    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+    where
+        L: FnOnce() -> Self + Send,
+        R: FnOnce() -> Self + Send,
+    {
+        pool_fork(cut, limbs, terms, l, r)
+    }
 
     fn range(&self) -> (u64, u64) {
         (self.a, self.b)
@@ -1539,6 +1598,7 @@ impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
 // Summed from n = START, with x^(n - START + 1) and the product from r = START.
 series_traits!(HyperSeries, WideHyperSeries, p, q, r);
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 pub struct DynHyperCtx {
     pub shift: u64,
@@ -1547,6 +1607,7 @@ pub struct DynHyperCtx {
     x_bits: u64,
 }
 
+#[cfg(feature = "std")]
 impl DynHyperCtx {
     pub fn new(x: &[u64], shift: u64) -> Self {
         debug_assert!(
@@ -1593,6 +1654,7 @@ impl<const N: usize> StaticHyperCtx<N> {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 pub struct DynNodeHyper<S: WideHyperSeries> {
     pub(crate) a: u64,
@@ -1604,6 +1666,7 @@ pub struct DynNodeHyper<S: WideHyperSeries> {
     _s: PhantomData<fn() -> S>,
 }
 
+#[cfg(feature = "std")]
 impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
     type Ctx = DynHyperCtx;
     fn leaf_limbs() -> u64 {
@@ -1612,7 +1675,13 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
     fn leaf_terms() -> u64 {
         k::bin_split::dyn_hyper_leaf_terms()
     }
-    const PARALLEL: bool = true;
+    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+    where
+        L: FnOnce() -> Self + Send,
+        R: FnOnce() -> Self + Send,
+    {
+        pool_fork(cut, limbs, terms, l, r)
+    }
 
     fn range(&self) -> (u64, u64) {
         (self.a, self.b)
@@ -1980,16 +2049,23 @@ pub trait SeriesNode: Node + Send {
             return None;
         }
         // Rect's block length is its network's, as wherever a dynamic rect runs without one.
-        let m = (alg == SeriesAlg::Rect).then(|| Self::shape(ctx, a, b, len, zeros).rect_m());
+        let m = (alg == SeriesAlg::Rect).then(|| Self::rect_len(&Self::shape(ctx, a, b, len, zeros)));
         Some((alg, m))
     }
+    // Rect's block length where a run is given none: the model's (`Shape::rect_model_len`). A
+    // dynamic node with a rect kernel takes its network's instead.
+    #[doc(hidden)]
+    fn rect_len(shape: &Shape) -> usize {
+        shape.rect_model_len()
+    }
     // The algorithm the range runs where no table (or, for a static node, horner_first) has
-    // settled it, and rect's block length: a dynamic node's network's pick among the algorithms
-    // that can sum the range; a static node's eligible algorithm of the least predicted time.
+    // settled it, and rect's block length: the eligible algorithm of the least predicted time
+    // (`Shape::decide_model`), which is a static node's. A dynamic node takes its network's pick
+    // among the algorithms that can sum the range instead (`Shape::decide_net`).
     #[doc(hidden)]
     fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
         let ok = Self::eligible(ctx, a, b, len, zeros);
-        Self::shape(ctx, a, b, len, zeros).decide(ok)
+        Self::shape(ctx, a, b, len, zeros).decide_model(ok)
     }
     // The small-series table's algorithm where it has one, Horner when horner_first, otherwise
     // `decide`'s.
@@ -2103,7 +2179,7 @@ impl fmt::Display for HyperCtxError {
     }
 }
 
-impl std::error::Error for HyperCtxError {}
+impl core::error::Error for HyperCtxError {}
 
 fn decay(shift: u64) -> i64 {
     shift.min(i64::MAX as u64) as i64
@@ -2185,10 +2261,12 @@ fn min_end(a: u64, bits: u64, tail: impl Fn(u64) -> u64) -> u64 {
 // A context's nodes and its series' tail. The node items are for series_eval_dyn and
 // series_eval_static.
 pub trait Series: sealed::Sealed {
+    #[cfg(feature = "std")]
     #[doc(hidden)]
     type Dyn: SeriesNode<Ctx: Sync>;
     #[doc(hidden)]
     type Static<const N: usize>: SeriesNode<Ctx: Sync>;
+    #[cfg(feature = "std")]
     #[doc(hidden)]
     fn dyn_ctx(&self) -> <Self::Dyn as Node>::Ctx;
     // Err when x doesn't fit N limbs.
@@ -2233,9 +2311,11 @@ macro_rules! shift_ctx {
         impl<S> sealed::Sealed for $ctx<S> {}
 
         impl<S: $series> Series for $ctx<S> {
+            #[cfg(feature = "std")]
             type Dyn = $dyn<S>;
             type Static<const N: usize> = $stat<N, S>;
 
+            #[cfg(feature = "std")]
             fn dyn_ctx(&self) -> Shift {
                 Shift(self.shift)
             }
@@ -2259,9 +2339,11 @@ shift_ctx!(Bbp, WideBBPSeries, DynNodeBBP, StaticNodeBBP);
 shift_ctx!(Engel, WideEngelSeries, DynNodeEngel, StaticNodeEngel);
 
 impl<S: WideHyperSeries> Series for Hyper<'_, S> {
+    #[cfg(feature = "std")]
     type Dyn = DynNodeHyper<S>;
     type Static<const N: usize> = StaticNodeHyper<N, S>;
 
+    #[cfg(feature = "std")]
     fn dyn_ctx(&self) -> DynHyperCtx {
         DynHyperCtx::new(self.x, self.shift)
     }
@@ -2287,11 +2369,13 @@ impl<S: WideHyperSeries> Series for Hyper<'_, S> {
 // out <- S 2^(64 (out.len() + zeros)) for zeros = ctx.zeros(), the limbs S's tail bound puts
 // above it. The sum stops once that bound reaches out's last limb, so out is within 2 units
 // of S. Returns (S < 0, zeros).
+#[cfg(feature = "std")]
 pub fn series_eval_dyn<C: Series>(ctx: &C, out: &mut [u64]) -> (bool, usize) {
     eval::<C, C::Dyn>(ctx, &ctx.dyn_ctx(), out, None)
 }
 
 // series_eval_dyn with the algorithm forced, for tests and tuning.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn series_eval_dyn_at<C: Series>(ctx: &C, out: &mut [u64], alg: SeriesAlg) -> (bool, usize) {
     eval::<C, C::Dyn>(ctx, &ctx.dyn_ctx(), out, Some(alg))
@@ -2710,12 +2794,14 @@ fn rect_powers_static<const N: usize>(xn: &[u64], pw: &mut [&mut [u64]], zs: &mu
 }
 
 // The most powers one round makes (rect_powers_dyn).
+#[cfg(feature = "std")]
 const RECT_ROUND: usize = 4;
 
 // The dynamic powers, in rounds: from x'^1..x'^j the next n <= min(j, RECT_ROUND) are x'^j by each
 // of x'^1..x'^n, n products with x'^j in common, which is one batch (the user's say, 2026-11-20:
 // "skip zeros and fully use the batch multiplier"). A round under the batch dispatcher's floor,
 // by x'^j's limbs, and a round of one, is a step of the chain.
+#[cfg(feature = "std")]
 pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
     let (p, m) = (pw[0].len(), pw.len());
     rect_first(xn, pw[0]);
@@ -2746,6 +2832,7 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
 // A round's products as one batch reads them, over [x'^j, x'^1, .., x'^O]: output k is x'^j by
 // x'^(k + 1), which is x'^j's own square where k + 1 = j (its slot is then left empty). The
 // batch section's fits and its network's candidates take the same ones.
+#[cfg(feature = "std")]
 pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; O] {
     let mut forms = [Form::<I>::zero(); O];
     for (k, form) in forms.iter_mut().enumerate() {
@@ -2758,22 +2845,23 @@ pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; 
 // (x'^j's own square where O = j), each a power's limbs past its zero low ones. A product longer
 // than the frame is a window with a limb under it, which is dropped as rect_step drops its own;
 // a shorter one is exact, above the limbs it leaves zero.
+#[cfg(feature = "std")]
 fn rect_round<const I: usize, const O: usize>(pw: &mut [&mut [u64]], zs: &[u64], j: usize) {
     let p = pw[0].len();
     let (made, new) = pw.split_at_mut(j);
     let power = |i: usize| &made[i - 1][zs[i - 1] as usize..];
-    let inputs: [&[u64]; I] = std::array::from_fn(|i| match i {
+    let inputs: [&[u64]; I] = core::array::from_fn(|i| match i {
         0 => power(j),
         i if i != j => power(i),
         _ => &[][..],
     });
     let forms = rect_forms::<I, O>(j);
-    let full: [usize; O] = std::array::from_fn(|k| power(j).len() + power(k + 1).len());
+    let full: [usize; O] = core::array::from_fn(|k| power(j).len() + power(k + 1).len());
     let mut guard = DynScratch::acquire();
     let mut windows = guard.get_splits(full.map(|n| if n > p { p + 1 } else { 0 }));
     {
         let (mut rows, mut scratch) = (new.iter_mut(), windows.iter_mut());
-        let outs: [&mut [u64]; O] = std::array::from_fn(|k| {
+        let outs: [&mut [u64]; O] = core::array::from_fn(|k| {
             let (row, window) = (rows.next().expect("a row a power"), scratch.next().unwrap());
             match full[k] > p {
                 true => &mut **window,
@@ -2885,6 +2973,7 @@ fn hyper_rect<S: WideHyperSeries>(
 }
 
 // Rectangular evaluation at an explicit block length. Used by the default policy too.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn rect_dyn_m<S: WideHyperSeries>(
     ctx: &DynHyperCtx,
@@ -2903,7 +2992,7 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     let mut scratch = DynScratch::acquire();
     let [acc, tmp, xs, zs] = scratch.get_splits([n, n, x.len(), m]);
     let mut powers = DynScratch::acquire();
-    let mut pw = powers.get_split_vec(std::iter::repeat(n).take(m));
+    let mut pw = powers.get_split_vec(core::iter::repeat(n).take(m));
     let (bufs, p) = ([acc, tmp, xs], (&mut pw[..], zs));
     hyper_rect::<S>((ctx.shift, x), a, b, zeros, out, bufs, p, (rect_powers_dyn, hi_mul_dyn))
 }
@@ -3062,10 +3151,12 @@ impl Costs {
 pub const SMALL_PICKS: [Option<SeriesAlg>; 4] = [Some(SeriesAlg::Horner), Some(SeriesAlg::Rect), Some(SeriesAlg::BinSplit), None];
 #[doc(hidden)]
 pub const SMALL_ROWS: usize = 16;
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub const SMALL_KINDS: usize = 8;
 
 /// A Hyper range's kind in the table, by x's bits (0: x = 1).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn small_kind_hyper(x_bits: u64) -> usize {
     match x_bits.div_ceil(64) {
@@ -3100,6 +3191,7 @@ pub fn small_frame(len: usize) -> Option<usize> {
 }
 
 /// The frames a bucket of `small_frame` holds, first and last.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn small_frame_span(bucket: usize) -> (usize, usize) {
     (1 << bucket, (2 << bucket) - 1)
@@ -3114,9 +3206,13 @@ pub fn small_pick(table: &crate::tuning::table::Table2, class: usize, len: usize
 }
 
 // The pick network's widths (`series.pick_net`): its inputs are `Shape::inputs`.
+#[cfg(feature = "std")]
 const NET_IN: usize = Shape::INPUTS.len();
+#[cfg(feature = "std")]
 const NET_HIDDEN: usize = crate::tuning::schema::SERIES_NET.1 as usize;
+#[cfg(feature = "std")]
 const NET_OUT: usize = crate::tuning::schema::SERIES_NET.2 as usize;
+#[cfg(feature = "std")]
 const _: () = assert!(NET_IN == crate::tuning::schema::SERIES_NET.0 as usize);
 
 /// Rect's block lengths for a dynamic node, a logit of `rect_len.net` each: round(√2^i) for i
@@ -3124,22 +3220,28 @@ const _: () = assert!(NET_IN == crate::tuning::schema::SERIES_NET.0 as usize);
 /// length"). Rect's time is flat near its best length
 /// but for dips where a length fits its powers' rounds or the blocks, so a ladder this fine
 /// loses 0.5% to the best length where powers of two lose 3% (the test of 2026-12-01).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub const RECT_LADDER: [usize; 20] = [1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024];
 
 // The block length network's widths (`rect_len.net`): the pick network's inputs, a logit a rung.
+#[cfg(feature = "std")]
 const LEN_HIDDEN: usize = crate::tuning::schema::RECT_LEN_NET.1 as usize;
+#[cfg(feature = "std")]
 const LEN_OUT: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
+#[cfg(feature = "std")]
 const _: () = assert!(NET_IN == crate::tuning::schema::RECT_LEN_NET.0 as usize && LEN_OUT == RECT_LADDER.len());
 
 /// The rungs of `RECT_LADDER` a range of `terms` allows: those under it, and the first at or past
 /// it, which runs at `terms` (every term in one block, which needs no block product).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn rect_rungs(terms: u64) -> usize {
     (RECT_LADDER.iter().take_while(|&&m| (m as u64) < terms).count() + 1).min(RECT_LADDER.len())
 }
 
 /// Rung `i`'s block length on a range of `terms`: within 1 and `terms` for every rung it allows.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn rect_rung_len(i: usize, terms: u64) -> usize {
     RECT_LADDER[i].min(usize::try_from(terms).unwrap_or(usize::MAX))
@@ -3161,17 +3263,25 @@ pub struct Shape {
     qb: u64,
     pb: u64,
     // r(n)'s bits there, x's bits, and log2 of q(n) and of r(n): the bits a term adds to Q and
-    // (with x's) to R.
+    // (with x's) to R. rb, lq, lr and the three after them are read by the networks' inputs
+    // alone (Shape::inputs), which a static node's model has none of: hence the allows, for a
+    // build without std.
+    #[allow(dead_code)]
     rb: u64,
     xb: u64,
+    #[allow(dead_code)]
     lq: f64,
+    #[allow(dead_code)]
     lr: f64,
     // log2 of q(n) at the range's two Gauss points, whose mean is lq: what a group of Horner's
     // holds is a whole number of terms at each.
+    #[allow(dead_code)]
     gq: [f64; 2],
     // The bits of the range's ∏q, which Horner's groups divide among them.
+    #[allow(dead_code)]
     qs: f64,
     // Whether the first term's q is 1: a group that holds that term alone divides by nothing.
+    #[allow(dead_code)]
     q1: bool,
     // The range's P (Node::limbs before N's cap), Q and R, in limbs.
     p: u64,
@@ -3254,7 +3364,7 @@ impl Shape {
                         return 0.0;
                     }
                     let (x, l) = (n as f64, log2(n as u128));
-                    x * (l - std::f64::consts::LOG2_E) + 0.5 * (2.651_496_129 + l) + 0.120_224 / x
+                    x * (l - core::f64::consts::LOG2_E) + 0.5 * (2.651_496_129 + l) + 0.120_224 / x
                 };
                 let (most, least) = (t * gq[0].max(gq[1]), t * gq[0].min(gq[1]));
                 (t * (gq[0] - d * l0) + d * (lf(b - 1) - lf(a.saturating_sub(1)))).clamp(least, most)
@@ -3307,12 +3417,14 @@ impl Shape {
     }
 
     /// The names of `dials`' numbers.
+    #[cfg(feature = "std")]
     pub const DIALS: [&'static str; 13] = ["family", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits", "lq", "lr", "p_limbs"];
 
     /// The shape's own numbers, for the tuner's dumps (`DIALS`): the family (0 BBP, 1 Engel,
     /// 2 Hyper), the terms, the output's limbs and the zero limbs above it, the frame's and the
     /// leaves' shift a term, x's bits and limbs, q's and r's bits at the midpoint and log2 of
     /// each, and P's limbs.
+    #[cfg(feature = "std")]
     pub fn dials(&self) -> [f64; 13] {
         [
             self.family as u8 as f64,
@@ -3332,16 +3444,19 @@ impl Shape {
     }
 
     /// The names of `inputs`' numbers, and their groups in order: (name, how many).
+    #[cfg(feature = "std")]
     pub const INPUTS: [&'static str; 26] = [
         "bbp", "engel", "hyper", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits", "p_bits", "lq", "lr", "gq0", "gq1", "qs", "q1", "p_limbs",
         "q_limbs", "r_limbs", "signed", "len_octave", "p_octave", "threads",
     ];
+    #[cfg(feature = "std")]
     pub const INPUT_GROUPS: [(&'static str, usize); 10] =
         [("kind", 3), ("call", 3), ("shifts", 2), ("x", 2), ("coefficients", 5), ("growth of q", 4), ("exact fraction", 3), ("sign", 1), ("transform position", 2), ("pool", 1)];
 
     /// What a dispatch network sees of the shape on a pool of `threads` (docs/nn_dispatch.md):
     /// the family as three flags, sizes as `plog2(v + 1)`, the logarithms as they are, the
     /// frame's and P's places in their octaves, and the thread count. A dynamic node's.
+    #[cfg(feature = "std")]
     pub fn inputs(&self, threads: usize) -> [f32; Self::INPUTS.len()] {
         use crate::utils::net::{octave, plog2};
         let size = |v: u64| plog2(v.saturating_add(1));
@@ -3376,14 +3491,16 @@ impl Shape {
         ]
     }
 
-    // The algorithm to run and rect's block length: a dynamic node's by its networks
-    // (`series.pick_net`, `rect_len.net`) on the pool the call is on, a static node's the least
-    // of its model's predictions.
-    fn decide(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
-        if self.stat() {
-            let costs = self.costs(ok, None);
-            return (costs.pick(), costs.rect.map(|r| r.0));
-        }
+    // A static node's algorithm and rect's block length: the least of its model's predictions.
+    fn decide_model(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
+        let costs = self.costs(ok, None);
+        (costs.pick(), costs.rect.map(|r| r.0))
+    }
+
+    // A dynamic node's algorithm and rect's block length: by its networks (`series.pick_net`,
+    // `rect_len.net`) on the pool the call is on.
+    #[cfg(feature = "std")]
+    fn decide_net(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
         self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), rayon::current_num_threads())
     }
 
@@ -3391,6 +3508,7 @@ impl Shape {
     /// greatest logit of `net` among the algorithms that can sum the range, and where that is
     /// rect, its block length by `len_net` from the same inputs (`rect_len_at`), whatever the
     /// weights are.
+    #[cfg(feature = "std")]
     pub fn decide_at(&self, ok: Eligible, net: &[f32], len_net: &[f32], threads: usize) -> (SeriesAlg, Option<usize>) {
         let x = self.inputs(threads);
         let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(net, &x, [ok.horner, ok.rect, true]);
@@ -3401,18 +3519,21 @@ impl Shape {
     /// A dynamic node's rect block length at an explicit network and thread count (invariant
     /// 6): the rung of `RECT_LADDER` of the greatest logit among those the range allows
     /// (`rect_rungs`), whatever the weights are, so within 1 and the range's terms.
+    #[cfg(feature = "std")]
     pub fn rect_len_at(&self, net: &[f32], threads: usize) -> usize {
         rect_rung_len(self.rect_rung_at(net, threads), self.t)
     }
 
     /// The rung `rect_len_at` takes.
+    #[cfg(feature = "std")]
     pub fn rect_rung_at(&self, net: &[f32], threads: usize) -> usize {
         self.rung_of(net, &self.inputs(threads))
     }
 
+    #[cfg(feature = "std")]
     fn rung_of(&self, net: &[f32], x: &[f32; NET_IN]) -> usize {
         let n = rect_rungs(self.t);
-        crate::utils::net::pick::<NET_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(net, x, std::array::from_fn(|i| i < n))
+        crate::utils::net::pick::<NET_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(net, x, core::array::from_fn(|i| i < n))
     }
 
     // A static node's prediction of every eligible algorithm, rect's at block length m (None: its
@@ -3432,14 +3553,15 @@ impl Shape {
         }
     }
 
-    // Rect's block length, as the run takes it when none is given: a dynamic node's by its
-    // network on the pool the call is on.
-    fn rect_m(&self) -> usize {
-        if self.stat() {
-            self.rect_best().0
-        } else {
-            self.rect_len_at(k::rect_len::net(), rayon::current_num_threads())
-        }
+    // Rect's block length, as a static run takes it when none is given: its model's.
+    fn rect_model_len(&self) -> usize {
+        self.rect_best().0
+    }
+
+    // The same for a dynamic run: its network's, on the pool the call is on.
+    #[cfg(feature = "std")]
+    fn rect_net_len(&self) -> usize {
+        self.rect_len_at(k::rect_len::net(), rayon::current_num_threads())
     }
 
     fn stat(&self) -> bool {
@@ -3587,7 +3709,7 @@ impl Shape {
         let a = model.product * f.steps / f.p as f64 * mul_work(f.p, f.p)
             + model.div * f.steps;
         let b = model.product * f.power + model.scalar * self.t as f64 * xl as f64 / 2.0;
-        let ms = [(a / b).sqrt().round() as usize, 1, f.p.div_ceil(xl)].map(|m| m.clamp(1, hi));
+        let ms = [fmath::round(fmath::sqrt(a / b)) as usize, 1, f.p.div_ceil(xl)].map(|m| m.clamp(1, hi));
         let mut best = (0, Work::default(), f64::INFINITY);
         for (i, &m) in ms.iter().enumerate() {
             if ms[..i].contains(&m) {
@@ -3630,7 +3752,9 @@ impl Shape {
             };
             (l.max(1) as f64 / (1u64 << j) as f64).min(n)
         };
-        let product = |a: f64, b: f64| mul_work(a.ceil().max(1.0) as usize, b.ceil().max(1.0) as usize);
+        let product = |a: f64, b: f64| {
+            mul_work(fmath::ceil(a).max(1.0) as usize, fmath::ceil(b).max(1.0) as usize)
+        };
         let pairs = fam.products();
         let (mut merges, mut passes) = (0.0, 0.0);
         for j in 0..d as i32 {
@@ -3686,8 +3810,13 @@ impl Shape {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
     const TABLED: bool = true;
+
+    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+        Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
+    }
 
     fn eligible(_: &Shift, _: u64, _: u64, _: usize, _: usize) -> Eligible {
         Eligible {
@@ -3743,8 +3872,13 @@ impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
     const TABLED: bool = true;
+
+    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+        Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
+    }
 
     fn eligible(_: &Shift, _: u64, _: u64, _: usize, _: usize) -> Eligible {
         Eligible {
@@ -3802,6 +3936,7 @@ impl<const N: usize, S: WideEngelSeries> SeriesNode for StaticNodeEngel<N, S> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: WideHyperSeries> DynNodeHyper<S> {
     fn shape_of(ctx: &DynHyperCtx, ab: (u64, u64), lz: (usize, usize)) -> Shape {
         let k = (
@@ -3814,9 +3949,18 @@ impl<S: WideHyperSeries> DynNodeHyper<S> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
     const RECT: bool = true;
     const TABLED: bool = true;
+
+    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+        Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
+    }
+
+    fn rect_len(shape: &Shape) -> usize {
+        shape.rect_net_len()
+    }
 
     fn eligible(ctx: &DynHyperCtx, a: u64, b: u64, _: usize, _: usize) -> Eligible {
         let mut ok = hyper_eligible::<S>(a, b, ctx.shift, ctx.x_bits);
@@ -3849,7 +3993,7 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
         out: &mut [u64],
         m: Option<usize>,
     ) -> bool {
-        let m = m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_m());
+        let m = m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_net_len());
         rect_dyn_m::<S>(ctx, a, b, zeros, out, m)
     }
 }
@@ -3904,7 +4048,7 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         out: &mut [u64],
         m: Option<usize>,
     ) -> bool {
-        let m = m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_m());
+        let m = m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_model_len());
         rect_static_m::<N, S>(ctx, a, b, zeros, out, m)
     }
 }

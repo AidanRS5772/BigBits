@@ -1,4 +1,4 @@
-//! Linear-time checks of products by their residues mod the three NTT primes.
+//! Linear-time checks of products by their residues mod three 63-bit primes of the verifier's own.
 //!
 //! `c = a·b` implies `c ≡ a·b` mod each of P1, P2 and P3, so mod P = P1·P2·P3 ≈ 2^188. The converse
 //! fails only for an error D = c − a·b that all three primes divide. 2 is invertible mod each
@@ -8,17 +8,38 @@
 //! 2^16 has multiplicative order about 2^56 mod each prime, so there is no periodic cancellation
 //! like mod B − 1, where errors one limb apart cancel.
 //!
+//! The primes are none of the NTT's (bigbits-ntt runs on 30-bit and 60-bit primes of its own and
+//! exports none), so a product the NTT gets wrong mod one of its own primes is not hidden here.
+//! They are the three the first NTT ran on.
+//!
 //! Residues compose, so other identities check the same way: division (n = q·d + r) and square
 //! roots (x = s² + r). The checks cost about one Montgomery reduction per limb per prime and never
 //! allocate.
-use bigbits_ntt::{mod_mul, reduce_mont, NTTPrime, P1, P2, P3};
 
-/// The moduli, P1, P2 and P3 of the NTT.
-pub const PRIMES: [u64; 3] = [P1::P, P2::P, P3::P];
-// −p^-1 mod 2^64, B mod p and B² mod p, B = 2^64.
-const P_INV: [u64; 3] = [P1::P_INV, P2::P_INV, P3::P_INV];
-const B1: [u64; 3] = [P1::R, P2::R, P3::R];
-const B2: [u64; 3] = [P1::R_SQR, P2::R_SQR, P3::R_SQR];
+/// The moduli P1, P2 and P3: each just under 2^63, with P − 1 a multiple of 2^32.
+pub const PRIMES: [u64; 3] = [5937362789990400001, 8122312296706867201, 7552325468867788801];
+// −p^-1 mod 2^64, B mod p and B² mod p, B = 2^64 (`test_verify_constants` derives them).
+pub(crate) const P_INV: [u64; 3] = [5937362789990399999, 8122312296706867199, 7552325468867788799];
+pub(crate) const B1: [u64; 3] = [634655703738351613, 2202119480295817214, 3342093135973974014];
+pub(crate) const B2: [u64; 3] = [4679587802485169110, 4564720354203695269, 405374330355403934];
+
+// REDC: t·B^-1 mod p, for t < p·B and p < 2^63. t + m·p is a multiple of B under 2^128.
+#[inline(always)]
+fn reduce_mont(t: u128, p: u64, p_inv: u64) -> u64 {
+    let m = (t as u64).wrapping_mul(p_inv);
+    let v = ((t + m as u128 * p as u128) >> 64) as u64;
+    if v >= p {
+        v - p
+    } else {
+        v
+    }
+}
+
+// a·b mod p. Once a check, so the wide remainder's cost doesn't matter.
+#[inline]
+fn mod_mul(a: u64, b: u64, p: u64) -> u64 {
+    (a as u128 * b as u128 % p as u128) as u64
+}
 
 // Independent folds per prime. Each fold is a serial chain of dependent multiplies, so one chain
 // per prime waits on multiply latency; four segments per prime keep the multipliers busy. Inputs

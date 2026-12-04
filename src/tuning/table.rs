@@ -1,6 +1,9 @@
 //! Dispatchers' small-input tables: change points measured by the tuner (`tuner/tables.rs`), read
 //! where a dispatcher's equations would cost more than the rule's share of the call. Lookups are
 //! linear scans: a table holds a few change points (one input) or a few per row (two).
+//! `core` alone: static code reads these in a build without `std`, and build.rs includes the
+//! file, so nothing here can be fenced by a feature. A table's row index is built in
+//! `resolve::row_index`.
 
 /// A one-input table `[size, alg, size, alg, …]`: the algorithm of the last change point at or
 /// below `n` (the first one's for smaller n).
@@ -23,23 +26,6 @@ pub fn pick1(t: &[u32], n: u64) -> usize {
 pub struct Table2 {
     pub t: &'static [u32],
     pub rows: &'static [u32],
-}
-
-/// The row index of a two-input table (see `Table2`).
-pub fn row_index(t: &[u32]) -> Vec<u32> {
-    let last = t[t.len() - 3] as usize;
-    let mut rows = vec![u32::MAX; last + 1];
-    let mut i = 0;
-    while i < t.len() / 3 {
-        let s = t[3 * i] as usize;
-        if i == 0 || t[3 * (i - 1)] as usize != s {
-            for r in rows[s..].iter_mut() {
-                *r = i as u32;
-            }
-        }
-        i += 1;
-    }
-    rows
 }
 
 impl Table2 {

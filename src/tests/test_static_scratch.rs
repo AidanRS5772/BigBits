@@ -6,11 +6,11 @@ use crate::tuning::resolved;
 use crate::utils::consts::consts::{ln2_static_sum, pi_static_sum};
 use crate::utils::div::*;
 use crate::utils::mul::*;
-use bigbits_ntt::{find_max_ntt_size, find_ntt_size, NTTPrime, P1, P2, P3};
+use bigbits_ntt::{Bound, Product, SpectrumPlan, Tuning};
 use crate::utils::series::*;
 use crate::utils::sqrt::*;
 use crate::utils::trans::*;
-use crate::utils::StaticScratch;
+use crate::utils::{StaticScratch, NTT_ONE};
 #[cfg(debug_assertions)]
 use crate::utils::static_scratch_poison;
 #[cfg(debug_assertions)]
@@ -126,39 +126,35 @@ fn test_static_scratch_debug_poison() {
 
 // ─── guard sizes ────────────────────────────────────────────────────────────
 
-fn ntt_sizes(target: usize) -> [usize; 3] {
-    [find_ntt_size::<P1>(target), find_ntt_size::<P2>(target), find_ntt_size::<P3>(target)]
+// The tunings a guard must hold a plan under: the pool's primes, and the 60-bit ones forced.
+fn ntt_tiers() -> [Tuning; 2] {
+    [NTT_ONE.with_wide(None), NTT_ONE.with_wide(Some(0))]
 }
 
-// The static NTT's guards are sized by this: no prime's transform size passes 15/13 of its target
-// (13 -> 15 is the worst), checked just past every size to 2^33 limbs.
-#[test]
-fn test_ntt_size_stays_within_15_13_of_its_target() {
-    fn walk<P: NTTPrime>() {
-        let (mut target, mut worst) = (1usize, (1usize, 1usize));
-        while target < 1 << 33 {
-            let n = find_ntt_size::<P>(target);
-            assert!(n >= target && 13 * n <= 15 * target, "target {target} takes size {n}");
-            if n * worst.1 > worst.0 * target {
-                worst = (n, target);
-            }
-            target = n + 1;
-        }
-        assert_eq!(worst, (15, 13));
-    }
-    walk::<P1>();
-    walk::<P2>();
-    walk::<P3>();
-}
-
-// So a product or square that fits N limbs always fits the guards, down to the smallest N: the
-// entries' schoolbook fallback is for middle products past the NTT's range only.
+// The static NTT's guard is sized by the crate's lines (`Product::TABLE_SLOPE` and the rest), a
+// line in la + lb, which is at most N + 1 for a product that fits N limbs. So every product and
+// square that fits N has its tables and the scratch ntt_static sets aside for it (the crate's
+// line, which the plan's own scratch is within) inside the guard, on either tier, down to the
+// smallest N: no product is turned away to schoolbook. The balanced split and the most lopsided
+// one at each length, and every length to N.
 #[test]
 fn test_static_ntt_guards_hold_every_product() {
     fn run<const N: usize>() {
+        let cap = NttScratch::<N>::LEN;
         for out_len in 1..=N {
-            let sizes = ntt_sizes(out_len);
-            assert!(static_ntt_fits::<N>(sizes), "N = {N}, out_len = {out_len}: {sizes:?}");
+            let full = out_len + 1;
+            for (la, lb) in [(full / 2, full - full / 2), (1, full - 1)] {
+                for t in ntt_tiers() {
+                    let tables = Product::table_len(la, lb, &t).unwrap();
+                    let aside = Product::SCRATCH_SLOPE / 2 * full + Product::SCRATCH_EXTRA;
+                    let work = Product::new(la, lb, &t).unwrap().scratch_len();
+                    assert!(work <= aside, "N = {N}, {la} by {lb}: {work} limbs past {aside}");
+                    assert!(
+                        tables + aside <= cap,
+                        "N = {N}, {la} by {lb}: {tables} + {aside} limbs against {cap}"
+                    );
+                }
+            }
         }
     }
     run::<1>();
@@ -175,14 +171,39 @@ fn test_static_ntt_guards_hold_every_product() {
     run::<16600>();
 }
 
-// The static batch's guards, which take their rows by the batch's own counts, hold every span a
-// sound shape has (it is within N), at every N: each prime's transform runs whole.
+// A static caller sets a spectrum aside before it has a plan, as half its tables' words
+// (ntt_spectrum_words): the crate's layout for its 30-bit primes, with no call of its own for it.
+// Against the plans themselves: every length to 4,100 and a spread past it, under the bounds a
+// middle product and a batch ask.
+#[test]
+fn test_ntt_spectrum_words_are_the_plans() {
+    let lens = (1..=4100).chain((1..=400).map(|i| 4100 + i * i * 7));
+    for len in lens {
+        for bound in [Bound::Terms(1), Bound::Terms(len as u64), Bound::Signed(128), NTT_BATCH_WIDEST] {
+            let Ok(tables) = SpectrumPlan::table_len32(len, bound) else {
+                assert!(SpectrumPlan::cpu32(len, bound, &NTT_ONE).is_err(), "len = {len}, {bound:?}");
+                continue;
+            };
+            let plan = SpectrumPlan::cpu32(len, bound, &NTT_ONE).unwrap();
+            assert_eq!(ntt_spectrum_words(tables), plan.spectrum_len(), "len = {len}, {bound:?}");
+        }
+    }
+}
+
+// The static batch's guards hold every span a sound shape has (it is within N), at every N and
+// under the narrowest and the widest bound a sound batch asks: the plan's tables in one, a
+// spectrum in each of the others.
 #[test]
 fn test_static_batch_guards_hold_every_span() {
     fn run<const N: usize>() {
+        let (tables, spectrum) = (NttBatchTables::<N>::LEN, NttBatchSpectrum::<N>::LEN);
         for span in 1..=N {
-            let sizes = ntt_sizes(span);
-            assert!(ntt_batch_static_fits::<N>(sizes), "N = {N}, span = {span}: {sizes:?}");
+            for bound in [Bound::Signed(128), NTT_BATCH_WIDEST] {
+                let need = SpectrumPlan::table_len32(span, bound).unwrap();
+                assert!(need <= tables, "N = {N}, span = {span}, {bound:?}: {need} words of tables");
+                let need = ntt_spectrum_words(need);
+                assert!(need <= spectrum, "N = {N}, span = {span}, {bound:?}: a spectrum of {need}");
+            }
         }
     }
     run::<1>();
@@ -202,23 +223,26 @@ fn test_static_batch_guards_hold_every_span() {
 }
 
 // Middle products: Newton's shapes (a short operand to N / 2 + 2 limbs, under a long one of N + 3)
-// fit from the N where the static NTT is ever picked, and a short operand near N doesn't.
+// fit at every N, by the lines the guard is sized with; and from an N where the lines' constant
+// part is small beside it, a short operand near N doesn't (its plan has five primes or more at
+// 2 N points each, in the tables and again in two spectra).
 #[test]
 fn test_static_ntt_guards_hold_newtons_middle_products() {
-    fn mid_fits<const N: usize>(s: usize) -> bool {
-        static_ntt_fits::<N>([mid_ntt_size::<P1>(s), mid_ntt_size::<P2>(s), mid_ntt_size::<P3>(s)])
-    }
-    fn run<const N: usize>() {
+    fn run<const N: usize>(past: bool) {
         for s in 3..=N / 2 + 2 {
-            assert!(mid_fits::<N>(s), "N = {N}, short = {s}");
+            assert!(static_mid_ntt_lens::<N>(s).is_some(), "N = {N}, short = {s}");
         }
-        assert!(!mid_fits::<N>(N - 2), "N = {N}: a short operand of N - 2 limbs");
+        if past {
+            assert!(static_mid_ntt_lens::<N>(N - 2).is_none(), "N = {N}: a short operand of N - 2 limbs");
+        }
     }
-    run::<64>();
-    run::<407>();
-    run::<2043>();
-    run::<4200>();
-    run::<16600>();
+    run::<4>(false);
+    run::<23>(false);
+    run::<64>(false);
+    run::<407>(true);
+    run::<2043>(true);
+    run::<4200>(true);
+    run::<16600>(true);
 }
 
 // karatsuba_entry_static's guard holds what find_karatsuba_scratch asks for a product that fits N
@@ -283,14 +307,16 @@ fn test_karatsuba_static_scratch_past_n() {
     run::<1024>(768, 257, 150);
 }
 
-// The static NTT entries at sizes whose transforms pass N (N not 5-smooth: the chunked emulation's
-// case before the guards held them whole), against schoolbook, with operands that stress carries.
+// The static NTT entries at products that just fit an N that is no transform's size (the chunked
+// emulation's case before the guards held the transforms whole), against schoolbook, with
+// operands that stress carries. Every prime's transform is then longer than the product.
 #[test]
 fn test_ntt_static_transform_past_n() {
     fn run<const N: usize>(l: usize, s: usize, seed: u64) {
         assert!(l + s - 1 <= N);
-        let sizes = ntt_sizes(l + s - 1);
-        assert!(sizes.iter().any(|&n| n > N), "N = {N}: sizes {sizes:?} all fit N");
+        // Five primes or more, each at more points than the product has limbs.
+        let points = Product::table_len(l, s, &NTT_ONE).unwrap();
+        assert!(points > 5 * (l + s), "N = {N}: {points} points for {} limbs", l + s);
         let mut rng = StdRng::seed_from_u64(seed);
         for (a, b) in [
             (rand_nonzero_vec(l, seed), rand_nonzero_vec(s, seed + 1)),
@@ -324,14 +350,17 @@ fn test_ntt_static_transform_past_n() {
     run::<2043>(1022, 1022, 240);
 }
 
-// ntt_mid_mul_static is ntt_mid_mul_dyn, to the bit, wherever its transforms fit the guards, and
-// schoolbook past them and below three limbs. Either way mid_mul_static stays a middle product.
+// ntt_mid_mul_static is ntt_mid_mul_dyn, to the bit, wherever its plan fits the guard, and
+// schoolbook past it and below three limbs. Either way mid_mul_static stays a middle product.
+// `sure` is the way a shape is certain to take; with none the guard's own predicate says (a plan's
+// real lengths are the target's).
 #[test]
 fn test_ntt_mid_mul_static_range_and_fallback() {
-    fn run<const N: usize>(s: usize, ntt: bool, seed: u64) {
-        let fits =
-            static_ntt_fits::<N>([mid_ntt_size::<P1>(s), mid_ntt_size::<P2>(s), mid_ntt_size::<P3>(s)]);
-        assert_eq!(s >= 3 && fits, ntt, "N = {N}, short = {s}");
+    fn run<const N: usize>(s: usize, sure: Option<bool>, seed: u64) {
+        let ntt = static_mid_ntt_lens::<N>(s).is_some();
+        if let Some(sure) = sure {
+            assert_eq!(ntt, sure, "N = {N}, short = {s}");
+        }
         let mut rng = StdRng::seed_from_u64(seed);
         for (long, short) in [
             (rand_nonzero_vec(2 * s - 1, seed), rand_nonzero_vec(s, seed + 1)),
@@ -351,13 +380,14 @@ fn test_ntt_mid_mul_static_range_and_fallback() {
     }
     // A long operand within N, and the few limbs past it Newton's windows reach (nonzero ones too:
     // the direct transform holds them).
-    run::<407>(204, true, 300);
-    run::<407>(205, true, 310);
-    run::<2043>(1023, true, 320);
-    // Past the range, and too short for the coefficients below the band.
-    run::<407>(300, false, 330);
-    run::<407>(405, false, 340);
-    run::<64>(2, false, 350);
+    run::<407>(204, Some(true), 300);
+    run::<407>(205, Some(true), 310);
+    run::<2043>(1023, Some(true), 320);
+    // Between: whichever the plan's lengths say. Then past the range, and too short for the
+    // coefficients below the band.
+    run::<407>(300, None, 330);
+    run::<407>(405, Some(false), 340);
+    run::<64>(2, Some(false), 350);
 }
 
 // Static BZ takes one of three frames by shape: no padded top block, one under a divisor of at
@@ -558,11 +588,11 @@ mod poison {
     }
 
     // The static batch on each of its ways: the dispatcher sent to the NTT batch from any span
-    // and term by term, and the engine alone. With N not 5-smooth a prime's transform passes N,
-    // and runs in limbs past a row of N in each guard.
+    // and term by term, and the engine alone. Every prime's transform is at least the span, so a
+    // spectrum and the tables run in limbs past a row of N in each guard.
     #[test]
     fn test_static_batches_ignore_scratch_contents() {
-        fn run<const N: usize>(lens: [usize; 4], seed: u64, past_n: bool) {
+        fn run<const N: usize>(lens: [usize; 4], seed: u64) {
             let z = Form::<4>::zero;
             let forms = [
                 z().with::<0, 1>(Coef::ONE),
@@ -574,10 +604,8 @@ mod poison {
                 // A different kind of operand for each input.
                 let ins: [&[u64]; 4] = std::array::from_fn(|i| &kinds[i][(round + i) % kinds[i].len()][..]);
                 let what = format!("N = {N}, {lens:?}, round {round}");
-                let route = ntt_batch_mul_static_at::<N, 4, 3>(ins, &forms, [&mut [0; N], &mut [0; N], &mut [0; N]], BatchSplit::Solved);
+                let route = ntt_batch_mul_static_at::<N, 4, 3>(ins, &forms, [&mut [0; N], &mut [0; N], &mut [0; N]], BatchSplit::Solved, None);
                 assert_eq!(route.unwrap().map(|(_, route)| route), [BatchRoute::Ntt; 3], "{what}");
-                let span = ntt_batch_shape(&ins, &forms).digits as usize;
-                assert_eq!(find_max_ntt_size(span) > N, past_n, "{what}: a transform past N");
                 for (name, static_ntt) in [("the NTT batch", 0), ("term by term", usize::MAX)] {
                     same_under_every_fill(&format!("batch_mul_static, {name}, {what}"), || {
                         let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
@@ -594,12 +622,11 @@ mod poison {
                 });
             }
         }
-        // 5-smooth N, where every transform is within N; and N = 23 and 407, where a b spans
-        // past the largest size inside N (20 and 405), so its transforms take 24 and 432 points.
-        run::<600>([300, 290, 150, 140], 30, false);
-        run::<256>([100, 60, 90, 80], 31, false);
-        run::<23>([11, 11, 10, 10], 32, true);
-        run::<407>([203, 203, 203, 202], 33, true);
+        // An N that is a transform's size, and N = 23 and 407, which are none's.
+        run::<600>([300, 290, 150, 140], 30);
+        run::<256>([100, 60, 90, 80], 31);
+        run::<23>([11, 11, 10, 10], 32);
+        run::<407>([203, 203, 203, 202], 33);
     }
 
     #[test]

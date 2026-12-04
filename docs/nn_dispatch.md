@@ -745,7 +745,9 @@ unattended batch at the end.
 - **The entry**: a dynamic node's `Shape::decide` is `decide_at(ok, k::series::pick_net(),
   rayon::current_num_threads())`: the network's pick among what can sum the range, and rect's
   block length from its equation (`rect_m`). The table is read ahead of it as before. The rect
-  guard is not read. Static nodes are as they were.
+  guard is not read. Static nodes are as they were. (Since 2026-12-03 the two picks are two
+  functions, `Shape::decide_net`, which only a build with `std` has, and a static node's
+  `Shape::decide_model`; `SeriesNode::decide` is the node's choice between them.)
 - **The tuner**: `series::tune_late` refits Horner's and rect's equations and then trains the
   network under them (`series_net::report`), which a tune writes as `series.pick_net` with its
   verdict as evidence (`REJECTED` where the copy misses 1%, counted with the fits'). The
@@ -1003,7 +1005,10 @@ swept, and the network decides past them, as the series' does past its table.
   wrong picks on record (a chain of three with unequal operands) are why each input and each
   term are there; `--analyze` and `scripts/nn_tuner/batch.py` say which groups to keep.
 - *The thread count* is read only where a way can pass a pool gate (the FFT's handed points past
-  `batch.fft_par`, the NTT's span or a product's past `mul.ntt_par`: `batch_net_pool`), else it is
+  `batch.fft_par`, the NTT's span or a product's coefficients past what no pool floor of the
+  NTT's tuning could take, `utils::ntt_calm`: `batch_net_pool`; it was `mul.ntt_par` until
+  2026-12-03, when the NTT crate's second API took the gates, so the network of 2026-12-01
+  was trained with that input read from another size), else it is
   one thread's: the dispatcher's rule that a small batch never starts the pool holds, and the
   tuner computes the input by the same rule.
 - *The prices stayed* until 2026-12-01: `BatchEq` priced each way (`batch_way_ns`) for

@@ -9,7 +9,7 @@ use crate::tuning::tuner::measure::{on_one_thread, pad, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::{cutoff_sweep_whole, geo_to, int, ints, keep, param_sweep, param_sweep_highest, with_knob};
 use crate::utils::trans::{
-    exp_dyn, exp_dyn_at, exp_static, exp_static_at, ln_agm_dyn_at, ln_dyn_at, theta_dyn_at, theta_static_at,
+    exp_dyn, exp_dyn_at, exp_static, exp_static_at, ln_agm_dyn_at, ln_dyn_at, theta_dyn_at,
     ThetaMode,
 };
 use std::hint::black_box;
@@ -155,13 +155,14 @@ pub fn tune_ln(level: Level) -> Vec<Tuned> {
     out
 }
 
-/// Section `theta`: the plan gate, the serial plan against the threaded parallel one, in the
-/// frames ln's AGM gives it at the theta term counts in force (`ln.dyn_agm_par_terms`, the
-/// pool's, as the gate is; `ln.static_agm_terms`: ln's knobs, downstream of this section, so a
-/// tune that moves one is followed by this section again). The parallel plan runs from frame limbs >= knob, and the
-/// frame is the output and a guard limb: the knob is two past the last serial size. The dynamic
-/// sides are theta_dyn's own routes at the gate's two ends: under it the serial plan in order,
-/// a level a batch past the batch dispatcher's floor.
+/// Section `theta`: dynamic theta's plan gate, the serial plan against the threaded parallel
+/// one, in the frames ln's AGM gives it at the theta term count in force
+/// (`ln.dyn_agm_par_terms`, the pool's, as the gate is: ln's knob, downstream of this section,
+/// so a tune that moves it is followed by this section again). The parallel plan runs from
+/// frame limbs >= knob, and the frame is the output and a guard limb: the knob is two past the
+/// last serial size. The sides are theta_dyn's own routes at the gate's two ends: under it the
+/// serial plan in order, a level a batch past the batch dispatcher's floor. Static theta has no
+/// gate: it runs its serial plan on the caller's thread.
 pub fn tune_theta(level: Level) -> Vec<Tuned> {
     // x of n limbs with its top bit set, and the shift that gives q the lead the AGM would.
     let input = |n: usize, t: u64, p: usize| {
@@ -182,20 +183,7 @@ pub fn tune_theta(level: Level) -> Vec<Tuned> {
         }
         at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
     }
-    fn fixed(t: usize, x: &[u64], shift: u64, th2: &mut [u64], th3: &mut [u64], mode: ThetaMode) {
-        macro_rules! at {
-            ($($n:literal)*) => {
-                match t {
-                    $($n => { black_box(theta_static_at::<1100, $n>(black_box(x), shift, th2, th3, mode).expect("N holds the frame")); })*
-                    _ => unreachable!("a static theta term count past 9"),
-                }
-            };
-        }
-        at!(0 1 2 3 4 5 6 7 8 9)
-    }
-    // (The static parallel plan fits its slots to T = 6: past that its gate has nothing to
-    // choose between, and the sweep is taken at 6.)
-    let (td, ts) = (crate::tuning::k::ln::dyn_agm_par_terms(), crate::tuning::k::ln::static_agm_terms().min(6));
+    let td = crate::tuning::k::ln::dyn_agm_par_terms();
     let grid = |hi: usize| geo_to(32.0, 3.0, hi);
     let ends = ints(&[1 << 40, 0]);
     let dyn_sweep = cutoff_sweep_whole(level, "theta.dyn_par_limbs", &grid(4096), 2, &|n, p| {
@@ -205,12 +193,5 @@ pub fn tune_theta(level: Level) -> Vec<Tuned> {
             with_knob("theta.dyn_par_limbs", &ends[side], probe)
         })
     });
-    let stat = cutoff_sweep_whole(level, "theta.static_par_limbs", &grid(1000), 2, &|n, p| {
-        let at = |mode: ThetaMode| {
-            let ((x, shift), mut th2, mut th3) = (input(n, ts as u64, p), pad(n, 3, p), pad(n + 1, 5, p));
-            Probe::new("theta_static", move || fixed(ts, &x, shift, &mut th2, &mut th3, mode))
-        };
-        [at(ThetaMode::Serial), at(ThetaMode::Parallel { threads: true })]
-    });
-    vec![dyn_sweep, stat]
+    vec![dyn_sweep]
 }

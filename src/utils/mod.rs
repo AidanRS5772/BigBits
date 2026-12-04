@@ -1,11 +1,14 @@
-use std::cell::{Cell, RefCell};
-use std::mem::MaybeUninit;
+use core::cell::{Cell, RefCell};
+use core::mem::MaybeUninit;
 #[cfg(debug_assertions)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod consts;
 pub mod div;
+#[doc(hidden)]
+pub mod fmath;
 pub mod mul;
+#[cfg(feature = "std")]
 pub mod net;
 pub mod series;
 pub mod sqrt;
@@ -21,13 +24,13 @@ pub struct CapacityError {
     pub min_n: usize,
 }
 
-impl std::fmt::Display for CapacityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CapacityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "request needs a static capacity of N >= {}", self.min_n)
     }
 }
 
-impl std::error::Error for CapacityError {}
+impl core::error::Error for CapacityError {}
 
 // Row kernels on out[..l.len()]: += s l (add) and = s l (set) return the limb that belongs at
 // out[l.len()], -= s l (sub) the borrow owed by it. Base runs on every CPU of the architecture
@@ -44,10 +47,68 @@ pub(crate) struct Base;
 #[cfg(target_arch = "x86_64")]
 pub(crate) struct Adx;
 
+// Two x86-64 kernels park values in xmm registers (mul_prim2_adx, div_prim2_asm), static code's
+// among them, and a target with no operating system has SSE off (x86_64-unknown-none).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
+compile_error!(
+    "BigBits' x86-64 kernels need SSE2, which this target has off: build with \
+     RUSTFLAGS=\"-C target-feature=+sse2\""
+);
+
+// Whether the CPU has BMI2 and ADX, which the Adx rows need: known where the build turns both
+// on, and asked of the CPU once otherwise (a byte's load after the first call). In `core`
+// alone, as static code has no `std` to ask: `test_adx_is_found_as_std_finds_it` holds it to
+// `is_x86_feature_detected!`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn adx_available() -> bool {
-    is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("adx")
+    #[cfg(all(target_feature = "bmi2", target_feature = "adx"))]
+    {
+        true
+    }
+    #[cfg(not(all(target_feature = "bmi2", target_feature = "adx")))]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        // 0 before the CPU is asked, then 1 (neither, or one alone) or 2 (both). Two threads
+        // that both ask first store the same byte.
+        static FOUND: AtomicU8 = AtomicU8::new(0);
+        #[cold]
+        #[inline(never)]
+        fn ask() -> bool {
+            let found = adx_on_cpu();
+            FOUND.store(1 + found as u8, Ordering::Relaxed);
+            found
+        }
+        match FOUND.load(Ordering::Relaxed) {
+            0 => ask(),
+            found => found == 2,
+        }
+    }
+}
+
+// CPUID leaf 7's BMI2 and ADX bits. Both are instructions on the general registers, so nothing
+// of the system's is asked (no XGETBV, where a wider register's lanes need it). Under SGX
+// nothing is asked at all (CPUID faults in an enclave) and the base rows run.
+//
+// `__cpuid` is a safe fn on newer toolchains and was an unsafe one: the block builds on either.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(all(target_feature = "bmi2", target_feature = "adx", not(test)), allow(dead_code))]
+#[allow(unused_unsafe)]
+pub(crate) fn adx_on_cpu() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    if cfg!(target_env = "sgx") {
+        return false;
+    }
+    // SAFETY: every x86-64 CPU has CPUID.
+    let seven = unsafe {
+        if __cpuid(0).eax < 7 {
+            return false;
+        }
+        __cpuid_count(7, 0).ebx
+    };
+    const BMI2: u32 = 1 << 8;
+    const ADX: u32 = 1 << 19;
+    seven & (BMI2 | ADX) == BMI2 | ADX
 }
 
 // rows_dispatch!(fn name(args) -> ret = body) defines name, which runs body::<Adx> inside a
@@ -94,10 +155,12 @@ pub(crate) use rows_dispatch;
 // fft_fold_agrees) and is redone on the NTT if that fails. A wrong limb needs a coefficient off by
 // more than 0.5, so a wrong result reading at or under this has one off by 0.75 or more and every
 // other within 0.25. A high reading alone shows noise, not an error.
+#[cfg(feature = "std")]
 pub const FFT_FOLD_TRIGGER: f64 = 0.25;
-// Whether fft_entry and fft_sqr_entry also check every result by its residues mod the NTT primes
-// (utils::verify) in release builds, redoing a mismatch on the NTT; debug builds always do.
+// Whether fft_entry and fft_sqr_entry also check every result by its residues mod the verifier's
+// primes (utils::verify) in release builds, redoing a mismatch on the NTT; debug builds always do.
 // Middle products and squares mod B^m − 1 have no such check.
+#[cfg(feature = "std")]
 pub const FFT_RESIDUE_CHECK: bool = false;
 // The 16-bit FFT entries' limits, past which the dynamic dispatchers take the NTT. The first three
 // are the largest the assert below allows: one limb more and a coefficient can reach 2^48.
@@ -126,9 +189,10 @@ const _: () = {
 };
 // The limb products one coefficient of a batch on the NTT has room for (mul.rs's ntt_batch_shape),
 // a term scaled by 2^rho counting 2^rho times. A limb product is under 2^128, so a coefficient
-// stays under 2^186 either side of zero, and with 2^186 added it is under 2^187, which the three
-// primes' product is past (asserted beside the batch's NTT). A soundness limit, never a knob.
-pub const NTT_COEF_ROOM: u64 = 1 << 58;
+// stays under 2^176 either side of zero, inside the 2^177 the NTT crate's primes hold on either of
+// its tiers (`bigbits_ntt::Bound::Signed`; a test holds the crate to it). A soundness limit, never
+// a knob.
+pub const NTT_COEF_ROOM: u64 = 1 << 48;
 
 // [u64; N] slots theta_static keeps for its powers, a capacity. Its least-work plan must fit (to
 // T = 9) and its parallel plan runs only if it fits too (to T = 6).
@@ -137,6 +201,7 @@ pub const THETA_STATIC_SLOTS: usize = 8;
 // The dynamic entries' parallel sections run on rayon's global pool (docs/parallel.md). Every
 // two-way split goes through `join`, and every branch of a section through `section`.
 
+#[cfg(feature = "std")]
 thread_local! {
     // Whether set_threads made this thread one of the pool's.
     static MEMBER: Cell<bool> = const { Cell::new(false) };
@@ -151,13 +216,13 @@ pub struct ThreadsError {
     pub threads: usize,
 }
 
-impl std::fmt::Display for ThreadsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ThreadsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "the pool is already running with {} thread(s)", self.threads)
     }
 }
 
-impl std::error::Error for ThreadsError {}
+impl core::error::Error for ThreadsError {}
 
 /// Starts the pool the parallel sections run on with `threads` threads, the calling thread
 /// among them. 1 is single-threaded: nothing is spawned and every call stays on its caller.
@@ -172,6 +237,7 @@ impl std::error::Error for ThreadsError {}
 /// a parallel section started on your thread is handed to a pool thread while yours waits: about
 /// 12 us a section on an M1. A member starts its sections in place. Only the calling thread
 /// becomes a member; other threads calling the library work as they would without the call.
+#[cfg(feature = "std")]
 pub fn set_threads(threads: usize) -> Result<(), ThreadsError> {
     match rayon::ThreadPoolBuilder::new().num_threads(threads).use_current_thread().build_global() {
         Ok(()) => {
@@ -183,6 +249,7 @@ pub fn set_threads(threads: usize) -> Result<(), ThreadsError> {
 }
 
 // Runs f as a branch of a parallel section, on whichever thread takes it.
+#[cfg(feature = "std")]
 pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
     struct Leave(bool);
     impl Drop for Leave {
@@ -195,6 +262,7 @@ pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
 }
 
 // in_section from its parts: in a section's branch, or anywhere on a pool's own worker.
+#[cfg(feature = "std")]
 pub(crate) fn nested(section: bool, member: bool, on_pool: bool) -> bool {
     section || (!member && on_pool)
 }
@@ -202,12 +270,14 @@ pub(crate) fn nested(section: bool, member: bool, on_pool: bool) -> bool {
 /// Whether a parallel section started here would be nested in another. False at a caller's top
 /// level, whether the caller is outside the pool or a member through [`set_threads`]: the gates
 /// and the series' equation treat the two alike, as they were tuned from outside.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn in_section() -> bool {
     nested(SECTION.get(), MEMBER.get(), rayon::current_thread_index().is_some())
 }
 
 // a and b, in parallel on the pool.
+#[cfg(feature = "std")]
 pub(crate) fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -220,6 +290,7 @@ where
 
 // join on a pool of `threads` threads. On one they run in turn where they are: rayon would hand
 // a join started outside the pool to its lone worker and wait for it.
+#[cfg(feature = "std")]
 pub(crate) fn join_at<A, B, RA, RB>(threads: usize, a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -233,16 +304,153 @@ where
     rayon::join(|| section(a), || section(b))
 }
 
+// `f` on the pool, entered once: where it is from one of the pool's threads or on a pool of one
+// thread, else handed to a pool thread and waited for. For a run of NTT calls past their pool
+// floor: the crate takes each such call to the pool on its own, a hand-off a call from outside it.
+// Not a parallel section: one task, with no mark, and it asks the thread it is on because that
+// alone says whether a hand-off is due (a member is on the pool at its top level too).
+#[cfg(feature = "std")]
+pub(crate) fn on_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_some() || rayon::current_num_threads() == 1 {
+        return f();
+    }
+    rayon::scope(|_| f())
+}
+
+// The NTT's tuning: what every plan of the bigbits-ntt crate is made under (docs/mul.md, "The
+// NTT"). The crate has measured rows by pool width (`Tuning::preset`), and where its work goes to
+// the pool is the tuning's `pool_from`, in the points its transforms go over. The `ntt` section's
+// knobs go over the row where it was tuned (NttKnobs).
+
+/// The crate's preset for one thread, which never touches the pool: the `ntt` section left out.
+#[doc(hidden)]
+pub const NTT_ONE: bigbits_ntt::Tuning = bigbits_ntt::Tuning::preset(1);
+
+// The least work at which any pool width's preset takes a call to the pool: the least `pool_from`
+// of the crate's rows, read by asking for each width (the crate exports neither its rows nor
+// their least). A row for a pool wider than this scan would be missed, and a call under its floor
+// then stays off the pool: slower there, never wrong.
+const NTT_POOL_LEAST: usize = {
+    let (mut least, mut width) = (usize::MAX, 2);
+    while width <= 1024 {
+        if let Some(from) = bigbits_ntt::Tuning::preset(width).pool_from() {
+            if from < least {
+                least = from;
+            }
+        }
+        width += 1;
+    }
+    least
+};
+
+// The most coefficients a plan can have with no call on it reaching a pool floor of `from` points
+// of work: a product's work is three times its plan's points, the most of any call, and a plan of
+// n coefficients has at most SLOPE / 2 n + EXTRA points (the crate's line for its 30-bit primes;
+// the 60-bit primes are taken only far past any floor).
+const fn ntt_calm_under(from: usize) -> usize {
+    let (slope, extra) = (bigbits_ntt::SpectrumPlan::TABLE_SLOPE32 / 2, bigbits_ntt::SpectrumPlan::TABLE_EXTRA32);
+    (from / 3).saturating_sub(extra + 1) / slope
+}
+
+/// The `ntt` section's knobs, read once a call: the crate's `Tuning` fields a tune here times
+/// (`src/tuning/schema.rs`, section `ntt`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NttKnobs {
+    /// The pool's width the section was tuned at; 0 is untuned, and the rest is then unread.
+    pub threads: usize,
+    pub pool_from: usize,
+    pub split_from: usize,
+    pub cut_light: (usize, usize),
+    pub load_top_from: usize,
+}
+
+impl NttKnobs {
+    pub fn read() -> Self {
+        use crate::tuning::k::ntt;
+        NttKnobs {
+            threads: ntt::threads(),
+            pool_from: ntt::pool_from(),
+            split_from: ntt::split_from(),
+            cut_light: (ntt::cut_light_least(), ntt::cut_light_count()),
+            load_top_from: ntt::load_top_from(),
+        }
+    }
+
+    /// The tuning of every NTT plan on a pool of `width` threads. Untuned it is the crate's
+    /// preset for the width. Tuned, the one-pass load is the section's at every width, and the
+    /// pool's fields are the section's on a pool of the width they were swept at: the crate's
+    /// presets are a row a width, and at another the crate's row stands. A pool of one thread
+    /// never takes the pool's fields.
+    pub fn at(&self, width: usize) -> bigbits_ntt::Tuning {
+        let preset = bigbits_ntt::Tuning::preset(width);
+        if self.threads == 0 {
+            return preset;
+        }
+        let tuned = preset.with_load_top_from(Some(self.load_top_from));
+        if width == 1 || width != self.threads {
+            return tuned;
+        }
+        let (least, count) = self.cut_light;
+        tuned
+            .with_pool_from(Some(self.pool_from))
+            .with_split_from(Some(self.split_from))
+            .with_cut_light(bigbits_ntt::Cut { least, count })
+    }
+
+    /// The most coefficients an NTT call can have and never reach the pool, on a pool of any
+    /// width: under the least floor of the crate's rows and of the section's own.
+    pub fn calm(&self) -> usize {
+        let tuned = if self.threads > 1 { self.pool_from } else { usize::MAX };
+        ntt_calm_under(NTT_POOL_LEAST.min(tuned))
+    }
+}
+
+/// [`NttKnobs::calm`] at this build's knobs.
+#[doc(hidden)]
+pub fn ntt_calm() -> usize {
+    NttKnobs::read().calm()
+}
+
+/// The tuning an NTT call over `coefs` coefficients (a product's la + lb, a spectrum plan's
+/// length) passes its plan: [`NttKnobs::at`] the pool's width, or at one thread where no width
+/// could take the call to the pool. Such a call is not asked the pool's width, so it never
+/// starts the pool.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ntt_tuning(coefs: usize) -> bigbits_ntt::Tuning {
+    let knobs = NttKnobs::read();
+    let width = if coefs <= knobs.calm() { 1 } else { rayon::current_num_threads() };
+    knobs.at(width)
+}
+
+/// The tuning of a static NTT call: one thread's, the crate's preset under the section's one-pass
+/// load. It holds no pool floor, so a static call never reaches the pool and never asks its width.
+#[doc(hidden)]
+pub fn ntt_tuning_static() -> bigbits_ntt::Tuning {
+    NttKnobs::read().at(1)
+}
+
+/// `t` with nothing in it that takes a call off the thread it is on: no pool floor, no device.
+/// What a static entry runs under whatever tuning it is handed, as static code is one thread's.
+#[doc(hidden)]
+pub const fn ntt_off_pool(t: &bigbits_ntt::Tuning) -> bigbits_ntt::Tuning {
+    t.with_pool_from(None).with_pool_from64(None).with_device_from(None)
+}
+
+#[cfg(feature = "std")]
 thread_local! {
     static SCRATCH_POOL: RefCell<Vec<Vec<u64>>> = RefCell::new(Vec::new());
 }
 
 // Pooled scratch for the dynamic path: a thread-local stack of vectors, one taken per guard and
 // returned on drop. A buffer comes back with whatever its last user left in it.
+#[cfg(feature = "std")]
 pub struct DynScratch {
     buf: Vec<u64>,
 }
 
+#[cfg(feature = "std")]
 impl DynScratch {
     pub fn acquire() -> Self {
         let buf = SCRATCH_POOL.with(|p| p.borrow_mut().pop().unwrap_or_default());
@@ -277,14 +485,15 @@ fn total(mut sizes: impl Iterator<Item = usize>) -> usize {
 // The next `size` limbs of `rest`, which keeps what follows them.
 #[inline(always)]
 fn split_off<'a>(rest: &mut &'a mut [u64], size: usize) -> &'a mut [u64] {
-    let (s, r) = std::mem::take(rest).split_at_mut(size);
+    let (s, r) = core::mem::take(rest).split_at_mut(size);
     *rest = r;
     s
 }
 
+#[cfg(feature = "std")]
 impl Drop for DynScratch {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.buf);
+        let buf = core::mem::take(&mut self.buf);
         SCRATCH_POOL.with(|p| p.borrow_mut().push(buf));
     }
 }
@@ -344,7 +553,7 @@ impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScrat
         );
         // SAFETY: body and tail are LEN contiguous limbs with u64's alignment and no padding, and
         // n <= LEN.
-        let limbs = unsafe { std::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), n) };
+        let limbs = unsafe { core::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), n) };
         #[cfg(debug_assertions)]
         limbs.fill(STATIC_SCRATCH_POISON.load(Ordering::Relaxed));
         limbs

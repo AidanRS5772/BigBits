@@ -175,7 +175,7 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
             };
             let _ = writeln!(w, "        pub const {}: {ty} = {};", k.name.to_uppercase(), literal(k.ty, &r.values[i]));
             if let (Ty::Table { inputs, .. }, Value::Table(t)) = (k.ty, &r.values[i]) {
-                let rows = if inputs == 2 { super::table::row_index(t) } else { Vec::new() };
+                let rows = if inputs == 2 { super::resolve::row_index(t) } else { Vec::new() };
                 let items: Vec<String> = rows.iter().map(u32::to_string).collect();
                 let _ = writeln!(w, "        pub const {}_ROWS: &[u32] = &[{}];", k.name.to_uppercase(), items.join(", "));
             }

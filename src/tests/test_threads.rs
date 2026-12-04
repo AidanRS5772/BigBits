@@ -1,7 +1,7 @@
 // The pool's interface in utils/mod.rs: join's one-thread rule, and what counts as nested in a
 // parallel section. set_threads fixes rayon's global pool for the whole process, so it has a
 // process of its own for each mode: tests/threads.rs and tests/one_thread.rs.
-use crate::utils::series::{bin_split_tree_at, Node, SplitCutoffs};
+use crate::utils::series::{bin_split_tree_at, pool_fork, Node, SplitCutoffs};
 use crate::utils::{in_section, join, join_at, nested, section};
 use std::thread;
 
@@ -14,7 +14,13 @@ struct Seen {
 
 impl Node for Seen {
     type Ctx = ();
-    const PARALLEL: bool = true;
+    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+    where
+        L: FnOnce() -> Self + Send,
+        R: FnOnce() -> Self + Send,
+    {
+        pool_fork(cut, limbs, terms, l, r)
+    }
     fn leaf_limbs() -> u64 {
         0
     }

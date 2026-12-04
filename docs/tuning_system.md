@@ -112,8 +112,11 @@ presets/                       tuning files per target; local.toml is this machi
 src/tuning/
   mod.rs                       includes the generated code; get/set/apply/snapshot; cli()
   schema_types.rs, schema.rs   plain const data: the only place knobs are declared
-  resolve.rs                   schema checks, layering, Follows, upstream hashes
-  hash.rs, file.rs, table.rs   FNV-1a; the tuning-file subset parser and writer; table lookup
+  resolve.rs                   schema checks, layering, Follows, upstream hashes; a value's
+                               canonical text and a table's row index (they need the heap)
+  hash.rs, table.rs            FNV-1a; table lookup. On `core` alone: a build without `std` has
+                               them, with the generated accessors
+  file.rs                      the tuning-file subset parser and writer
   tuner/                       (tune builds only)
     mod.rs                     the command line and the tune loop
     measure.rs                 timing; levels; fast-core selection
@@ -147,7 +150,9 @@ Plain `const` data, so people and agents can read, grep and edit it without a ma
 - `valid` and `search` ranges; a table is valid when its change points ascend and every pick is
   eligible; a network at its type's number of weights, each finite, and nothing else (its mask
   is applied outside it, so any such weights pick an algorithm that can run: invariant 1);
-- `kind`, `threads` (`One`, `Pool`, `Cpus`), `arch`.
+- `kind`, `threads` (`One`, `Pool`), `arch`. Every static knob is `One`: static code runs on
+  the thread it is called on (`Cpus`, a static fork's own count, went with the forks on
+  2026-12-03).
 
 The defaults are the values a target with no preset runs on: mostly the i7's hand-tuned values of
 2026-10, and the M1's fit for the equations (with `mul.fft_scale` set so Karatsuba meets the FFT
@@ -187,6 +192,14 @@ build).
 The live store (tune builds, doc-hidden): `get`, `set` (checks type and valid range), `apply` and
 `spec` (`"path=value;…"`, to replay a random-knob vector), `snapshot`/`restore`, `reset`.
 
+**Without the `std` feature** `src/tuning` is the generated accessors, the `resolved::`
+constants, `table` and `hash`, which is all static code reads. `schema`, `schema_types`,
+`resolve` and `file` (and with them `schema()`, `knob`, `get`, `spec`, `parse_spec`) need the
+heap and are fenced on their `mod` lines in `mod.rs`. **No file build.rs includes may hold a
+`cfg(feature)`**: a build script is compiled with the package's features, so a `cfg` inside one
+of those files would cut the build script's copy too. That is why the fence is on the `mod`
+lines and why `canonical` and `row_index` moved into `resolve.rs`.
+
 ### `build.rs`
 
 1. Load and check the schema (defaults in range, `search` inside `valid`, `after` names sections,
@@ -203,6 +216,10 @@ The live store (tune builds, doc-hidden): `get`, `set` (checks type and valid ra
 4. Resolve `Follows`, write `$OUT_DIR/tuning.rs`.
 5. Rerun only when `build.rs`, `build/`, the shared `src/tuning` files, `presets/` or
    `BIGBITS_TUNING` change.
+
+The build script itself always has `std` (it runs on the host), in a build of the crate without
+it too: the layering, the checks and the warnings are the same, and a `no_std` crate gets the
+same resolved values as constants.
 
 No `[build-dependencies]`: the file format is a small TOML subset parsed by hand.
 
@@ -329,7 +346,9 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
 **What kind of measurement a decision gets.**
 
 - *One input: a sweep.* A cutoff, a gate or a balance point is measured directly: both sides timed
-  over sizes, the value with the least measured time lost. Two knobs are floors and not
+  over sizes, the value with the least measured time lost. One knob is a floor from above,
+  `ntt.pool_from`, the least value from which the pool never loses in either of two readings
+  ("The NTT's tuning", below). Two knobs are floors and not
   crossings, `batch.terms_to` and `batch.sparse_to`, under which the batch dispatcher decides
   without looking: `floor_sweep_whole` gives each the largest size up to which that side never
   loses by more than the tie band, on the least of two measurements (the user's say,
@@ -486,6 +505,88 @@ the "fit probes" line reports the fits' pass difference and warns above 5%. When
 fits fail at once, suspect the machine before the forms. There is no steadiness preflight and no
 kernel thermometer, by decision.
 
+### The NTT's tuning
+
+The NTT is the `bigbits-ntt` crate, and its performance is not BigBits' knobs but a value of
+the crate's, `bigbits_ntt::Tuning`, that every plan is made with (`mul.md`, "The NTT"). Section
+`ntt` (since 2026-12-03, upstream of `mul`) is how the tuning system sets it. The crate has
+measured presets, a row a pool width (`Tuning::preset(threads)`), and three decisions of the
+user's shape the section (2026-12-03):
+
+- **Untuned, the crate's preset runs.** `ntt.threads` is 0 by default, and then nothing else in
+  the section is read: every call gets `Tuning::preset(width)` for the pool's width, as it is.
+  That is what x86 and the M1 run on until a tune of the section.
+- **The section holds only what a tune here can time.** Five of the crate's fields:
+
+  | Knob | The crate's field | Valid | How it is tuned |
+  |---|---|---|---|
+  | `threads` | none: the pool's width the values were swept at | any (0: untuned) | recorded by the tuner |
+  | `load_top_from` | `load_top_from` | ≥ 2 | `param_sweep` on one thread (the pool's floor out of reach), over every load |
+  | `pool_from` | `pool_from` | any | `roof_sweep_whole` over the loads' works: each load with the floor just past its work against the floor at it, in two readings (below) |
+  | `split_from` | `split_from` | any | `param_sweep` over the loads at or past the floor just kept |
+  | `cut_light_least`, `cut_light_count` | `cut_light` (`Cut`) | ≥ 1 | the same |
+
+  The valid ranges are the crate's own clamps, so every valid value reaches its field as it is
+  (`test_ntt_knob_ranges_are_the_crates_clamps`). A knob is a number where the crate's field
+  is an `Option`: the section always passes `Some`, and a floor nothing reaches is a large
+  value. The other eleven stay the preset's, each for its reason: `pool_from64`, `wide`,
+  `trip`, `turn64` and `leaf_roots64` act at the 60-bit primes or the tier boundary, past
+  what a tune can time (millions of limbs); no plan reads `line`; the five `device_*` are the
+  GPU's, which BigBits does not build. `test_ntt_knobs_cover_the_crates_fields` holds the two
+  lists to `Tuning::NAMES`: a field the crate adds fails it until someone says which it is.
+- **The crate's presets are a row a width, and a knob is one value**, so the section records
+  the width it was tuned at. At run time (`utils::NttKnobs::at`): on a pool of that width the
+  four pool fields are the section's; at another width the crate's row for that width stands
+  (a file tuned on 8 threads says nothing of 12); `load_top_from`, which no width changes, is
+  the section's on any; a pool of one thread is the crate's one-thread row, which has no
+  floor. `Kind::Sweep`, `Threads::Pool` (but `load_top_from`, one thread's).
+- **A static call is one thread's, always** (`utils::ntt_tuning_static`, `NttKnobs::at(1)`): the
+  crate's one-thread row under the section's `load_top_from`. It never asks rayon its width,
+  and a tuning handed to a static `*_at` entry has its pool floors and its device taken off
+  (`utils::ntt_off_pool`). The section's pool sweeps time dynamic loads alone.
+
+**Staying off the pool.** Asking rayon its width starts the pool, so `utils::ntt_tuning` does
+not ask for a call no floor could take there: one of at most `NttKnobs::calm` coefficients,
+whose work by the crate's lines is under the least floor of any preset row (a `const` scan of
+`Tuning::preset(2..=1024)`) and under the section's own where it is tuned. That call gets one
+thread's tuning. `test_ntt_calm_calls_reach_no_pool_floor` holds the bound to the crate's
+plans. The batch dispatcher's NTT pool flag (`BatchKnobs::par`) is the same number.
+
+**The tuner** (`sections/ntt.rs`) starts from the crate's row for the tune's pool, kept as the
+section's values with that as their evidence, so what no sweep runs for (a pool of one thread,
+a floor no load reached) stays the crate's. Its loads are the NTT entries every caller reaches
+(rule 7), at lengths from 96 to 16,384 limbs: products, squares, middle products and batches
+of a², a b, b², dynamic and static (N = 8192, where the static entry takes them). A load's
+size is its work as the crate counts it against `pool_from` (three times a product's plan's
+points, twice a square's, one transform's of a spectrum), read from the crate's public
+lengths; loads of one work are one size of a sweep, timed together.
+
+**The pool's floor is no least-loss cut.** A call near the floor gains from the pool while its
+threads are awake and loses when they have gone to sleep, which they do within a few dozen
+microseconds of the caller doing something else, and a caller is in either. The crate settles
+its own floor on the worse of two readings for that reason (its `examples/tune.rs`), and so
+does this section: each size is timed with its calls back to back and with 200 µs of the
+caller's own work (a spin, taken off the reading again) before each, and the floor is the
+least value from which the pooled side is never slower than the other by more than the tie
+band in either, on the least of two measurements (`sweep::roof_sweep_whole`). The first form
+of the sweep (2026-12-03, a least-loss cut on back-to-back calls) put the floor at 30,721
+points on a 12-thread i7 where products of 1,500 limbs (46,080) then read 1.34 and 1.26 times
+slower in the gate; the two readings put it at 46,081, past them
+(`tuning_implementation.md`, "The NTT crate's second API"). How the pool cuts what reaches
+it (`split_from`, `cut_light`) is swept back to back only, where the crate takes `cut_light`
+on the worse of the two readings as well: not built here.
+
+The section ends in the gate, whose
+`ntt` item section is the entries alone (`ntt_entry_dyn`, `ntt_entry_static<8192>`,
+`ntt_sqr_entry_dyn`, `ntt_mid_mul_dyn`, `ntt_batch_mul_dyn`), and every other item section is
+downstream of it.
+
+**What it replaced.** `mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par_radix3` and
+`mul.ntt_par_radix5`, the first NTT's four pool gates, and their sweep in `sections/mul.rs`
+(`mul` version 20). The M1 preset's `[mul]` was moved by hand, values kept, with every
+recorded `mul:` hash; it has no `[ntt]` and so runs the crate's M1 rows
+(`tuning_implementation.md`, "The NTT crate's second API").
+
 ### Levels
 
 | | quick | normal | thorough |
@@ -527,15 +628,18 @@ A full thorough tune of the M1 takes about 36 minutes.
 ### Section dependencies and order
 
 ```
-base ─► mul ─► div ─► sqrt ─────────────┐
-         ├─► batch ──────────────────────┼──► theta ─► ln
-         │      │                        ▼
-         │      └──► bin_split ─► series ─► consts ─► exp, ln
-                            sqrt, div, mul ─► agm ─► ln
+base, ntt ─► mul ─► div ─► sqrt ─────────────┐
+              ├─► batch ──────────────────────┼──► theta ─► ln
+              │      │                        ▼
+              │      └──► bin_split ─► series ─► consts ─► exp, ln
+                                 sqrt, div, mul ─► agm ─► ln
 ```
 
-The tuner runs base (x86 only), mul, batch, batch_pick, div, div_pick, sqrt, bin_split,
-rect_len, series, theta, agm, exp, ln. `batch`'s sweeps time mul's products, and binary splitting's
+The tuner runs base (x86 only), ntt, mul, batch, batch_pick, div, div_pick, sqrt, bin_split,
+rect_len, series, theta, agm, exp, ln. `ntt` comes before `mul`: every cutoff into the NTT and
+every fit of its price is measured under its tuning, and only `mul` lists it upstream (a recorded hash
+covers the sections a section lists, so the others see a change of `ntt` through `mul`'s
+values moving, not through a warning of their own). `batch`'s sweeps time mul's products, and binary splitting's
 dynamic merges read its dispatcher; `batch_pick` (the batch's network alone) is timed under
 `batch`'s floors and engines, `div_pick` under `div`'s tables, and `rect_len` (rect's block
 length network) under the batch's, before the series, whose table and network time rect at its
@@ -579,7 +683,7 @@ Never knobs (invariant 3). A tuning file can't reach them.
 |---|---|
 | `FFT_16BIT_CUTOFF`, `FFT_SQR_16BIT_CUTOFF`, `FFT_MID_16BIT_CUTOFF`, `FFT_BNM1_16BIT_CUTOFF` | Soundness: balanced coefficients stay under 2^48 (a compile-time assert). Past them dispatch takes the NTT |
 | `FFT_COEF_ROOM`, `FFT_BATCH_MAX_SIZE` (`fft_batch_sound`) | Soundness of a batch on shared FFT transforms: the same 2^48 bound, held per call because a batch's terms add up in one coefficient (`mul.md`, "Batched products") |
-| `NTT_COEF_ROOM` (`ntt_batch_sound`) | Soundness of a batch on shared NTTs: a signed coefficient stays under 2^186 either side of zero, inside what the three primes' product tells apart (a compile-time assert on the primes) |
+| `NTT_COEF_ROOM`, `NTT_BATCH_MAX_SIZE` (`ntt_batch_sound`) | Soundness of a batch on shared NTTs: a signed coefficient stays under 2^176 either side of zero, inside the 2^177 the NTT crate's primes hold on either tier, and a span within its 60-bit primes' reach (the crate exports neither number: both are mirrored under tests that ask its plans) |
 | `FFT_FOLD_TRIGGER`, `FFT_FOLD_PLAIN`, `FFT_FOLD_WRAPPED` | Soundness of the fold check (`fft_precision.md`) |
 | `FFT_RESIDUE_CHECK` | A policy of safety against speed |
 | `THETA_STATIC_SLOTS`, `RECT_MAX_M`, `GROUP_MAX`, `THETA_MAX_TERMS`, `MAX_VALUES` | Capacities: array lengths and compile-time asserts |
@@ -594,7 +698,6 @@ Fixed per architecture, checked by validation runs:
   mul's version.
 - **`FFT_ODD_PARTS`** feeds const-evaluated sizes and the fold primes: it changes only with a
   soundness review.
-- **`static_split_stack(n)`**: a static split thread's stack. Codegen sets the real need.
 - The FFT limits and fold trigger were validated on NEON only; each target needs its own run.
 
 ## Adding or changing a knob

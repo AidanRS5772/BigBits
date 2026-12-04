@@ -8,7 +8,8 @@ digits, the fold check, the limits) is in `fft_precision.md`; how the knobs are 
 
 Buffers are little-endian `u64` limbs. Dynamic entries take pooled scratch (`DynScratch`); static
 entries take stack scratch (`StaticScratch<N, K, E>`, `scratch.md`) and assume every input and
-output has at most N limbs.
+output has at most N limbs. The dynamic column needs the `std` feature (a default); the static
+one is what a build without it has, on `core` and one thread (`parallel.md`, "Without std").
 
 | Operation | Dynamic | Static |
 |---|---|---|
@@ -30,12 +31,17 @@ output has at most N limbs.
   buffers fit N; windows from `out.len() = N − 1` are exact, which static `series` merges rely on.
 - **Middle products** take exactly `long[2n−1] × short[n] → out[n]`; callers materialize any low zero
   padding. `ntt_mid_mul_static` is `ntt_mid_mul_dyn` on stack scratch, bit-identical to it, while
-  its three transforms fit the guards: a short operand to about N / 2 limbs, which covers a `long`
-  of N limbs and the three past N that Newton's divisor windows reach. Past that, and below three
-  limbs, it is `mid_mul_buf`. Both NTT middle products size each prime's transform
-  for 2n + 1 coefficients (`mid_ntt_size`), because the accumulation reads two coefficients below
-  the band. The FFT band holds the value to about 2^34 units of its lowest limb, which can flip a
-  run of zeros or ones: compare middle products by value, never limb by limb.
+  its plan fits the guard (`static_mid_ntt_lens`): a short operand to N / 2 + 3 limbs by the
+  crate's lines, which covers a `long` of N limbs and the three past N that Newton's divisor
+  windows reach, and to about 0.73 N as the plans' lengths really are. Past that, and below three
+  limbs, it is `mid_mul_buf`. Both NTT middle products run on a spectrum plan of 2n + 1
+  coefficients (`mid_ntt_len`), because the accumulation reads two coefficients below the band.
+  Those two coefficients bring column n − 2's carry into the band, and `middle_correction` adds
+  the same carry again: the NTT middle product sits up to n − 1 units of limb 1 above
+  `mid_mul_buf`'s (n − 2 of them on all ones), inside the bound its callers take but more than
+  the band needs. It did on the first NTT too; reported 2026-12-03, left as it is. The FFT band
+  holds the value to about 2^34 units of its lowest limb, which can flip a run of zeros or ones:
+  compare middle products by value, never limb by limb.
 - **`sqr_mod_bnm1_dyn(a, out)`** squares mod B^m − 1 (m = `out.len()`, `a.len() ≤ m`) into the
   canonical residue in [0, B^m − 1). With m from `bnm1_size(min)` (the smallest m ≥ min whose 4m
   digits are an FFT length), a longer than `mul.sqr_bnm1_fft` and m at most `FFT_BNM1_16BIT_CUTOFF`,
@@ -115,7 +121,7 @@ partial cutoffs.
 
 **Middle products.** Dynamic: `mid_mul_buf` below `mul.fft_mid`, the FFT to `FFT_MID_16BIT_CUTOFF`
 (65533 short limbs), then the NTT. Static: `mid_mul_buf` below `mul.ntt_mid`, then the NTT (which
-falls back to `mid_mul_buf` for a short operand past about N / 2).
+falls back to `mid_mul_buf` for a short operand its guard does not hold: past about 0.73 N).
 
 **Batches.** `batch_mul_dyn` cuts its inputs to what its outputs' windows need, splits the call
 into components (outputs that share no input) and sends each on its own: a single product to
@@ -204,7 +210,7 @@ dispatchers choose between them and the term-by-term path:
 | Engine | Transform | Sound while | Otherwise |
 |---|---|---|---|
 | `fft_batch_mul` | the 16-bit FFT, checked as `fft_entry` is | `fft_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
-| `ntt_batch_mul_dyn` | the three primes' NTTs, exact | `ntt_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
+| `ntt_batch_mul_dyn` | the NTT crate's spectra (`SpectrumPlan`), exact | `ntt_batch_sound` | term by term (`mul_dyn`, `sqr_dyn`) |
 | `ntt_batch_mul_static<N>` | the same on stack scratch (`StaticScratch`) | `ntt_batch_sound`, and a span within N | term by term (`mul_static`, `sqr_static`) |
 
 They share the forms, the split of a term's shift, the pre-shift solver, the write of an output and
@@ -240,10 +246,11 @@ high product, which term by term makes (`BatchRoute::Single` still).
 **What runs side by side** (2026-11-18; asked, the user added nothing to it). In both dynamic
 engines the inputs' transforms run side by side, and then each output's algebra, inverse
 transform, checks and write as one task (inputs → transforms → sums in the spectrum → transforms
-→ outputs), behind the engines' gates ("On the pool", below, for each); on the NTT the three
-primes run beside one another as well. In turn, on the calling thread: the components of one
-call, term by term's products and its sums, a window's last copy, everything under a gate, and
-the static engine but for its three primes.
+→ outputs), behind the engines' gates ("On the pool", below, for each); on the NTT the crate
+runs a transform's primes beside one another as well. In turn, on the calling thread: the
+components of one call, term by term's products and its sums, a window's last copy, and
+everything under a gate. The static NTT engine's stages run in turn on the thread it is called
+on, at every size: static code never reaches the pool.
 
 **The cost model went on 2026-12-01.** Each path had a fitted equation (`BatchEq`, 52 knobs of
 section `batch`: term by term past its products, the FFT batch on one thread and past its pool
@@ -653,11 +660,11 @@ engine allocates nothing.
 
 An engine's largest transform is one number handed to the shape builder (`batch_shape_for`'s
 `max`: `FFT_BATCH_MAX_SIZE`, `NTT_BATCH_MAX_SIZE`, or a static engine's N). A batch past it is not
-sound, the limbs its pre-shifts carry into counted. `NTT_BATCH_MAX_SIZE` is read
-from the primes, not assumed: each prime's largest transform is the radices to the powers they
-divide P − 1 by (`NTTPrime::MAX_SIZE`), and the batch's limit is the least of the three, the third
-prime's 2^46·3^4·5^2 limbs. Up to it `find_ntt_size` has an answer for every prime; one limb past
-it, it has none for that prime.
+sound, the limbs its pre-shifts carry into counted. `NTT_BATCH_MAX_SIZE` is the NTT crate's
+reach: the largest transform of its 60-bit primes, 135·2^41 points. The crate exports no such
+constant, so BigBits mirrors it, and `test_ntt_batch_max_size_is_the_crates` holds it to the
+crate's own answer: a plan at that length under the widest bound a batch asks, `TooLarge` a
+limb past it.
 
 ### The FFT engine
 
@@ -752,135 +759,183 @@ On the M1 the engine as it ships, against itself on one thread (six form sets, i
 
 ### The NTT engines
 
-The same batch on the three primes' transforms, each prime's share run alone (on rayon behind
-`mul.ntt_par_conv`, as a product's three convolutions are): every operand to Montgomery form and
-forward once (`ntt_batch_spectrum`), then for each output the sum of its terms' products in the
-spectrum and one inverse (`ntt_batch_output`).
+The same batch on the NTT crate's spectra (`bigbits_ntt::SpectrumPlan`): one plan of the span,
+every operand forward once (`forward`), then for each output its terms fused in a spectrum of
+its own (`zeroed`, `mul_add_shifted`) and one way back (`invert`), as `ntt_batch_output` does.
+The primes, their sizes and the CRT are the crate's: a plan takes the fewest of its 30-bit
+primes that hold the batch's bound, or its three 60-bit primes past the 30-bit ones' reach
+(`ntt_spectrum_plan`, by the tuning's `wide`, as a product chooses its tier).
 
-**On the pool** (the dynamic engine; the user's say, 2026-11-16). Three primes keep three
-threads busy. Past `mul.ntt_par` points, the gate of a product's two forward transforms, a
-prime's share runs its operands' transforms side by side and then its outputs' sums and
-inverses; and past it in limbs of span the outputs' CRTs, working sums and writes run side by
-side, where they ran one output after another on the calling thread. Each stage is
-`each_task`'s, as the FFT batch's are: the thread that starts it and a helper for each task past
-the first take tasks until none is left. The arithmetic is exact, so the outputs are the same.
-On the M1 it is 1.3-1.8 times as fast as with those stages on one thread at 3,000 limbs and
-1.2-1.6 from 8,000 to 131,072. The three primes' shares are `utils::join`s (`join3`), in turn on
-one thread, in both engines; the static engine has no other parallel part.
+**On the pool** (the dynamic engine; the user's say, 2026-11-16). Where one forward transform's
+work reaches the tuning's pool floor (`ntt_spectra_pooled`: the plan's points against
+`pool_from`, or `pool_from64` on the 60-bit primes), the whole batch is entered on the pool
+once (`utils::on_pool`: the crate would hand each call over on its own from outside it), its
+operands' transforms run side by side, and then its outputs' fused sums, ways back, working sums
+and writes. Each stage is `each_task`'s, as the FFT batch's are: the thread that starts it and a
+helper for each task past the first take tasks until none is left, and inside a task the crate
+splits a transform by its own tuning. The arithmetic is exact, so the outputs are the same. The
+static engine runs its stages in turn where it is called, under one thread's tuning
+(`utils::ntt_tuning_static`), whatever its size. Under the floor nothing dynamic touches the
+pool either, and a batch `utils::ntt_tuning` knows to be under every width's floor is not asked
+the pool's width.
 
 **Shifts.** A digit is a whole limb, so w = 64:
 
 | Part | On the NTT |
 |---|---|
 | pre (0–63 bits an input) | a shifted copy; the limb it carries into is nearly a whole one, and in the transform |
-| d limbs | the twiddle w^(d·j). The spectrum is in natural order and the table holds every power of the root, so it is the table read at a stride of d (`twidles_iter::<1, NTTForward>(d)`) |
-| ρ (0–63 bits) | the constant ±2^ρ mod p, folded into the twiddle: exact |
+| d limbs and ρ (0–63 bits) | the term's shift, 64 d + ρ bits, with its sign (`Spectrum::mul_add_shifted`): d limbs move the product up a coefficient each, and 2^ρ multiplies it, exactly |
 | base, down | the output shifted as it is written |
 
 **The bound** (`ntt_batch_sound`, a soundness limit, never a knob): for every output the sum over
-its terms of min(l_a, l_b)·2^ρ stays under `NTT_COEF_ROOM` = 2^58, on the limbs as transformed. A
-limb product is under 2^128, so a coefficient stays under 2^186 either side of zero. With nothing to
-scale that is 2^58 limb products, which no memory holds; what the bound really limits is ρ, to
-58 − log2(limbs) bits. A batch outside it goes term by term whole.
+its terms of min(l_a, l_b)·2^ρ stays under `NTT_COEF_ROOM` = 2^48, on the limbs as transformed. A
+limb product is under 2^128, so a coefficient stays under 2^176 either side of zero, and the
+crate's primes hold 2^177 either side on either tier (`Bound::Signed(177)`; 178 is `TooLarge`,
+which a test asks). With nothing to scale that is 2^48 limb products, which no memory holds;
+what the bound really limits is ρ, to 48 − log2(limbs) bits. A batch outside it goes term by term
+whole. It was 2^58 on the first NTT, whose three 63-bit primes held 2^186: batches with ρ in the
+ten bits between go term by term now. A plan is asked for the bound of the call's heaviest
+output, not the widest (`ntt_batch_bound`), so a batch with little to scale runs on five primes
+where the widest takes six.
 
-**Signed sums.** A coefficient can be negative, which a product's never is, and the CRT returns a
-value in [0, P1·P2·P3). So each coefficient gets 2^186 added mod p before the CRT, which puts it in
-(0, 2^187), under the primes' product (over 2^187, asserted at compile time). The bias goes on as
-a coefficient's residues are read for the CRT, in the CRT's own pass. `ntt_sum_limbs`, the
-product's, then sums the three-limb values into the working sum, and the 2^186s come off together:
-2^58 at limb j + 2 for coefficient j (`ntt_batch_accumulate`). What is left is the two's-complement
-sum `batch_finish` takes.
+**Signed sums.** A coefficient can be negative, which a product's never is. A plan made for a
+signed bound returns each coefficient as 192 bits in two's complement, so the working sum is the
+limbs' sum as a product's is, each coefficient a limb past the one before, and then one borrow
+at the fourth limb of every negative coefficient, where its sign would run on
+(`ntt_batch_accumulate`). What is left is the two's-complement sum `batch_finish` takes. (The
+first NTT's CRT returned a residue in [0, P1·P2·P3), so each coefficient had 2^186 added before
+it and taken off after.)
 
-**`ntt_batch_mul_dyn`.** Each prime's transform is its own `find_ntt_size` of the span, on the
-per-thread table a product uses (`dyn_ntt_table`). Debug builds assert each output against the
+**`ntt_batch_mul_dyn`.** The plan is on the process's twiddle tables, which the crate caches by
+prime and size. Its buffers are pooled scratch: a spectrum an input, and for each output a
+spectrum, its coefficients and its working sum. Debug builds assert each output against the
 residue verifier, as `mul_dyn` does an NTT product.
 
-**`ntt_batch_mul_static<N>`.** Every buffer is N-limb rows of `StaticScratch` guards
-(`scratch.md`; since 2026-11-19, zeroed `[u64; N]` arrays before): nothing is cleared, so a call
-pays for the limbs it writes. Its capacity is its
-outputs': `CapacityError { min_n }` when one's `batch_out_lens` passes N. A batch whose coefficients
-span more than N limbs while its outputs fit goes term by term: an output moved down by its inputs'
-pre-shifts can span a limb or two more than it holds, the limbs they carry into among them. N
-under 4 goes term by term too (the working sum, up to N + 4 limbs, sits on
-two buffers).
+**`ntt_batch_mul_static<N>`.** Every buffer is a `StaticScratch` guard (`scratch.md`), the plan's
+twiddle tables among them (`SpectrumPlan::cpu32_in`: built in the guard for the one call, so the
+engine takes nothing from the heap while it stays off the pool). Nothing is cleared, so a call
+pays for the limbs it writes. Its capacity is its outputs': `CapacityError { min_n }` when one's
+`batch_out_lens` passes N. A batch whose coefficients span more than N limbs while its outputs
+fit goes term by term: an output moved down by its inputs' pre-shifts can span a limb or two
+more than it holds, the limbs they carry into among them. N under 4 goes term by term too (the
+working sum, up to N + 4 limbs, sits on two buffers), and so does a span the 30-bit primes have
+no plan for under the widest bound (`ntt_batch_static_runs`; none that a stack holds).
 
-Each prime runs at its own `find_ntt_size` of the span, as in the dynamic engine, whether or not
-that size is inside N: a size is at most 15/13 of its target, and the guards hold it
-(`ntt_batch_static_fits`, always true for a span within N and checked all the same). The buffers
-number the batch's inputs and outputs, and a guard's row count has to be a literal or a bare
-const parameter, so I spectra at 15/13 of N are asked for as two copies of I rows
-(`StaticScratch<N, I, 0, 2>`: the layout does the product that `{ 2 * I }` can't; `scratch.md`).
+The guards are sized by the crate's lines and no number of BigBits' own: a plan of n
+coefficients has its tables within `TABLE_SLOPE32 / 2` words a coefficient and `TABLE_EXTRA32`
+more, and a spectrum within `SPECTRUM_SLOPE32 / 2` and `SPECTRUM_EXTRA32`, whatever the bound,
+which the crate proves at build for every length. A span is within N, so a guard of that many
+rows of N holds either (`NttBatchTables`, `NttBatchSpectrum`): 8 N + 248 and 4 N + 124 limbs on
+x86-64, 8 N + 120 and 4 N + 60 on AArch64. The spectra number the batch's inputs, and a guard's
+row count has to be a literal or a bare const parameter, so they are an array of I guards.
 
 Until 2026-11-19 the buffers stopped at N, and a prime with no size between the span and N ran
-the batch **wrapped** at its largest size M inside N and unwrapped it: the coefficients from M
-up, which depend only on the operands' top limbs, came from a second small batch on those
-slices and were taken off the wrapped ones (`ntt_batch_unwrap`, `BatchRoute::NttWrapped`; in
-git at `3ddf9bb`). Running whole took out about 130 lines and a route. Timed on a², a b, b²
-through the engine alone (M1 in use, two runs each way): 0.57 to 0.84 of the wrapped time at
-N = 127 (spans 121 to 127) and 0.70 at N = 407 (span 407), where the wrap's own size had odd
-factors and its repair was a large share; 1.14 to 1.24 at N = 4200 from a span of 4097, where
-the wrap ran at 4096, a power of two, and repaired a few limbs. The dynamic engine steps the
-same way there (353 µs at a span of 4095, 427 to 443 from 4097), so the static one now follows
-it. Spans a size inside N covers are unchanged.
+the batch **wrapped** at its largest size M inside N and unwrapped it (`ntt_batch_unwrap`,
+`BatchRoute::NttWrapped`; in git at `3ddf9bb`). From then to 2026-12-03 each of the three
+63-bit primes ran whole in guards of 15/13 of N, on residues an output.
 
 Stack, in rows of N limbs, none of them cleared, the engine in a frame of its own
 (`#[inline(never)]`, so the dispatcher's term-by-term calls don't hold it): I shifted inputs,
-4·O for the three primes' residues, two for the working sum, and for each prime, in a frame of
-its own again, 2·I for its spectra and three for its table and scratch: 3·I + 4·O + 5 on
-one thread with the primes in turn, which is 1.0 MB at N = 4200 with four inputs and three
-outputs. With the primes joined each one's share is on its worker's stack. The tests run it on
-a thread with room.
+8 for the tables, 4 a spectrum for the I inputs and one output at a time, three for an output's
+coefficients and two for the working sum: 5·I + 17, which is 1.2 MB at N = 4200 with four
+inputs and three outputs. It was 3·I + 4·O + 5 on the first NTT (1.0 MB there): the crate's
+primes are held all at once, where each of the three was held in turn. Measured at N = 8192
+on x86-64 with two inputs and three outputs: 29.2 N limbs of stack from 27.1 N. The tests run
+it on a thread with room.
 
 | Entry | Role |
 |---|---|
 | `ntt_batch_mul_dyn` | the dynamic engine |
-| `ntt_batch_mul_dyn_at(.., split, ntt_par)` (crate) | a forced split, an explicit `mul.ntt_par` (0: every transform and output a task; `usize::MAX`: none), and each output's `BatchRoute` (`Ntt`, `Terms`) |
+| `ntt_batch_mul_dyn_at(.., split, tuning)` (crate) | a forced split, an explicit tuning of the NTT (`pool_from` at `Some(0)`: every transform and output a task; `utils::NTT_ONE`: none; `wide` at `Some(0)`: the 60-bit primes), and each output's `BatchRoute` (`Ntt`, `Terms`) |
 | `ntt_batch_mul_static<N>` | the static engine |
-| `ntt_batch_mul_static_at<N>(.., split)` (crate) | a forced split, and each output's `BatchRoute` (`Ntt`, `Terms`) |
+| `ntt_batch_mul_static_at<N>(.., split, tuning)` (crate) | the same for the static engine, off the pool whatever the tuning holds (`utils::ntt_off_pool`) |
 | `ntt_batch_shape`, `ntt_batch_shape_at(.., split)`, `ntt_batch_sound` (doc-hidden) | the span in limbs, the split of the shifts, and the bound |
 
 ## The NTT
 
-Montgomery arithmetic over three NTT-friendly primes (P1, P2, P3), recombined by CRT. Radix-2, -3
-and -5 butterflies, so transform sizes are 5-smooth. Twiddles: `DynNTTTwidles<P>`, computed at run
-time and cached per thread by size; `SliceNTTTwidles<P>`, built for one static convolution in its
-stack scratch. The static entries are the dynamic ones on that scratch (`static_convolutions`): a
-transform size is at most 15/13 of its target, so the three residue buffers of a product that fits
-N limbs, and each convolution's twiddles, second operand and transform scratch, fit 4N + 8 limbs
-(`static_ntt_fits`; schoolbook if they ever don't). Until 2026-11-17 static buffers stopped at N
-and a larger transform (N not 5-smooth) was emulated in chunks. The three primes' convolutions are
-`utils::join`s on rayon (`join3`, in turn on one thread) behind `mul.ntt_par_conv`; a
-convolution's two forward transforms and a radix-3 or radix-5 step's sub-transforms are the
-crate's own joins behind `mul.ntt_par`, `mul.ntt_par_radix3` and `mul.ntt_par_radix5`. All four
-are swept through the NTT entries. In debug builds
+The transforms are the `bigbits-ntt` crate's (its own repository,
+github.com/AidanRS5772/bigbits-ntt, which `Cargo.toml` pins to one commit: `ce3e1e2`, the
+crate's build without `std`, depended on with `default-features = false` and its `std` turned
+on by BigBits' own). Since 2026-12-03
+BigBits is on its second, stable API (from `dd3df93`): a pool of primes under 2^30 in SIMD lanes, five
+or six to a product, and three primes under 2^60 past their reach (about 9·2^21 coefficients of a
+balanced product; the 60-bit primes reach 135·2^41), with the CRT that turns their residues back
+into limbs. Every call is a **plan** made for a shape, which says at once what it cannot do
+(`NttError`) and how long each buffer is, and the caller lends every buffer. `mul.rs` uses two:
+
+| BigBits entry | The crate's plan |
+|---|---|
+| `ntt_entry_dyn`, `ntt_sqr_entry_dyn` | `Product::new(la, lb, tuning)`, then `mul` or `sqr`: limbs in, the product's limbs out, carried; scratch from `DynScratch`, twiddle tables from the process's cache |
+| `ntt_entry_static<N>`, `ntt_sqr_entry_static<N>` | `Product::new_in(la, lb, tables, tuning)`: the same on tables built in the entry's stack guard for the one call |
+| `ntt_mid_mul_dyn`, `ntt_mid_mul_static<N>` | a `SpectrumPlan` of 2n + 1 coefficients under `Bound::Terms(n)`: two `forward`s, their product (`mul_assign`) and the band alone back (`invert_band`) |
+| `ntt_batch_mul_dyn`, `ntt_batch_mul_static<N>` | a `SpectrumPlan` of the span under `Bound::Signed` ([The NTT engines](#the-ntt-engines)) |
+
+What `mul.rs` keeps is the glue: it lends a plan its buffers, passes it the NTT's tuning, and
+fits the limbs to the entries' contracts. A `Product`'s output contract is the entries' own
+since `ce3e1e2`: the top limb is returned from an output of la + lb − 1 limbs, and written,
+with zeros after it, into a longer one, so `ntt_product` hands its output straight on (it made
+an exactly sized one in la + lb limbs of scratch and copied it before). The middle product keeps its band sum and `middle_correction`
+(`ntt_mid_accumulate`), the batch its working sum (`ntt_batch_accumulate`). In debug builds
 `mul_dyn`, `sqr_dyn` and `ntt_batch_mul_dyn` assert every NTT result against the residue
-verifier. A static batch runs each prime's transform whole too, in guards whose rows are its
-own counts of inputs and outputs ([The NTT engines](#the-ntt-engines)).
+verifier, whose primes are its own and none of the crate's.
 
-**The crate** (`bigbits-ntt`, since 2026-11-20 its own repository, github.com/AidanRS5772/bigbits-ntt,
-which `Cargo.toml` pins to one commit; `mul.rs` held all of it before). It has the transform
-core and nothing of a big integer: the primes and their Montgomery field with its asm kernels (`field.rs`), the twiddle tables and the per-thread cache
-(`twiddles.rs`), `ntt` and its radix steps (`transform.rs`), one prime's convolution of two
-operands or of one with itself (`convolution.rs`), the CRT (`crt.rs`) and the size search
-(`size.rs`). `mul.rs` keeps what turns that into products: the scratch (`dyn_convolution` on
-`DynScratch`, `static_convolution` on `StaticScratch`), the three primes side by side (`join3`),
-the limbs' carried sum (`ntt_accumulate`, `ntt_sum_limbs`), every entry, the middle product and
-the batch engines. `verify.rs` and the FFT's fold check take the primes and `add_mod`, `sub_mod`,
-`reduce_mont` and `mod_mul` from the crate.
+**The tuning** (`utils::ntt_tuning`, `utils::NttKnobs`). Every plan takes a
+`bigbits_ntt::Tuning`: where its work goes to rayon's pool (`pool_from`, in the points its
+transforms go over), how the pool cuts it, the tier boundary and the rest. The crate has
+measured rows by pool width (`Tuning::preset(threads)`: the M1's on AArch64, an i7-8750H's on
+x86-64), and an untuned BigBits passes the row for the pool's width as it is (the user's
+choice, 2026-12-03). Section `ntt` of the tuning schema sets the fields a tune here can time
+over that row (`tuning_system.md`, "The NTT's tuning"). A call that no width's floor could take
+to the pool gets one thread's tuning without rayon being asked its width (`NttKnobs::calm`: on
+x86-64 a plan to 3,424 coefficients), so a small NTT call never starts the pool. **A static
+call takes `utils::ntt_tuning_static`**: one thread's row under the section's one-pass load
+(`load_top_from`), with no pool floor, so it never asks rayon its width, in a build that has
+rayon as in one that does not. A static `*_at` entry handed a tuning runs under
+`ntt_off_pool` of it (no pool floor, no device). The four knobs
+the first NTT's pool gates were (`mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par_radix3`,
+`mul.ntt_par_radix5`) went with it: the crate places its own work.
 
-The crate names nothing of BigBits', so three things cross the boundary as arguments or copies:
+**On the pool.** A plan's call over its floor runs on the pool: where it is from one of the
+pool's threads, handed there and waited for from outside. A product is one call. A middle
+product is four and a batch more, so those are entered once (`utils::on_pool`) where a
+transform's work reaches the floor, and the calls inside run where they are. `on_pool` is not a
+parallel section and sets no mark (`parallel.md`). All of it is dynamic: a static product,
+middle product or batch runs where it is called, and `tests/static_no_pool.rs` holds that the
+pool is not even started.
 
-- **The pool gates** are a `Gates` value (`par`, `par_radix3`, `par_radix5`) passed down the
-  transforms, which read `k::mul` themselves before. `mul::ntt_gates` builds it from the three
-  knobs where a wrapper takes its scratch, so a transform and `ntt_scratch_len` get the same
-  one: a step that splits gives each part scratch of its own, and the length follows the gates.
-- **Scratch** is the caller's slices, as it was: the crate allocates only its twiddle tables.
-- **`join`** is the crate's own copy of `utils::join`: rayon's, in turn on a pool of one thread.
-  It sets no section mark, which nothing under a transform reads (`parallel.md`).
+**Static entries.** The guards are sized from the crate's lines, constants that bound a plan's
+buffers by a slope a coefficient and an extra (`Product::TABLE_SLOPE`, `SCRATCH_SLOPE`,
+`SpectrumPlan::TABLE_SLOPE32`, `SPECTRUM_SLOPE32` and their `EXTRA`s), each the target's own and
+proved at every length when the crate is built. So a product or square that fits N limbs
+always has its tables and scratch inside `NttScratch<N>` (16 N + 512 limbs on x86-64,
+16 N + 256 on AArch64; a row and a limb less since the plan writes an exactly sized output
+itself) and none is turned away: `static_ntt_fits` and its schoolbook fallback
+are gone. A product's plan really takes about 5 N words of tables and 5 N of scratch; the lines
+are what the crate guarantees, and the guard is their size. The static middle product's guard
+(`NttMidScratch<N>`, 18 N + 648 on x86-64, 18 N + 392 on AArch64) holds a plan of N + 8 coefficients by the lines and
+asks the plan itself past that (`static_mid_ntt_lens`), schoolbook where it doesn't fit. Static
+plans take the 30-bit primes only (`cpu32_in`), which reach far past any stack. Each entry's
+guard is in a frame of its own (`#[inline(never)]`), so a dispatcher that takes another
+algorithm does not hold it. These frames are larger than the first NTT's (8 N + 16 limbs of
+guard for a product): the crate holds five or six primes' tables and residues at once, where
+each of the three was held in turn. Measured at N = 8192 on x86-64, operands of N / 2 limbs,
+the stack an entry takes: a product or square 16.6 N limbs (12.2 N on the first NTT), a middle
+product 19.0 N (8.2 N), `mul_static` 18.6 N (14.2 N) (`scratch.md`, "Stack depth").
 
-Its tests (`cargo test` in its repository) are the field's, the CRT's and the size search's, and
-each prime's convolutions against the cyclic sum. The transforms' structured-operand tests are
-the entries', in `test_mul.rs`.
+**The boundary.** The crate names nothing of BigBits', and BigBits imports eight names of it
+(`Bound`, `NttError`, `Product`, `Sign`, `Spectrum`, `SpectrumPlan`, `Tuning`, and `Cut` in
+`utils`). Three things it does not export are mirrored here under tests that ask the crate:
+the 60-bit primes' reach (`NTT_BATCH_MAX_SIZE`), the widest signed bound (`NTT_COEF_ROOM`'s
+2^176 against the crate's 2^177), and the least pool floor of its preset rows (a `const` scan
+of `Tuning::preset(2..=1024)` in `utils`). Scratch is the caller's slices; the crate allocates
+only the process's twiddle cache, which is shared by every thread and never freed (the first
+NTT's was a thread's), and a plan on lent tables neither reads nor grows it. Without its `std`
+the crate has no cache and no pool: plans on lent tables alone (`Product::new_in`,
+`SpectrumPlan::cpu32_in`), which are the static entries'.
+
+Its tests (`cargo test` in its repository) are its own: the fields, the transforms at every
+radix, the CRT, the plans against schoolbook, and the lines. BigBits' are the entries' on
+structured operands under both tiers and on the pool (`tests.md`).
 
 **Changing it.** The dependency is `git` with a `rev`, and `Cargo.lock` holds the same hash, so
 a commit here names the crate it was built with, and cargo builds its own fetched copy, not the
@@ -894,27 +949,22 @@ or put the same `[patch]` table in `Cargo.toml` for a session. Either drops the 
 `source` line from `Cargo.lock`; the next build without the override puts it back. Commit
 neither the table nor that lock.
 
-**The CRT** (`ScaledCrt`, built once a call by `CRT::scaled`; every NTT entry ends in it, one
-coefficient at a time, on one thread). A convolution leaves prime i's residue as the coefficient
-times its transform's size n_i, in Montgomery form. Garner's digits of a coefficient c,
-
-    c = x1 + x2·P1 + x3·P1·P2,   x1 = c mod P1,   x2 = (c − x1)/P1 mod P2,
-    x3 = ((c − x1)/P1 − x2)/P2 mod P3,
-
-multiplied out, are each a sum of products of a residue or an earlier digit with a constant:
-x1 = r1·k1, x2 = r2·k2 − x1·k2′, x3 = r3·k3 − x1·k3′ − x2·k3″. The sizes' inverses, the primes'
-inverses and the Montgomery factor are folded into those six constants, so a coefficient takes
-six Montgomery reductions, and its three residues' don't wait on one another. Until 2026-11-16
-each step was its own reduction (a size's inverse, into and out of Montgomery form, a prime's
-inverse): ten and three plain ones, in one chain. A reduction's result is in [0, P), so the
-digits, and every output, are the same numbers. On the M1 the NTT product is 11-16% faster for
-it at 70,000 to 300,000 limbs, the NTT square 16-20%, and the NTT batch 8-20% at 24,000 to
-131,072 (the batch's bias in the same pass is about 1% of that): the batch's CRT and write take
-half the time they did, and are 11-24% of its wall time, on one thread, where they were 19-30%.
+**The first NTT** (to 2026-12-03, `fe508c3` of the crate; `mul.rs` held all of it before
+2026-11-20). Three 63-bit primes with radix-2, -3 and -5 butterflies, so 5-smooth sizes, a size
+a prime; `mul.rs` ran the three convolutions side by side (`join3`), read the transforms' pool
+gates from four knobs into a `Gates` value, and ended every entry in the crate's CRT
+(`ScaledCrt`, Garner's digits with the sizes' inverses folded into six constants, 2026-11-16)
+and its own carried sum (`ntt_accumulate`). The static entries held three residue buffers and a
+convolution's tables in 4 N + 8 limbs each (a size was at most 15/13 of its target), and until
+2026-11-17 emulated a transform past N in chunks. All of it is in git at `8a5180b`.
 
 ## The residue verifier (`verify.rs`)
 
-Linear-time checks of products mod the NTT primes (together about 2^188). `Residues::of(x)` folds x
+Linear-time checks of products mod three 63-bit primes of the verifier's own (together about
+2^188; the three the first NTT ran on, kept as literals since 2026-12-03, when the NTT crate
+moved to primes of its own and exported none, with `test_verify_constants` deriving their
+Montgomery constants). The NTT shares none of them, so a product it gets wrong mod one of its
+primes is not hidden here. `Residues::of(x)` folds x
 from its low limb with one Montgomery reduction per limb per prime; from 128 limbs it splits x into
 four segments per prime (12 independent chains) recombined by Horner. `of_with_top`, `of_limb`,
 `add`, `sub`, `mul` and `shl_limbs` compose identities such as n = q·d + r; `verify_mul` and
@@ -929,7 +979,11 @@ residue mod B^m − 1; tests compare those with the NTT.
   the starting buffer depends on it. Change both together.
 - Assembly: `mul_asm_x86`/`mul_asm_aarch` are the 64 × 64 → 128 primitives. On x86-64 the row
   kernels have ADX copies behind `rows_dispatch!` (`utils/mod.rs`) and the `base.prim_adx` and
-  `base.limb_adx` crossovers.
+  `base.limb_adx` crossovers. Whether the CPU has them is `utils::adx_available`: true at compile
+  time in a build with `bmi2` and `adx` (`-C target-cpu=native`, or the two features), else
+  CPUID leaf 7, asked once and kept in an atomic, since `std`'s detection macro is not in
+  `core` and the kernels are static code. Two of the schoolbook kernels park values in `xmm`
+  registers, so x86-64 needs SSE2 (a `compile_error!` where a target turns it off).
 
 ## Findings not acted on
 
@@ -968,7 +1022,7 @@ residue mod B^m − 1; tests compare those with the NTT.
   - *Static nodes' merges*: the dynamic merges' pairs, each product cut at an exponent, on the
     stack (`product_at`, `hi_mul_norm`); `batch_mul_static` has full products only, until it
     takes the windows' layer.
-- **Thread-aware FFT/NTT dispatch.** The FFT runs on one thread and the NTT's primes on the pool.
+- **Thread-aware FFT/NTT dispatch.** The FFT runs on one thread and the NTT's transforms on the pool.
   Past 2^19 digits the 8-thread NTT ties or wins at some sizes, so raising a limit needs this as
   well as a new answer to the 2^48 bound.
 - **Middle and high products against a full product (2026-08-09).** A middle product costs

@@ -10,6 +10,7 @@ use crate::tuning::tuner::measure::{pad, time_fit, time_min, Level, PadBuf, Prob
 use crate::tuning::tuner::out::{push_fit, Tuned};
 use crate::tuning::tuner::sweep::{cutoff_sweep, dense_around, geo, geo_to, ints, keep, keep_or_take, lost, pairs, sweep_cutoff};
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
+use crate::utils::fmath::{Own, Std};
 use crate::utils::mul::{
     chunking_karatsuba_cost, karatsuba_entry_static, karatsuba_sqr_entry_static, ntt_entry_static, ntt_sqr_entry_static, fft_entry,
     fft_mul_size, fft_sqr_entry, fft_transform_work, karatsuba_cost,
@@ -255,7 +256,7 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         &["kara_rec_scale", "kara_rec_school"],
         "karatsuba_entry_dyn, s 96-1300, l from s to 2s - 2, where mul.kara doesn't say schoolbook; W = karatsuba_cost, l s",
         &products(n, (96, 1300), (1.0, 2.0), |l, s| s > l.div_ceil(2) && read(l, s)),
-        |(l, s)| vec![karatsuba_cost(l, s), (l * s) as f64],
+        |(l, s)| vec![karatsuba_cost::<Std>(l, s), (l * s) as f64],
         product(karatsuba_entry_dyn),
     );
     fit_lin(
@@ -264,7 +265,7 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         &["chunk_rec_scale", "chunk_rec_school"],
         "karatsuba_entry_dyn, s 96-650, l from 2s to 8s, where mul.kara doesn't say schoolbook; W = chunking_karatsuba_cost, l s",
         &products(n, (96, 650), (2.0, 8.0), |l, s| s <= l.div_ceil(2) && read(l, s)),
-        |(l, s)| vec![chunking_karatsuba_cost(l, s), (l * s) as f64],
+        |(l, s)| vec![chunking_karatsuba_cost::<Std>(l, s), (l * s) as f64],
         product(karatsuba_entry_dyn),
     );
     fit_lin(
@@ -310,7 +311,6 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         out.push(sweep_ratio(path, &shapes, &t, chunking, tie));
     }
     late_cutoffs(level, &mut out);
-    ntt_gates(level, &mut out);
     out
 }
 
@@ -345,44 +345,6 @@ pub fn equations(level: Level) {
             100.0 * rms(&|l, s| eq.kara_ns(l, s), &|m| m.0),
             100.0 * rms(&|l, s| eq.fft_ns(l, s), &|m| m.1)
         );
-    }
-}
-
-// The NTT's four parallel gates, each swept through the NTT entries on the tune's pool: the
-// dynamic ones at 70000 limbs (past the FFT's limits), the static at a few thousand.
-fn ntt_gates(level: Level, out: &mut Vec<Tuned>) {
-    use crate::tuning::tuner::sweep::{param_sweep, with_knob};
-    use crate::utils::mul::{ntt_entry_dyn, ntt_sqr_entry_dyn};
-    const N: usize = 8192;
-    let entry = |w: usize| -> Probe<'static> {
-        let n = [70_000usize, 70_000, 3000, 3600][w];
-        let (a, b) = (pad(n, n as u64 * 3 + 1, 0), pad(n, n as u64 * 5 + 2, 0));
-        let mut o = pad(2 * n - 1, 7, 0);
-        match w {
-            0 => Probe::new("ntt_dyn", move || {
-                black_box(ntt_entry_dyn(black_box(&a), black_box(&b), &mut o));
-            }),
-            1 => Probe::new("ntt_sqr_dyn", move || {
-                black_box(ntt_sqr_entry_dyn(black_box(&a), &mut o));
-            }),
-            2 => Probe::new("ntt_static", move || {
-                black_box(ntt_entry_static::<N>(black_box(&a), black_box(&b), &mut o));
-            }),
-            _ => Probe::new("ntt_sqr_static", move || {
-                black_box(ntt_sqr_entry_static::<N>(black_box(&a), &mut o));
-            }),
-        }
-    };
-    let never = 1u64 << 40;
-    let gates: [(&'static str, [u64; 6]); 4] = [
-        ("mul.ntt_par_conv", [128, 256, 512, 1024, 2048, never]),
-        ("mul.ntt_par", [900, 1800, 3600, 7200, 14400, never]),
-        ("mul.ntt_par_radix3", [3456, 6912, 13824, 27648, 55296, never]),
-        ("mul.ntt_par_radix5", [3200, 6400, 12800, 25600, 51200, never]),
-    ];
-    for (path, values) in gates {
-        let t = param_sweep(level, path, &[0, 1, 2, 3], &ints(&values), &|w, c, _| with_knob(path, c, entry(w)));
-        keep("mul", out, t);
     }
 }
 
@@ -449,8 +411,9 @@ fn late_cutoffs(level: Level, out: &mut Vec<Tuned>) {
 // One of is_karatsuba's ratios as a sweep: Karatsuba where its cost is below ratio * fft_cost.
 fn sweep_ratio(path: &'static str, shapes: &[(usize, usize)], t: &[(f64, f64)], chunking: bool, tie: f64) -> Tuned {
     use crate::utils::mul::fft_cost;
+    // The static dispatch's own power, as is_karatsuba reads them.
     let costs: Vec<(f64, f64)> =
-        shapes.iter().map(|&(l, s)| (if chunking { chunking_karatsuba_cost(l, s) } else { karatsuba_cost(l, s) }, fft_cost(l, s))).collect();
+        shapes.iter().map(|&(l, s)| (if chunking { chunking_karatsuba_cost::<Own>(l, s) } else { karatsuba_cost::<Own>(l, s) }, fft_cost(l, s))).collect();
     let loss = |r: f64| lost(t, |i| costs[i].0 < r * costs[i].1);
     let best = (25..=4000).map(|i| i as f64 * 0.01).map(|r| (r, loss(r))).min_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap()).unwrap();
     let previous = match crate::tuning::get(path) {

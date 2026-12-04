@@ -1,8 +1,10 @@
 # Parallel sections
 
-The dynamic entries' parallel sections run on rayon's global pool. Static entries' parallelism is
-scoped threads (`static_jobs`, `theta_flow_static`), except the static NTT, whose joins are the
-dynamic NTT's. The interface is in `utils/mod.rs`.
+The dynamic entries' parallel sections run on rayon's global pool. **Static entries have none**
+(the user's word, 2026-12-03): a static entry runs on the thread it is called on, forks nothing
+and never asks the pool its width, so it never starts it. Static code is what a build without
+`std` has, and is the same code in a build with it ("Without std", below). The interface is in
+`utils/mod.rs`, in builds with `std`.
 
 ## The interface
 
@@ -14,22 +16,36 @@ dynamic NTT's. The interface is in `utils/mod.rs`.
 | `section(f)` | runs `f` marked as a branch of a parallel section, on whichever thread takes it |
 | `in_section()` | doc-hidden: whether a section started here would be nested in another |
 | `series::join2(par, a, b)` | `join` behind a gate |
+| `on_pool(f)` | crate: `f` on the pool, entered once, for a run of NTT plan calls (below); no section and no mark |
 
 Two rules keep these true:
 
 - **A two-way split is `utils::join`, never `rayon::join`.** The one exception is inside
-  `bigbits-ntt` (its own repository), which names nothing of BigBits' and has a `join` of its
-  own: rayon's, in turn on a pool of one thread, with no mark. Its branches are a convolution's
-  two forward transforms and a radix-3 or radix-5 step's sub-transforms, and nothing under them
-  asks `in_section()` (its two readers are in `series.rs`). Code there that came to call back
-  into BigBits would need the mark.
+  `bigbits-ntt` (its own repository), which names nothing of BigBits' and places its own work:
+  a plan's call whose work reaches its tuning's floor (`pool_from`) runs on the pool, where it
+  is from one of the pool's threads and handed there (a `rayon::scope`) from outside, and
+  splits there with a `join` of its own (rayon's, in turn on a pool of one thread, with no
+  mark). On a pool of one thread it runs where it is. Its branches are a product's primes and
+  a transform's blocks, and nothing under them asks `in_section()` (its two readers are in
+  `series.rs`). Code there that came to call back into BigBits would need the mark.
+- **A run of plan calls is entered on the pool once** (`utils::on_pool`). A product is one call
+  of the crate, which hands itself over. A middle product is four (two forward transforms, a
+  pointwise product, the band back) and a batch more, and from outside the pool each one past
+  the floor would be handed over and waited for on its own. Where a transform's work reaches the
+  floor (`mul::ntt_spectra_pooled`), `mul::ntt_placed` runs the whole sequence under `on_pool`:
+  where it is on a pool thread or a pool of one, else inside one `rayon::scope`. It reads
+  `rayon::current_thread_index()` because it asks where it is, not whether it is nested: it is
+  no gate, starts no section and sets no mark, and a batch's stages inside it are
+  `each_task`'s, which do.
+  A static middle product or batch runs the same sequence where it is called
+  (`ntt_mid_static`, `ntt_batch_static`: no `ntt_placed`).
 - **Any other construct wraps each task in `section` and checks the thread count itself.** There
   are four: `for_each_slot`'s `par_iter` (exp's and ln's chunks, behind `chunks_par`, which
   reads the thread count), `theta_flow_dyn`'s `rayon::scope` (behind the plan's worker count),
   `pi_build`'s `in_place_scope` (which spawns only on two or more threads) and `mul::each_task`'s
-  `in_place_scope` (a batch engine's stage, behind `batch.fft_par` or `mul.ntt_par`: the caller
-  and a helper for each task past the first take tasks from one queue, each as a branch; on one
-  thread they run in turn). The batch's three primes are `join`s (`mul::join3`).
+  `in_place_scope` (a batch engine's stage, behind `batch.fft_par` or, on the NTT, where a
+  transform's work reaches the tuning's `pool_from`: the caller and a helper for each task past
+  the first take tasks from one queue, each as a branch; on one thread they run in turn).
 
 A gate that needs to know whether it is nested asks `in_section()`, never
 `rayon::current_thread_index()`.
@@ -85,8 +101,10 @@ left").
 
 `join` runs its branches in turn, where it is, on a pool of one thread. rayon's own join started
 outside a one-thread pool hands the call to the lone worker and waits, which is what the NTT's
-and the constants' joins did: their gates read sizes, not the thread count. The NTT crate's own
-`join` keeps the rule. π's build went
+and the constants' joins did: their gates read sizes, not the thread count. The NTT crate keeps
+the rule (a call over its floor stays where it is on a pool of one thread, and its `join` runs
+in turn), and BigBits passes it one thread's tuning there, which has no floor
+(`utils::ntt_tuning`). π's build went
 further and ran its series on that worker beside the root on the caller. The series' trees,
 exp's and ln's chunks and theta's dataflow already read the thread count.
 
@@ -101,6 +119,108 @@ as the engines do before they run side by side (`batch_decide`; a batch
 under the gates never starts the pool). It came with the batch's third way, whose short
 transforms the pooled equation priced far under their time in turn (`mul.md`, "Products
 apart"). The products' own equations still read no thread count.
+
+## Without std
+
+`cargo build --no-default-features` builds the crate `#![no_std]`: the static family alone
+(every `*_static` entry, `StaticScratch`, `UBitIntStatic`, `BitIntStatic`), on `core`, one
+thread and the caller's stack, with no dependency but `bigbits-ntt` built the same way. The
+`std` feature (a default; `tune`, `_bench_internals` and `_fft_cutoffs` imply it) adds the
+dynamic family: the heap, the pool (rayon), the FFT (`rustfft`), the networks, the growable
+constants, `UBitInt` and `BitInt`, the tuning's schema and file format.
+
+**The rule** (the user's, 2026-12-03; a slower static entry is the accepted price):
+
+- **No static algorithm touches rayon or a thread.** Until that date static entries forked on
+  scoped threads (exp's and ln's chunks, theta's dataflow, the constants' shares) and their NTT
+  went to the pool.
+- **Static code is on `core` alone, and is the same code in both builds**: it holds no
+  `cfg(feature = "std")`, so a build with `std` gives the same limbs as one without, and what
+  the suite proves of one holds for the other. A static function names nothing from `std`,
+  rayon or `DynScratch`.
+- **A dynamic-only item carries `#[cfg(feature = "std")]` where it stands** (every `*_dyn`,
+  `DynScratch`, the pool helpers above, the FFT, the dynamic series nodes, the networks'
+  readers). An algorithm the two families share is written once and takes what differs as a
+  parameter the dynamic side fills:
+
+  | Shared code | The parameter | Static | Dynamic |
+  |---|---|---|---|
+  | the series' tree (`series::Node`) | `Node::fork` | the default: the two halves in turn | `pool_fork` (`join2` behind `SplitCutoffs::splits`) |
+  | the series' entry (`SeriesNode::decide`) | the node's own `decide` | `Shape::decide_model`, the cost model | `Shape::decide_net`, the table and the networks |
+  | Zimmermann's root (`sqrt::Wrap`) | the wrapped remainder | `NoWrap` | `DynWrap { from }`: pooled scratch and `sqr_mod_bnm1_dyn` |
+  | `exp_reduced` | `par: fn(&[u64], u64, usize) -> bool` | never | `chunks_par` |
+  | Karatsuba's cost forms (`fmath::Pow`) | whose `powf` | `Own` (`utils/fmath.rs`) | `Std`, for `MulEq`, fitted with it |
+  | `Series` | `type Dyn`, `dyn_ctx` | absent | the dynamic context |
+
+What a static entry does where it forked:
+
+- **exp**: the top series, then each chunk in turn (`exp_static_entry`); its reduction takes the
+  squares wherever they are fewer terms, since no chunk runs beside another.
+- **ln**: the serial chain. `ln_static` takes the theta-AGM logarithm by the one-thread rule
+  (`ln_agm_serial`), which it never did on a machine with several cores.
+- **theta**: the least-work plan (`SERIAL`) under `Auto`. A forced shortest-path plan
+  (`ThetaMode::Parallel`) still runs, in order, to the same bits.
+- **ln 2 and π past their tables**: the four shares, and the series and the root, in turn.
+- **The NTT**: `ntt_tuning_static()`, one thread's preset under the section's one-pass load. A
+  static `*_at` entry handed any tuning strips its pool floors (`ntt_off_pool`).
+
+What stands in for `std`:
+
+- **`utils/fmath.rs`**: `ln`, `log2`, `powf`, `sqrt`, `ceil`, `floor`, `round` on `core`
+  (stable `core` has none of them), with a stated error: `sqrt` and the rounding `std`'s
+  bits; `log2`, `ln` and `powf` quick, good to 16 bits and with no table (the exponent off
+  the bits, a polynomial in the mantissa: `log2` 3.6 ns a call on the i7 where `std`'s is
+  5.1, `powf` 15.9 where `std`'s is 16.1). `log2` is never over the true value but by
+  rounding. Every static cost model reads them, in both builds, and so do the three float
+  bounds both families read (exp's tail, from a table of it made at compile time under 1,024
+  terms; ln's root count; the AGM's gate), none of which an error on that side can make
+  wrong. `scripts/fmath_fit.py` makes the polynomials.
+- **`utils::adx_available`**: true at compile time in a build with `bmi2` and `adx`, else CPUID
+  leaf 7, once, kept in an atomic (`std`'s macro is not in `core`).
+  `test_adx_is_found_as_std_finds_it` holds it to `is_x86_feature_detected!`.
+- **SSE2 on x86-64**: two schoolbook kernels park values in `xmm` registers. Every ordinary
+  x86-64 target has it; one that turns it off (a kernel's soft-float target) meets a
+  `compile_error!` naming the flag (`-C target-feature=+sse2`).
+- **`Display`** for the static number types on stack rows (two rows of N limbs for the decimal
+  chunks).
+- **The tuning**: the generated accessors and `resolved::` constants, `table` and `hash`. The
+  schema, the file format and the resolver need the heap and are fenced on their `mod` lines:
+  build.rs includes those files by path and is compiled with the package's features, so none of
+  them may hold a `cfg(feature)`.
+
+**The stack is the caller's.** A static entry's whole depth is on the stack it is called on:
+there is no helper thread with a stack of its own, as the forks had. `scratch.md`, "Stack depth",
+has what each entry takes; exp and ln take about 120 N limbs.
+
+**What holds it** (`scripts/no_std.sh`, one command):
+
+1. The build without `std`, warnings denied. A name from `std` does not resolve there, and an
+   item only dynamic code reads shows as dead: that is how a missing fence is found.
+2. `cargo tree --no-default-features -e normal` lists `big_bits` and `bigbits-ntt` alone.
+3. `tests/no_std.rs` against that build and against the build with `std`: every public static
+   entry through its public name, the exact ones to a pinned digest and an oracle written in
+   the test, the approximate ones to bounds, with their digest printed and required equal
+   between the two builds (`tests.md`).
+
+`tests/static_no_pool.rs` holds the other half in a build that has rayon: after the large
+static entries run, the NTT's under a tuning with every floor at 0, the global pool can still
+be built. Not run: a target with no operating system (`x86_64-unknown-none`,
+`aarch64-unknown-none`), which this machine has not installed.
+
+**What it cost**, the tree before against the tree now (x86-64, the i7, 6 cores and 12
+threads; `tuning_bias --compare`, the outputs' hashes unchanged in all 282 items). A thread
+cost a short call more than it saved, and a long one loses what its threads gave:
+`ln_static<1100>` 0.20 to 0.68 to 64 limbs and 0.31 at 120 (the AGM, which one thread's rule
+takes), then 1.15 at 300, 1.54 at 500 and 3.17 at 1040; `exp_static<1100>` 0.22 at 120, 0.72 at
+300, 1.05 at 500, 2.31 at 1040; `ln2_static<1100>` past its table 3.1 to 3.2;
+`pi_static<1100>` 0.86; `agm_static<1024>` 0.93; `ntt_entry_static<8192>` at 4000 by 4000
+limbs 1.32. The own float functions as first written (series to 2e-15) cost `mul_static` 3% at 64
+limbs, through its model's `powf`, and a short exp 5 to 10% in both families, through the
+`log2` its term count asked at every step of its search. They are quick ones to 16 bits now,
+`powf` at `std`'s speed, and exp's bound is a table made at compile time, so a short exp is
+faster than it was with `std`'s (`trans.md`, "exp"). The whole
+table, the dynamic items and the static knobs left stale are in `tuning_implementation.md`,
+"Static code without std".
 
 ## Measured, 2026-11-17 (M1, 8 threads)
 

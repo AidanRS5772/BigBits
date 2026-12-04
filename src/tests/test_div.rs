@@ -1768,8 +1768,8 @@ fn test_newton_raphson_div_rem_static_boundaries() {
 
 #[test]
 fn test_newton_raphson_div_static_tight_fit() {
-    // n_len == N exactly, with a 5-smooth and a non-5-smooth N; the latter's
-    // near-N remainder product takes transforms larger than N.
+    // n_len == N exactly, at an N that was a size of the first NTT's and one that was not, whose
+    // near-N remainder product took transforms larger than N.
     fn run<const N: usize>(d_len: usize, seed: u64) {
         let q_len = N - d_len + 1;
         let n = rand_nonzero_vec(N, seed);
@@ -2395,7 +2395,8 @@ fn test_bz_top_block_equations() {
 // narrow divisors as the guards before them did.
 #[test]
 fn test_dyn_div_small_table() {
-    use crate::tuning::table::{row_index, Table2};
+    use crate::tuning::resolve::row_index;
+    use crate::tuning::table::Table2;
     // Divisors of 8 to 39 limbs: Knuth for quotients to 19 limbs, NR to 99, the network from
     // 100. From 40: BZ, which a divisor under the leaf can't take. From 60: the network.
     let t: &'static [u32] = Box::leak(Box::new([8, 2, 0, 8, 20, 2, 8, 100, 3, 40, 2, 1, 60, 1, 3]));

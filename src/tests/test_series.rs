@@ -1297,7 +1297,8 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
 // nothing for a class the table's last row doesn't reach).
 #[test]
 fn test_small_series_table_layout() {
-    use crate::tuning::table::{row_index, Table2};
+    use crate::tuning::resolve::row_index;
+    use crate::tuning::table::Table2;
     // Buckets by octaves to 65535 limbs: every frame is in exactly the bucket whose span holds
     // it, and a class's `SMALL_ROWS` keys hold them all.
     assert_eq!(small_frame(0), None);

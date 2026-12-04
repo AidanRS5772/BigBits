@@ -31,8 +31,9 @@ cutoff explicitly (`usize::MAX`: classic stages everywhere).
   the approximate output divides quotient-only and has no square. Every recursive stage needs its
   exact remainder.
 - Knobs (section `sqrt`): `leaf` (the recursive leaf, shared by both models), six top-level
-  cutoffs (`<dyn|static>_<rem|only|approx>`), `dyn_wrapped_rem`, `dyn_rcp_carry`. They are read
-  once per call into a `SqrtKnobs` that the recursion passes down, and `sqrt_alg(root_len, cutoff)`
+  cutoffs (`<dyn|static>_<rem|only|approx>`), `dyn_wrapped_rem`, `dyn_rcp_carry`. The top cutoff
+  and the leaf are read once per call into a `SqrtKnobs` that the recursion passes down (the two
+  dynamic-only knobs are read by `sqrt_dyn_output` alone), and `sqrt_alg(root_len, cutoff)`
   is the pure predicate for the top level and for a stage. **Every cutoff is at least 3**:
   Zimmermann's split takes (s.len() − 1)/2 low root limbs, which is none for a root of 1 or 2.
 
@@ -44,8 +45,12 @@ form it from residues mod B^m − 1: they fold X before the child overwrites its
 (`fold_mod_bnm1`, then a limb rotation for a padded top), divide quotient-only, square s once with
 `sqr_mod_bnm1_dyn`, and read R's sign from the residue's top bit. That drops NR division's whole
 q·s′ remainder product. Roots and remainders are bit-identical to the classic stages'. Recursive
-stages take it in every output mode; at the top only the root-and-remainder output does. Static
-passes `None` and keeps classic stages (a static version needs a cyclic NTT square).
+stages take it in every output mode; at the top only the root-and-remainder output does.
+
+The recursion is one function for both families, generic over a marker (`Wrap`, as `Rows` is for
+the kernels): `DynWrap { from }` folds and finishes as above, with pooled scratch, and exists
+only with `std`; `NoWrap` folds nothing, so a static root keeps classic stages and its code
+names no `DynScratch` (a static version needs a cyclic NTT square).
 
 Wrapped ÷ classic: 0.93 at 2084 limbs, 0.88 at 4164, 0.85 at 16644; a stage of a few hundred
 limbs loses, since its wrapped square is an FFT where the classic half-size square is Karatsuba.
@@ -85,7 +90,7 @@ to 0.922.
   llvm-args=-align-all-nofallthru-blocks=6`.
 - `benches/probes/zimmermann_stages.rs` pastes this file's text (with a
   `pub use big_bits::{tuning, utils}` shim), so it depends on `zimmerman_sqrt_entry`'s argument
-  list, `SqrtKnobs::dyn_read`, `dyn_div`, `static_div` and `sqrt_denormalization`.
+  list, `DynWrap`, `SqrtKnobs::dyn_read`, `dyn_div`, `static_div` and `sqrt_denormalization`.
 
 ## Where the time goes
 

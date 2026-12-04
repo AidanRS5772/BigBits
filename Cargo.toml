@@ -10,10 +10,11 @@ rand = "0.8.5"
 [dependencies]
 # The NTT's transform core, in its own repository, pinned to one commit: a change to the crate
 # reaches a build here once it is pushed and this rev is moved (docs/mul.md, "The NTT").
-bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "fe508c30fae829637ad88455de9653f530535877" }
+# Without its `std` it has no pool and no dependency: this crate's `std` turns it on.
+bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "ce3e1e22cac487e746c3c26490effaa23690f89f", default-features = false }
 nalgebra = { version = "0.34", optional = true }
-rayon = "1.12.0"
-rustfft = "6.4.1"
+rayon = { version = "1.12.0", optional = true }
+rustfft = { version = "6.4.1", optional = true }
 
 [profile.release]
 opt-level = 3
@@ -34,12 +35,17 @@ lto = "thin"
 codegen-units = 1
 
 [features]
+default = ["std"]
+# The dynamic family (`*_dyn`, `UBitInt`, `BitInt`): the heap, the pool (rayon), the FFT. Without
+# it the crate is `#![no_std]` and is the static family alone, on `core` and one thread, with no
+# dependency but the NTT crate built the same way (docs/parallel.md, "Without std").
+std = ["bigbits-ntt/std", "dep:rayon", "dep:rustfft"]
 # Live knob values for the tuner and the random-knob test (docs/tuning_system.md). For tuning
 # builds only: it makes every knob read an atomic instead of a constant, and pulls in the fitting
 # library (nalgebra, whose SVD solves every fit), which normal builds never compile.
-tune = ["dep:nalgebra"]
-_bench_internals = []
-_fft_cutoffs = []
+tune = ["std", "dep:nalgebra"]
+_bench_internals = ["std"]
+_fft_cutoffs = ["std"]
 
 [[bench]]
 name = "utils_bench"
@@ -49,18 +55,48 @@ required-features = ["_bench_internals"]
 [[bench]]
 name = "div_profile"
 harness = false
+required-features = ["std"]
 
 [[bench]]
 name = "binom_sqrt_profile"
 harness = false
+required-features = ["std"]
 
 [[bench]]
 name = "bin_split_profile"
 harness = false
+required-features = ["std"]
 
 [[bench]]
 name = "tuning_bias"
 harness = false
+required-features = ["std"]
+
+# set_threads fixes the process's pool, so each of its tests is a program of its own.
+[[test]]
+name = "threads"
+required-features = ["std"]
+
+[[test]]
+name = "one_thread"
+required-features = ["std"]
+
+[[test]]
+name = "static_no_pool"
+required-features = ["std"]
+
+# The constant generators and the network's reader name the dynamic family.
+[[example]]
+name = "gen_ln2"
+required-features = ["std"]
+
+[[example]]
+name = "gen_pi"
+required-features = ["std"]
+
+[[example]]
+name = "nn_infer"
+required-features = ["std"]
 
 # The tuner: `cargo tune ...` (an alias in .cargo/config.toml). Release profile, as that is what ships.
 [[example]]

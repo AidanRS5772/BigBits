@@ -10,6 +10,7 @@ BigBits is a high-performance arbitrary-precision arithmetic library for Rust. I
 
 - **Speed.** Use the fastest known algorithm for each operand size and shape, with architecture-specific assembly in the hot inner loops.
 - **Choice of memory model.** Every core operation has a *dynamic* path (heap `Vec<u64>` with pooled scratch space) and a *static* path (buffers of at most N limbs on the stack, no heap allocation).
+- **`no_std`.** The static path is the crate without its `std` feature: `core` only, one thread, no allocator ([Without `std`](#without-std)).
 - **Ergonomics.** Number types that work with Rust's standard operators and conversions, while still giving access to the low-level buffer routines.
 - **Correctness.** A broad test suite, differential testing against reference models, and exhaustive checks at tricky algorithm boundaries.
 - **Cutoffs from data.** Algorithm switch points are measured per machine by the built-in tuner (`cargo tune`), not hand-set. The reference for each area is in [`docs/`](docs/).
@@ -38,7 +39,7 @@ The dispatcher picks among these tiers using 2D boundaries over the `(long_len, 
 2. **Schoolbook** multiplication uses an assembly inner loop.
 3. **Karatsuba** is recursive, and it splits unbalanced operands into chunks.
 4. **FFT** is a real-valued FFT via `rustfft` (dynamic path only).
-5. **NTT** uses Montgomery arithmetic over three NTT-friendly primes, recombines the results with CRT, and supports radix-2/3/5 butterflies. Large transforms run in parallel with Rayon. Its transforms, twiddle tables and CRT are a crate of their own, [`bigbits-ntt`](https://github.com/AidanRS5772/bigbits-ntt).
+5. **NTT** is a crate of its own, [`bigbits-ntt`](https://github.com/AidanRS5772/bigbits-ntt): transforms modulo five or six primes under 2^30 in SIMD lanes, and three primes under 2^60 past their reach, recombined with CRT. On the dynamic path large transforms run in parallel with Rayon.
 
 Squaring, high products and middle products are also available. The middle products drive Newton–Raphson refinement.
 
@@ -58,11 +59,11 @@ Squaring, high products and middle products are also available. The middle produ
 
 - `DynScratch` is a thread-local, RAII-managed scratch-buffer pool. It reuses allocations across recursive calls.
 - `StaticScratch<N, K, E>` is the static path's scratch: K·N + E uninitialised limbs in the caller's stack frame, so a call pays for the limbs it uses and not for N.
-- Twiddle factors are computed at runtime: cached per thread for dynamic NTTs, built in stack scratch for each static one.
+- Twiddle factors are computed at runtime: cached by the process for dynamic NTTs, built in stack scratch for each static one.
 
 ### Threads
 
-Large operations run in parallel on [rayon](https://crates.io/crates/rayon)'s global thread pool, on every CPU by default. Choose once, at startup, from the thread that will call the library:
+Large dynamic operations run in parallel on [rayon](https://crates.io/crates/rayon)'s global thread pool, on every CPU by default. Static operations run on the thread that calls them and never touch the pool. Choose once, at startup, from the thread that will call the library:
 
 ```rust
 big_bits::utils::set_threads(1).unwrap(); // single-threaded: nothing is spawned
@@ -70,6 +71,21 @@ big_bits::utils::set_threads(0).unwrap(); // every CPU (or RAYON_NUM_THREADS)
 ```
 
 The call also makes the calling thread one of the pool's, so a parallel section starts where it is called, not on another thread while the caller waits. Without it the library still uses rayon's pool as rayon starts it.
+
+### Without `std`
+
+```toml
+[dependencies]
+big_bits = { git = "https://github.com/AidanRS5772/BigBits", default-features = false }
+```
+
+With `default-features = false` the crate is `#![no_std]`. It is the static path alone: every `*_static` routine in `utils`, `UBitIntStatic<N>` and `BitIntStatic<N>`. It uses `core` only, has no allocator and no threads, and its one dependency is `bigbits-ntt` built the same way. The dynamic path (`*_dyn`, `UBitInt`, `BitInt`, `set_threads`, the tuner) needs the default `std` feature.
+
+- **The same results.** Static code is the same code in both builds, so a build without `std` returns the same limbs as one with it. `scripts/no_std.sh` builds the crate without `std` and runs `tests/no_std.rs` against both builds.
+- **The stack is yours to size.** A static routine's whole working memory is on the stack it is called on. Products, quotients and roots take up to about 30 N limbs of it, a series up to about 95 N, and `exp` and `ln` 80 N to 120 N, roughly a kilobyte for each limb of N (0.7 MB at N = 1100, 7 MB at N = 8192, in a release build; a debug build takes two to three times as much). [`docs/scratch.md`](docs/scratch.md) has the table.
+- **Instruction sets.** On AArch64 the kernels use NEON, which every target has. On x86-64 the schoolbook kernels need SSE2 (a `compile_error!` says so on a target that turns it off: add `-C target-feature=+sse2`), and use BMI2 and ADX where the CPU has them, which the crate asks the CPU once (CPUID). Building with `-C target-cpu=native`, or `-C target-feature=+bmi2,+adx`, fixes that choice at compile time. The NTT's lanes (AVX2 or AVX-512) are found the same way, or fixed with `-C target-feature=+avx2`.
+- **Tuning.** A build without `std` uses the same resolved values (defaults, preset, local file): the build script reads them on the host. The tuner itself needs `std`.
+- Not yet built for a target with no operating system (`x86_64-unknown-none`, `aarch64-unknown-none`).
 
 ## Project layout
 
@@ -79,6 +95,7 @@ src/tuning/     Performance knobs and the tuner (`cargo tune`)
 presets/        Tuned values per target
 src/bit_nums/   Ergonomic number types built on utils
 src/tests/      Test suite
+tests/          Tests that need a process of their own, and the `no_std` suite
 benches/        Criterion benchmarks and profiling harnesses
 docs/           The reference for each area, and the tuning system's design
 ```
@@ -88,6 +105,9 @@ docs/           The reference for each area, and the tuning system's design
 ```bash
 cargo build
 cargo test --lib
+
+# The static path without `std`: the build, its dependencies, and its tests on both builds
+scripts/no_std.sh
 
 # Benchmarks (needs the internal `_bench_internals` feature)
 cargo bench-utils

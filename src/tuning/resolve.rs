@@ -451,7 +451,7 @@ pub struct Resolved {
 pub fn section_hash(flat: &[FlatKnob], values: &[Value], section: &str) -> u64 {
     let pairs: Vec<(&str, String)> =
         flat.iter().zip(values).filter(|(f, _)| f.section.name == section).map(|(f, v)| (f.knob.name, v.text())).collect();
-    hash::fnv1a(hash::canonical(&pairs).bytes())
+    hash::fnv1a(canonical(&pairs).bytes())
 }
 
 /// The `upstream` string recorded with a section's values: `section:hash` for each of its
@@ -624,4 +624,35 @@ pub fn resolve(
     } else {
         Err(errs)
     }
+}
+
+/// The canonical text of `(key, value text)` pairs: sorted by key, one `key=value` line each.
+pub fn canonical(pairs: &[(&str, String)]) -> String {
+    let mut sorted: Vec<&(&str, String)> = pairs.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::new();
+    for (k, v) in sorted {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}
+
+/// The row index of a two-input table (see `Table2`).
+pub fn row_index(t: &[u32]) -> Vec<u32> {
+    let last = t[t.len() - 3] as usize;
+    let mut rows = vec![u32::MAX; last + 1];
+    let mut i = 0;
+    while i < t.len() / 3 {
+        let s = t[3 * i] as usize;
+        if i == 0 || t[3 * (i - 1)] as usize != s {
+            for r in rows[s..].iter_mut() {
+                *r = i as u32;
+            }
+        }
+        i += 1;
+    }
+    rows
 }

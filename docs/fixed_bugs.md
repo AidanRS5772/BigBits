@@ -47,7 +47,9 @@ guard clamp lost a term that had left `out.len() = N − 1` with no guard at all
 coefficients below the band, and each prime's transform was sized for 2n − 1 coefficients, which
 wraps the product's top columns onto exactly those two. Where 2n − 1 was an NTT size for some primes
 and not others (81, 125, 243, 375, 405, 625, 1125, 1215) the CRT combined residues that disagreed.
-Transforms are sized for 2n + 1 now (`mid_ntt_size`). Test: `test_ntt_mid_mul_exact_size_transform`.
+Transforms are sized for 2n + 1 now (`mid_ntt_size`; since 2026-12-03 one plan of 2n + 1
+coefficients on every prime of the NTT crate's, `mid_ntt_len`, where sizes cannot differ a
+prime). Test: `test_ntt_mid_mul_exact_size_transform`.
 
 **The 16-bit FFT wrong inside its old bounds.** Precision, not arithmetic: `fft_precision.md`. Tests:
 `test_fft_fold_check_catches_wrong_results`, `test_fft_checked_entries_stop_past_their_limits`,

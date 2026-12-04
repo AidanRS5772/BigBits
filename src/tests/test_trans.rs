@@ -5,7 +5,7 @@ use crate::utils::mul::{mul_buf, mul_prim};
 use crate::utils::trans::{
     agm_wins, exp_dyn, exp_dyn_at, exp_dyn_entry, exp_static, exp_static_at, exp_static_entry,
     ln_agm_dyn_at, ln_agm_static_at, ln_dyn, ln_dyn_at, ln_dyn_entry,
-    ln_static, ln_static_at, ln_static_entry, ln_takes_agm, ExpError, LnError,
+    ln_agm_serial, ln_static, ln_static_at, ln_static_entry, ln_takes_agm, ExpError, LnError,
 };
 use crate::utils::CapacityError;
 use crate::tuning::{k, resolved};
@@ -480,9 +480,9 @@ fn test_exp_static_entry() {
     static_entry_at::<64>();
 }
 
-// Wide enough that exp_static_entry gives its chunks their own threads.
+// Wide enough for several chunks, which exp_static_entry sums in turn.
 #[test]
-fn test_exp_static_entry_threaded() {
+fn test_exp_static_entry_several_chunks() {
     for (m, seed) in [(0, 6000), (1, 6001)] {
         let mut x = rand_vec(297, seed);
         if m == 0 {
@@ -524,9 +524,9 @@ fn test_exp_static() {
     exp_static_cases::<64>();
 }
 
-// Wide enough that exp_static_entry gives r's chunks their own threads.
+// Wide enough that r has several chunks, which exp_static_entry sums in turn.
 #[test]
-fn test_exp_static_threaded() {
+fn test_exp_static_several_chunks() {
     for (m, seed) in [(0, 8500), (1, 8501)] {
         let mut x = rand_vec(300, seed);
         if m == 1 {
@@ -1082,10 +1082,10 @@ fn test_ln_static_entry() {
     ln_static_entry_at::<64>();
 }
 
-// Wide enough that ln_static_entry gives its chunks their own threads, which must match
-// the dynamic entry.
+// Wide enough for a chain of several chunks, which ln_static_entry sums in turn and which must
+// match the dynamic entry.
 #[test]
-fn test_ln_static_entry_threaded() {
+fn test_ln_static_entry_several_chunks() {
     for (m, neg, seed) in [(0, false, 14_000), (0, true, 14_001), (1, false, 14_002)] {
         let mut x = rand_vec(297, seed);
         *x.last_mut().unwrap() >>= 1;
@@ -1433,13 +1433,15 @@ fn test_agm_wins_shape() {
 }
 
 // The serial/parallel pair: ln_takes_agm takes the AGM from the serial cutoff on one thread,
-// and on more threads only from there up to the parallel bound.
+// and on more threads only from there up to the parallel bound. ln_agm_serial, ln_static's rule,
+// is the one-thread half whatever the machine.
 #[test]
 fn test_ln_takes_agm_reads_the_bound_for_its_threads() {
     let a = k::ln::dyn_sqrt_a();
     let (o, x) = (200, rand_vec(201, 27_090));
     for (cut, until) in [(64, 0), (64, 200), (64, 201), (64, 1 << 20), (201, 1 << 20), (200, 201)] {
         assert_eq!(ln_takes_agm(&x, 2, o, (a, cut, until), 1), o >= cut, "cut {cut}, 1 thread");
+        assert_eq!(ln_agm_serial(&x, 2, o, (a, cut)), o >= cut, "cut {cut}, the static rule");
         for threads in [2, 4, 64] {
             assert_eq!(ln_takes_agm(&x, 2, o, (a, cut, until), threads), o >= cut && o < until, "{cut}..{until}, {threads} threads");
         }
@@ -1455,11 +1457,10 @@ fn test_ln_dyn_dispatch_by_threads() {
     let knobs = (k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs(), k::ln::dyn_agm_par_until());
     assert!(ln_takes_agm(&x, 2, o, knobs, 1));
     assert_eq!(ln_takes_agm(&x, 2, o, knobs, 2), o < k::ln::dyn_agm_par_until());
-    let static_knobs = (k::ln::static_sqrt_a(), k::ln::static_agm_limbs(), k::ln::static_agm_par_until());
+    // ln_static's rule reads no thread count: the AGM from its cutoff.
     let so = k::ln::static_agm_limbs() + 8;
     let sx = rand_vec(so + 1, 27_101);
-    assert!(ln_takes_agm(&sx, 2, so, static_knobs, 1));
-    assert_eq!(ln_takes_agm(&sx, 2, so, static_knobs, 8), so < k::ln::static_agm_par_until());
+    assert!(ln_agm_serial(&sx, 2, so, (k::ln::static_sqrt_a(), k::ln::static_agm_limbs())));
     let run = |threads: usize| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         pool.install(|| {
@@ -1535,4 +1536,34 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
         r => r,
     };
     check_ln_full(&y, m, l, &static_agm);
+}
+
+// Exp's tail bound is m s and a lower bound on log2 m! made with fmath's quick log2: it is
+// never over log2 m! (the quick log2 errs under, and Stirling's form has half a bit to spare),
+// under it by less than two bits and what the 16 bits lose, (m + 1/2) 1.6e-5, and it never
+// falls, so the term count's search finds the fewest terms its bound allows. Under
+// EXP_LOG2_FACTS terms tail_bits reads the bound from a table made at compile time, which
+// must be the function as it runs here: held each side of the table's end.
+#[test]
+fn test_exp_tail_bound_is_under_the_factorial() {
+    use crate::utils::series::EngelSeries;
+    use crate::utils::trans::{exp_log2_fact, Exp, EXP_LOG2_FACTS};
+    assert!(EXP_LOG2_FACTS < 3000, "the loop below crosses the table's end");
+    let (mut log2_fact, mut last) = (0.0f64, 0);
+    for m in 1..300_000u64 {
+        log2_fact += (m as f64).log2();
+        let bound = exp_log2_fact(std::hint::black_box(m));
+        let gap = log2_fact - bound as f64;
+        assert!(gap >= 0.0 && gap < 2.0 + (m as f64 + 0.5) * 1.6e-5, "m = {m}: {bound} for {log2_fact}");
+        assert!(bound >= last, "the bound falls at m = {m}");
+        last = bound;
+        if m < 3000 || m % 997 == 0 {
+            for s in [0, 1, 16, 64, 1000] {
+                assert_eq!(<Exp as EngelSeries>::tail_bits(m + 1, s), m * s as u64 + bound, "m = {m}, s = {s}");
+            }
+        }
+    }
+    // No term past the first: the series' own bound, 2^(1 - s).
+    assert_eq!(<Exp as EngelSeries>::tail_bits(1, 16), 15);
+    assert_eq!(<Exp as EngelSeries>::tail_bits(0, 16), 15);
 }

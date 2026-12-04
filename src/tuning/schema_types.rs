@@ -86,7 +86,6 @@ pub enum Kind {
 pub enum Threads {
     One,
     Pool,
-    Cpus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

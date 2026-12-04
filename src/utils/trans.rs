@@ -1,23 +1,34 @@
 use crate::utils::consts::consts::{
-    ln2_dyn, ln2_static_unguarded, pi_dyn, pi_static, shifted, static_jobs, LN2_LIMBS,
+    ln2_static_unguarded, pi_static, shifted, LN2_LIMBS,
 };
-use crate::utils::div::{div_dyn, div_rem_dyn, div_rem_static, div_static};
+#[cfg(feature = "std")]
+use crate::utils::consts::consts::{ln2_dyn, pi_dyn};
+use crate::utils::div::{div_rem_static, div_static};
+#[cfg(feature = "std")]
+use crate::utils::div::{div_dyn, div_rem_dyn};
 use crate::utils::mul::{
-    batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_mul_static, hi_sqr_dyn,
-    hi_sqr_static, mul_prim2, sqr_dyn, sqr_static, Coef, Form, HI_MUL_GUARD_LIMBS,
+    batch_floored, batch_out_lens, hi_mul_static,
+    hi_sqr_static, mul_prim2, sqr_static, Coef, Form, HI_MUL_GUARD_LIMBS,
 };
+#[cfg(feature = "std")]
+use crate::utils::mul::{batch_mul_dyn, hi_mul_dyn, hi_sqr_dyn, sqr_dyn};
 use crate::utils::series::{
-    bit_len, bits, join2, ratio_to_fraction_dyn, ratio_to_fraction_static, series_eval_dyn,
-    series_eval_static, static_split_stack, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries,
-    Series,
+    bit_len, bits, ratio_to_fraction_static,
+    series_eval_static, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series,
 };
-use crate::utils::sqrt::{sqrt_approx_dyn, sqrt_approx_static};
+#[cfg(feature = "std")]
+use crate::utils::series::{join2, ratio_to_fraction_dyn, series_eval_dyn};
+use crate::utils::sqrt::sqrt_approx_static;
+#[cfg(feature = "std")]
+use crate::utils::sqrt::sqrt_approx_dyn;
 use crate::utils::theta_plan::{ThetaPlan, ThetaPlans, MAX_VALUES};
 use crate::utils::utils::{
     add_buf, add_prim, buf_len, cmp_buf, inc_buf, shl_buf, shr_buf, split_sh, sub_buf, twos_comp,
 };
 use crate::tuning::k;
-use crate::utils::{section, CapacityError, DynScratch, StaticScratch, THETA_STATIC_SLOTS};
+use crate::utils::{fmath, CapacityError, StaticScratch, THETA_STATIC_SLOTS};
+#[cfg(feature = "std")]
+use crate::utils::{section, DynScratch};
 
 // `$f` called with `$T`, a const generic, set to a usize knob's value `$v`: a const argument in a
 // normal build (where accessors are `const fn`), and in a tune build a match over the knob's valid
@@ -40,15 +51,16 @@ macro_rules! knob_generic {
         r
     }};
 }
+use core::cmp::Ordering;
+use core::f64::consts::LOG2_E;
+use core::fmt;
+#[cfg(feature = "std")]
 use rayon::prelude::*;
-use std::cmp::Ordering;
-use std::f64::consts::{LOG2_E, PI};
-use std::sync::{Condvar, Mutex, PoisonError};
-use std::{fmt, panic, thread};
+#[cfg(feature = "std")]
+use std::sync::{Mutex, PoisonError};
 
 const GUARD_LIMBS: usize = 1;
 const EXP_RED_GUARD_BITS: u8 = 58;
-const MAX_PAR_CHUNKS: usize = 64;
 
 // mul, hi_mul and div; sqr and hi_sqr; sqrt (radicand as scratch, root).
 type BinOp = fn(&[u64], &[u64], &mut [u64]) -> u64;
@@ -87,7 +99,7 @@ macro_rules! capacity_error {
             }
         }
 
-        impl std::error::Error for $t {}
+        impl core::error::Error for $t {}
     };
 }
 
@@ -99,18 +111,47 @@ fn capacity<const N: usize>(min_n: usize) -> Result<(), CapacityError> {
 }
 
 pub struct Exp;
+
+// A lower bound on log2 m!, m >= 1: Stirling's, less half a bit, read with fmath's quick log2.
+// That log2 is never over the true one but by rounding, so this is a bound whatever its 16
+// bits are worth, and the half bit (0.72 under Stirling's own lower bound) holds the rounding
+// to 10^13 terms. What the 16 bits cost is (m + 1/2) 1.6e-5 of a bit, under one to 60,000
+// terms: now and then a term more than the fewest.
+pub(crate) const fn exp_log2_fact(m: u64) -> u64 {
+    let c = (LOG2_E - fmath::LOG2_PI - 1.0) * 0.5;
+    let mf = m as f64;
+    ((mf + 0.5) * fmath::log2(mf) - mf * LOG2_E - c) as u64
+}
+
+// exp_log2_fact under this many terms, made at compile time: a term count asks the bound at
+// every step of its search (26 times an exp of 2 limbs, 70 one of 30), and a load is cheaper
+// there than any logarithm (5% of an exp of 2 limbs). Past it an exp is long.
+pub(crate) const EXP_LOG2_FACTS: usize = 1024;
+static EXP_LOG2_FACT: [u16; EXP_LOG2_FACTS] = {
+    let mut table = [0; EXP_LOG2_FACTS];
+    let mut m = 1;
+    while m < EXP_LOG2_FACTS {
+        let bound = exp_log2_fact(m as u64);
+        assert!(bound <= u16::MAX as u64);
+        table[m] = bound as u16;
+        m += 1;
+    }
+    table
+};
+
 impl EngelSeries for Exp {
     const START: u64 = 1;
-    // e^y - 1 < 2^(1 - s) for y <= 2^-s; from n >= 2 the tail is at most y^(n - 1) / (n - 1)!,
-    // with Stirling's log2 less half a bit.
+    // e^y - 1 < 2^(1 - s) for y <= 2^-s; from n >= 2 the tail is at most y^(n - 1) / (n - 1)!.
     fn tail_bits(n: u64, s: i64) -> u64 {
         let s = s.max(0) as u64;
         match n.checked_sub(1) {
             None | Some(0) => s.saturating_sub(1),
             Some(m) => {
-                let c = (LOG2_E - PI.log2() - 1.0) * 0.5;
-                let mf = m as f64;
-                let log2_fact = ((mf + 0.5) * mf.log2() - mf * LOG2_E - c) as u64;
+                let log2_fact = if m < EXP_LOG2_FACTS as u64 {
+                    EXP_LOG2_FACT[m as usize] as u64
+                } else {
+                    exp_log2_fact(m)
+                };
                 m.saturating_mul(s).saturating_add(log2_fact)
             }
         }
@@ -221,12 +262,12 @@ impl Frame {
 fn chunk_width(s: u64, end: u64, min: &mut u64) -> u64 {
     (s & !1)
         .max(2)
-        .max(std::mem::take(min))
+        .max(core::mem::take(min))
         .min(end.saturating_sub(s))
 }
 
 fn exp_chunks(mut s: u64, end: u64, mut min: u64) -> impl Iterator<Item = (u64, u64)> {
-    std::iter::from_fn(move || {
+    core::iter::from_fn(move || {
         let width = chunk_width(s, end, &mut min);
         (width != 0).then(|| {
             s += width;
@@ -246,15 +287,10 @@ fn exp_frame(x: &[u64], m: u64, o: usize) -> (u64, u64, Frame, u64) {
     (e, s, f, end)
 }
 
-// Whether n chunks of v limbs go parallel: on rayon, or on a scoped thread each.
-fn chunks_par(n: usize, v: usize, work: usize, rayon: bool) -> bool {
-    n >= 2
-        && n * v >= work
-        && if rayon {
-            rayon::current_num_threads() > 1
-        } else {
-            n <= MAX_PAR_CHUNKS && thread::available_parallelism().is_ok_and(|p| p.get() > 1)
-        }
+// Whether a dynamic entry sums n chunks of v limbs side by side on the pool.
+#[cfg(feature = "std")]
+fn chunks_par(n: usize, v: usize, work: usize) -> bool {
+    n >= 2 && n * v >= work && rayon::current_num_threads() > 1
 }
 
 // x's chunk [s, s + width) into out as an odd r with its bit offset k, or None when it's 0.
@@ -291,8 +327,10 @@ trait Eval {
     }
 }
 
+#[cfg(feature = "std")]
 struct DynEval;
 
+#[cfg(feature = "std")]
 impl Eval for DynEval {
     fn eval<C: Series>(ctx: &C, out: &mut [u64]) {
         series_eval_dyn(ctx, out);
@@ -318,6 +356,7 @@ fn exp_series<V: Eval>(r: &[u64], k: u64, w: usize, out: &mut [u64]) -> usize {
     }
 }
 
+#[cfg(feature = "std")]
 fn for_each_slot<T: Sync>(
     par: bool,
     items: &[T],
@@ -344,6 +383,7 @@ fn exp_combine(a: &mut [u64], b: &[u64], z: usize, c: &mut [u64], hi_mul: BinOp)
     }
 }
 
+#[cfg(feature = "std")]
 pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     let (e, s, f, end) = exp_frame(x, m, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
@@ -353,12 +393,12 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     let [a, c, mut rs] = scratch.get_splits([v, v + 1, chunks().map(|(_, wd)| slot(wd)).sum()]);
     let mut parts = Vec::new();
     for (s, width) in chunks() {
-        let (r, rest) = std::mem::take(&mut rs).split_at_mut(slot(width));
+        let (r, rest) = core::mem::take(&mut rs).split_at_mut(slot(width));
         rs = rest;
         parts.extend(chunk_bits(x, e, s, width, r));
     }
 
-    let par = chunks_par(parts.len(), v, k::exp::dyn_chunk_par_work(), true);
+    let par = chunks_par(parts.len(), v, k::exp::dyn_chunk_par_work());
     let zeros = |r: &[u64], k| match r {
         [1] => Engel::<Exp>::new(k).zeros(),
         _ => Hyper::<Exp>::new(r, k).expect(EXP_CHUNK).zeros(),
@@ -390,7 +430,8 @@ fn exp_sqr(o: usize, j: u64) -> usize {
 
 // X = n ln 2 + r by one division, then e^r = (1 + u)^(2^j) with u = e^(r 2^-j) - 1 from the
 // entry. xr holds o + 3 limbs, l2 and t at least o + 2 and o + 1. The squares run only when l2
-// also holds fs + 1 and t fs + 3, and the entry would sum r's chunks serially.
+// also holds fs + 1 and t fs + 3, and the entry would sum r's chunks in turn: `par` says whether
+// it would go side by side for r, under rz zero limbs, at o limbs (never, for a static entry).
 fn exp_reduced(
     x: &[u64],
     m: i64,
@@ -400,7 +441,7 @@ fn exp_reduced(
     ln2: fn(&mut [u64]),
     div_rem: fn(&mut [u64], &[u64], &mut [u64]) -> u64,
     exp_entry: fn(&[u64], u64, &mut [u64]) -> u64,
-    (min, work, rayon): (u64, usize, bool),
+    par: fn(&[u64], u64, usize) -> bool,
     hi_sqr: UnOp,
 ) -> Result<u64, ExpError> {
     let (len, o) = (buf_len(x), out.len());
@@ -442,11 +483,7 @@ fn exp_reduced(
         let lead = 64 * rz as u64 + xr[rl - 1].leading_zeros() as u64;
         let mut j = sqr_bits.saturating_sub(lead);
         let mut fs = exp_sqr(o, j);
-        let parallel = || {
-            let (_, s, fr, end) = exp_frame(&xr[..rl], rz as u64, o);
-            chunks_par(exp_chunks(s + 1, end, min).count(), fr.v, work, rayon)
-        };
-        if j > 0 && (fs + 1 > l2.len() || fs + 3 > t.len() || parallel()) {
+        if j > 0 && (fs + 1 > l2.len() || fs + 3 > t.len() || par(&xr[..rl], rz as u64, o)) {
             (j, fs) = (0, o);
         }
         // r 2^-j exactly: r moves up 64 - jb bits into xr[f], under jl more zero limbs.
@@ -491,10 +528,12 @@ fn exp_reduced(
 // top limb is worth 2^(64m) and x[0] is worth 2^(64(m + 1 - x.len())). So m = 0 is X in
 // [0, 2^64), and m = -1 a full-precision X in [0, 1); m = -(x.len()) puts X a limb below an
 // out of x's length, where e^X is 1 to every limb.
+#[cfg(feature = "std")]
 pub fn exp_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<u64, ExpError> {
     exp_dyn_at(x, m, out, k::exp::dyn_sqr_bits())
 }
 
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u64, ExpError> {
     let o = out.len();
@@ -510,9 +549,17 @@ pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u
         ln2_dyn,
         div_rem_dyn,
         exp_dyn_entry,
-        (k::exp::dyn_chunk_min_bits(), k::exp::dyn_chunk_par_work(), true),
+        exp_dyn_par,
         hi_sqr_dyn,
     )
+}
+
+// Whether exp_dyn_entry sums the chunks of r, under rz zero limbs, side by side at o limbs.
+#[cfg(feature = "std")]
+fn exp_dyn_par(r: &[u64], rz: u64, o: usize) -> bool {
+    let (_, s, f, end) = exp_frame(r, rz, o);
+    let chunks = exp_chunks(s + 1, end, k::exp::dyn_chunk_min_bits()).count();
+    chunks_par(chunks, f.v, k::exp::dyn_chunk_par_work())
 }
 
 #[inline(never)]
@@ -544,17 +591,14 @@ pub fn exp_static_entry<const N: usize>(
     // SAFETY: the top series writes a's low limbs and the rest is zeroed below; exp_combine writes
     // c before reading it.
     let [a, c] = unsafe { scratch.get_splits([v, N]) };
-    let chunks = || exp_chunks(s + 1, end, k::exp::static_chunk_min_bits());
-    let chunk = |(s, width)| exp_chunk_static::<N>(x, e, s, width, w);
-    let par = chunks_par(chunks().count(), v, k::exp::static_chunk_par_work(), false);
-    // The caller sums the top bit's series while the chunks run.
-    static_jobs::<N, MAX_PAR_CHUNKS, _, _, _>(par, chunks().map(|ch| move || chunk(ch)), |bs| {
-        let top = exp_series::<StaticEval<N>>(&[1], s + 1, w, a);
-        a[top..].fill(0);
-        for (b, bl) in bs.flatten() {
+    // The top bit's series, then each chunk's in turn.
+    let top = exp_series::<StaticEval<N>>(&[1], s + 1, w, a);
+    a[top..].fill(0);
+    for (s, width) in exp_chunks(s + 1, end, k::exp::static_chunk_min_bits()) {
+        if let Some((b, bl)) = exp_chunk_static::<N>(x, e, s, width, w) {
             exp_combine(a, &b[..bl], z, c, hi_mul_static::<N>);
         }
-    });
+    }
     Ok(f.out(a, false, out))
 }
 
@@ -583,7 +627,7 @@ pub fn exp_static_at<const N: usize>(
         |l2| ln2_static_unguarded::<N>(l2).expect("exp_static checks N"),
         div_rem_static::<N>,
         |x, m, t| exp_static_entry::<N>(x, m, t).expect("exp_static checks N"),
-        (k::exp::static_chunk_min_bits(), k::exp::static_chunk_par_work(), false),
+        |_, _, _| false,
         hi_sqr_static::<N>,
     )
 }
@@ -611,6 +655,7 @@ fn pair_shr_static<const N: usize>(
 }
 
 // a b_0 and a b_1 as one batch reads them: two products with a in common.
+#[cfg(feature = "std")]
 pub(crate) const PAIR: [Form<3>; 2] = [
     Form::zero().with::<0, 1>(Coef::ONE),
     Form::zero().with::<0, 2>(Coef::ONE),
@@ -621,6 +666,7 @@ pub(crate) const PAIR: [Form<3>; 2] = [
 // shift's whole limbs up, which is all mul_shr reads of it, and like hi_mul's never above the
 // product's own. Under the floor, mul_shr twice: the dispatcher's entry would cost more than
 // the products.
+#[cfg(feature = "std")]
 pub(crate) fn pair_shr_dyn(
     a: &[u64],
     b: [&[u64]; 2],
@@ -629,7 +675,7 @@ pub(crate) fn pair_shr_dyn(
 ) -> [usize; 2] {
     let full = b.map(|b| a.len() + b.len());
     // What is left of each product above its shift's limbs: none of one, and it is zero.
-    let kept: [usize; 2] = std::array::from_fn(|i| full[i].saturating_sub(split_sh(sh[i]).0));
+    let kept: [usize; 2] = core::array::from_fn(|i| full[i].saturating_sub(split_sh(sh[i]).0));
     let longest = a.len().max(b[0].len()).max(b[1].len());
     let none = a.is_empty() || b[0].is_empty() || b[1].is_empty() || kept.contains(&0);
     if none || batch_floored(longest, 2, 5) {
@@ -944,6 +990,7 @@ fn ln_tail(
     buf_len(&out[..tl])
 }
 
+#[cfg(feature = "std")]
 pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let (f, _, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
@@ -965,7 +1012,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
         }
     });
 
-    let par = chunks_par(chunks.len(), v, k::ln::dyn_chunk_par_work(), true);
+    let par = chunks_par(chunks.len(), v, k::ln::dyn_chunk_par_work());
     let mut results = DynScratch::acquire();
     let mut bs = results.get_split_vec(chunks.iter().map(|_| v + 1));
     let (nb, db) = (&*nb, &*db);
@@ -1011,7 +1058,7 @@ pub fn ln_static_entry<const N: usize>(
     out: &mut [u64],
 ) -> Result<u64, CapacityError> {
     capacity::<N>(out.len() + 3)?;
-    let (f, lo, end) = ln_frame(x, m, neg, out.len());
+    let (f, _, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let mut scratch = StaticScratch::<N, 6>::new();
     // SAFETY: ln_init writes nb and db, acc is zeroed below, and the chain writes qn, qd and qq
@@ -1020,68 +1067,27 @@ pub fn ln_static_entry<const N: usize>(
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
     acc.fill(0);
 
-    // Chunks start at lo + 3 at the earliest, after the top one.
-    let chunks = exp_chunks(lo + 3, end, k::ln::static_chunk_min_bits()).count() + 1;
     let ops = (pair_shr_static::<N> as PairShr, div_static::<N> as BinOp);
-    // The chain, adding each 2a and any series sum returns, then the tail into qq.
-    let mut chain =
-        |acc: &mut [u64],
-         carry: &mut bool,
-         sum: &mut dyn FnMut(&[u64], u64, LnChunk) -> Option<([u64; N], usize)>| {
-            let bufs = [&mut *qn, &mut *qd, &mut *qq];
-            let min = k::ln::static_chunk_min_bits();
-            let sl = ln_chain((&mut *nb, &mut *db), z, end, min, bufs, ops, |a, k, a2| {
-                *carry |= add_buf(acc, a2);
-                if let Some((b, bl)) = ln_chunk(a, k, w).and_then(|c| sum(a, k, c)) {
-                    *carry |= add_buf(acc, &b[..bl]);
-                }
-            });
-            ln_tail(nb, db, sl, (w, v), &mut *qq, ratio_to_fraction_static::<N>)
-        };
-    let mut carry = false;
-    let tl = if chunks_par(chunks, v, k::ln::static_chunk_par_work(), false) {
-        thread::scope(|sc| {
-            let mut hs: [_; MAX_PAR_CHUNKS] = std::array::from_fn(|_| None);
-            let (mut nh, mut top) = (0, None);
-            let tl = chain(acc, &mut carry, &mut |a, k, c| {
-                let (mut ac, al) = ([0; N], a.len());
-                ac[..al].copy_from_slice(a);
-                let job = move || ln_chunk_static::<N>(&ac[..al], k, c, v);
-                // The caller's thread sums the top chunk once the chain is done.
-                if top.is_none() {
-                    top = Some(job);
-                    return None;
-                }
-                if nh < MAX_PAR_CHUNKS {
-                    let builder = thread::Builder::new().stack_size(static_split_stack(N));
-                    if let Ok(h) = builder.spawn_scoped(sc, job) {
-                        hs[nh] = Some(h);
-                        nh += 1;
-                        return None;
-                    }
-                }
-                Some(job())
-            });
-            let joined = hs.into_iter().flatten();
-            let rest = joined.map(|h| h.join().unwrap_or_else(|e| panic::resume_unwind(e)));
-            for (b, bl) in top.map(|job| job()).into_iter().chain(rest) {
-                carry |= add_buf(acc, &b[..bl]);
-            }
-            tl
-        })
-    } else {
-        chain(acc, &mut carry, &mut |a, k, c| {
-            Some(ln_chunk_static::<N>(a, k, c, v))
-        })
-    };
+    let (min, mut carry) = (k::ln::static_chunk_min_bits(), false);
+    // The chain, adding each 2a and its chunk's series as it comes, then the tail into qq.
+    let bufs = [&mut *qn, &mut *qd, &mut *qq];
+    let sl = ln_chain((&mut *nb, &mut *db), z, end, min, bufs, ops, |a, k, a2| {
+        carry |= add_buf(acc, a2);
+        if let Some(c) = ln_chunk(a, k, w) {
+            let (b, bl) = ln_chunk_static::<N>(a, k, c, v);
+            carry |= add_buf(acc, &b[..bl]);
+        }
+    });
+    let tl = ln_tail(nb, db, sl, (w, v), &mut *qq, ratio_to_fraction_static::<N>);
     carry |= add_buf(acc, &qq[..tl]);
     Ok(f.out(acc, carry, out))
 }
 
 // j = floor(A log2(64 o)) square roots, less u's lead bits near 1, and the fraction limbs they
 // keep: the entry's window below δ_y's top limb when e = 0, or the absolute frame and j's shift.
+// Any j is sound (the frame follows it), so the logarithm's last bits only move a boundary.
 fn ln_sqrt(o: usize, sqrt_a: f64, e0: bool, lead: u64) -> (u64, usize) {
-    let j = ((sqrt_a * (64.0 * o as f64).log2()).max(0.0) as u64).saturating_sub(lead);
+    let j = ((sqrt_a * fmath::log2(64.0 * o as f64)).max(0.0) as u64).saturating_sub(lead);
     let fl = if e0 {
         ((lead + j) / 64) as usize + o + 5
     } else {
@@ -1213,11 +1219,18 @@ fn ln2_combine(
     (top as i64 - 1 - f as i64, neg)
 }
 
-// Whether ln_dyn (or ln_static, with its CPUs and knobs) takes the AGM for X at o limbs on
-// `threads` threads: agm_wins from the cutoff `ln.<dyn|static>_agm_limbs`, measured on one
-// thread, and on two or more threads only below `ln.<dyn|static>_agm_par_until`, measured on
-// the pool. The series' chunks split across threads and the AGM's steps don't, so there the
-// series takes over again once it is large enough to split: the serial/parallel pair.
+// Whether the AGM takes X at o limbs on one thread: agm_wins from the cutoff
+// `ln.<dyn|static>_agm_limbs`, measured on one thread. ln_static's whole rule, as static code is
+// one thread's.
+pub(crate) fn ln_agm_serial(x: &[u64], m: i64, o: usize, (sqrt_a, cut): (f64, usize)) -> bool {
+    o >= cut && LnNorm::new(x, m).is_some_and(|n| agm_wins(o, n.lead(), n.cancels(), sqrt_a, cut))
+}
+
+// Whether ln_dyn takes the AGM for X at o limbs on a pool of `threads`: ln_agm_serial, and on two
+// or more threads only below `ln.dyn_agm_par_until`, measured on the pool. The series' chunks
+// split across threads and the AGM's steps don't, so there the series takes over again once it
+// is large enough to split: the serial/parallel pair.
+#[cfg(feature = "std")]
 pub(crate) fn ln_takes_agm(
     x: &[u64],
     m: i64,
@@ -1225,12 +1238,11 @@ pub(crate) fn ln_takes_agm(
     (sqrt_a, cut, par_until): (f64, usize, usize),
     threads: usize,
 ) -> bool {
-    o >= cut
-        && (threads <= 1 || o < par_until)
-        && LnNorm::new(x, m).is_some_and(|n| agm_wins(o, n.lead(), n.cancels(), sqrt_a, cut))
+    (threads <= 1 || o < par_until) && ln_agm_serial(x, m, o, (sqrt_a, cut))
 }
 
 // The theta–AGM logarithm where ln_takes_agm picks it on the current rayon pool, else the series.
+#[cfg(feature = "std")]
 pub fn ln_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<(i64, bool), LnError> {
     let o = out.len();
     let knobs = (k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs(), k::ln::dyn_agm_par_until());
@@ -1248,6 +1260,7 @@ pub fn ln_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<(i64, bool), LnError
     ln_dyn_at(x, m, out, k::ln::dyn_sqrt_a())
 }
 
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64, bool), LnError> {
     let o = out.len();
@@ -1271,8 +1284,7 @@ pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64
     )
 }
 
-// The series needs N >= o + 4; the AGM runs where ln_takes_agm picks it on the machine's CPUs
-// (which the static series' threads use, like theta's) and N holds its frame.
+// The series needs N >= o + 4; the AGM runs where ln_agm_serial picks it and N holds its frame.
 pub fn ln_static<const N: usize>(
     x: &[u64],
     m: i64,
@@ -1280,13 +1292,7 @@ pub fn ln_static<const N: usize>(
 ) -> Result<(i64, bool), LnError> {
     capacity::<N>(out.len() + 4)?;
     let o = out.len();
-    let knobs = (
-        k::ln::static_sqrt_a(),
-        k::ln::static_agm_limbs(),
-        k::ln::static_agm_par_until(),
-    );
-    let cpus = thread::available_parallelism().map_or(1, |c| c.get());
-    if ln_takes_agm(x, m, o, knobs, cpus) {
+    if ln_agm_serial(x, m, o, (k::ln::static_sqrt_a(), k::ln::static_agm_limbs())) {
         // T over ln.static_agm_terms' valid range: the plans that fit THETA_STATIC_SLOTS.
         let r = knob_generic!(k::ln::static_agm_terms(); [0 1 2 3 4 5 6 7 8 9];
             T => ln_agm_static_at::<N, T>(x, m, out));
@@ -1386,7 +1392,8 @@ impl ThetaSchedule {
 // shortest-path plan, threaded or in order; both give the same bits. Levels runs a plan a level
 // a batch (dynamic only: Theta::levels), whose products are the batch's windows and can be a
 // unit off the ops' own in a last limb. Auto takes the levels where it would run its plan in
-// order and the frame is past the batch dispatcher's floor.
+// order and the frame is past the batch dispatcher's floor. Static theta runs in order whatever
+// the mode, Auto on the least-work plan.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThetaMode {
@@ -1396,8 +1403,10 @@ pub enum ThetaMode {
     Levels { parallel: bool },
 }
 
-// T's plan for g-limb frames, and its workers when threaded (at least 2 when forced): the gate
-// takes the parallel plan from cutoff limbs if it fits, threaded on two or more workers.
+// Dynamic theta's plan of T for g-limb frames, and its workers when threaded (at least 2 when
+// forced): the gate takes the parallel plan from cutoff limbs if it fits, threaded on two or more
+// workers.
+#[cfg(feature = "std")]
 fn theta_plan<const T: usize>(
     mode: ThetaMode,
     g: usize,
@@ -1521,7 +1530,7 @@ impl<'a> Theta<'a> {
         let mut e = [0u64; MAX_VALUES];
         for v in (0..p.values).filter(|&v| w[v] > 0) {
             let (o, d) = (p.op[v], p.slot[v] as usize);
-            let out = std::mem::take(&mut slots[d]);
+            let out = core::mem::take(&mut slots[d]);
             if v == 0 {
                 self.value(0, (&[], 0), (&[], 0), out);
             } else {
@@ -1537,6 +1546,7 @@ impl<'a> Theta<'a> {
 }
 
 // The most ops of a level that one batch takes (Theta::levels).
+#[cfg(feature = "std")]
 const LEVEL_OPS: usize = 4;
 
 impl Theta<'_> {
@@ -1547,6 +1557,7 @@ impl Theta<'_> {
     // it, and so is a group under the dispatcher's floor; any other group of two to LEVEL_OPS is
     // a batch of that many outputs, no wider than it needs (the dispatcher's entry walks its
     // forms' grid).
+    #[cfg(feature = "std")]
     fn levels(&self, vals: &mut [&mut [u64]], acc: &mut Acc) {
         let (p, w) = (self.p, &self.w);
         let mut e = [0u64; MAX_VALUES];
@@ -1574,7 +1585,7 @@ impl Theta<'_> {
             // another, up to LEVEL_OPS.
             let mut taken = [false; MAX_VALUES];
             for i in 0..n {
-                if std::mem::replace(&mut taken[i], true) {
+                if core::mem::replace(&mut taken[i], true) {
                     continue;
                 }
                 let (mut group, mut len, mut grew) = ([ops[i]; LEVEL_OPS], 1, true);
@@ -1595,7 +1606,7 @@ impl Theta<'_> {
                     (true, _) => {
                         for &v in &group[..len] {
                             let (a, b) = (p.op[v].a as usize, p.op[v].b as usize);
-                            let out = std::mem::take(&mut vals[v]);
+                            let out = core::mem::take(&mut vals[v]);
                             e[v] = self.value(v, (&vals[a][..w[a]], e[a]), (&vals[b][..w[b]], e[b]), out);
                             vals[v] = out;
                         }
@@ -1614,6 +1625,7 @@ impl Theta<'_> {
     // O ops of one level as one batch over the values they read (I = 2 O holds them): each output
     // a window of its value's width, each input whole, which the batch cuts once to what its
     // widest reader needs. A value is then shifted to its top bit, as `value` leaves it.
+    #[cfg(feature = "std")]
     fn level_batch<const I: usize, const O: usize>(
         &self,
         ops: &[usize],
@@ -1634,8 +1646,8 @@ impl Theta<'_> {
             });
             form.set(ia, ib, Coef::ONE);
         }
-        let mut outs: [&mut [u64]; O] = std::array::from_fn(|k| std::mem::take(&mut vals[ops[k]]));
-        let inputs: [&[u64]; I] = std::array::from_fn(|i| match i < used {
+        let mut outs: [&mut [u64]; O] = core::array::from_fn(|k| core::mem::take(&mut vals[ops[k]]));
+        let inputs: [&[u64]; I] = core::array::from_fn(|i| match i < used {
             true => &vals[ins[i]][..w[ins[i]]],
             false => &[][..],
         });
@@ -1658,22 +1670,26 @@ impl Theta<'_> {
 
 // The dataflow's equal slots. SAFETY: each running op owns its output slot, starts only after its
 // operands completed under the scheduler's lock, and a slot frees only after its last reader.
+#[cfg(feature = "std")]
 struct SlotPool {
     base: *mut u64,
     len: usize,
 }
 
+#[cfg(feature = "std")]
 unsafe impl Sync for SlotPool {}
 
+#[cfg(feature = "std")]
 impl SlotPool {
     // SAFETY: see SlotPool; slot i must be one the pool was built with room for.
     #[allow(clippy::mut_from_ref)]
     unsafe fn get(&self, i: u8) -> &mut [u64] {
-        std::slice::from_raw_parts_mut(self.base.add(i as usize * self.len), self.len)
+        core::slice::from_raw_parts_mut(self.base.add(i as usize * self.len), self.len)
     }
 }
 
 // An op ready to run: value v into slot out, from its operands' slots and exponents.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 struct Job {
     v: u8,
@@ -1682,6 +1698,7 @@ struct Job {
     b: (u8, u64),
 }
 
+#[cfg(feature = "std")]
 impl Job {
     fn run(self, t: &Theta, pool: &SlotPool) -> u64 {
         let w = |v: u8| t.w[v as usize];
@@ -1703,6 +1720,7 @@ impl Job {
 // Ops dispatch in plan order once their operands are done and a slot is free: with none running,
 // the live values are the in-order ones, so a pool of the plan's slots never stalls. [head, next)
 // is dispatched, not yet taken; a value's readers include its own sum.
+#[cfg(feature = "std")]
 struct Flow<'a> {
     next: usize,
     head: usize,
@@ -1713,10 +1731,10 @@ struct Flow<'a> {
     exp: [u64; MAX_VALUES],
     free: [u8; MAX_VALUES],
     nfree: usize,
-    failed: bool,
     acc: Acc<'a>,
 }
 
+#[cfg(feature = "std")]
 impl<'a> Flow<'a> {
     fn new(t: &Theta, slots: usize, acc: Acc<'a>) -> Self {
         let mut f = Flow {
@@ -1727,9 +1745,8 @@ impl<'a> Flow<'a> {
             readers: [0; MAX_VALUES],
             slot: [0; MAX_VALUES],
             exp: [0; MAX_VALUES],
-            free: std::array::from_fn(|i| i as u8),
+            free: core::array::from_fn(|i| i as u8),
             nfree: slots,
-            failed: false,
             acc,
         };
         for v in (0..t.p.values).filter(|&v| t.w[v] > 0) {
@@ -1809,11 +1826,13 @@ impl<'a> Flow<'a> {
     }
 }
 
+#[cfg(feature = "std")]
 fn lock<'m, T>(m: &'m Mutex<T>) -> std::sync::MutexGuard<'m, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // The dataflow on rayon: each finished op dispatches and spawns its successors in one scope.
+#[cfg(feature = "std")]
 fn theta_flow_dyn(t: &Theta, pool: &SlotPool, flow: &Mutex<Flow>) {
     fn spawn<'s>(sc: &rayon::Scope<'s>, t: &'s Theta, pool: &'s SlotPool, flow: &'s Mutex<Flow>) {
         let mut f = lock(flow);
@@ -1829,55 +1848,15 @@ fn theta_flow_dyn(t: &Theta, pool: &SlotPool, flow: &Mutex<Flow>) {
     rayon::scope(|sc| spawn(sc, t, pool, flow));
 }
 
-// The dataflow on scoped threads (the caller and workers - 1 more), waiting on a condvar for ops.
-fn theta_flow_static<const N: usize>(
-    t: &Theta,
-    pool: &SlotPool,
-    flow: &Mutex<Flow>,
-    workers: usize,
-) {
-    let cv = Condvar::new();
-    let work = || {
-        let mut f = lock(flow);
-        while f.left > 0 && !f.failed {
-            let Some(j) = f.pop(t) else {
-                f = cv.wait(f).unwrap_or_else(PoisonError::into_inner);
-                continue;
-            };
-            drop(f);
-            let r = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                let e = j.run(t, pool);
-                lock(flow).complete(t, pool, j, e);
-            }));
-            f = lock(flow);
-            if let Err(e) = r {
-                f.failed = true;
-                cv.notify_all();
-                drop(f);
-                panic::resume_unwind(e);
-            }
-            cv.notify_all();
-        }
-    };
-    lock(flow).dispatch(t);
-    thread::scope(|sc| {
-        for _ in 1..workers {
-            let b = thread::Builder::new().stack_size(static_split_stack(N));
-            if b.spawn_scoped(sc, &work).is_err() {
-                break;
-            }
-        }
-        work();
-    });
-}
-
 // θ2(q⁴) and θ3(q⁴) for q = x 2^-shift < 1/4 (x trimmed, nonzero), θ3 over k = 1..T and θ2 over
 // k = 0..T: th3 = θ3 2^(64 (th3.len() - 1)), th2 = θ2 2^(64 (th2.len() + z)), each at most a unit
 // low. Returns z = (l - 2) / 64, l = shift - bits(x).
+#[cfg(feature = "std")]
 pub fn theta_dyn<const T: usize>(x: &[u64], shift: u64, th2: &mut [u64], th3: &mut [u64]) -> usize {
     theta_dyn_at::<T>(x, shift, th2, th3, ThetaMode::Auto)
 }
 
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn theta_dyn_at<const T: usize>(
     x: &[u64],
@@ -1948,7 +1927,8 @@ pub fn theta_dyn_at<const T: usize>(
 }
 
 // Needs N >= max(th2.len() + 2, th3.len() + 1), checked before any input, and T's least-work plan
-// to fit THETA_STATIC_SLOTS (a compile-time check).
+// to fit THETA_STATIC_SLOTS (a compile-time check). On the thread it is called on, as all static
+// code: the least-work plan, in order.
 pub fn theta_static<const N: usize, const T: usize>(
     x: &[u64],
     shift: u64,
@@ -1975,9 +1955,14 @@ pub fn theta_static_at<const N: usize, const T: usize>(
     capacity::<N>((th2.len() + 2).max(th3.len() + 1))?;
     let fits = const { ThetaPlans::<T>::PARALLEL.slots <= THETA_STATIC_SLOTS };
     let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
-    let cpus = thread::available_parallelism().map_or(1, |c| c.get());
-    let g = s.g2.max(s.g3);
-    let (p, workers) = theta_plan::<T>(mode, g, k::theta::static_par_limbs(), fits, cpus);
+    // A forced shortest-path plan runs in order too, to the same bits.
+    let p = match mode {
+        ThetaMode::Parallel { .. } | ThetaMode::Levels { parallel: true } => {
+            assert!(fits, "theta's parallel plan doesn't fit its slots");
+            const { &ThetaPlans::<T>::PARALLEL }
+        }
+        _ => const { &ThetaPlans::<T>::SERIAL },
+    };
     let t = Theta::new(s, p, x, (hi_mul_static::<N>, hi_sqr_static::<N>));
     let (mut arena, mut accs) =
         (StaticScratch::<N, THETA_STATIC_SLOTS>::new(), StaticScratch::<N, 3>::new());
@@ -1986,26 +1971,7 @@ pub fn theta_static_at<const N: usize, const T: usize>(
     let mut acc: Acc = unsafe { accs.rows() };
     acc[0].fill(0);
     acc[1].fill(0);
-    match workers {
-        Some(k) => {
-            // Slots of q's width, as many as the arena holds past the plan's.
-            let wq = t.w[0];
-            let k = k.min(THETA_STATIC_SLOTS * N / wq - p.slots + 1);
-            let pool = SlotPool {
-                // SAFETY: as above, a slot is written before it is read.
-                base: unsafe { arena.get(THETA_STATIC_SLOTS * N) }.as_mut_ptr(),
-                len: wq,
-            };
-            let flow = Mutex::new(Flow::new(
-                &t,
-                p.slots + k - 1,
-                acc.each_mut().map(|a| &mut **a),
-            ));
-            theta_flow_static::<N>(&t, &pool, &flow, k);
-        }
-        // SAFETY: as above.
-        None => t.serial(&mut unsafe { arena.rows() }, &mut acc),
-    }
+    t.serial(&mut unsafe { arena.rows() }, &mut acc);
     Ok(t.out(th2, th3, &acc))
 }
 
@@ -2161,7 +2127,7 @@ fn agm_tail(
                 place(&mut nxt[..ol], i);
             }
             cl = buf_len(&nxt[..ol]);
-            std::mem::swap(&mut cur, &mut nxt);
+            core::mem::swap(&mut cur, &mut nxt);
         }
     }
     // V = ε H 2^(64 we + t) = ε / 4 + ε W, in u.
@@ -2252,12 +2218,14 @@ fn agm_core(
 }
 
 // AGM(a, b) at out's scale: the tail from agm.dyn_tail_terms terms.
+#[cfg(feature = "std")]
 pub fn agm_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
     agm_dyn_at(a, b, k::agm::dyn_tail_terms(), out);
 }
 
 // agm_dyn with the tail from at most max_terms terms (any cap past AGM_TAIL's 19 acts as 19),
 // returning (roots, tail terms).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn agm_dyn_at(a: &[u64], b: &[u64], max_terms: usize, out: &mut [u64]) -> (usize, usize) {
     let l = out.len();
@@ -2336,14 +2304,15 @@ pub(crate) fn agm_wins(
         return false;
     };
     let series = |p: f64, lam: f64| {
-        let j0 = (sqrt_a * p.log2()).max(1.0);
-        (p / lam.max(j0)).log2().max(0.0).powi(2)
+        let j0 = (sqrt_a * fmath::log2(p)).max(1.0);
+        let rounds = fmath::log2(p / lam.max(j0)).max(0.0);
+        rounds * rounds
     };
     let ps = 64.0 * cutoff as f64;
     let (p, lam) = (64.0 * o as f64, lead as f64);
     let w = if cancels { lam } else { 0.0 };
     // As ratios, so the cutoff compares equal terms.
-    series(p, lam) / ((1.0 + w / p) * (p + w).log2()) >= series(ps, 0.0) / ps.log2()
+    series(p, lam) / ((1.0 + w / p) * fmath::log2(p + w)) >= series(ps, 0.0) / fmath::log2(ps)
 }
 
 // (f, k, (l, g)): T's and ln X's f fraction limbs (more past the cancellation for X in [1/2, 2)),
@@ -2387,6 +2356,7 @@ fn agm_first_static<const N: usize>(th2: &[u64], th3: &mut [u64], b1: &mut [u64]
 }
 
 // θ2 θ3 and θ2² + θ3² as one batch reads them.
+#[cfg(feature = "std")]
 pub(crate) const AGM_FIRST: [Form<2>; 2] = [
     Form::zero().with::<0, 1>(Coef::ONE),
     Form::zero().with::<0, 0>(Coef::ONE).with::<1, 1>(Coef::ONE),
@@ -2396,6 +2366,7 @@ pub(crate) const AGM_FIRST: [Form<2>; 2] = [
 // inputs, four transforms where the two products take six, each a window from limb g up: θ2 θ3,
 // and θ2² + θ3², whose half is a1 with no θ2 + θ3 to form and nothing to take off. Each is
 // within a unit under its value. Under the floor, the two products.
+#[cfg(feature = "std")]
 pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
     let g = b1.len();
     if th2.is_empty() || batch_floored(th3.len(), 3, 4) {
@@ -2468,6 +2439,7 @@ fn ln_agm_core(
 }
 
 // ln_dyn through the theta–AGM logarithm with T theta terms.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn ln_agm_dyn_at<const T: usize>(
     x: &[u64],

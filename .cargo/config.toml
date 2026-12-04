@@ -1,6 +1,8 @@
 [alias]
 tune = "run --release --features tune --example tune --"
 bench-utils = "bench --features _bench_internals --bench utils_bench"
+# tests/no_std.rs against the build without std; scripts/no_std.sh is the whole check.
+no-std = "test --no-default-features --test no_std"
 
 [env]
 # This machine's own tuning file: `cargo tune tune` writes it, build.rs layers it over the target's

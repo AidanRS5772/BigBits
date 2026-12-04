@@ -6,7 +6,7 @@ use big_bits::utils::consts::consts::{ln2_dyn, pi_dyn};
 use big_bits::utils::mul::{
     batch_mul_dyn, fft_batch_mul, mul_buf, ntt_batch_mul_dyn, ntt_entry_dyn, Coef, Form,
 };
-use big_bits::utils::series::{bin_split_tree_at, Node, SplitCutoffs};
+use big_bits::utils::series::{bin_split_tree_at, pool_fork, Node, SplitCutoffs};
 use big_bits::utils::trans::exp_dyn_entry;
 use big_bits::utils::{in_section, set_threads, ThreadsError};
 use std::thread::{self, ThreadId};
@@ -33,7 +33,13 @@ struct Seen {
 
 impl Node for Seen {
     type Ctx = ();
-    const PARALLEL: bool = true;
+    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+    where
+        L: FnOnce() -> Self + Send,
+        R: FnOnce() -> Self + Send,
+    {
+        pool_fork(cut, limbs, terms, l, r)
+    }
     fn leaf_limbs() -> u64 {
         0
     }

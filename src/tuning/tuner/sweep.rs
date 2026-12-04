@@ -2,8 +2,9 @@
 //! least measured time lost. `cutoff_sweep` is a two-sided crossover; `param_sweep` an algorithm
 //! parameter with no sides (the candidate that loses least against the best at each size).
 //! Sweeps of whole algorithms take a fixed number of samples twice and are judged by whether
-//! both measurements support the choice, not by their samples' spread. `floor_sweep_whole` is the
-//! one sweep that doesn't take the least loss: the largest size up to which one side never loses.
+//! both measurements support the choice, not by their samples' spread. Two sweeps don't take the
+//! least loss: `floor_sweep_whole`, the largest size up to which one side never loses, and
+//! `roof_sweep_whole`, the least from which the other never does, in any of several readings.
 //! The tie band: a sweep keeps the knob's previous value unless another loses less by more than
 //! the level's eps (`keep_or_take`): where a knob hardly matters, its best value follows noise.
 
@@ -323,6 +324,75 @@ pub fn floor_sweep_whole(level: Level, path: &'static str, sizes: &[usize], prob
     let evidence = format!(
         "floor sweep {}-{}, {} sizes: the largest size up to which the lower side is never more than {:.1}% slower, on the least of two measurements ({} and {} on each alone); measured time lost mean {:.2}%, worst {:.1}%",
         sizes[0], sizes[sizes.len() - 1], sizes.len(), 100.0 * level.eps(), under(&runs[0]), under(&runs[1]), 100.0 * mean, 100.0 * worst
+    );
+    Tuned { key: key_of(path), value: Value::Int(value as u64), evidence }
+}
+
+/// Size i's (lower, upper) times under reading r of k, from t[2 (i k + r)] and the next, less the
+/// reading's harness: a fixed wait the probe makes itself, which may be many times the work
+/// (`less_harness`'s floor would hide both sides behind it).
+fn roof_pair(sizes: &[usize], k: usize, harness: &dyn Fn(usize, usize) -> f64, t: &[f64], i: usize, r: usize) -> (f64, f64) {
+    let (j, off) = (2 * (i * k + r), harness(sizes[i], r));
+    ((t[j] - off).max(1.0), (t[j + 1] - off).max(1.0))
+}
+
+/// `roof_sweep_whole`'s rule on timings: one past the last of `sizes` at which the upper side is
+/// slower than the lower by more than `eps` in any of `k` readings, and the first size where it
+/// never is.
+pub fn roof(sizes: &[usize], k: usize, harness: &dyn Fn(usize, usize) -> f64, t: &[f64], eps: f64) -> usize {
+    let loses = |i: usize| {
+        (0..k).any(|r| {
+            let (lower, upper) = roof_pair(sizes, k, harness, t, i, r);
+            upper > (1.0 + eps) * lower
+        })
+    };
+    (0..sizes.len()).rev().find(|&i| loses(i)).map_or(sizes[0], |i| sizes[i] + 1)
+}
+
+/// A floor under the upper of two whole-algorithm code paths over ascending `sizes`: the least
+/// value from which the upper side is never slower than the lower by more than the tie band, in
+/// any of `readings` (the ways of timing the two), each on the least of two measurements. A cut
+/// that loses least may lose at a size or in a reading to gain in others; from this floor up
+/// nothing is lost in any. For a knob whose upper side has a cost the lower never pays (a pool
+/// that may be asleep). `probes(size, reading, pass)` gives the lower and the upper side, and
+/// `harness(size, reading)` the ns of a probe's call that are not the work's.
+pub fn roof_sweep_whole(
+    level: Level,
+    path: &'static str,
+    sizes: &[usize],
+    readings: &[&str],
+    harness: &dyn Fn(usize, usize) -> f64,
+    probes: &dyn Fn(usize, usize, usize) -> [Probe<'static>; 2],
+) -> Tuned {
+    let k = readings.len();
+    let build = |pass: usize| -> Vec<Probe<'static>> { sizes.iter().flat_map(|&n| (0..k).flat_map(move |r| probes(n, r, pass))).collect() };
+    let (runs, least) = measure_twice(level, &build);
+    let at = |t: &[f64], i: usize, r: usize| roof_pair(sizes, k, harness, t, i, r);
+    let roof = |t: &[f64]| roof(sizes, k, harness, t, level.eps());
+    let value = roof(&least);
+    let top = sizes[sizes.len() - 1];
+    let edge = if value > top { " (past the sweep's top: the upper side lost there)" } else { "" };
+    if value > top {
+        EDGES.fetch_add(1, Ordering::Relaxed);
+    }
+    // What the floor leaves on the table: the upper side's gain at the sizes under it, by reading.
+    let left: Vec<String> = (0..k)
+        .map(|r| {
+            let under: Vec<f64> = (0..sizes.len()).filter(|&i| sizes[i] < value).map(|i| at(&least, i, r)).map(|(lower, upper)| (lower / upper - 1.0).max(0.0)).collect();
+            let mean = if under.is_empty() { 0.0 } else { under.iter().sum::<f64>() / under.len() as f64 };
+            format!("{} {:.1}%", readings[r], 100.0 * mean)
+        })
+        .collect();
+    let evidence = format!(
+        "floor sweep {}-{}, {} sizes, {} readings: the least value from which the upper side is never more than {:.1}% slower in any, on the least of two measurements ({} and {} on each alone){edge}; the upper side's mean gain left under it: {}",
+        sizes[0],
+        top,
+        sizes.len(),
+        k,
+        100.0 * level.eps(),
+        roof(&runs[0]),
+        roof(&runs[1]),
+        left.join(", ")
     );
     Tuned { key: key_of(path), value: Value::Int(value as u64), evidence }
 }

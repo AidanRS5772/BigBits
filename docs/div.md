@@ -151,7 +151,14 @@ overrides it for forced timings).
 (`div.static_div_*`, `div.static_div_rem_*`) picks; when it picks BZ, or the shape can't enter NR,
 they call Knuth up to `div.bz` and BZ above. Each reads its knobs once into a `DivCutoffs`
 (`DivCutoffs::static_div()`, `static_div_rem()`), so `div_alg_dispatch` is a pure predicate. Static
-BZ's top block uses `use_bz_for_top_block` with `div.bz_top_padded_cost_scale`.
+BZ's top block uses `use_bz_for_top_block` with `div.bz_top_padded_cost_scale`: a 2/1 block's
+work (`bz_2_1_cost`) against Knuth's on the top block, the block's work in the form of the tier
+`mul_static` runs d × d on (`mul::static_dispatch_at`: d², `div.bz_2_1_school_to_karatsuba`·d^1.585
+or `div.bz_2_1_karatsuba_to_fft`·d·log2²d). Until 2026-12-03 it classed d × d by `mul_dyn`'s
+dispatcher, which a static build does not hold and `mul_static` never ran; the three static
+values were swept under that classing and are stale with the other static knobs
+(`tuning_implementation.md`, "Static code without std"). The models' logarithms and powers are
+`utils/fmath.rs`'s, on `core`.
 
 **Reciprocals** depend only on R: Knuth up to `div.dyn_rcp_knuth_nr` / `div.static_rcp_knuth_nr`,
 NR above. There is no BZ reciprocal.

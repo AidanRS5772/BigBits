@@ -5,7 +5,7 @@ that takes scratch writes a limb before it reads it.
 
 ## `DynScratch` (the dynamic path)
 
-A thread-local pool of `Vec<u64>`. `DynScratch::acquire()` pops one (or starts an empty one) and
+With the `std` feature only: static code names it nowhere. A thread-local pool of `Vec<u64>`. `DynScratch::acquire()` pops one (or starts an empty one) and
 its `Drop` pushes it back. `get(n)` grows the vector with zeros when it is too short and otherwise
 returns it as its last user left it. `get_splits([a, b, …])` cuts consecutive buffers from one
 vector; `get_split_vec(sizes)` does the same for a count known at run time. Named `ScratchGuard`
@@ -24,8 +24,8 @@ let [work, err] = unsafe { scratch.get_splits([len, len + 1]) };
 - **The guard is the storage.** A slice it hands out borrows it, so it lives no longer than the
   guard, and the guard has no `Drop`: the frame frees the limbs. Declare it in the function whose
   frame should hold them. A function that would otherwise be inlined into a caller holding its own
-  guards keeps `#[inline(never)]` (`static_convolution`, `hi_mul_shifted`, the series leaves,
-  `ntt_batch_static` and its primes' shares).
+  guards keeps `#[inline(never)]` (`ntt_static`, `ntt_mid_static`, `hi_mul_shifted`, the series
+  leaves, `ntt_batch_static`).
 - **`get(n)`, `get_splits([…])`, `rows()`** mirror `DynScratch`, so a static function reads like
   its dynamic twin. `rows()` is K buffers of N limbs. Each call hands out unspecified contents;
   nothing survives from one call to the next.
@@ -80,28 +80,29 @@ inline asm, so reading each converted body is the control for those.
 |---|---|---|
 | `karatsuba_entry_static` | `<N, 2>` | `find_karatsuba_scratch` asks under 2N for a product that fits N (about 1.8N near l = 3s); `karatsuba_mul` takes schoolbook where scratch runs short |
 | `karatsuba_sqr_entry_static` | `<N, 1, 192>` | N plus about three limbs a level; schoolbook past it |
-| static NTT, residues and each convolution | `<N, 4, 8>` | a transform size is at most 15/13 of its target for every prime (worst 13 → 15, checked to 2^33), so three sizes, or twiddles + operand + transform scratch, stay under 3.5N + 8 |
+| `ntt_static` (products and squares) | `NttScratch<N>`: 16 N + 512 limbs on x86-64, 16 N + 256 on AArch64 | the NTT crate's lines: a product's twiddle tables and its scratch are each within SLOPE·(la + lb)/2 + EXTRA words (`Product::TABLE_SLOPE`, `SCRATCH_SLOPE` and their `EXTRA`s, 16 and 248 or 120), and la + lb ≤ N + 1. The plan writes an exactly sized output itself (a row and a limb were held for it until the crate's `ce3e1e2`). The crate proves the lines at every length when it is built, and `test_static_ntt_guards_hold_every_product` asks its plans at every length to N |
+| `ntt_mid_static` | `NttMidScratch<N>`: 18 N + 648 limbs on x86-64, 18 N + 392 on AArch64 | the tables, two spectra and the band of a plan of N + 8 coefficients by the lines (`SpectrumPlan::TABLE_SLOPE32`, `SPECTRUM_SLOPE32`): a short operand of N / 2 + 3 limbs. Longer ones run while the plan's own lengths fit (`static_mid_ntt_lens`, to about 0.73 N), schoolbook past that |
 | `bz_div_core_static` | `<N, 1>`, `<N, 2>` or `<N, 4>` | by shape, each in its own frame (`bz_div_core_on`): dlen limbs of 2/1 scratch; with the padded top block 4·dlen, which fits 2N to a divisor of N / 2 limbs and 4N past it |
 | `nr_quo_est_static` | `<N, 6, 64>` | the dynamic twin's eleven buffers: at most 12h + 38 limbs with 2h + 1 ≤ N |
 | `nr_rcp_attempt_static` | `<N, 4, 16>` | work N + 2, the divisor window N + 3, two bands capped at N, the seed |
 | `rect_static_m` | `<N, RECT_MAX_M>` and `<N, 3>` | the powers, and Horner's three buffers |
 | `theta_static_at` | `<N, THETA_STATIC_SLOTS>` and `<N, 3>` | the plan's slots, and the two sums with a temporary |
-| `ntt_batch_static` (I inputs, O outputs) | `<N, I>`, `<N, O, 0, 4>` and `<N, 2>` | the shifted operands' copies; the three primes' residues an output, three sizes of at most 15/13 of N each; and the working sum (an output and four limbs) |
-| `ntt_batch_static_prime` | `<N, I, 0, 2>` and `<N, 3>` | a spectrum an input at a size of up to 15/13 of N; and the table with the transforms' scratch, at most 4/5 of a size (`ntt_batch_static_fits` checks all three, and `test_static_batch_guards_hold_every_span` that they hold every span within N) |
+| `ntt_batch_static` (I inputs, O outputs) | `<N, I>`, `NttBatchTables<N>` (8 N + 248 on x86-64, 8 N + 120 on AArch64), I + 1 of `NttBatchSpectrum<N>` (4 N + 124, 4 N + 60), `<N, 3>` and `<N, 2>` | the shifted operands' copies; the plan's twiddle tables and a spectrum by the crate's lines for a span within N, a spectrum an input and one for an output's terms; an output's coefficients; and the working sum (an output and four limbs). `test_static_batch_guards_hold_every_span` asks the plans at every span within N |
 | `batch_terms_static` | `<N>` | a product that no output takes whole |
 
 Everything else is one N-limb row for each array it replaced.
 
-**Rows by a count that is a parameter.** The static batch's buffers number its inputs and its
-outputs, so its guards take those as K (`StaticScratch<N, I>`, `rows()`), which a bare const
-parameter can be. Its transforms pass N, as a product's do, and I spectra at 15/13 of N are
-more than I rows: they are two copies of I rows (C = 2). The batch wrapped such a transform
-inside N until the guard had C (`mul.md`, "The NTT engines").
+**Rows by a count that is a parameter.** The static batch's copies number its inputs, so that
+guard takes I as K (`StaticScratch<N, I>`, `rows()`), which a bare const parameter can be. Its
+spectra number them too, each longer than a row: they are an array of I guards
+(`[NttBatchSpectrum<N>; I]`). Until 2026-12-03 they were C copies of the K rows, which nothing
+uses now; the parameter stays on the guard. (The batch wrapped a transform past N inside N
+until the guard had C: `mul.md`, "The NTT engines".)
 
 **A route's guards stay out of its dispatcher's frame.** `batch_mul_static` goes term by term
 under its cutoff, and with the NTT batch inlined into it every such call probed that route's
 (I + 4·O + 2)·N limbs: a², a b, b² of 40 limbs at N = 4200 took 0.89 of that time once
-`ntt_batch_static` had a frame of its own.
+`ntt_batch_static` had a frame of its own (its frame is (5·I + 17)·N limbs since 2026-12-03).
 
 **Pick K by shape where the largest shape is rare.** A guard's frame is its full K·N + E limbs
 whatever the request, so a function that needs 4N for one shape and N for the rest holds 4N on
@@ -110,29 +111,78 @@ so a division with no padded top block holds N limbs there and only a long divis
 
 ### Stack depth
 
-The smallest stack that runs each entry on one worker, in buffers of N limbs, at N = 16600.
-Measured 2026-11-17 by a probe that runs the entry on a one-thread rayon pool of a given stack
-size and searches for the size where it stops overflowing; "before" is the tree with zeroed
-`[u64; N]` arrays. The products and squares read the same multiples at N = 4200; the entries built
-on them read lower there, where their inner products are below the NTT (BZ 5.9 N from 7.8 N, NR
-17.1 N from 21.0 N, the root 4.9 N from 5.9 N).
+**A static entry's whole depth is on the stack it is called on.** Nothing runs on a helper
+thread (`parallel.md`, "Without std"; until 2026-12-03 exp's and ln's chunks, theta's ops and
+the constants' shares each had a thread and a stack of their own), so what an entry takes is
+part of its contract for a caller that sets its own stacks: a target with no operating system,
+or a thread spawned with a size.
 
-| Entry (operands) | Before | After |
-|---|---|---|
-| `karatsuba_entry_static` (N/2 × N/2) | 3.0 N | 2.0 N |
-| `karatsuba_sqr_entry_static` (N/2) | 2.0 N | 1.0 N |
-| `ntt_entry_static` (N/2 × N/2), `ntt_mid_mul_static` (short N/2) | 12.0 N | 8.0 N |
-| `ntt_sqr_entry_static` (N/2) | 14.1 N | 8.0 N |
-| `hi_mul_static` (N × N into N: the split path) | 14.1 N | 12.1 N |
-| `div_prepared_static`, BZ (N / N/2) | 16.0 N | 14.1 N |
-| `div_rem_prepared_static`, BZ | 14.1 N | 12.0 N |
-| `div_prepared_static` and `div_rem_prepared_static`, NR | 23.1 N | 21.1 N |
-| `rcp_static` (N into N) | 19.0 N | 16.0 N |
-| `sqrt_static` (N to N/2) | 21.0 N | 17.0 N |
+The stack each entry takes in buffers of N limbs, as a multiple of N limbs (8 N bytes).
+x86-64, a release build under the crate's profile (fat LTO), measured 2026-12-03: the entry
+runs on a fresh thread of a 3 GiB stack, and the deepest page of that stack the kernel then
+holds (`mincore`) is where it reached. Checked against real overflows twice: `mul_static` at
+N = 8192 reads 1.22 MB, runs on a stack of 1.24 MB and overflows on 1.20; the batch reads 1.84,
+runs on 1.88 and overflows on 1.80. The probe is not in the tree. Operands: products of N / 2
+by N / 2 limbs; a middle product's short operand N / 2; `hi_mul_static` N by N into N; the
+batch a², a b, b² of N / 2 limbs; N / (N / 2) divisions; a reciprocal of N limbs to N; a root
+of N limbs; the series, exp and ln to N − 8 limbs; theta, the AGM and the constants to N − 4.
 
-No entry needs more than it did. `exp_static` and `ln_static` are unchanged (19 N and 74 N at
-N = 4200): their depth is the series' nodes, which are values. At N = 16600 both overflow a thread
-the library spawns itself, before and after (`CLAUDE.md`, "Known issues").
+| Entry | N = 1100 | 4200 | 8192 | 16600 |
+|---|---|---|---|---|
+| `karatsuba_entry_static` | 1.9 | 2.1 | 2.0 | 2.0 |
+| `mul_static` | 1.9 | 2.1 | 18.6 | 18.3 |
+| `sqr_static` | 0.9 | 1.0 | 17.6 | 17.3 |
+| `ntt_entry_static`, `ntt_sqr_entry_static` | 20.0 | 17.1 | 16.6 | 16.3 |
+| `ntt_mid_mul_static` | 25.6 | 20.0 | 19.0 | 18.5 |
+| `mid_mul_static` | 0 | 20.0 | 19.0 | 18.5 |
+| `hi_mul_static` | 4.2 | 4.0 | 20.6 | 20.3 |
+| `batch_mul_static<N, 2, 3>` | 3.3 | 29.0 | 28.1 | 27.5 |
+| `ntt_batch_mul_static<N, 2, 3>` | 34.4 | 29.0 | 28.0 | 27.5 |
+| `div_static` | 10.7 | 6.1 | 28.1 | 29.3 |
+| `div_rem_static` | 4.2 | 4.0 | 28.1 | 29.3 |
+| `div_prepared_static`, BZ | 6.1 | 6.1 | 6.0 | 22.3 |
+| `div_rem_prepared_static`, BZ | 4.2 | 4.0 | 4.0 | 20.3 |
+| `div_prepared_static`, `div_rem_prepared_static`, NR | 10.7 | 29.0 | 28.1 | 29.3 |
+| `rcp_static` | 8.4 | 24.0 | 23.0 | 24.3 |
+| `sqrt_static` | 5.1 | 5.0 | 5.0 | 27.5 |
+| `series_eval_static`, Hyper (`Exp`, a 3-limb x) | 12.1 | 12.1 | 86.0 | 95.0 |
+| `series_eval_static`, BBP (`ATanh`) | 4.2 | 29.9 | 36.0 | 42.0 |
+| `theta_static<N, 6>` | 15.4 | 15.1 | 31.6 | 31.3 |
+| `agm_static` | 15.8 | 31.0 | 33.1 | 34.3 |
+| `ln_agm_static_at<N, 6>` (N / 2 − 16 limbs) | 20.0 | 77.0 | 86.1 | 104.0 |
+| `ln2_static` | 36.8 | 49.0 | 55.0 | 61.0 |
+| `pi_static` | 64.2 | 91.1 | 100.1 | 109.0 |
+| `exp_static` | 79.1 | 96.9 | 106.1 | 115.0 |
+| `ln_static` | 81.9 | 100.0 | 109.1 | 118.0 |
+
+- **What a caller provides.** For exp and ln about 120 N limbs, a kilobyte a limb of N: 0.72 MB
+  at N = 1100, 3.4 MB at 4200, 7.2 MB at 8192, 15.7 MB at 16600. For π and ln 2 past their
+  tables 110 N and 61 N. For everything else 35 N. A main thread's usual 8 MiB holds every
+  entry to N = 8192; a spawned thread's default 2 MiB holds exp and ln to about N = 2500 and
+  the products, divisions and roots to about N = 8192 (the batch at N = 8192 has 0.25 MB to
+  spare).
+- **Where a row jumps, an inner product took the NTT**, whose guard is 16 N limbs
+  (`mul_static` between 4200 and 8192; BZ and the root past 8192; the Hyper series, whose
+  merges' high products split, between 4200 and 8192). The rows follow the tuning for that
+  reason: these are the schema's defaults.
+- **A deeper tree, not a wider frame, is what grows with N** in the series, exp, ln and the
+  constants: a static node is a value of two or three N-limb arrays, and a tree holds one for
+  each level above the leaf it is on.
+- **Debug builds take two to three times as much**: exp and ln 198 N and 209 N at N = 1100
+  (1.74 and 1.84 MB, inside a test thread's 2 MiB by a quarter of a megabyte) and 245 N and
+  255 N at 4200 (8.2 and 8.6 MB, past a main thread's 8 MiB); `pi_static` 170 N and 241 N; an
+  NTT product 53 N at 1100 and 26 N at 4200. The suite's large static tests run on a thread
+  with a stack of their own for that reason (`tests/no_std.rs`'s `on_stack`).
+- **N = 16600.** `exp_static` at 16592 limbs, `ln_static_at` and `ln_agm_static_at::<16600, 6>`
+  at 16384 take 15.3, 15.7 and 15.0 MB, and run on a stack that holds them. They overflowed
+  the forks' worker stacks before (`CLAUDE.md`'s known issue until 2026-12-03, never
+  investigated): the need is the caller's to meet now.
+
+Before these: uninitialised scratch (2026-11-17) took 1 N to 4 N off each entry against zeroed
+`[u64; N]` arrays, and the NTT crate's plans (2026-12-03) put a product's frame at 16 N limbs
+where the first NTT's two came to 8 N, and a middle product's at 18 N: the crate holds five or
+six primes' tables and residues at once, where each of the three 63-bit primes was held in
+turn. At N = 8192 a product read 12.2 N on the first NTT and a middle product 8.2 N.
 
 ### What the guard did not lift
 

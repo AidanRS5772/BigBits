@@ -6,11 +6,21 @@
 //! change between calls (never while a library call runs); code that needs a knob in a const
 //! context reads `resolved::`, and only tests may: `src/utils` always reads accessors.
 //! Doc-hidden and unstable until Phase 3.
+//!
+//! Without the `std` feature this module is the accessors, the resolved constants, `table` and
+//! `hash` alone (static code reads the first three): the schema, the file format and the
+//! resolver are the build script's and the tools', and need the heap. build.rs includes those
+//! files by path and is compiled with the package's features, so none of them can hold a
+//! `cfg(feature)`: the fence is here, on the `mod` lines, and `table` and `hash` stay on `core`.
 
+#[cfg(feature = "std")]
 pub mod file;
 pub mod hash;
+#[cfg(feature = "std")]
 pub mod resolve;
+#[cfg(feature = "std")]
 pub mod schema;
+#[cfg(feature = "std")]
 pub mod schema_types;
 pub mod table;
 #[cfg(feature = "tune")]
@@ -18,26 +28,32 @@ pub mod tuner;
 
 include!(concat!(env!("OUT_DIR"), "/tuning.rs"));
 
+#[cfg(feature = "std")]
 pub use resolve::Value;
+#[cfg(feature = "std")]
 use schema_types::{Knob, Section};
 
 /// The schema every knob is declared in.
+#[cfg(feature = "std")]
 pub fn schema() -> &'static [Section] {
     schema::SCHEMA
 }
 
 /// `path`'s index in schema order (the order of `PATHS` and of the live cells).
+#[cfg(feature = "std")]
 pub fn index(path: &str) -> Option<usize> {
     PATHS.iter().position(|p| *p == path)
 }
 
 /// The declaration of the knob at `path` (`section.name`).
+#[cfg(feature = "std")]
 pub fn knob(path: &str) -> Option<&'static Knob> {
     let (s, k) = path.split_once('.')?;
     schema::SCHEMA.iter().find(|x| x.name == s)?.knobs.iter().find(|x| x.name == k)
 }
 
 /// A knob's current value: the resolved value in a normal build, the live one in a tune build.
+#[cfg(feature = "std")]
 pub fn get(path: &str) -> Option<Value> {
     let (i, k) = (index(path)?, knob(path)?);
     if TABLE_OF[i] != usize::MAX {
@@ -49,7 +65,7 @@ pub fn get(path: &str) -> Option<Value> {
     Some(Value::from_bits(k.ty, cell_bits(i)))
 }
 
-#[cfg(not(feature = "tune"))]
+#[cfg(all(feature = "std", not(feature = "tune")))]
 fn net_now(j: usize) -> &'static [f32] {
     NET_INIT[j]
 }
@@ -65,10 +81,10 @@ fn net_now(j: usize) -> &'static [f32] {
 pub fn net_cell(j: usize) -> &'static [f32] {
     // SAFETY: every pointer stored in NET_CELLS points at a `&'static [f32]` that is never freed
     // (NET_INIT's entries, or a leaked one from `prepare`).
-    unsafe { *NET_CELLS[j].load(std::sync::atomic::Ordering::Acquire) }
+    unsafe { *NET_CELLS[j].load(core::sync::atomic::Ordering::Acquire) }
 }
 
-#[cfg(not(feature = "tune"))]
+#[cfg(all(feature = "std", not(feature = "tune")))]
 fn table_now(j: usize) -> &'static [u32] {
     TABLE_INIT[j].t
 }
@@ -84,20 +100,21 @@ fn table_now(j: usize) -> &'static [u32] {
 pub fn table_cell(j: usize) -> &'static table::Table2 {
     // SAFETY: every pointer stored in TABLE_CELLS points at a `Table2` that is never freed
     // (TABLE_INIT's entries, or a leaked one from `prepare`).
-    unsafe { &*TABLE_CELLS[j].load(std::sync::atomic::Ordering::Acquire) }
+    unsafe { &*TABLE_CELLS[j].load(core::sync::atomic::Ordering::Acquire) }
 }
 
-#[cfg(not(feature = "tune"))]
+#[cfg(all(feature = "std", not(feature = "tune")))]
 fn cell_bits(i: usize) -> u64 {
     RESOLVED_BITS[i]
 }
 
 #[cfg(feature = "tune")]
 fn cell_bits(i: usize) -> u64 {
-    CELLS[i].load(std::sync::atomic::Ordering::Relaxed)
+    CELLS[i].load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Every knob's current value as `path=value` entries joined by `;`, the form `apply` reads.
+#[cfg(feature = "std")]
 pub fn spec() -> String {
     PATHS
         .iter()
@@ -106,14 +123,16 @@ pub fn spec() -> String {
         .join(";")
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum KnobError {
     Unknown(String),
     Invalid { path: String, msg: String },
 }
 
-impl std::fmt::Display for KnobError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+#[cfg(feature = "std")]
+impl core::fmt::Display for KnobError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             KnobError::Unknown(p) => write!(f, "no knob `{p}`"),
             KnobError::Invalid { path, msg } => write!(f, "`{path}`: {msg}"),
@@ -121,10 +140,12 @@ impl std::fmt::Display for KnobError {
     }
 }
 
-impl std::error::Error for KnobError {}
+#[cfg(feature = "std")]
+impl core::error::Error for KnobError {}
 
 /// Parses `path=value` entries joined by `;` (whitespace around them ignored), each value written
 /// as in a tuning file, into checked values.
+#[cfg(feature = "std")]
 pub fn parse_spec(spec: &str) -> Result<Vec<(usize, Value)>, KnobError> {
     let mut out = Vec::new();
     for item in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
@@ -167,21 +188,21 @@ pub struct Snapshot(Vec<u64>, Vec<usize>, Vec<usize>);
 
 #[cfg(feature = "tune")]
 pub fn snapshot() -> Snapshot {
-    let tables = TABLE_CELLS.iter().map(|c| c.load(std::sync::atomic::Ordering::Acquire) as usize).collect();
-    let nets = NET_CELLS.iter().map(|c| c.load(std::sync::atomic::Ordering::Acquire) as usize).collect();
+    let tables = TABLE_CELLS.iter().map(|c| c.load(core::sync::atomic::Ordering::Acquire) as usize).collect();
+    let nets = NET_CELLS.iter().map(|c| c.load(core::sync::atomic::Ordering::Acquire) as usize).collect();
     Snapshot((0..NKNOBS).map(cell_bits).collect(), tables, nets)
 }
 
 #[cfg(feature = "tune")]
 pub fn restore(s: &Snapshot) {
     for (c, &b) in CELLS.iter().zip(&s.0) {
-        c.store(b, std::sync::atomic::Ordering::Relaxed);
+        c.store(b, core::sync::atomic::Ordering::Relaxed);
     }
     for (c, &p) in TABLE_CELLS.iter().zip(&s.1) {
-        c.store(p as *mut table::Table2, std::sync::atomic::Ordering::Release);
+        c.store(p as *mut table::Table2, core::sync::atomic::Ordering::Release);
     }
     for (c, &p) in NET_CELLS.iter().zip(&s.2) {
-        c.store(p as *mut &'static [f32], std::sync::atomic::Ordering::Release);
+        c.store(p as *mut &'static [f32], core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -217,7 +238,7 @@ pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
     Ok(match v {
         Value::Table(t) => {
             let two = matches!(k.ty, schema_types::Ty::Table { inputs: 2, .. });
-            let rows = if two { table::row_index(t) } else { Vec::new() };
+            let rows = if two { resolve::row_index(t) } else { Vec::new() };
             Handle::Table(
                 TABLE_OF[i],
                 Box::leak(Box::new(table::Table2 {
@@ -241,8 +262,8 @@ pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
 #[inline]
 pub fn install(h: Handle) {
     match h {
-        Handle::Scalar(i, bits) => CELLS[i].store(bits, std::sync::atomic::Ordering::Relaxed),
-        Handle::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, std::sync::atomic::Ordering::Release),
-        Handle::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, std::sync::atomic::Ordering::Release),
+        Handle::Scalar(i, bits) => CELLS[i].store(bits, core::sync::atomic::Ordering::Relaxed),
+        Handle::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, core::sync::atomic::Ordering::Release),
+        Handle::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, core::sync::atomic::Ordering::Release),
     }
 }

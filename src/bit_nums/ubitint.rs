@@ -2,8 +2,8 @@ use super::traits::{DivRem, FromErr, FromStrErr, LogI, PowI, SmallBuf, Sqr, U};
 use crate::utils::{div::*, mul::*, utils::*};
 use crate::{impl_commutative, impl_commutative_div_rem, impl_commutative_peq_pord};
 use core::fmt;
-use std::ops::*;
-use std::str::FromStr;
+use core::ops::*;
+use core::str::FromStr;
 
 #[derive(Debug, Clone, Default)]
 pub struct UBitInt {
@@ -149,13 +149,13 @@ impl<T: U> PartialEq<T> for UBitInt {
 }
 
 impl PartialOrd for UBitInt {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(cmp_buf(&self.data, &other.data))
     }
 }
 
 impl<T: U> PartialOrd<T> for UBitInt {
-    fn partial_cmp(&self, other: &T) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &T) -> Option<core::cmp::Ordering> {
         Some(cmp_buf(&self.data, &(*other).into()))
     }
 }
@@ -165,7 +165,7 @@ impl_commutative_peq_pord!(UBitInt, u128, u64);
 impl Eq for UBitInt {}
 
 impl Ord for UBitInt {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.partial_cmp(other).unwrap()
     }
 }
@@ -771,7 +771,7 @@ where
     UBitInt: DivRem<T, Q = UBitInt>,
 {
     fn div_assign(&mut self, rhs: T) {
-        *self = std::mem::take(self).div_rem(rhs).0;
+        *self = core::mem::take(self).div_rem(rhs).0;
     }
 }
 

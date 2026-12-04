@@ -1,26 +1,34 @@
-use std::{
-    array, mem, panic,
-    sync::{PoisonError, RwLock},
-    thread,
-};
+use core::mem;
+#[cfg(feature = "std")]
+use std::sync::{PoisonError, RwLock};
 
 use crate::utils::{
     series::{
-        bin_split, bin_split_tree, join2, ratio_to_fraction_dyn, ratio_to_fraction_static,
-        static_split_stack, BBPSeries, Bbp, DynHyperCtx, DynNodeBBP, DynNodeHyper, Hyper, Node,
+        bin_split, bin_split_tree, ratio_to_fraction_static,
+        BBPSeries, Bbp, Hyper, Node,
         Series, Shift, StaticHyperCtx, StaticNodeBBP, StaticNodeHyper, WideHyperSeries,
     },
-    div::div_dyn,
-    mul::{hi_mul_static, mul_dyn, mul_prim},
-    sqrt::{sqrt_approx_dyn, sqrt_approx_static},
+    mul::{hi_mul_static, mul_prim},
+    sqrt::sqrt_approx_static,
     utils::{add_buf, add_mul, buf_len, shl_buf, shr_buf, sub_buf},
-    section, CapacityError, DynScratch, StaticScratch,
+    CapacityError, StaticScratch,
 };
+#[cfg(feature = "std")]
+use crate::utils::{section, DynScratch};
+#[cfg(feature = "std")]
+use crate::utils::div::div_dyn;
+#[cfg(feature = "std")]
+use crate::utils::mul::mul_dyn;
+#[cfg(feature = "std")]
+use crate::utils::series::{join2, ratio_to_fraction_dyn, DynHyperCtx, DynNodeBBP, DynNodeHyper};
+#[cfg(feature = "std")]
+use crate::utils::sqrt::sqrt_approx_dyn;
 use crate::tuning::k;
 
 // Whether a cache extension builds in parallel: new * (cached^2 + half^2) >= cutoff * half^2, in
 // output limbs (`consts.dyn_<ln2|pi>_par` and `_par_half`). Saturating, so every knob value is
 // valid (invariant 1); the same as the plain products wherever those don't overflow.
+#[cfg(feature = "std")]
 fn cache_par(new: u64, cached: u64, cutoff: u64, half: u64) -> bool {
     let half_sq = half.saturating_mul(half);
     new.saturating_mul(cached.saturating_mul(cached).saturating_add(half_sq))
@@ -60,11 +68,13 @@ fn from_table(table: &[u64], out: &mut [u64]) -> bool {
     hit
 }
 
+#[cfg(feature = "std")]
 struct DynCache<T> {
     nodes: T,
     buf: Vec<u64>,
 }
 
+#[cfg(feature = "std")]
 fn cached<T: Default>(
     table: &[u64],
     cache: &RwLock<DynCache<T>>,
@@ -97,35 +107,6 @@ fn cached<T: Default>(
     if work.buf.len() > c.buf.len() {
         *c = work;
     }
-}
-
-// Runs main on the caller with the jobs' results in order. When par, the first K jobs start
-// before main, each on a scoped thread with a static split's stack; the rest, those whose
-// thread can't start, and every job otherwise run on the caller as main reaches them.
-pub(crate) fn static_jobs<const N: usize, const K: usize, J, T, R>(
-    par: bool,
-    jobs: impl IntoIterator<Item = J>,
-    main: impl FnOnce(&mut dyn Iterator<Item = T>) -> R,
-) -> R
-where
-    J: FnOnce() -> T + Send + Copy,
-    T: Send,
-{
-    let mut jobs = jobs.into_iter();
-    if !par {
-        return main(&mut jobs.map(|j| j()));
-    }
-    thread::scope(|sc| {
-        let mut hs: [_; K] = array::from_fn(|_| None);
-        for (h, j) in hs.iter_mut().zip(&mut jobs) {
-            let t = thread::Builder::new().stack_size(static_split_stack(N));
-            *h = Some((j, t.spawn_scoped(sc, j).ok()));
-        }
-        let joined = hs.into_iter().flatten().map(|(j, t)| {
-            t.map_or_else(j, |t| t.join().unwrap_or_else(|e| panic::resume_unwind(e)))
-        });
-        main(&mut joined.chain(jobs.map(|j| j())))
-    })
 }
 
 // $ln(2) = \frac{1}{192} \sum^{\infty}_{n=0}\left(\frac{128}{6n+1} + \frac{8}{6n+3} + \frac{8}{6n+5} + \frac{1}{2n+2}\right) 64^{-n}$
@@ -185,6 +166,7 @@ fn ln2_share(
     finalize(p, &dq[..buf_len(dq)], sh + k - 6 + 64 * cut as i64, t);
 }
 
+#[cfg(feature = "std")]
 pub(crate) type Ln2Nodes = (
     Option<DynNodeBBP<Ln2S<6, 1>>>,
     Option<DynNodeBBP<Ln2S<6, 5>>>,
@@ -194,6 +176,7 @@ pub(crate) type Ln2Nodes = (
 
 // ln 2 at len limbs into buf: the sum of the series' shares, each extending its cached
 // node and finalizing in its own task.
+#[cfg(feature = "std")]
 pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
     fn share<S: BBPSeries>(node: &mut Option<DynNodeBBP<S>>, n: u64, w: (u64, i64), t: &mut [u64]) {
         let s = bin_split_extend(&LN2_CTX, node, 0, n);
@@ -234,6 +217,7 @@ pub(crate) const LN2_LIMBS: usize = LN2_BIN.len() / 8;
 const _: () = assert!(LN2_BIN.len() % 8 == 0, "ln2.bin must hold whole u64 limbs");
 static LN2_TABLE: [u64; LN2_LIMBS] = limbs(LN2_BIN);
 
+#[cfg(feature = "std")]
 pub fn ln2_dyn(out: &mut [u64]) {
     static LN2: RwLock<DynCache<Ln2Nodes>> = RwLock::new(DynCache {
         nodes: (None, None, None, None),
@@ -279,22 +263,19 @@ pub(crate) fn ln2_static_sum<const N: usize>(
 
     let n = ln2_end(len);
     let [w1, w2, w3, w4] = LN2_W;
-    let shares: [&(dyn Fn() -> [u64; N] + Sync); 4] = [
-        &|| ln2_share_static::<N, Ln2S<6, 1>>(n, w1, len),
-        &|| ln2_share_static::<N, Ln2S<6, 5>>(n, w2, len),
-        &|| ln2_share_static::<N, Ln2S<2, 1>>(n, w3, len),
-        &|| ln2_share_static::<N, Ln2S<1, 1>>(n, w4, len),
-    ];
     let mut buf = StaticScratch::<N>::new();
     // SAFETY: zeroed here: the shares add into it.
     let buf = unsafe { buf.get(len) };
     buf.fill(0);
-    static_jobs::<N, 4, _, _, _>(len >= k::consts::static_ln2_par(), shares, |shares| {
-        for t in shares {
-            let carry = add_buf(buf, &t[..len]);
-            debug_assert!(!carry, "ln(2) < 1");
-        }
-    });
+    // The four shares in turn, each summed as it comes.
+    let mut add = |share: [u64; N]| {
+        let carry = add_buf(buf, &share[..len]);
+        debug_assert!(!carry, "ln(2) < 1");
+    };
+    add(ln2_share_static::<N, Ln2S<6, 1>>(n, w1, len));
+    add(ln2_share_static::<N, Ln2S<6, 5>>(n, w2, len));
+    add(ln2_share_static::<N, Ln2S<2, 1>>(n, w3, len));
+    add(ln2_share_static::<N, Ln2S<1, 1>>(n, w4, len));
     out.copy_from_slice(&buf[guard..]);
     Ok(())
 }
@@ -313,6 +294,7 @@ pub(crate) fn ln2_static_unguarded<const N: usize>(out: &mut [u64]) -> Result<()
 
 const PI_POW: u128 = 333_833_583_375;
 const PI_SHIFT: u64 = 15;
+#[cfg(feature = "std")]
 const PI_CTX: DynHyperCtx = DynHyperCtx::new_shift(PI_SHIFT);
 
 pub(crate) struct Pi;
@@ -401,6 +383,7 @@ fn pi_root(x: &mut [u64], root: &mut [u64], sqrt: fn(&mut [u64], &mut [u64])) {
     debug_assert_eq!(c, 0);
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn pi_build(node: &mut Option<DynNodeHyper<Pi>>, buf: &mut Vec<u64>, len: usize) {
     let f = len - 1;
     let n = pi_end(f);
@@ -452,6 +435,7 @@ pub(crate) const PI_LIMBS: usize = PI_BIN.len() / 8;
 const _: () = assert!(PI_BIN.len() % 8 == 0, "pi.bin must hold whole u64 limbs");
 static PI_TABLE: [u64; PI_LIMBS] = limbs(PI_BIN);
 
+#[cfg(feature = "std")]
 pub fn pi_dyn(out: &mut [u64]) {
     static PI: RwLock<DynCache<Option<DynNodeHyper<Pi>>>> = RwLock::new(DynCache {
         nodes: None,
@@ -473,21 +457,23 @@ fn pi_ratio_static<const N: usize>(f: usize) -> [u64; N] {
     v
 }
 
+// A frame of its own, as pi_ratio_static's: the radicand's scratch is gone before the product.
+#[inline(never)]
+fn pi_root_static<const N: usize>(f: usize) -> [u64; N] {
+    let (mut x, mut root) = (StaticScratch::<N>::new(), [0; N]);
+    // SAFETY: pi_root writes x before taking its root, as pi's pooled one needs too.
+    pi_root(unsafe { x.get(f + 2) }, &mut root[..f + 1], sqrt_approx_static::<N>);
+    root
+}
+
 pub(crate) fn pi_static_sum<const N: usize>(out: &mut [u64]) -> Result<(), CapacityError> {
     let f = out.len();
     if f + 3 > N {
         return Err(CapacityError { min_n: f + 3 });
     }
-    let sqrt = || {
-        let (mut x, mut root) = (StaticScratch::<N>::new(), [0; N]);
-        // SAFETY: pi_root writes x before taking its root, as pi's pooled one needs too.
-        pi_root(unsafe { x.get(f + 2) }, &mut root[..f + 1], sqrt_approx_static::<N>);
-        root
-    };
-    let jobs: [&(dyn Fn() -> [u64; N] + Sync); 2] = [&|| pi_ratio_static::<N>(f), &sqrt];
-    let (v, root) = static_jobs::<N, 2, _, _, _>(f >= k::consts::static_pi_par(), jobs, |r| {
-        (r.next().unwrap(), r.next().unwrap())
-    });
+    // The series' ratio, then the root, in turn.
+    let v = pi_ratio_static::<N>(f);
+    let root = pi_root_static::<N>(f);
 
     let mut buf = StaticScratch::<N>::new();
     // SAFETY: the product writes its window, and its top limb goes above it.

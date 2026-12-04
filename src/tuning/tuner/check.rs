@@ -14,7 +14,8 @@ use std::time::Instant;
 
 /// The items' sections, in the order a report prints them, each with the schema sections whose
 /// knobs its calls read directly.
-pub const ITEM_SECTIONS: [(&str, &[&str]); 8] = [
+pub const ITEM_SECTIONS: [(&str, &[&str]); 9] = [
+    ("ntt", &["ntt"]),
     ("mul", &["mul"]),
     ("batch", &["batch"]),
     ("div", &["div"]),
@@ -39,7 +40,23 @@ pub fn in_gate(schema: &[Section], tuned: &str, item_section: &str) -> bool {
 /// Whether an item's outputs are the same under any valid knob values: full products, squares,
 /// residues and divisions. The rest are specified to within their error, which the algorithm moves.
 pub fn exact(name: &str) -> bool {
-    ["batch_mul_dyn", "batch_mul_static", "mul_dyn", "mul_static", "sqr_dyn", "sqr_static", "sqr_mod_bnm1_dyn", "div_dyn", "div_rem_dyn", "div_static", "div_rem_static"]
+    [
+        "batch_mul_dyn",
+        "batch_mul_static",
+        "mul_dyn",
+        "mul_static",
+        "sqr_dyn",
+        "sqr_static",
+        "sqr_mod_bnm1_dyn",
+        "div_dyn",
+        "div_rem_dyn",
+        "div_static",
+        "div_rem_static",
+        "ntt_entry_dyn",
+        "ntt_entry_static",
+        "ntt_sqr_entry_dyn",
+        "ntt_batch_mul_dyn",
+    ]
         .iter()
         .any(|p| name.starts_with(p) && name[p.len()..].starts_with([' ', '<']))
 }

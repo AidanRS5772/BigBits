@@ -24,7 +24,11 @@ with two kinds (`Exp`: Engel and Hyper; `ATanh`: BBP and Hyper) is picked by the
 sealed `Series` trait maps a context to its dynamic and static nodes, derives the decay s (the
 shift, or shift − ⌈log2 x⌉ for Hyper) and gives `zeros()` (= `tail_bits(START) / 64`) and
 `range(bits)` (the fewest terms whose bound reaches `bits`, by doubling then bisection; panics past
-2^40 terms).
+2^40 terms). That search asks the bound about 2 log2 n + 2 times for n terms, so **a bound must
+be cheap**: a float logarithm in it is felt on a short series (4% of an exp of 2 limbs at
+`std`'s speed). `ATanh`'s is integer arithmetic; `Exp`'s reads its bound on log2 m! from a
+table made at compile time by the bound's own function, whose logarithm is the quick
+`fmath::log2`, which errs under, as a bound's must (`trans.md`, "exp").
 
 ## Entries
 
@@ -221,9 +225,13 @@ agree within 1 ulp up to finalize's N − 2 bound. A static leaf whose exact pro
 (a conservative bit-length bound, `prod_fits`) splits at its midpoint, so leaves stay exact and only
 merges drop limbs.
 
-**Static splits need about 640 bytes of stack per limb of N** (`static_split_stack`, four times
-that in debug builds), more than a rayon worker has at large N, so static parallelism uses scoped
-threads (`static_jobs`), never the pool.
+**A static tree is built in turn, on the thread it is called on** (`Node::fork`'s default: the
+left half, then the right). A dynamic node overrides `fork` with `pool_fork`, the pool's join
+behind the tree's cutoffs; a static node names no pool and no thread (`parallel.md`, "Without
+std"). Until 2026-12-03 the static callers put whole trees on scoped threads (exp's and ln's
+chunks, the constants' shares), each with a stack of its own; a tree's depth is now on its
+caller's stack, with the nodes above it (`scratch.md`, "Stack depth": a Hyper series to N − 8
+limbs takes 12 N limbs of stack at N = 4200 and 95 N at N = 16600).
 
 ## Horner and rect
 
@@ -426,6 +434,9 @@ hands on itself because no one algorithm serves its kind (`nn_dispatch.md`, "The
 ## Static nodes
 
 Approximate, like every static decision. `SeriesNode::TABLED` is false: no table, no guard.
+`SeriesNode::decide`'s default is the static pick (`Shape::decide_model`, below); a dynamic node
+overrides it with the networks' (`Shape::decide_net`), which a build without `std` does not
+hold.
 
 - `horner_first` takes Horner without the model at up to `series.horner_limbs` (28) output limbs,
   for a Hyper range with a one-limb x or a BBP/Engel range of at most `series.horner_terms` (12)
@@ -438,7 +449,8 @@ Approximate, like every static decision. `SeriesNode::TABLED` is false: no table
   `tuning_implementation.md`, "What is left". Product work is `mul::mul_work`,
   schoolbook limb products along `mul_static`'s tiers, each tier scaled at the crossover that
   selects it so it never jumps. Rect's block length is `rect_best`; the first candidate stands when
-  no prediction is a number. On held-out workloads (2026-10-30) its selections were 1.02× the best
+  no prediction is a number. The model's float functions are `utils/fmath.rs`'s, on `core`, so
+  a build without `std` picks as one with it does. On held-out workloads (2026-10-30) its selections were 1.02× the best
   and 1.25× off in predicted time.
 
 ## How the series section is tuned

@@ -4,10 +4,10 @@
 //! fft_batch_mul_raw, as the other FFT entries' is through theirs.
 use super::{fft_worst_operand, mul_ref, rand_nonzero_vec, structured_vec, FFT_WORST_KINDS};
 use crate::utils::mul::*;
-use bigbits_ntt::find_max_ntt_size;
+use bigbits_ntt::{Bound, NttError, SpectrumPlan, Tuning};
 use crate::utils::utils::inc_buf;
 use crate::utils::verify::Residues;
-use crate::utils::{CapacityError, FFT_COEF_ROOM, FFT_FOLD_TRIGGER, NTT_COEF_ROOM};
+use crate::utils::{CapacityError, FFT_COEF_ROOM, FFT_FOLD_TRIGGER, NTT_COEF_ROOM, NTT_ONE};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rustfft::num_complex::Complex;
@@ -358,14 +358,17 @@ fn check_ntt<const I: usize, const O: usize>(
     what: &str,
 ) -> Option<[BatchRoute; O]> {
     let shape = ntt_batch_shape_at(&inputs, forms, split);
-    // With no transform or output on the pool, and with every one there (`mul.ntt_par` at its
-    // two ends).
+    // With no transform or output on the pool, with every one there (the tuning's `pool_from` at
+    // its two ends), and on the 60-bit primes, which a batch this short never takes by itself.
     let lens = full_lens(&inputs, forms, extra);
-    let at = |ntt_par: usize| {
-        run_on(lens, |outs| routed(ntt_batch_mul_dyn_at(inputs, forms, outs, split, ntt_par)))
+    let at = |t: Tuning| {
+        run_on(lens, |outs| routed(ntt_batch_mul_dyn_at(inputs, forms, outs, split, Some(&t))))
     };
-    let (got, routes) = at(usize::MAX);
-    assert_eq!(at(0), (got.clone(), routes), "{what}: the NTT batch on the pool differs");
+    let (got, routes) = at(NTT_ONE);
+    let pooled = at(NTT_ONE.with_pool_from(Some(0)));
+    assert_eq!(pooled, (got.clone(), routes), "{what}: the NTT batch on the pool differs");
+    let wide = at(NTT_ONE.with_wide(Some(0)));
+    assert_eq!(wide, (got.clone(), routes), "{what}: the NTT batch on the 60-bit primes differs");
     assert_outputs(&got, &inputs, forms, &format!("{what} (ntt dyn)"));
     let want = if shape.digits != 0 && shape.sound {
         BatchRoute::Ntt
@@ -433,7 +436,7 @@ fn run_static_at<const N: usize, const I: usize, const O: usize>(
             .stack_size(64 << 20)
             .spawn_scoped(scope, move || match entry {
                 StaticEntry::Engine(split) => {
-                    ntt_batch_mul_static_at::<N, I, O>(inputs, forms, outs, split)
+                    ntt_batch_mul_static_at::<N, I, O>(inputs, forms, outs, split, None)
                 }
                 StaticEntry::Dispatch(static_ntt) => {
                     batch_mul_static_at::<N, I, O>(inputs, forms, outs, static_ntt)
@@ -1114,7 +1117,8 @@ fn test_batch_mul_large_by_residues() {
     let terms = run(batch_mul_terms_dyn::<4, 3>, inputs, &forms, 0);
     verify(&terms, "terms");
     assert_eq!(checked, terms);
-    // The NTT engine at a size where each prime's transforms run on rayon's threads.
+    // The NTT engine at the same size, under the live tuning: on the pool where its floor is
+    // reached (check_ntt forces both ends at every case).
     assert!(ntt_batch_sound(&inputs, &forms));
     let ntt = run(ntt_batch_mul_dyn::<4, 3>, inputs, &forms, 0);
     verify(&ntt, "ntt_batch_mul_dyn");
@@ -1253,7 +1257,7 @@ fn test_batch_bound_stands_where_readings_cannot() {
     check(inputs, &forms, 0, "fifteen bits, pre-shifted");
 }
 
-// Each output against its form's value mod the NTT primes, from the inputs' residues.
+// Each output against its form's value mod the verifier's primes, from the inputs' residues.
 fn assert_residues<const I: usize, const O: usize>(
     residues: &[Residues; I],
     forms: &[Form<I>; O],
@@ -1861,11 +1865,11 @@ fn ntt_scales<const I: usize, const O: usize>(
     rhos(&ntt_batch_shape_at(inputs, forms, split), inputs, forms, 64)
 }
 
-// A term's shift on the NTT is 64 d + rho past its inputs' pre-shifts. Here d limbs of twiddle run
-// at transform sizes of every radix, and at spans where the three primes' sizes differ (81 is a
-// size of two of them, 125 of the third), and rho takes every kind of amount: as scale, with the
-// split forced so that no pre-shift takes the bits, and under the solver. Limbs of all ones make
-// the largest coefficients.
+// A term's shift on the NTT is 64 d + rho past its inputs' pre-shifts. Here d limbs of shift run
+// at spans from one limb to a few hundred (the lengths the first NTT's radices and its three
+// primes' differing sizes were met at, kept), and rho takes every kind of amount: as scale, with
+// the split forced so that no pre-shift takes the bits, and under the solver. Limbs of all ones
+// make the largest coefficients.
 #[test]
 fn test_ntt_batch_limb_and_bit_shifts() {
     let mut rng = StdRng::seed_from_u64(0xba80);
@@ -1875,7 +1879,7 @@ fn test_ntt_batch_limb_and_bit_shifts() {
         let third = rand_nonzero_vec(l.div_ceil(2), l as u64);
         let inputs = [&ones[..], &other, &third];
         for d in [0u64, 1, 2, 3, l as u64, 2 * l as u64 + 3] {
-            for r in [0u64, 1, 15, 16, 17, 31, 32, 33, 47, 62, 63] {
+            for r in [0u64, 1, 15, 16, 17, 31, 32, 33, 37, 62, 63] {
                 let forms = [
                     Form::zero()
                         .with::<0, 0>(c(0, false))
@@ -1888,13 +1892,13 @@ fn test_ntt_batch_limb_and_bit_shifts() {
                 ];
                 for split in [BatchSplit::Solved, BatchSplit::Scaled] {
                     let what = format!("l={l} d={d} r={r} {split:?}");
-                    // As scale, r bits sit on one term. Up to 47 are inside the bound at these
+                    // As scale, r bits sit on one term. Up to 37 are inside the bound at these
                     // lengths, so the scale itself runs, and past that the bound sends the batch
                     // term by term. The solver's split leaves what it leaves: check_ntt holds the
                     // route to it.
                     if split == BatchSplit::Scaled {
                         let shape = ntt_batch_shape_at(&inputs, &forms, split);
-                        assert_eq!(shape.sound, r <= 47, "{what}: {shape:?}");
+                        assert_eq!(shape.sound, r <= 37, "{what}: {shape:?}");
                         assert_eq!(ntt_scales(&inputs, &forms, split), [[0, r, 0], [0, 0, 0]]);
                     }
                     check_ntt(inputs, &forms, l % 2, split, &what);
@@ -1907,8 +1911,8 @@ fn test_ntt_batch_limb_and_bit_shifts() {
 // The NTT's pre-shifts are the FFT's with a limb for 16 bits. Shifts that come from one exponent
 // an input and one an output leave nothing to scale mod 64; squares an odd distance apart keep
 // one bit; pre-shifts past 16 bits, forced, move an output down by more than a limb; and an
-// operand of all ones shifted by 63 carries nearly a whole limb, kept at a length where the
-// primes' sizes stay as they were and left out where one would grow.
+// operand of all ones shifted by 63 carries nearly a whole limb, at lengths where the first NTT's
+// sizes stayed as they were with it and where one grew.
 #[test]
 fn test_ntt_batch_pre_shifts() {
     let mut rng = StdRng::seed_from_u64(0xba81);
@@ -1997,14 +2001,11 @@ fn test_ntt_batch_pre_shifts() {
     }
 
     // The carried limbs are transformed: 2 l + 1 limbs of span where the inputs as they are
-    // take 2 l - 1. The same sizes for every prime at 7 limbs (13 and 15 both take 15) and at 21
-    // (45), and larger ones at 8 (15 against 18) and 16 (32 against 36).
-    for (l, grows) in [(7usize, false), (8, true), (16, true), (21, false)] {
+    // take 2 l - 1, at lengths either side of a transform's size.
+    for l in [7usize, 8, 16, 21] {
         let a = vec![u64::MAX; l];
         let b = vec![u64::MAX; l];
         let two = [&a[..], &b];
-        let sizes = (find_max_ntt_size(2 * l - 1), find_max_ntt_size(2 * l + 1));
-        assert_eq!(sizes.1 > sizes.0, grows, "l={l}: {sizes:?}");
         for split in [BatchSplit::Pre([63, 63]), BatchSplit::Pre([1, 62])] {
             let shape = ntt_batch_shape_at(&two, &triple(), split);
             assert_eq!(shape.digits as usize, 2 * l + 1, "l={l}: {shape:?}");
@@ -2031,15 +2032,17 @@ fn test_ntt_batch_pre_shifts() {
 
 // ntt_batch_sound is the bound NTT_COEF_ROOM: the limbs of the shorter operand of each term, 2^rho
 // times over, summed over an output's terms. Both sides of it are exact, the near side on the
-// NTT with coefficients that reach within a part in 500 of 2^186 either side of zero.
+// NTT with coefficients that reach within a part in 500 of 2^176 either side of zero, under the
+// widest bound a batch asks of a plan (`Bound::Signed(176)`), which the crate's primes hold on
+// either tier with a bit to spare and no more.
 #[test]
 fn test_ntt_batch_sound_is_the_coefficient_bound() {
     let x = vec![u64::MAX; 511];
     let y = vec![u64::MAX; 511];
     let inputs = [&x[..], &y];
     for neg in [false, true] {
-        for (rho, sound) in [(49u64, true), (50, false)] {
-            // 511 2^49 + 511 is under 2^58, and 511 2^50 is over it.
+        for (rho, sound) in [(39u64, true), (40, false)] {
+            // 511 2^39 + 511 is under 2^48, and 511 2^40 is over it.
             let forms = [Form::zero()
                 .with::<0, 0>(c(0, !neg))
                 .with::<1, 1>(c(rho, neg))];
@@ -2066,28 +2069,37 @@ fn test_ntt_batch_sound_is_the_coefficient_bound() {
             .with::<0, 1>(c(rho, false))
             .with::<1, 1>(c(0, true))]
     };
-    assert!(weigh(&lone(55)) && !weigh(&lone(56)));
+    assert!(weigh(&lone(45)) && !weigh(&lone(46)));
     let pair = |rho| {
         [Form::zero()
             .with::<0, 1>(c(rho, false))
             .with::<1, 1>(c(rho, true))
             .with::<0, 0>(c(0, false))]
     };
-    assert!(weigh(&pair(54)) && !weigh(&pair(55)));
-    assert_eq!(NTT_COEF_ROOM, 1 << 58);
+    assert!(weigh(&pair(44)) && !weigh(&pair(45)));
+    assert_eq!(NTT_COEF_ROOM, 1 << 48);
+    assert_eq!(NTT_BATCH_WIDEST, Bound::Signed(176));
+    for wide in [false, true] {
+        let plan = |bits| match wide {
+            false => SpectrumPlan::table_len32(8, Bound::Signed(bits)),
+            true => SpectrumPlan::table_len64(8, Bound::Signed(bits)),
+        };
+        assert!(plan(176).is_ok() && plan(177).is_ok(), "the 60-bit primes: {wide}");
+        assert!(matches!(plan(178), Err(NttError::TooLarge { .. })), "the 60-bit primes: {wide}");
+    }
     check_ntt(
         [&x[..], &short],
-        &lone(55),
+        &lone(45),
         0,
         BatchSplit::Scaled,
-        "lone 55",
+        "lone 45",
     );
     check_ntt(
         [&x[..], &short],
-        &pair(54),
+        &pair(44),
         0,
         BatchSplit::Scaled,
-        "pair 54",
+        "pair 44",
     );
 }
 
@@ -2135,10 +2147,10 @@ fn spanning_case<const N: usize>(
     routes
 }
 
-// The static engine where a prime has no transform size between the batch's span and N: the
-// transform passes N, and runs whole in the guards (until 2026-11-19 it was wrapped at the
-// largest size inside N and unwrapped). N sits just above a size (20, 64, 120 and 125, 4096),
-// with spans from one past it to N.
+// The static engine at spans up to N, where the plan's points pass N and its tables and spectra
+// sit in the guards' lines. On the first NTT these were the spans with no transform size inside N
+// (N sits just above one of its sizes: 20, 64, 120 and 125, 4096), wrapped at the largest size
+// inside N and unwrapped until 2026-11-19.
 #[test]
 fn test_ntt_batch_static_transforms_past_n() {
     let mut rng = StdRng::seed_from_u64(0xba82);
@@ -2156,9 +2168,6 @@ fn test_ntt_batch_static_transforms_past_n() {
     sweep::<70>(&[64, 65, 66, 67, 68, 69, 70], &mut rng);
     sweep::<127>(&[120, 121, 122, 123, 124, 125, 126, 127], &mut rng);
     sweep::<4200>(&[4096, 4097, 4099, 4160, 4200], &mut rng);
-    // The sizes those spans take: past N at the top of each sweep, and inside it at its start.
-    assert!(find_max_ntt_size(23) > 23 && find_max_ntt_size(4200) > 4200);
-    assert!(find_max_ntt_size(125) > 127 && find_max_ntt_size(20) == 20);
 
     // Each operand's carried limb in its transform, and the output moved down 126 bits. The
     // carried limbs take the span from 21 to 23. At N = 23 that fits and the batch runs on its
@@ -2252,14 +2261,13 @@ fn apart_exact() -> [Form<2>; 3] {
     ]
 }
 
-// The NTT's largest batch is read from the primes: the largest transform all three have. A span
-// of exactly that is inside it, where every prime still has a size to give, and one limb more is
-// outside, where one has none to ask for.
+// The NTT's largest batch mirrors the crate's reach: the largest transform its 60-bit primes
+// have. A span of exactly that is inside it, where the crate still has a plan under the widest
+// bound a batch asks, and one limb more is outside, where it has none.
 #[test]
-fn test_ntt_batch_max_size_is_the_primes() {
+fn test_ntt_batch_max_size_is_the_crates() {
     let max = NTT_BATCH_MAX_SIZE;
-    // The least of the three: the third prime's, 2^46 3^4 5^2.
-    assert_eq!(max, (1 << 46) * 81 * 25);
+    assert_eq!(max, 135 << 41);
     let (x, y) = ([1u64], [1u64]);
     let apart = |limbs: u64| {
         [Form::<2>::zero()
@@ -2270,8 +2278,9 @@ fn test_ntt_batch_max_size_is_the_primes() {
     assert!(at.sound && at.digits == max, "{at:?}");
     let past = ntt_batch_shape(&[&x[..], &y], &apart(max));
     assert!(!past.sound && past.digits == max + 1, "{past:?}");
-    assert!(find_max_ntt_size(max as usize) as u64 >= max);
-    assert!(std::panic::catch_unwind(|| find_max_ntt_size(max as usize + 1)).is_err());
+    assert!(SpectrumPlan::table_len64(max as usize, NTT_BATCH_WIDEST).is_ok());
+    let refused = SpectrumPlan::table_len64(max as usize + 1, NTT_BATCH_WIDEST);
+    assert!(matches!(refused, Err(NttError::TooLarge { .. })), "{refused:?}");
 }
 
 // The dispatcher splits a call into components, the outputs that share an input directly or
@@ -2599,9 +2608,10 @@ fn test_batch_engines_on_the_pool_are_reentrant() {
     fn fft(i: [&[u64]; 4], f: &[Form<4>; 2], o: [&mut [u64]; 2], fft_par: usize) -> [bool; 2] {
         fft_batch_mul_at(i, f, o, BatchSplit::Solved, true, true, fft_par).map(|(neg, _)| neg)
     }
-    fn ntt(i: [&[u64]; 4], f: &[Form<4>; 2], o: [&mut [u64]; 2], ntt_par: usize) -> [bool; 2] {
-        ntt_batch_mul_dyn_at(i, f, o, BatchSplit::Solved, ntt_par).map(|(neg, _)| neg)
+    fn ntt(i: [&[u64]; 4], f: &[Form<4>; 2], o: [&mut [u64]; 2], t: &Tuning) -> [bool; 2] {
+        ntt_batch_mul_dyn_at(i, f, o, BatchSplit::Solved, Some(t)).map(|(neg, _)| neg)
     }
+    let every = NTT_ONE.with_pool_from(Some(0));
     let product = |ins: &[Vec<u64>; 4]| {
         let mut out = vec![0u64; ins[0].len() + ins[1].len()];
         fft_entry(&ins[0], &ins[1], &mut out);
@@ -2625,7 +2635,7 @@ fn test_batch_engines_on_the_pool_are_reentrant() {
             let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
             assert_eq!(&run(|i, f, o| fft(i, f, o, 0), inputs, &forms, 0), want, "the FFT batch");
             assert_eq!(&product(ins), single, "an FFT product beside the batches");
-            assert_eq!(&run(|i, f, o| ntt(i, f, o, 0), inputs, &forms, 0), want, "the NTT batch");
+            assert_eq!(&run(|i, f, o| ntt(i, f, o, &every), inputs, &forms, 0), want, "the NTT batch");
         });
     }
 }

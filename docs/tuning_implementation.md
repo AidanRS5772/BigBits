@@ -56,8 +56,9 @@ user's decisions, in their words"); an item they did not take up is marked *unad
    later (`div_rem_static<2048>` 200/100: 10%). Approximate by decision. Their memory handling
    changed on 2026-11-17 (`scratch.md`: uninitialised stack scratch, no zero-filled `[u64; N]`, and
    direct Karatsuba and NTT where static-only variants ran), and **no static value has been
-   remeasured since**: every `static_*` cutoff, the static chunk and parallel gates of exp and ln,
-   and the static series model, whose fill counts still charge Horner one to three N-limb fills,
+   remeasured since**: every `static_*` cutoff, the static chunk gates of exp and ln (their
+   parallel gates went on 2026-12-03 with every static thread: item 20), and the static series
+   model, whose fill counts still charge Horner one to three N-limb fills,
    rect 19 and finalize two that no longer happen. Whether to retune the static values, and whether
    to drop those fill counts, is the user's call: still their rework (2026-12-01).
 10. **Knuth's inner loop and buffer placement** (`div.md`): up to 2.45× slower at an unlucky
@@ -450,7 +451,8 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     static sweep's "samples unsettled" warning, about a
     fifth of its samples at every level, with the cutoff the same each time; the NTT engines
     read `mul.ntt_par_conv` as it is, a knob swept through the NTT products and not through a
-    batch (rule 7 would add batch shapes to its sweep).
+    batch (rule 7 would add batch shapes to its sweep; since 2026-12-03 the knob is gone and
+    the NTT's pool floor is section `ntt`'s, swept through batches as well as products).
     The engines on the pool (built 2026-11-16 on the user's say, after scratch prototypes; the
     outputs are the serial engines' bit for bit, and every case of `test_batch.rs` runs both
     ways):
@@ -470,6 +472,9 @@ user's decisions, in their words"); an item they did not take up is marked *unad
       limbs and 1.2-1.6 from 8,000 to 131,072. Before, a prime's share was one thread's (3 of
       the 8 cores busy) and the CRT and the write ran one output after another. `mul.ntt_par`
       is swept through the NTT products and not through a batch, as `mul.ntt_par_conv` is.
+      (To 2026-12-03. On the NTT crate's plans the stages are still `each_task`'s, behind the
+      tuning's `pool_from` on one transform's points, and nothing has been timed against one
+      thread again.)
     - *The stage driver* (`each_task`). Three were timed, alternated over twelve paired rounds
       on five form sets at 600 to 12,000 limbs. (a) `rayon::scope` with every task spawned
       (version 3): the caller sleeps until a pool thread wakes, 38% slower than (c) at two
@@ -519,6 +524,8 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     - *The FFT batch's price past its gate*, at the line (5.3% and 4.9%) on a machine in use,
       which the user has taken as it is ("Marked problems").
     - *The NTT batch under `mul.ntt_par`*: rule 7 would add batch shapes to that knob's sweep.
+      (Answered 2026-12-03 by the knob's going: section `ntt`'s loads are products, squares,
+      middle products and batches.)
     - *The carried limb is transformed* (2026-11-18, the user's say; `mul.md`, "The limb a
       pre-shift carries into"). The section's equations were fitted while such a limb was left
       out of the transform where it changed the size, and put back in passes as the output was
@@ -799,6 +806,35 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     | n | The gate's `batch_mul_dyn pair 2500` (a b and a c, operands of 2,500 and 1,875 limbs) on one thread, after the retune | 1.09 [1.07, 1.11]; 1.00 from outside the pool | Not looked into. The code for it is master's but for the pick, so it is the pick under the equations as refitted | Time the three routes for the pair at that size on one thread before anything else | |
     | j | The first fit of a freshly built tuner (seen 2026-11-20, quick level) | `batch.sqr_school_scale` read with passes 24.5% apart, and term by term's small shapes with squares then 18 to 48% off | The first seconds of a new binary's first launch are disturbed (item 13), and the squares' prices are the first thing the section fits | Item 13's warm-up before the first measurement. Until then: launch a new tuner once before the tune that is kept | Launched once before each tune kept here |
 
+20. **Static code after `no_std`** (2026-12-03; "Static code without std", below). Nothing of
+    it is being built or tuned until the user says:
+    - *Every static value measured with threads running is stale*, on top of item 9 and of the
+      first NTT's: `mul`'s static NTT cutoffs and `mul.ntt_mid` (tagged for the pool until
+      then, now one thread's, values kept), `batch.static_ntt`, division's static knobs
+      (`div.bz_2_1_*` and `bz_top_padded_cost_scale` scale a top block now classed by
+      `mul::static_dispatch_at`; `div`'s version was not moved for it, which wants the
+      user's word), exp's and ln's static chunk widths and `ln.static_agm_limbs`. For the
+      retune at the end.
+    - ~~*The own `log2` in exp's term count*~~: settled the same day ("Static code without
+      std", below, "The logarithm in exp's term count" and "The quick float functions"): the
+      functions are quick ones to 16 bits with no table, `log2` quicker than `std`'s and
+      `powf` its speed, and exp's bound is a table made at compile time, so a short exp is
+      faster than it was with `std`'s.
+    - *`theta_dyn`'s plan gate on x86* (below): at its default (`theta.dyn_par_limbs` 256, a
+      guess no x86 tune has replaced) the threaded plan loses to the in-order run on the
+      i7's twelve threads, at 300 limbs by half again and more, in the tree before as now.
+      Section `theta`'s sweep is what moves it: the x86 tune's (item 1).
+    - *The static number types' operators* (`CLAUDE.md`, "Known issues"): one-line fixes each
+      (trim the operands with `buf_len` before `mul_static` and `sqr_static`, turn the two
+      carry assertions round, swap `add_sub`'s branches, trim before `SmallBuf::try_from`,
+      and `from_str`'s size test by the value). The test they should pass is written and
+      ignored (`tests/no_std.rs`). Left for the user's word: `bit_nums` was not this work's.
+    - *A target with no operating system* was never built (none is installed):
+      `cargo build --lib --no-default-features --target x86_64-unknown-none` needs
+      `-C target-feature=+sse2` there, by the kernels' `compile_error!`.
+    - *Static stack*: `scratch.md`'s table is this machine's, release, fat LTO. Not measured
+      on AArch64.
+
 ## The x86 handoff
 
 Checked on this machine under Rosetta (`x86_64-apple-darwin`, which resolves the schema's defaults
@@ -833,6 +869,13 @@ cargo test --lib && cargo test --lib --features tune        # again, under the p
 
 Rename it `presets/x86_64.toml` to cover every x86-64 OS. `series.horner_pass2` needs nothing by
 hand: the series tune measures it.
+
+Since 2026-12-03 the first section a tune runs after `base` is `ntt`, the NTT crate's tuning
+(`tuning_system.md`, "The NTT's tuning"). Untuned, x86 runs the crate's own rows, which were
+measured on this same i7 by the crate's tuner; a tune here records the pool's width and may
+move `pool_from` and the cuts on BigBits' own calls. Two quick tunes of it ran on the i7 on
+2026-12-03 with the machine in use, and nothing of them was kept ("The NTT crate's second
+API", below).
 
 What to look at, in order:
 
@@ -1354,6 +1397,372 @@ its REJECTED note, `[series]` whole, `[div]`'s two tables beside its other value
 `[bin_split]` and `[series]` warn now as `[exp]` and `[ln]` did: left for the end, with no
 hash moved by hand (their values were tuned on the division before). The schema's defaults
 are unchanged. `nn_div` was then merged into master.
+
+### The NTT crate's second API (2026-12-03)
+
+Not a tune of the M1: no value of its preset was measured again. The user's NTT crate reached a
+stable API (`dd3df93`: plans, a `Tuning` every plan takes, tables a static caller lends), and
+BigBits moved onto it from the first crate (`fe508c3`), whose names it had imported one by one.
+Asked for in two parts: use the crate's most natural API everywhere, and have the tuning system
+set the crate's tuning, with multiplication's dispatch left on its equations. What it left
+open is listed by itself in `ntt_integration.md`, to come back to.
+
+**The user's decisions** (asked, 2026-12-03): an untuned NTT runs on the crate's own preset; the
+section holds only the fields a tune here can time; the M1 preset's `[mul]` is moved by hand,
+with no retune; static entries go to the pool as before.
+
+**What changed.**
+
+- `mul.rs`'s NTT is plans (`mul.md`, "The NTT"): `Product` for products and squares,
+  `SpectrumPlan` for middle products and both batch engines. The three primes' convolutions,
+  `join3`, the pool gates' `Gates`, the CRT's use, `ntt_accumulate` and the static
+  convolution's guards went; `each_task`, the middle product's band sum and correction and the
+  batch's working sum stayed. `mul.rs` is 70 lines shorter (608 out, 538 in).
+- `verify.rs` is on three 63-bit primes of its own (the first NTT's, as literals under a test):
+  the crate exports no prime, and the verifier now shares none with what it checks.
+- The batch's bound is 2^176 where it was 2^186 (`NTT_COEF_ROOM` 2^48 from 2^58): the crate's
+  primes hold 2^177 either side on either tier. A batch with a scale between the two goes term
+  by term.
+- Section `ntt` (version 1, upstream of `mul`), `utils::NttKnobs`, `utils::ntt_tuning`,
+  `utils::on_pool`, the tuner's `sections/ntt.rs` and `sweep::roof_sweep_whole`; `mul` is
+  version 20 without its four `ntt_par*` knobs and their sweep (`tuning_system.md`, "The NTT's
+  tuning").
+- `presets/aarch64.toml`, by hand: `[mul]` at version 20 without the four lines, `ntt:` added
+  to its upstream at the defaults' hash, and each of the 11 recorded `mul:` hashes moved
+  (`0ff00bf71f585a64` to `d98ca354f4ff217e`). Values kept; no `[ntt]`, so the M1 runs the
+  crate's M1 rows. A build for AArch64 warns of the six stale sections it warned of before and
+  of nothing new (a cross-check from x86; nothing was built or timed on the M1).
+
+**The pool's floor, and a first sweep that was wrong.** The section's first form swept
+`ntt.pool_from` as the other pool gates are swept: a least-loss cut over calls timed back to
+back (`cutoff_sweep_whole`). A quick tune on the 12-thread i7 put it at 30,721 points (the
+crate's row for 12 threads has 98,304), and the gate, run again at the normal level on those
+values, read the 1,500-limb entries slower: `ntt_entry_dyn 1500x1500` 1.34 [1.18, 1.53] and
+`ntt_entry_static<8192> 1500x1500` 1.26, both at 46,080 points of work. The crate's own tuner
+says why (`examples/tune.rs` there): back to back the pool's threads are awake, a caller with
+work of its own between calls finds them asleep, and near the floor a call moves from a gain
+to a loss between the two; so it settles a floor on the worse of the two readings, above every
+size at which anything loses. The sweep was rebuilt that way (`roof_sweep_whole`: both
+readings, the second with a 200 µs spin before each call, taken off again; the least value
+from which pooling never loses in either). The same quick tune then read, pooled over not, by
+work: 2.0 to 8.6 under 12,000 points apart; a square of 1,536 limbs with a batch of 3,072
+(30,720) 0.77 to 0.87; a middle product of 3,072 (38,400) 0.71 to 0.85; a product of 1,536
+(46,080) 1.02 to 1.46; everything past it 0.33 to 0.86. The floor went to 46,081, the same on
+each of the two measurements alone, and the gate listed no pooled NTT entry slower. Kinds
+differ (a batch's transforms are tasks of their own and gain a size earlier than one
+product), and one floor sits past the last of them to lose: the gain left under it read 3.6%
+back to back and 2.2% apart, as a mean over the sizes under it.
+
+A second thing the first form had wrong: loads of equal work were dropped but for one (a
+static entry has its dynamic twin's work, a batch a square's of half its length), so no static
+entry was timed. They are one size now, timed together.
+
+**The gate reads the item after a newly pooled one slow.** In all three gates of the day
+`hi_mul_dyn 20`, which reaches no NTT, read 1.28 to 2.10 times slower under the tuned values,
+and `ntt_mid_mul_dyn 700`, which went to no pool on either side, 1.10 to 1.41. Each is
+timed straight after an item the lower floor had just sent to the pool
+(`sqr_static<8192> 4000`, `ntt_sqr_entry_dyn 4000`): the next item's batch starts with the
+pool's threads still winding down. Not looked into further, and not a property of those
+entries; a gate whose "after" side pools more than its "before" will show it.
+
+No quick tune was kept (`presets/local.toml` deleted; the machine was in use, the fit
+probes' passes 6.4 and 9.9% apart in the first two). x86 has no `[ntt]` and runs the crate's rows.
+
+**What was checked** (on the i7, x86-64, which has no preset: the schema's defaults). The debug
+suite (665 tests) and the `tune` feature's (679, the random-knob vectors with the section's
+own check among them; the floor rule's test and the tuning tests again after the sweep was
+rebuilt), `tests/threads.rs` and `tests/one_thread.rs`. Every output hash of `tuning_bias`'s
+269 items as on `8a5180b`, the approximate items' too, with 13 new items for the NTT entries.
+The static entries' least stacks at N = 8192 (`scratch.md`, "Stack depth": a product 18.7 N
+limbs from 12.2 N, a middle product 20.1 N from 8.2 N). `cargo tune list`, `status`, a quick
+tune of the section three times and `check` on its file; the third, on the tree as it was
+left, put the floor at 46,081 again (on each measurement alone), and its gate read 1.020
+[0.868, 1.200] over 282, the section kept, no NTT entry among the ten it listed slower
+(divisions and small series at 1.08 to 1.14, each interval down to within 3% of 1: the
+machine). Its file went to a scratch path and was not kept. **Not checked:** anything on the M1 or
+under Rosetta (the AArch64 line above is a cross-compiled `cargo check`), the 60-bit primes
+past a forced `wide` (no test can time a product that takes them by itself), and no tune past
+the quick level.
+
+**Against the tree before** (`tuning_bias --compare`, `8a5180b` against this tree, six paired
+processes, on the pool, the i7 in use): 0.992 over the 269 items, every hash the same. Two
+items moved as only the NTT under them could move them, both static, each just past its
+cutoff into it: `sqr_static<8192> 4000` 0.218 [0.192, 0.247] and `mid_mul_static<2048> 700`
+0.178 [0.169, 0.187], about five times as fast. No other item moved that way, so nothing
+else of the gate reaches the NTT at today's values. Those values (`mul.static_ntt_sqr` 3,884
+limbs, `mul.ntt_mid` 672, `mul_dyn`'s price of the NTT) were measured on an NTT about a
+fifth as fast, so they very likely send to it far later than this one earns (not swept:
+that is the first thing a retune of `mul` would move).
+
+Five small items that reach no NTT read slower in that run (`hi_sqr_dyn 20` 1.22, `hi_sqr_dyn
+30` and `series hyper geo8 w16 t16 x128` 1.15, `exp_dyn 16` and `30` 1.06). Both trees built
+again with `-x86-branches-within-32B-boundaries` read all five within 3% of 1 (0.989 over the
+269): code layout, as on this machine before. One reading held on both pairs of builds and is
+**not explained**: `div_dyn` and `div_rem_dyn 1000/60` 1.10 to 1.15 (ten paired processes,
+intervals within 2%), and `120/60` 1.06 to 1.08. No source on a division's path changed
+(`div.rs` has no diff, and `mul.rs`'s outside the NTT, the batch and the FFT's fold check is
+comments), so what is left is how the compiler laid the unchanged code out or inlined it; not
+looked into.
+
+**The middle product on a cyclic convolution** (the user's question, 2026-12-03; measured, not
+built). The spectrum plan it runs on is one already in effect: each prime wraps at its own
+size of at least 2 s + 1, and nothing forms the 3 s coefficients of the whole product. The
+crate's `Convolution` on `Shape::Cyclic { n }`, n = `cyclic_len32(2 s + 1)`, is the same band
+in one call (the same limbs at 22 lengths from 64 to 65,536, a probe outside the tree). On one
+thread it was 5 to 12% slower at most lengths (it brings all n coefficients back through the
+CRT where `invert_band` brings s + 2) and 25 to 35% at s = 100, 200 and 400 (`cyclic_len32`
+is the least shared length, 15·2^k there, where the plan's primes take their cheapest, 2^k);
+it holds 3 words more a limb of s (27 to 31 against 24 to 29), and the crate has no line from
+N to n for a static guard. On the pool it is ahead where it matters to a static entry: the
+crate counts a convolution's three transforms against `pool_from` together, as a product's,
+and each call on a spectrum alone, so at the 12-thread row's floor a convolution is pooled
+from s of about 3,300 and the spectra from about 9,800, and between them it was 2.5 to 3.7
+times as fast (s = 3,500 to 8,192). Past that: 10 to 30% ahead to 30,000, 5 to 9% behind at
+65,536 and 131,072, the only lengths a dynamic middle product takes the NTT at
+(`FFT_MID_16BIT_CUTOFF`). The spectra counted the same way (a floor a third as high, the two
+forwards side by side) took most of that back: 1.9 to 3 times as fast as now at 3,500 to
+8,192, the convolution still 20 to 27% ahead of it to 12,000 and 5 to 15% behind from 16,384.
+Three ways on: that change here, the convolution, or a band on the crate's `Convolution`
+(one call that brings back s + 2 coefficients), which would be both. The user's to choose.
+
+**Found on the way, left as it is.** The NTT middle product adds column n − 2's carry twice
+(once in the two coefficients read below the band, once in `middle_correction`), so it sits up
+to n − 1 units of limb 1 above `mid_mul_buf`'s, n − 2 of them on all ones (n = 64: limb 1
+reads `0x3d` with a carry where schoolbook has `…fe`). It is inside the n + 2 units the suite
+allows and the bound Newton's callers take, and it was the same on the first NTT (a probe on
+the tree before, same bits). The new structured-operand test compares by value for it.
+
+**What is stale until the retune at the end** (the user's: the retunes are saved for the end):
+every value measured through the first NTT. `mul`'s static NTT cutoffs and the FFT/NTT
+boundary's prices, `mul.ntt_mid`, `batch.static_ntt`, division's static NTT knobs, the
+tables and networks timed over shapes that reach the NTT, and the batch pick network's
+thread-count input, which is read from `utils::ntt_calm` where it was read from
+`mul.ntt_par`.
+
+**Where the new NTT crosses, against where the dispatchers switch** (the user's question,
+2026-12-03; the i7, balanced operands, the forced entries, the least of seven timings, after
+static code went to one thread; the first NTT's from the tree at `8a5180b`; a scratch probe,
+not kept).
+
+*Static, the NTT's time over Karatsuba's:* 0.88 at 400 limbs, 0.65 at 600, 0.42 at 1,000,
+0.29 at 2,000, 0.27 at 2,500, 0.20 at 4,000. The first NTT, with the threads it had: 4.6 at
+400, 2.8 at 1,000, 1.5 at 2,000, 1.01 at 2,500, 0.89 at 3,500, 0.74 at 4,000; on one thread
+1.6 still at 4,000. `mul_static` hands a balanced product to the NTT from 2,495 limbs
+(`mul.ntt_karatsuba` 5.7, the first NTT's tune, the schema's value too): from under 400
+limbs to there it runs Karatsuba at up to 3.7 times the NTT's time.
+
+*Dynamic, the NTT's time over the FFT's:* on the pool of 12, 1.15 at 500 limbs, 1.09 at
+2,000, 0.32 at 4,000, 0.30 at 8,000, 0.24 at 16,000, 0.18 at 32,000, 0.21 at 65,000 (the
+FFT product is on one thread, the crate's call on the pool past its floor); on one thread
+1.08 at 500, 1.07 at 2,000, 1.00 at 4,000, 1.02 at 8,000, 0.96 at 16,000, 0.70 to 0.85 at
+32,000 (the FFT's reading moved), 0.78 at 65,000. The first NTT took 2 to 7 times the FFT's
+time on the pool and 6 to 10 on one thread, at every size. `dyn_large_priced` prices
+Karatsuba against the FFT and takes the NTT only past the FFT's soundness limit (131,066
+output limbs): there is no NTT price, so its crossover (between 2,000 and 4,000 limbs on
+this pool, near 16,000 on one thread) is not read.
+
+The NTT against itself: at 65,000 limbs 1.86 ms from 19.9 on the pool and 6.9 from 58 on
+one thread; static at 2,500 limbs 0.23 ms on one thread from 0.79 with its threads and 1.35
+without. Nothing was changed for any of it: the static knob is the retune's, and the
+dynamic side waits for the multiplication stack's change and its network (the user, the
+same day). A GPU moves neither crossover: by the crate's own measurements (an M1 through
+Metal, its `docs/design/gpu.md`) a device call's fixed cost is about 240 µs, more than a
+whole product at either, and the device passes one thread from about 24,576 limbs an operand
+and eight from about 393,216. BigBits builds the crate without `wgpu`, and static code could
+never take it (it needs `std`).
+
+### Static code without std (2026-12-03)
+
+Not a tune: no value was measured. The user's request, the same day as the NTT move: "I
+actually want to change how all of the stack code works so that it is compatable with a no_std
+user as that is its reason for existing. So that means we need none of the stack algoriothms
+touch rayon at all. This will force all of them to be single threaded and it will also require
+monomorpising around the current parrallel structure so that it compiles without touching
+rayon. This will lead to slow down and that is ok but it is a new standard we have to enforce.
+Furthermore, I want to make a no_std test suite to ensure any chnages we make going forward
+don't affect that invariant." And on speed: "if runtime performance has to be sacraficed to be
+fully core only compliant then that is how it has to be. It should be mitigated where possible
+though." The user made the NTT crate `no_std` for it (`ce3e1e2`, which BigBits now pins).
+
+**Chosen with the plan and approved as written:** one static code path in both builds (no
+`cfg(feature = "std")` inside static code, so a build without `std` gives the same limbs); the
+suite an ordinary test program run against both builds, no bare-metal target; each
+dynamic-only item fenced where it stands; x86-64 static kernels require SSE2; static BZ's top
+block classed by the static multiply dispatcher; the M1's preset moved by hand, values kept.
+The standard itself is in `parallel.md`, "Without std".
+
+**What was done, in the plan's steps.**
+1. *The glue on the crate's new output contract.* `ntt_product` hands its output straight on;
+   `NttScratch<N>` lost its spare row (16 N + 512 limbs on x86-64, 16 N + 256 on AArch64). A
+   static sizing call no longer makes a cache-backed plan: the guard is split by the crate's
+   `SLOPE`/`EXTRA` lines and a spectrum's words are half its table's
+   (`test_ntt_spectrum_words_are_the_plans`).
+2. *Static entries on one thread.* `utils::ntt_tuning_static` (one thread's preset, no pool
+   floor; `ntt_off_pool` strips a tuning a test passes); a static middle product and batch
+   run where they are called; `exp_static_entry` and `ln_static_entry` sum their chunks in
+   turn (`exp_reduced` takes its "in parallel?" as a function, a static caller's says never);
+   `ln_static` takes the AGM by `ln_agm_serial` alone; `theta_static_at` runs the `SERIAL`
+   plan under every mode; `ln2_static` and `pi_static` sum their series in turn. Gone:
+   `static_jobs`, `theta_flow_static`, `static_split_stack`, `MAX_PAR_CHUNKS`, `Threads::Cpus`,
+   and six knobs (`consts.static_ln2_par`, `consts.static_pi_par`, `theta.static_par_limbs`,
+   `exp.static_chunk_par_work`, `ln.static_chunk_par_work`, `ln.static_agm_par_until`), with
+   the tuner's static theta sweep and the static loads of section `ntt`'s pool sweeps.
+   Versions: `consts` 1 to 2, `theta` 2 to 3, `exp` 3 to 4, `ln` 6 to 7; the preset's `[theta]`
+   lost `static_par_limbs` (258) and the recorded `consts:` and `theta:` hashes were moved.
+3. *Monomorphised.* `Node::fork` (in turn by default; the dynamic nodes' is `pool_fork`),
+   `SeriesNode::decide` (`Shape::decide_model` by default, `decide_net` for a dynamic node),
+   `sqrt::Wrap` (`NoWrap`, `DynWrap`) for the wrapped remainder, `ln_takes_agm` split from
+   `ln_agm_serial`, the batch's borrowed-or-owned operand an enum of its own (`Part`).
+4. *Core only.* `std::` to `core::` throughout shared code; `utils/fmath.rs` (own `ln`,
+   `log2`, `exp2`, `powf`, `sqrt` and rounding; `test_fmath.rs` holds each to `std`'s); the
+   static models and the three shared float bounds read it; `karatsuba_cost` and
+   `chunking_karatsuba_cost` take whose `powf` as a type (`fmath::Pow`: `MulEq` keeps
+   `std`'s, which its constants were fitted with); `bz_2_1_cost` classes by
+   `static_dispatch_at`; `adx_available` asks CPUID itself (held to
+   `is_x86_feature_detected!` by a test); the SSE2 `compile_error!`; the static number
+   types' `Display` on stack rows (`test_bit_nums.rs`).
+5. *The feature and the fence.* `default = ["std"]`, `std = ["bigbits-ntt/std", "dep:rayon",
+   "dep:rustfft"]`, `#![cfg_attr(not(feature = "std"), no_std)]`; about 470 fences. No
+   `cfg(feature)` in a file `build.rs` includes: `canonical` and `row_index` moved into
+   `resolve.rs`.
+6. *The suite.* `tests/no_std.rs`, `scripts/no_std.sh` (`cargo no-std`),
+   `tests/static_no_pool.rs` (`tests.md`).
+
+**No output moved.** `tuning_bias --hash`, 282 items, the tree before against the tree now:
+every hash the same, the approximate static entries included (at the gate's shapes a static
+entry's bits did not depend on its threads, nor on whose float functions priced it).
+`tests/no_std.rs` prints one digest for the approximate entries in the two builds, in debug,
+release and under `-C target-cpu=native`; under the M1's values laid over this machine's
+build the exact digest holds and every tier is still seen.
+
+**What it cost and gave, on the i7** (12 threads; `tuning_bias --compare`, the tree before
+against the tree now, JCC-padded builds, six pairs of processes; reported, not judged).
+Geometric mean over the 282 items 0.974.
+
+| Static item | New over old |
+|---|---|
+| `ln_static<1100>` at 2, 4, 8, 16, 30, 64, 120 limbs | 0.20, 0.25, 0.33, 0.41, 0.54, 0.68, 0.31 |
+| `ln_static<1100>` at 300, 500, 1040 | 1.15, 1.54, 3.17 |
+| `exp_static<1100>` to 64 limbs | 0.90 to 1.02 |
+| `exp_static<1100>` at 120, 300, 500, 1040 | 0.22, 0.72, 1.05, 2.31 |
+| `ln2_static<1100>` at 1030, 1060 | 3.10, 3.17 |
+| `pi_static<1100>` at 1030, 1060 | 0.86, 0.86 |
+| `agm_static<1024>` at 64, 300 | 0.93, 0.93 |
+| `ntt_entry_static<8192>` 4000 by 4000 | 1.32 |
+| `ntt_entry_static<8192>` 300, 1500 | 0.97, 0.99 |
+| `batch_mul_static<4200>` triple 40, 600 | 0.93, 0.95 |
+| `div_static`, `div_rem_static<2048>` 200/100, 2000/1000 | 1.01, 1.01, 1.00, 1.01 |
+| `mul_static<2048>` 64, 400, 1000 | 1.03 [1.01, 1.04], 1.00, 1.00 |
+| `hi_mul_static`, `mid_mul_static`, `rcp_static` | 0.96 to 1.02 |
+
+A thread cost a short call more than it saved, so the small static shapes are faster, some
+five times; the long ones lose what their threads gave, up to 3.2 times. `mul_static` at 64
+limbs is the static model's own `powf`. Static division did not move with BZ's classifier.
+
+Among the dynamic items (0.987 as a group), outside 5%: `div_dyn` and `div_rem_dyn` 0.85 to
+0.93 from 8/4 to 160/128 limbs and 0.885 at 1000/60, the item that read 1.10 to 1.15 after
+the NTT move with no source on its path changed, and has none now either (taken for the
+build's layout both times; not profiled); `agm_dyn` 0.92 to 0.94; `theta_dyn<5>` 0.93 at
+100 limbs and 1.10 [1.06, 1.15] at 300; `exp_dyn` 1.05 to 1.06 at 2, 4 and 8 limbs. That
+last was looked into: it is the own `log2` in the series' tail bound ("What is left", 20).
+Summing `fmath`'s `ln` and `exp2` series in pairs (same terms, every hash the same) took
+`exp_dyn` to 0.955, 0.970 and 0.983 of that at 2, 8 and 30 limbs.
+
+Two more runs of the `trans` items alone, the tree before against the tree with the pairs,
+say how far one run can be trusted on a small item: `exp_dyn` at 2, 8 and 30 limbs read 0.89
+on the pool and 0.94, 0.92, 0.91 on one thread (`RAYON_NUM_THREADS=1`), where the first run
+and the pairs' own A/B put them near 1.01. Runs of two builds differ by more than the few
+per cent in question; only a swap of one function between otherwise equal builds, as above,
+reads that fine. `theta_dyn<5>` in those runs: 0.92, 0.91, 0.93 at 100, 300 and 1200 limbs
+on one thread; on the pool 0.93, then 1.28 [1.19, 1.37] and 1.16 [1.03, 1.31] past its plan
+gate (256 limbs by default here), where its ops are tasks of one rayon scope. That path's
+source is as it was (`theta_flow_dyn`, `theta_plan`, the gate), and the raw times say what
+the item measures: at 300 limbs 254 to 257 µs on one thread and 429 to 477 on the pool in
+the tree now, 280 to 282 and 372 to 409 in the tree before; at 1200 limbs 1.07 ms and 1.31
+now, 1.18 and 1.06 to 1.11 before. The threaded plan loses to the in-order run at 300
+limbs in both trees and gains nothing at 1200: past this untuned gate the time is the
+pool's hand-off, which moved between the builds, and not theta's arithmetic, which got
+faster. It is the gate's default that is wrong for this machine ("What is left", 20).
+`exp_dyn` 500, whose chunks fork, read 1.03 to 1.10 over the runs on the pool (1.34 to
+1.42 ms either tree) and 0.86 on one thread (1.70 ms from 2.07).
+
+**The logarithm in exp's term count** (the user, on the report: "that is the only one that
+is concerning"). A series finds its term count by a search on its tail bound (`min_end`:
+doubling, then bisection, about 2 log2 n + 2 steps), and exp is a series a chunk. `Exp`'s
+bound was a float logarithm a step (Stirling's bound on log2 m!). Counted: an exp of 2 limbs
+makes 4 searches and 26 logarithms, one of 8 limbs 6 and 40, one of 30 limbs 8 and 70, one of
+1,040 limbs 19 and 220; `exp_static` a few fewer. With `std`'s `log2` those were always
+there, about 6 ns each, 4% of an exp of 2 limbs; `fmath`'s own, which static code must use
+and the two families share so that both count the same terms, took about 21 ns, then 16 once
+its series was summed in pairs (14% and 11% of that exp). Raw times of `exp_dyn` at 2 limbs,
+the least of three runs: 3,922 ns with `fmath`'s `log2` as first written, 3,800 with its
+pairs, 3,539 with `std`'s swapped in; at 8 limbs 7,394, 7,227, 6,862; at 30 limbs 23,117,
+22,681, 22,251. Two cures were built, and both stand. The bound under 1,024 terms is a table
+(`trans::EXP_LOG2_FACT`, entries of `u16`, 2 KB), `exp_log2_fact` evaluated at compile time,
+so the counts are the function's to the bit and a frame under about 300 limbs runs no
+logarithm, in either family: 3,387, 6,612 and 21,717 ns, better than `std`'s. And the
+logarithm the bound is made with was made quick (next paragraph). The table was taken out
+for an hour, with the function tables ("That way we don't have to use any table") and
+put back on the user's word once its worth was measured ("ok yea I guess we can use a
+compile time table. I just philosophically don't like tables, but if it works it works").
+The rule it leaves (`series.md`): a tail bound is asked at every step of a search and must
+be cheap. `ATanh`'s bound is integer arithmetic already; `agm_wins` and `ln_sqrt` read
+`fmath` once a call, which no timing shows.
+
+**The quick float functions** (the user, the same day, on how the own `log2` was written: "I
+feel like you could just convert the f64 to bits and do exact bit manipulation to get log2
+that shouldn't take 22ns", and then "It doesn't even need to be exact since we're just doing
+a search for the correct term count. For our hand rolled version we can except an error on
+the order of like 2^-16 or maybe even 2^-8. That way we don't have to use any table"). As
+first written `fmath::log2` took the exponent off the bits and then summed
+2 atanh((m − 1)/(m + 1)) to 2e-15: a division and a polynomial of ten terms, 9 ns a call
+side by side and 24 where each call waits on the last (`std`'s 5 and 14.6). It is now the
+exponent off the bits and, with f the mantissa's fraction, log2(1 + f) = f + f (1 − f) g(f)
+with g a quartic: exact at both ends of a power of two's span whatever g is, so exact at a
+power of two and with no step between spans. g is fitted at Chebyshev points and then
+lowered until it is nowhere over the true g (`scripts/fmath_fit.py`: plain Python, a
+400,000-point grid; it prints every degree's coefficients and error), so `log2` is under the true value by at most 1.6e-5 (2^-15.9) and
+over it by rounding alone, and it never falls. Everything that is not a normal positive
+float leaves by one test of the bits to a cold path. 3.6 ns a call and 13.7 chained:
+quicker than `std`'s. `powf` is 2^(y log2 x), its second half (`exp2`, nothing else's) the
+same form on 2^f with a quadratic, within 1e-5: 15.9 ns where `std`'s is 16.1. Between the
+two came a version on tables (128 cells, the chord over a cell, built at compile time from
+the first versions: 3.5 ns and 10.5), dropped for the user's "no table".
+
+Who reads them: every static cost model and gate (`div_alg_dispatch`, `bz_2_1_cost`,
+`fft_cost`, the Karatsuba forms under `Own`, `ln_sqrt`, `agm_wins`), each of which prices or
+places a boundary, so any answer is a correct one; and exp's tail bound, which must stay a
+lower bound and does, since the error is on the low side (it costs (m + 1/2) 1.6e-5 of a
+bit at m terms; `test_exp_tail_bound_is_under_the_factorial` holds the bound under log2 m!
+to 300,000 terms). Measured (the i7, JCC-padded builds): all 282 hashes as before, so no
+static pick and no term count in the gate's items moved; against `std`'s `log2` in the
+bound, paired, `exp_dyn` 1.004, 0.999, 0.992 at 2, 8 and 30 limbs and `exp_static` 0.995,
+0.991, 0.993; raw, `exp_dyn` 3,550, 6,838 and 22,232 ns in a sitting where `std`'s read
+3,530, 6,843, 22,237 and the bound's table 3,376, 6,614, 21,813; `mul_static` at 64 limbs
+1.006 against the table version, inside its interval. So with no table at all an exp reads
+as it did with `std`'s, and the bound's table is worth 5% of an exp of 2 limbs over that, 3%
+at 8, 2% at 30 and nothing from 120, which is why it is back (above). As it stands, the
+bound's table made by the quick `log2`: `exp_dyn` 3,389, 6,593 and 21,616 ns, `exp_static`
+4,912, 11,958 and 32,183 (5,137, 12,250, 32,630 with `std`'s in the bound), all 282 hashes
+as before.
+
+Fewer bits were timed and not taken: with g a cubic (2^-13.1) a chained call is 12.1 ns,
+with g linear (2^-9.6) 10.0, with no g at all (e + f, 2^-3.5, still a lower bound) 6.4,
+against 15.6 for the quartic in the same harness (kernels alone, before the edges were
+made one test). At 26 logarithms that is 1% of an exp of 2 limbs at most, for a price whose
+error would show in a difference of two nearby powers (Karatsuba's cost form), so the 16
+bits stay. Any of them would be sound: the lowering keeps each on the low side.
+
+**The stack** is the caller's now, where a fork's branches each had a thread's: measured for
+every static entry at four N (`scratch.md`, "Stack depth"). exp and ln take 80 N to 120 N
+limbs in a release build and two to three times that in a debug build. The N = 16600 shapes
+that overflowed a forked worker's stack (`CLAUDE.md`'s known issue until now) run on a stack
+of 16 MB.
+
+**Found on the way, not fixed:** the static number types' operators ("What is left", 20).
+
+**Not checked:** the M1 and Rosetta (a cross-compiled `cargo check` for AArch64 Linux, with
+`std` and without); a target with no operating system; a tune of anything.
 
 ## Lessons
 

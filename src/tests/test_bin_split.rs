@@ -321,8 +321,7 @@ fn test_pi_static_table() {
 
 // The static series at every length up to the N - 3 bound match pi_dyn (here pi.bin)
 // exactly: the guard limb absorbs the static nodes' truncation and the finish's rounding.
-// These all run serially (below `consts.static_pi_par`); test_pi_static_past_table runs the
-// threads against the dynamic series.
+// test_pi_static_past_table runs it past the table against the dynamic series.
 #[test]
 fn test_pi_static_sum_matches_dyn() {
     fn check<const N: usize>() {

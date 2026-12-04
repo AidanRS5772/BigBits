@@ -355,6 +355,8 @@ pub fn items() -> Vec<Item> {
     series_items(&mut v);
     // Last, on their own stream: the items above keep their operands.
     batch_items(&mut v);
+    // And after them, on another: the NTT's entries.
+    ntt_items(&mut v);
     v
 }
 
@@ -480,4 +482,47 @@ fn own_batch<const I: usize, const O: usize>(v: &mut Vec<Item>, r: &mut Rng, nam
         let signs = signs.map(|s| s as u64);
         h(&bufs.iter().map(|b| &b[..]).chain([&signs[..]]).collect::<Vec<_>>())
     }));
+}
+
+// The NTT entries every caller reaches, at sizes either side of the crate's pool floors: products
+// and squares, a middle product and a batch, the static ones at N = 8192. Section `ntt`'s own
+// items: the dispatchers reach the NTT only past the FFT's limits or on the static side.
+fn ntt_items(v: &mut Vec<Item>) {
+    let mut r = Rng(0x2545_f491_4f6c_dd1d);
+    for n in [300, 1500, 4000] {
+        let (a, b) = (r.vec(n), r.vec(n));
+        let (a2, b2) = (a.clone(), b.clone());
+        let mut out = vec![0; 2 * n];
+        v.push(item("ntt", format!("ntt_entry_dyn {n}x{n}"), move |hs| {
+            let t = ntt_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
+            if hs { h(&[&out, &[t]]) } else { black_box(t) }
+        }));
+        let mut out2 = vec![0; 2 * n];
+        v.push(item("ntt", format!("ntt_entry_static<8192> {n}x{n}"), move |hs| {
+            let t = ntt_entry_static::<8192>(&a2, &b2, &mut out2[..2 * n - 1]);
+            if hs { h(&[&out2, &[t]]) } else { black_box(t) }
+        }));
+        let a3 = r.vec(n);
+        let mut out3 = vec![0; 2 * n];
+        v.push(item("ntt", format!("ntt_sqr_entry_dyn {n}"), move |hs| {
+            let t = ntt_sqr_entry_dyn(&a3, &mut out3[..2 * n - 1]);
+            if hs { h(&[&out3, &[t]]) } else { black_box(t) }
+        }));
+    }
+    for n in [700, 3000] {
+        let (long, short) = (r.vec(2 * n - 1), r.vec(n));
+        let mut out = vec![0; n];
+        v.push(item("ntt", format!("ntt_mid_mul_dyn {n}"), move |hs| {
+            let (x, y) = ntt_mid_mul_dyn(&long, &short, &mut out);
+            if hs { h(&[&out, &[x, y]]) } else { black_box(x ^ y) }
+        }));
+        let (a, b) = (r.vec(n), r.vec(n));
+        let forms = [Form::<2>::zero().with::<0, 0>(Coef::ONE), Form::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<1, 1>(Coef::ONE)];
+        let mut outs: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0; 2 * n]);
+        v.push(item("ntt", format!("ntt_batch_mul_dyn triple {n}"), move |hs| {
+            let [x, y, z] = &mut outs;
+            let signs = ntt_batch_mul_dyn([&a, &b], &forms, [x, y, z]);
+            if hs { h(&[&outs[0], &outs[1], &outs[2]]) } else { black_box(signs[0] as u64) }
+        }));
+    }
 }

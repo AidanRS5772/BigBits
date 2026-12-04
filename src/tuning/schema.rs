@@ -2,8 +2,8 @@
 // this file to generate the accessors, the `resolved::` constants and the live store; the crate
 // reads it at run time for `tuning::get`/`set` and the tuner. Uses only `super::schema_types`.
 // `Interim` knobs are old `mod.rs` constants under their own names. Keep sections in dependency
-// order (base, mul, batch, batch_pick, div, div_pick, sqrt, bin_split, rect_len, series, consts,
-// theta, agm, exp, ln).
+// order (base, ntt, mul, batch, batch_pick, div, div_pick, sqrt, bin_split, rect_len, series,
+// consts, theta, agm, exp, ln).
 
 use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads, Ty};
 
@@ -82,13 +82,56 @@ pub const SCHEMA: &[Section] = &[
         ],
     },
     Section {
+        name: "ntt",
+        version: 1,
+        derive: 1,
+        after: &[],
+        doc: "The bigbits-ntt crate's tuning (`bigbits_ntt::Tuning`), as far as a tune here can \
+              time it: where its work goes to rayon's pool and how it is cut there, and the \
+              30-bit convolution's one-pass load. Untuned (`threads` 0) every NTT call runs on \
+              the crate's own preset for the pool's width (`utils::NttKnobs`). The crate's other \
+              fields stay its preset's: `wide`, `trip`, `pool_from64`, `turn64` and \
+              `leaf_roots64` act past what a tune can time, `line` is read by no plan, and the \
+              `device_*` fields are the GPU's.",
+        knobs: &[
+            Knob::usize("threads", "", 0).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "The pool's width this section was tuned at, which the tuner records; 0 is \
+                 untuned, and nothing else here is then read. The pool's fields below are the \
+                 crate's only on a pool of this width (its presets are a row a width, and at \
+                 another the crate's row stands).",
+            ),
+            Knob::usize("pool_from", "", 49152).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::pool_from`: the work, in the points its transforms go over, from which \
+                 a call of the 30-bit primes runs on the pool. 0 is every call.",
+            ),
+            Knob::usize("split_from", "", 4096).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::split_from`: on the pool, the points from which a block of one \
+                 transform splits into pieces run side by side.",
+            ),
+            Knob::usize("cut_light_least", "", 4096).min(1).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::cut_light`'s `least`: the fewest points of a stretch a load or a \
+                 pointwise product is cut into on the pool. At least 1, the crate's own floor.",
+            ),
+            Knob::usize("cut_light_count", "", 4).min(1).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::cut_light`'s `count`: the fewest stretches such a pass is cut into. At \
+                 least 1, the crate's own floor.",
+            ),
+            Knob::usize("load_top_from", "", 512).min(2).kind(Kind::Sweep).doc(
+                "`Tuning::load_top_from`: the points from which a 30-bit convolution loads an \
+                 operand and runs its widest layer in one pass. Read on every pool width, one \
+                 thread's too. At least 2, the crate's own floor.",
+            ),
+        ],
+    },
+    Section {
         name: "mul",
-        // 19: hi_mul_buf's equation purged (2026-12-01): only the batch's equations read it.
-        version: 19,
+        // 20: the first NTT's four pool gates (`ntt_par*`) went: the crate places its own work,
+        // by section `ntt`.
+        version: 20,
         derive: 10,
-        after: &["base"],
+        after: &["base", "ntt"],
         doc: "Multiplication: schoolbook, Karatsuba, FFT and NTT for products, squares, high and \
-              middle products and squares mod B^m - 1, and the NTT's parallel gates.",
+              middle products and squares mod B^m - 1.",
         knobs: &[
             // Karatsuba's schoolbook boundary, measured an index at a time.
             Knob::new(
@@ -150,30 +193,17 @@ pub const SCHEMA: &[Section] = &[
             ),
             Knob::f64("ntt_chunking_karatsuba", "NTT_CHUNKING_KARATSUBA_CUTOFF", 5.9)
                 .kind(Kind::Sweep)
-                .threads(Threads::Pool)
                 .doc(
                     "is_karatsuba's ratio for chunking Karatsuba against ntt_entry_static \
-                     (mul_static). A sweep like mul.fft_chunking_karatsuba, at the tuner's pool size.",
+                     (mul_static). A sweep like mul.fft_chunking_karatsuba, on one thread as all \
+                     static code runs.",
                 ),
             Knob::f64("ntt_karatsuba", "NTT_KARATSUBA_CUTOFF", 5.7)
                 .kind(Kind::Sweep)
-                .threads(Threads::Pool)
                 .doc(
                     "is_karatsuba's ratio for Karatsuba against ntt_entry_static (mul_static). \
-                     A sweep like mul.fft_karatsuba, at the tuner's pool size.",
+                     A sweep like mul.fft_karatsuba, on one thread.",
                 ),
-            Knob::usize("ntt_par_conv", "NTT_PAR_CUTOFF_NTT_CONV", 512).threads(Threads::Pool).kind(Kind::Sweep)
-                .doc("Transform length from which the NTT runs its three primes' convolutions in parallel."),
-            Knob::usize("ntt_par", "NTT_PAR_CUTOFF_NTT", 3600).threads(Threads::Pool).kind(Kind::Sweep)
-                .doc("Transform length from which a convolution runs its two forward transforms in parallel."),
-            Knob::usize("ntt_par_radix3", "NTT_PAR_CUTOFF_NTT_3", 27648).threads(Threads::Pool).kind(Kind::Sweep).doc(
-                "Length from which a radix-3 step runs its sub-transforms in parallel; scratch \
-                 sizing reads it too.",
-            ),
-            Knob::usize("ntt_par_radix5", "NTT_PAR_CUTOFF_NTT_5", 25600).threads(Threads::Pool).kind(Kind::Sweep).doc(
-                "Length from which a radix-5 step runs its sub-transforms in parallel; scratch \
-                 sizing reads it too.",
-            ),
             Knob::usize("karatsuba_sqr", "KARATSUBA_SQR_CUTOFF", 71)
                 .min(5)
                 .kind(Kind::Sweep)
@@ -191,10 +221,9 @@ pub const SCHEMA: &[Section] = &[
                 ),
             Knob::usize("static_ntt_sqr", "STATIC_NTT_SQR_CUTOFF", 3884)
                 .kind(Kind::Sweep)
-                .threads(Threads::Pool)
                 .doc(
                     "sqr_static squares by Karatsuba up to this many limbs and by the NTT above. \
-                     A sweep like mul.fft_sqr, at the tuner's pool size.",
+                     A sweep like mul.fft_sqr, on one thread.",
                 ),
             Knob::usize("dyn_partial_mul", "DYN_PARTIAL_MUL_CUTOFF", 312)
                 .kind(Kind::Sweep)
@@ -217,7 +246,7 @@ pub const SCHEMA: &[Section] = &[
             Knob::usize("fft_mid", "FFT_MID_CUTOFF", 125)
                 .kind(Kind::Sweep)
                 .doc("mid_mul_dyn uses mid_mul_buf below this short length and fft_mid_mul from it."),
-            Knob::usize("ntt_mid", "NTT_MID_CUTOFF", 672).threads(Threads::Pool).kind(Kind::Sweep).doc(
+            Knob::usize("ntt_mid", "NTT_MID_CUTOFF", 672).kind(Kind::Sweep).doc(
                 "mid_mul_static uses mid_mul_buf below this short length and ntt_mid_mul_static \
                  from it.",
             ),
@@ -255,7 +284,7 @@ pub const SCHEMA: &[Section] = &[
                  transforms (two products with an operand in common), where sharing spares a \
                  third of a product's transforms at most and a transform wins later.",
             ),
-            Knob::usize("static_ntt", "", 3074).kind(Kind::Sweep).threads(Threads::Pool).doc(
+            Knob::usize("static_ntt", "", 3074).kind(Kind::Sweep).doc(
                 "batch_mul_static sends a component that isn't one product to the NTT batch from \
                  this many limbs of span, and term by term below. A static decision: one cutoff, \
                  swept at one N.",
@@ -615,12 +644,12 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "consts",
-        version: 1,
+        version: 2,
         derive: 1,
         after: &["base", "mul", "batch", "div", "sqrt", "bin_split", "series"],
         doc: "The ln 2 and pi caches past their 1024-limb tables: when an extension builds in \
-              parallel (dyn: rayon, from new * (cached^2 + half^2) >= cutoff * half^2 output \
-              limbs; static: scoped threads, from a size).",
+              parallel on the pool, from new * (cached^2 + half^2) >= cutoff * half^2 output \
+              limbs. The static constants sum on the caller's thread.",
         knobs: &[
             Knob::u64("dyn_ln2_par", "DYN_LN2_PAR_CUTOFF", 32).threads(Threads::Pool)
                 .doc("ln2_dyn's cache_par cutoff, in new output limbs at a cold cache."),
@@ -630,26 +659,19 @@ pub const SCHEMA: &[Section] = &[
                 .doc("pi_dyn's cache_par cutoff, in new output limbs at a cold cache."),
             Knob::u64("dyn_pi_par_half", "DYN_PI_PAR_HALF", 256).threads(Threads::Pool)
                 .doc("pi_dyn's cache_par half."),
-            Knob::usize("static_ln2_par", "STATIC_LN2_PAR_CUTOFF", 40).threads(Threads::Cpus)
-                .doc("ln2_static sums its four series on scoped threads from this many limbs."),
-            Knob::usize("static_pi_par", "STATIC_PI_PAR_CUTOFF", 480).threads(Threads::Cpus).doc(
-                "pi_static sums its series on a scoped thread beside the root from this many \
-                 limbs.",
-            ),
         ],
     },
     Section {
         name: "theta",
-        version: 2,
+        version: 3,
         derive: 1,
         after: &["base", "mul", "batch"],
-        doc: "Theta's powers: the frame limbs from which it takes the PARALLEL plan (threaded on \
-              two or more workers) rather than SERIAL.",
+        doc: "Theta's powers: the frame limbs from which dynamic theta takes the PARALLEL plan \
+              (threaded on two or more workers) rather than SERIAL. Static theta is one \
+              thread's: SERIAL, in order.",
         knobs: &[
             Knob::usize("dyn_par_limbs", "DYN_THETA_PAR_LIMBS", 256).kind(Kind::Sweep).threads(Threads::Pool)
                 .doc("theta_dyn takes the PARALLEL plan from this many frame limbs. GUESS."),
-            Knob::usize("static_par_limbs", "STATIC_THETA_PAR_LIMBS", 1024).kind(Kind::Sweep).threads(Threads::Cpus)
-                .doc("theta_static takes the PARALLEL plan from this many frame limbs. GUESS."),
         ],
     },
     Section {
@@ -669,18 +691,16 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "exp",
-        version: 3,
+        version: 4,
         derive: 1,
         after: &["base", "mul", "batch", "div", "series", "consts"],
-        doc: "exp: its bit-burst chunks (the first's width, when they run in parallel) and the \
-              squares that shorten the series.",
+        doc: "exp: its bit-burst chunks (the first's width, when the dynamic ones run in \
+              parallel) and the squares that shorten the series.",
         knobs: &[
             Knob::usize("dyn_chunk_par_work", "DYN_EXP_CHUNK_PAR_WORK", 1280).threads(Threads::Pool).kind(Kind::Sweep)
                 .doc("exp_dyn_entry sums its chunks in parallel from chunks * working limbs this large."),
             Knob::u64("dyn_chunk_min_bits", "DYN_EXP_CHUNK_MIN_BITS", 16).kind(Kind::Sweep)
                 .doc("exp_dyn_entry's first chunk is at least this many bits wide."),
-            Knob::usize("static_chunk_par_work", "STATIC_EXP_CHUNK_PAR_WORK", 768).threads(Threads::Cpus)
-                .doc("exp_static_entry's counterpart of dyn_chunk_par_work (scoped threads)."),
             Knob::u64("static_chunk_min_bits", "STATIC_EXP_CHUNK_MIN_BITS", 16).kind(Kind::Sweep)
                 .doc("exp_static_entry's counterpart of dyn_chunk_min_bits."),
             Knob::u64("dyn_sqr_bits", "DYN_EXP_SQR_BITS", 24).kind(Kind::Sweep).int_range(0, 256).doc(
@@ -693,7 +713,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "ln",
-        version: 6,
+        version: 7,
         derive: 1,
         after: &["base", "mul", "batch", "div", "sqrt", "series", "consts", "theta", "agm"],
         doc: "ln: the square roots before the series, its chunks, and the series-vs-AGM choice \
@@ -711,12 +731,10 @@ pub const SCHEMA: &[Section] = &[
                 .doc("ln_static_entry's counterpart of dyn_chunk_min_bits. GUESS."),
             Knob::usize("dyn_chunk_par_work", "DYN_LN_CHUNK_PAR_WORK", 512).threads(Threads::Pool).kind(Kind::Sweep)
                 .doc("ln_dyn_entry sums its chunks in parallel from chunks * working limbs this large. GUESS."),
-            Knob::usize("static_chunk_par_work", "STATIC_LN_CHUNK_PAR_WORK", 768).threads(Threads::Cpus)
-                .doc("ln_static_entry's counterpart of dyn_chunk_par_work. GUESS."),
             Knob::usize("dyn_agm_limbs", "DYN_LN_AGM_LIMBS", 1024).kind(Kind::Sweep)
                 .doc("agm_wins' anchor: ln_dyn never takes the AGM below this many output limbs."),
             Knob::usize("static_agm_limbs", "STATIC_LN_AGM_LIMBS", 1024)
-                .doc("ln_static's counterpart of dyn_agm_limbs."),
+                .doc("ln_static's counterpart of dyn_agm_limbs, and its whole rule: static code is one thread's."),
             Knob::usize("dyn_agm_par_until", "", 0)
                 .threads(Threads::Pool)
                 .kind(Kind::Sweep)
@@ -728,9 +746,6 @@ pub const SCHEMA: &[Section] = &[
                      (DYN_LN_SERIES_PAR_FRACTION, 0.85), which scaled the serial cutoff. Default 0: \
                      the series on every pool, as before.",
                 ),
-            Knob::usize("static_agm_par_until", "", 0)
-                .threads(Threads::Cpus)
-                .doc("ln_static's counterpart of dyn_agm_par_until, on two or more CPUs. Approximate (unswept)."),
             Knob::usize("dyn_agm_terms", "DYN_LN_AGM_TERMS", 5).kind(Kind::Sweep).int_range(0, 16).doc(
                 "Theta's term count T in ln_dyn's AGM on one thread (a const generic): 0..=16, \
                  THETA_MAX_TERMS.",

@@ -4,8 +4,9 @@ use crate::utils::utils::trim_lz;
 use crate::tuning::{k, resolved};
 use crate::utils::{
     FFT_16BIT_CUTOFF, FFT_BNM1_16BIT_CUTOFF, FFT_FOLD_TRIGGER, FFT_MID_16BIT_CUTOFF,
-    FFT_SQR_16BIT_CUTOFF,
+    FFT_SQR_16BIT_CUTOFF, NTT_ONE,
 };
+use bigbits_ntt::Tuning;
 use rustfft::num_complex::Complex;
 use rustfft::num_traits::Zero;
 
@@ -2910,17 +2911,18 @@ fn test_ntt_mid_mul_static_zero_padded_long_matches_dyn() {
         run::<408>(1, seed);
         run::<407>(2, seed);
         run::<406>(3, seed);
-        // N = 2043 isn't 5-smooth, so its transforms pass N.
+        // N = 2043 was no size of the first NTT's, whose transforms passed N there.
         run::<2043>(2, seed);
         run::<2044>(3, seed);
     }
 }
 
 // The NTT middle products read the two convolution coefficients below the band.
-// A transform 2n - 1 long wraps the product's top columns onto them, and when only
-// some of the three primes picked that length, the CRT combined residues that
+// A transform 2n - 1 long wraps the product's top columns onto them, and on the first NTT,
+// when only some of its three primes picked that length, the CRT combined residues that
 // disagree: limb 1 came out about 2^60 off. These n make 2n - 1 = 81, 125, 243, 375,
-// 405, 625, 1125 and 1215, each an NTT size for some but not all primes.
+// 405, 625, 1125 and 1215, each a size of some but not all of those primes. The plan is of
+// 2n + 1 coefficients now, on every prime (`mid_ntt_len`).
 #[test]
 fn test_ntt_mid_mul_exact_size_transform() {
     fn check(long: &[u64], short: &[u64], got: &[u64], c: (u64, u64), what: &str) {
@@ -3191,8 +3193,7 @@ fn test_sqr_static_ntt_dispatch() {
 #[test]
 fn test_mul_static_ntt_split() {
     // mul_static::<128> with balanced ~50-limb inputs should hit the NTT path,
-    // with a transform larger than N when find_ntt_size > N. Also a smaller N,
-    // where it always is.
+    // whose transforms are each longer than the product.
     for seed in 0u64..3 {
         let n = 50 + seed as usize * 5;
         let a = rand_nonzero_vec(n, seed + 8100);
@@ -3212,8 +3213,8 @@ fn test_mul_static_ntt_split() {
         }
     }
 
-    // The over-N split path (find_ntt_size(out_len) > N, only reachable for
-    // non-5-smooth N) is covered by test_ntt_static_split_regression.
+    // A product that just fits an N that is no transform's size is covered by
+    // test_ntt_static_split_regression.
 }
 
 #[test]
@@ -3239,7 +3240,7 @@ fn test_mul_static_ntt_dispatch() {
 
 #[test]
 fn test_ntt_static_split_regression() {
-    // N = 24 is 5-smooth: out_len 23 stays on the direct transform path.
+    // N = 24 is a transform's size, with a product a limb under it.
     let n = 12usize;
     let a = rand_nonzero_vec(n, 8450);
     let b = rand_nonzero_vec(n, 8460);
@@ -3248,9 +3249,9 @@ fn test_ntt_static_split_regression() {
     let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt static direct");
 
-    // N = 23 is not 5-smooth: find_ntt_size(out_len) > N, balanced and
-    // unbalanced. (The static NTT emulated such a transform in chunks until its
-    // scratch could hold it whole.)
+    // N = 23 is none: every transform of a product that fills it is longer than
+    // N, balanced and unbalanced. (The static NTT emulated such a transform in
+    // chunks until its scratch could hold it whole.)
     let a = rand_nonzero_vec(12, 8470);
     let b = rand_nonzero_vec(12, 8480);
     let mut out = vec![0u64; 23];
@@ -3272,15 +3273,13 @@ fn test_ntt_static_split_regression() {
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt static split sqr");
 }
 
-// ─── Section 15: NTT Radix-3 Coverage ────────────────────────────────────────
+// ─── Section 15: NTT Products at Mixed-Radix Lengths ─────────────────────────
 
+// The transforms are the bigbits-ntt crate's, which has its own tests of every radix. These keep
+// products at the lengths the first NTT took a radix-3 step at the top for (27 and 36 points),
+// which the crate's sizes sit close around.
 #[test]
 fn test_ntt_radix3_coverage() {
-    // Use input sizes that produce NTT sizes divisible by 3 at the top level.
-    // ntt dispatches: %5==0 → ntt_5, %3==0 → ntt_3, else → ntt_2.
-    // We need ntt_size % 3 == 0 && ntt_size % 5 != 0.
-    // Input n=14 → out_len=27 = 3^3, which should trigger ntt_3 at top.
-    // Input n=18 → out_len=35, ntt_size=36=4*9=2^2*3^2
     for &n in &[14, 18] {
         for seed in 0u64..3 {
             let a = rand_nonzero_vec(n, seed + 8500);
@@ -3301,8 +3300,7 @@ fn test_ntt_radix3_coverage() {
 
 #[test]
 fn test_ntt_radix5_coverage() {
-    // n=13 produces out_len=25, forcing radix-5 at the top level.
-    // n=38 produces out_len=75, covering radix-5 precedence over radix-3.
+    // And those it took a radix-5 step for (25 and 75 points).
     for &n in &[13, 38] {
         for seed in 0u64..3 {
             let a = rand_nonzero_vec(n, seed + 10_500);
@@ -3321,13 +3319,33 @@ fn test_ntt_radix5_coverage() {
     }
 }
 
+// Every call on the pool: the tuning's floors at 0, a transform split from its first block and
+// a light pass cut wherever it can be. No size reaches the crate's own floors in a test's time.
+fn ntt_pooled() -> Tuning {
+    let cut = bigbits_ntt::Cut { least: 1, count: 1 };
+    NTT_ONE.with_pool_from(Some(0)).with_pool_from64(Some(0)).with_split_from(Some(0)).with_cut_light(cut)
+}
+
+// The tunings the NTT entries are held to: one thread and the pool, on the 30-bit primes and with
+// the 60-bit ones forced (`wide` at 0), which no product a test can time takes by itself; and the
+// 60-bit primes in turn on the pool, where their scratch is shorter.
+fn ntt_tunings() -> [(&'static str, Tuning); 5] {
+    [
+        ("one thread", NTT_ONE),
+        ("the pool", ntt_pooled()),
+        ("60-bit", NTT_ONE.with_wide(Some(0))),
+        ("60-bit on the pool", ntt_pooled().with_wide(Some(0)).with_turn64(None)),
+        ("60-bit in turn on the pool", ntt_pooled().with_wide(Some(0)).with_turn64(Some(0))),
+    ]
+}
+
 #[test]
 fn test_ntt_entry_dyn_parallel_branch() {
     let n = 300usize;
     let a = rand_nonzero_vec(n, 10_700);
     let b = rand_nonzero_vec(n, 10_800);
     let mut out = vec![0u64; 2 * n - 1];
-    let c = ntt_entry_dyn(&a, &b, &mut out);
+    let c = ntt_entry_dyn_at(&a, &b, &mut out, &ntt_pooled());
     let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt dyn parallel branch");
 }
@@ -3337,7 +3355,7 @@ fn test_ntt_sqr_entry_dyn_parallel_branch() {
     let n = 300usize;
     let a = rand_nonzero_vec(n, 10_900);
     let mut out = vec![0u64; 2 * n - 1];
-    let c = ntt_sqr_entry_dyn(&a, &mut out);
+    let c = ntt_sqr_entry_dyn_at(&a, &mut out, &ntt_pooled());
     let (exp_buf, exp_carry) = sqr_ref_parts(&a);
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt sqr dyn parallel branch");
 }
@@ -3348,7 +3366,7 @@ fn test_ntt_entry_static_sequential_branch() {
     let a = rand_nonzero_vec(n, 11_000);
     let b = rand_nonzero_vec(n, 11_100);
     let mut out = vec![0u64; 2 * n - 1];
-    let c = ntt_entry_static::<128>(&a, &b, &mut out);
+    let c = ntt_entry_static_at::<128>(&a, &b, &mut out, &NTT_ONE);
     let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt static sequential");
 }
@@ -3358,9 +3376,166 @@ fn test_ntt_sqr_entry_static_sequential_branch() {
     let n = 20usize;
     let a = rand_nonzero_vec(n, 11_200);
     let mut out = vec![0u64; 2 * n - 1];
-    let c = ntt_sqr_entry_static::<128>(&a, &mut out);
+    let c = ntt_sqr_entry_static_at::<128>(&a, &mut out, &NTT_ONE);
     let (exp_buf, exp_carry) = sqr_ref_parts(&a);
     assert_eq_result(&out, c, &exp_buf, exp_carry, "ntt sqr static sequential");
+}
+
+// Operands that random limbs never give: all ones (the largest coefficients a product has), a
+// lone bit, a zero half at either end, zeros between two limbs, and a run of ones in zeros.
+fn ntt_structured(len: usize, seed: u64) -> Vec<(&'static str, Vec<u64>)> {
+    let mut low = rand_nonzero_vec(len, seed);
+    low[..len / 2].fill(0);
+    let mut high = rand_nonzero_vec(len, seed + 1);
+    high[len / 2..len - 1].fill(0);
+    let mut ends = vec![0u64; len];
+    (ends[0], ends[len - 1]) = (u64::MAX, 1);
+    let mut bit = vec![0u64; len];
+    bit[len - 1] = 1 << 63;
+    let mut run = vec![0u64; len];
+    run[len / 3..len / 3 + len.div_ceil(4)].fill(u64::MAX);
+    run[len - 1] |= 1;
+    vec![
+        ("random", rand_nonzero_vec(len, seed + 2)),
+        ("all ones", vec![u64::MAX; len]),
+        ("a top bit", bit),
+        ("a zero low half", low),
+        ("a zero middle", high),
+        ("two ends", ends),
+        ("a run of ones", run),
+    ]
+}
+
+// The NTT product and square entries against schoolbook on structured operands, under every
+// tuning: an exactly sized output with its top limb returned, and a wider one, which holds the
+// top limb and is zero past it whatever it held. The static entries at the N a product just
+// fits (its guard's tightest case), a limb more, and a far larger one.
+#[test]
+fn test_ntt_entries_structured_operands_on_both_tiers() {
+    fn fixed<const N: usize>(a: &[u64], b: &[u64], t: &Tuning, want: &(Vec<u64>, u64), what: &str) {
+        let full = a.len() + b.len();
+        assert!(full - 1 <= N);
+        let mut out = vec![0x5a5a; full - 1];
+        let c = ntt_entry_static_at::<N>(a, b, &mut out, t);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("{what}, static N = {N}"));
+        let mut wide = vec![0x5a5a; full + 2];
+        assert_eq!(ntt_entry_static_at::<N>(a, b, &mut wide, t), 0, "{what}, static N = {N}, wide");
+        assert_eq!(&wide[..full - 1], &want.0[..], "{what}, static N = {N}, wide");
+        assert_eq!(&wide[full - 1..], &[want.1, 0, 0], "{what}, static N = {N}, wide");
+        if a == b {
+            let mut out = vec![0x5a5a; full - 1];
+            let c = ntt_sqr_entry_static_at::<N>(a, &mut out, t);
+            assert_eq_result(&out, c, &want.0, want.1, &format!("{what}, static square N = {N}"));
+        }
+    }
+    fn run<const EXACT: usize, const PAST: usize>(la: usize, lb: usize, seed: u64) {
+        assert_eq!((EXACT, PAST), (la + lb - 1, la + lb));
+        let (xs, ys) = (ntt_structured(la, seed), ntt_structured(lb, seed + 10));
+        for (i, (kind_a, a)) in xs.iter().enumerate() {
+            // Each kind against itself (a square where the lengths agree) and against the next.
+            for (kind_b, b) in [&ys[i], &ys[(i + 1) % ys.len()]] {
+                let b = if la == lb && kind_a == kind_b { a } else { b };
+                let want = mul_ref_parts(a, b);
+                for (name, t) in ntt_tunings() {
+                    let what = format!("{la}x{lb} {kind_a} by {kind_b}, {name}");
+                    let mut out = vec![0x5a5a; la + lb - 1];
+                    let c = ntt_entry_dyn_at(a, b, &mut out, &t);
+                    assert_eq_result(&out, c, &want.0, want.1, &what);
+                    let mut wide = vec![0x5a5a; la + lb + 2];
+                    assert_eq!(ntt_entry_dyn_at(a, b, &mut wide, &t), 0, "{what}, wide");
+                    assert_eq!(&wide[..la + lb - 1], &want.0[..], "{what}, wide");
+                    assert_eq!(&wide[la + lb - 1..], &[want.1, 0, 0], "{what}, wide");
+                    if a == b {
+                        let mut out = vec![0x5a5a; 2 * la - 1];
+                        let c = ntt_sqr_entry_dyn_at(a, &mut out, &t);
+                        assert_eq_result(&out, c, &want.0, want.1, &format!("{what}, square"));
+                        let mut wide = vec![0x5a5a; 2 * la + 1];
+                        assert_eq!(ntt_sqr_entry_dyn_at(a, &mut wide, &t), 0, "{what}, wide square");
+                        assert_eq!(&wide[..2 * la - 1], &want.0[..], "{what}, wide square");
+                        assert_eq!(&wide[2 * la - 1..], &[want.1, 0], "{what}, wide square");
+                    }
+                    fixed::<EXACT>(a, b, &t, &want, &what);
+                    fixed::<PAST>(a, b, &t, &want, &what);
+                    fixed::<4200>(a, b, &t, &want, &what);
+                }
+            }
+        }
+    }
+    run::<1, 2>(1, 1, 12_000);
+    run::<3, 4>(2, 2, 12_100);
+    run::<7, 8>(7, 1, 12_200);
+    run::<11, 12>(7, 5, 12_300);
+    run::<31, 32>(16, 16, 12_400);
+    run::<63, 64>(33, 31, 12_500);
+    run::<64, 65>(64, 1, 12_600);
+    run::<136, 137>(100, 37, 12_700);
+    run::<255, 256>(128, 128, 12_800);
+    run::<511, 512>(255, 257, 12_900);
+    run::<1199, 1200>(600, 600, 13_000);
+}
+
+// a - b as limbs, where a is the larger.
+fn limbs_gap(a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
+    let mut borrow = false;
+    let gap: Vec<u64> = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let (d, b1) = x.overflowing_sub(y);
+            let (d, b2) = d.overflowing_sub(borrow as u64);
+            borrow = b1 | b2;
+            d
+        })
+        .collect();
+    (!borrow).then_some(gap)
+}
+
+// The NTT middle products on structured operands under every tuning. The band's coefficients are
+// exact on either tier and on the pool, so every tuning gives the same bits, and the static one
+// the dynamic one's wherever its guard holds the plan (schoolbook where it doesn't). Against the
+// schoolbook middle product the comparison is by value, carry limbs and all, within the suite's
+// bound for a middle product (n + 2 units of limb 1): on all ones the NTT's sits n - 2 of them
+// above schoolbook's, as it did on the first NTT, where random operands agree in the carry.
+#[test]
+fn test_ntt_mid_mul_structured_operands_on_both_tiers() {
+    fn close(got: &(Vec<u64>, (u64, u64)), want: &(Vec<u64>, (u64, u64)), what: &str) {
+        let value = |r: &(Vec<u64>, (u64, u64))| [&r.0[..], &[r.1 .0, r.1 .1]].concat();
+        let (got, want) = (value(got), value(want));
+        let gap = limbs_gap(&got, &want).or_else(|| limbs_gap(&want, &got)).unwrap();
+        let bound = got.len() as u64;
+        assert!(gap[2..].iter().all(|&l| l == 0) && gap[1] <= bound, "{what}: off schoolbook by {:x?}", &gap[..4.min(gap.len())]);
+    }
+    fn run<const N: usize>(n: usize, seed: u64) {
+        let (longs, shorts) = (ntt_structured(2 * n - 1, seed), ntt_structured(n, seed + 10));
+        for (i, (kind_l, long)) in longs.iter().enumerate() {
+            for (kind_s, short) in [&shorts[i], &shorts[(i + 1) % shorts.len()]] {
+                let mut school = (vec![0; n], (0, 0));
+                school.1 = mid_mul_buf(long, short, &mut school.0);
+                let mut first: Option<(Vec<u64>, (u64, u64))> = None;
+                for (name, t) in ntt_tunings() {
+                    let what = format!("mid {n} {kind_l} by {kind_s}, {name}");
+                    let mut got = (vec![0x5a5a; n], (0, 0));
+                    got.1 = ntt_mid_mul_dyn_at(long, short, &mut got.0, &t);
+                    close(&got, &school, &what);
+                    assert_eq!(&got, first.get_or_insert_with(|| got.clone()), "{what}: differs from one thread's");
+                    let mut fixed = (vec![0x5a5a; n], (0, 0));
+                    fixed.1 = ntt_mid_mul_static_at::<N>(long, short, &mut fixed.0, &t);
+                    match static_mid_ntt_lens::<N>(n) {
+                        Some(_) => assert_eq!(fixed, got, "{what}: static N = {N} differs from dynamic"),
+                        None => assert_eq!(fixed, school, "{what}: static N = {N} is schoolbook past its guard"),
+                    }
+                }
+            }
+        }
+    }
+    run::<8>(3, 14_000);
+    run::<8>(4, 14_100);
+    run::<16>(7, 14_200);
+    run::<64>(33, 14_300);
+    run::<128>(64, 14_400);
+    run::<407>(205, 14_500);
+    run::<640>(313, 14_600);
+    run::<640>(600, 14_700);
 }
 
 // ─── Section 16: Karatsuba Static Entry Points ──────────────────────────────
@@ -3735,8 +3910,28 @@ fn test_dispatch_cost_helpers() {
     assert!(fft_cost(50, 30) > 0.0);
     assert!(fft_cost(1000, 500) > 0.0);
 
-    assert!(chunking_karatsuba_cost(100, 30) > 0.0);
-    assert!(karatsuba_cost(100, 60) > 0.0);
+    use crate::utils::fmath::{Own, Std};
+    assert!(chunking_karatsuba_cost::<Own>(100, 30) > 0.0);
+    assert!(karatsuba_cost::<Own>(100, 60) > 0.0);
+    // The static models' power and the fitted equations' read the same forms: within the
+    // quick power's own error (16 bits), which Karatsuba's difference of two is measured
+    // against.
+    for (l, s) in [(100, 30), (100, 60), (5000, 4999), (70_000, 3), (64, 64)] {
+        let (own, std) = (chunking_karatsuba_cost::<Own>(l, s), chunking_karatsuba_cost::<Std>(l, s));
+        assert!((own - std).abs() <= 2e-5 * std, "chunking {l} x {s}: {own} for {std}");
+        let (own, std) = (karatsuba_cost::<Own>(l, s), karatsuba_cost::<Std>(l, s));
+        let scale = (l as f64).powf(1.584962501);
+        assert!((own - std).abs() <= 6e-5 * scale, "{l} x {s}: {own} for {std}");
+    }
+    // And the difference itself keeps its size where the two powers are a few limbs apart (the
+    // quick power is a smooth polynomial: its error moves slowly with its argument), across a
+    // power of two as well.
+    for l in (40..70_000).step_by(7).chain(4090..4102).chain((1 << 20) - 3..(1 << 20) + 4) {
+        for s in 1..=3 {
+            let (own, std) = (karatsuba_cost::<Own>(l, s), karatsuba_cost::<Std>(l, s));
+            assert!((own - std).abs() <= 0.005 * std, "{l} x {s}: {own} for {std}");
+        }
+    }
 
     // is_karatsuba at boundary sizes
     let l = 100;
@@ -4342,8 +4537,8 @@ fn test_karatsuba_mul_prim_dispatch_ignores_stale_out_tail() {
 
 // ─── Section 10: NTT Re-entrancy Under Rayon ────────────────────────────────
 
-// A thread blocked in an NTT's rayon::join can run another caller's NTT, so the
-// twiddle caches must not stay borrowed across a convolution.
+// A thread waiting on an NTT's pooled work can run another caller's NTT, so nothing an NTT
+// holds (the crate's twiddle cache, the pooled scratch) may stay borrowed across a transform.
 #[test]
 fn test_ntt_entry_dyn_nested_in_rayon() {
     use rayon::prelude::*;
@@ -4723,6 +4918,99 @@ fn test_sqr_mod_bnm1_large_against_full_square() {
             assert_eq!(first_bad, None, "{kind} len={len} m={m}");
         }
     }
+}
+
+// The ntt section's random-knob check (test_tuning.rs): the NTT entries every caller reaches,
+// against schoolbook, under the tuning the live knobs give this pool (`utils::ntt_tuning`, inside
+// the plain entries) and under the one they give a pool they were tuned at, which is the only
+// one the pool's fields are read on: a random `ntt.threads` is rarely this pool's width.
+#[cfg(feature = "tune")]
+pub(super) fn ntt_random_knob_check(rng: &mut rand::rngs::StdRng) {
+    use crate::utils::NttKnobs;
+    use rand::Rng;
+    let live = NttKnobs::read();
+    let width = rayon::current_num_threads().max(2);
+    let tuned = NttKnobs { threads: width, ..live }.at(width);
+    assert_eq!(tuned.pool_from(), Some(live.pool_from), "the section's floor is the crate's, unclamped");
+    for (l, s) in [(1usize, 1usize), (rng.gen_range(2..=40), 3), (rng.gen_range(40..=400), rng.gen_range(1..=400)), (700, 650)] {
+        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(s, rng.gen()));
+        let want = mul_ref_parts(&a, &b);
+        let mut out = vec![0; l + s - 1];
+        let c = ntt_entry_dyn(&a, &b, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_dyn {l}x{s}"));
+        let c = ntt_entry_dyn_at(&a, &b, &mut out, &tuned);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_dyn {l}x{s}, tuned"));
+        let c = ntt_entry_static::<1400>(&a, &b, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_static {l}x{s}"));
+        let c = ntt_entry_static_at::<1400>(&a, &b, &mut out, &tuned);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_static {l}x{s}, tuned"));
+        let want = sqr_ref_parts(&a);
+        let mut out = vec![0; 2 * l - 1];
+        let c = ntt_sqr_entry_dyn(&a, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_sqr_entry_dyn {l}"));
+        let c = ntt_sqr_entry_dyn_at(&a, &mut out, &tuned);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_sqr_entry_dyn {l}, tuned"));
+        let c = ntt_sqr_entry_static_at::<1400>(&a, &mut out, &tuned);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_sqr_entry_static {l}, tuned"));
+    }
+    for n in [3usize, rng.gen_range(4..=60), rng.gen_range(60..=500)] {
+        let (long, short) = (rand_nonzero_vec(2 * n - 1, rng.gen()), rand_nonzero_vec(n, rng.gen()));
+        let (want, want_carry) = (mid_mul_ref(&long, &short), mid_mul_school_carry(&long, &short));
+        let mut out = vec![0; n];
+        let c = ntt_mid_mul_dyn(&long, &short, &mut out);
+        assert_approx_mid_result(&out, c, &want, want_carry, &format!("ntt_mid_mul_dyn {n}"));
+        let mut again = vec![0; n];
+        for (what, got) in [
+            ("dyn, tuned", ntt_mid_mul_dyn_at(&long, &short, &mut again, &tuned)),
+            ("static", ntt_mid_mul_static::<1024>(&long, &short, &mut again)),
+            ("static, tuned", ntt_mid_mul_static_at::<1024>(&long, &short, &mut again, &tuned)),
+        ] {
+            assert_eq!((&again, got), (&out, c), "ntt_mid_mul {n}, {what}");
+        }
+    }
+    for l in [5usize, rng.gen_range(6..=80), rng.gen_range(80..=300)] {
+        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(l + l / 3, rng.gen()));
+        let z = Form::<2>::zero;
+        let forms = [z().with::<0, 0>(Coef::ONE).with::<0, 1>(Coef { sh: 67, neg: true }), z().with::<1, 1>(Coef::ONE)];
+        let lens = batch_out_lens(&[&a[..], &b], &forms);
+        let run = |t: Option<&Tuning>, fixed: bool| {
+            let mut outs = lens.map(|len| vec![0u64; len]);
+            let [x, y] = &mut outs;
+            let signs = match fixed {
+                false => ntt_batch_mul_dyn_at([&a[..], &b], &forms, [x, y], BatchSplit::Solved, t).map(|(neg, _)| neg),
+                true => ntt_batch_mul_static_at::<1024, 2, 2>([&a[..], &b], &forms, [x, y], BatchSplit::Solved, t).unwrap().map(|(neg, _)| neg),
+            };
+            (outs, signs)
+        };
+        // The first output is a^2 - 2^67 a b, the second b^2: against schoolbook.
+        let (got, signs) = run(None, false);
+        let mut ab = mul_ref(&a, &b);
+        ab.resize(a.len() + b.len(), 0);
+        let mut shifted = vec![0u64; lens[0] + 1];
+        shifted[1..1 + ab.len()].copy_from_slice(&ab);
+        for limb in (1..shifted.len()).rev() {
+            shifted[limb] = shifted[limb] << 3 | shifted[limb - 1] >> 61;
+        }
+        let mut aa = mul_ref(&a, &a);
+        aa.resize(shifted.len(), 0);
+        let (gap, neg) = match limbs_gap(&aa, &shifted) {
+            Some(gap) => (gap, false),
+            None => (limbs_gap(&shifted, &aa).unwrap(), true),
+        };
+        assert_eq!((trimmed_limbs(&got[0]), signs[0]), (trimmed_limbs(&gap), neg), "ntt batch {l}: a^2 - 2^67 a b");
+        assert_eq!((trimmed_limbs(&got[1]), signs[1]), (trimmed_limbs(&mul_ref(&b, &b)), false), "ntt batch {l}: b^2");
+        for (what, other) in [("dyn, tuned", run(Some(&tuned), false)), ("static", run(None, true)), ("static, tuned", run(Some(&tuned), true))] {
+            assert_eq!(other, (got.clone(), signs), "ntt batch {l}, {what}");
+        }
+    }
+}
+
+// A buffer without its high zero limbs.
+#[cfg(feature = "tune")]
+fn trimmed_limbs(x: &[u64]) -> Vec<u64> {
+    let mut v = x.to_vec();
+    trim_lz(&mut v);
+    v
 }
 
 // The mul section's random-knob check (test_tuning.rs): every product dispatcher under the live

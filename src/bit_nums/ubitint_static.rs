@@ -1,10 +1,10 @@
 use super::traits::{DivRem, FromErr, FromStrErr, LogI, PowI, SmallBuf, Sqr, U};
 use crate::utils::{div::*, mul::*, utils::*};
 use crate::{impl_commutative, impl_commutative_div_rem, impl_commutative_peq_pord};
-use std::f64::consts::{LN_10, LN_2};
-use std::fmt;
-use std::ops::*;
-use std::str::FromStr;
+use core::f64::consts::{LN_10, LN_2};
+use core::fmt;
+use core::ops::*;
+use core::str::FromStr;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UBitIntStatic<const N: usize> {
@@ -104,20 +104,23 @@ impl<const N: usize> fmt::Display for UBitIntStatic<N> {
         const CHUNK_DIVISOR: u64 = 10_000_000_000_000_000_000;
         const CHUNK_DIGITS: usize = 19;
 
-        let mut chunks: Vec<u64> = Vec::new();
-        let mut ubi = self.clone();
+        // Nineteen digits a chunk, least first, on the stack (a static number has no heap): N
+        // limbs are at most 1.015 N + 1 chunks, which two rows of N hold at every N.
+        let mut rows = [[0u64; N]; 2];
+        let chunks = rows.as_flattened_mut();
+        let mut count = 0;
+        let mut ubi = *self;
 
         while !ubi.is_zero() {
             let (div, rem) = ubi.div_rem(CHUNK_DIVISOR);
-            chunks.push(rem);
+            chunks[count] = rem;
+            count += 1;
             ubi = div;
         }
 
-        if let Some(&first) = chunks.last() {
-            write!(f, "{}", first)?;
-        }
+        write!(f, "{}", chunks[count - 1])?;
 
-        for &chunk in chunks.iter().rev().skip(1) {
+        for &chunk in chunks[..count - 1].iter().rev() {
             write!(f, "{:0width$}", chunk, width = CHUNK_DIGITS)?;
         }
 
@@ -138,13 +141,13 @@ impl<const N: usize, T: U> PartialEq<T> for UBitIntStatic<N> {
 }
 
 impl<const N: usize> PartialOrd for UBitIntStatic<N> {
-    fn partial_cmp(&self, other: &UBitIntStatic<N>) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &UBitIntStatic<N>) -> Option<core::cmp::Ordering> {
         Some(cmp_buf(&self.data, &other.data))
     }
 }
 
 impl<const N: usize, T: U> PartialOrd<T> for UBitIntStatic<N> {
-    fn partial_cmp(&self, other: &T) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &T) -> Option<core::cmp::Ordering> {
         Some(cmp_buf(&self.data, &(*other).into()))
     }
 }
@@ -154,7 +157,7 @@ impl_commutative_peq_pord!(const N, UBitIntStatic, u128, u64);
 impl<const N: usize> Eq for UBitIntStatic<N> {}
 
 impl<const N: usize> Ord for UBitIntStatic<N> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.partial_cmp(other).unwrap()
     }
 }

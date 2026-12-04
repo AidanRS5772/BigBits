@@ -140,7 +140,9 @@ further.
 
 The knobs are `ln.dyn_agm_terms` = 5 and `ln.static_agm_terms` = 6. On several threads the parallel
 plan's terms are nearly free beside the serial AGM, which moves the best N past 10, but there the
-series wins anyway. Past N = 6 static's parallel plan no longer fits `THETA_STATIC_SLOTS`.
+series wins anyway. Past N = 6 static's parallel plan no longer fits `THETA_STATIC_SLOTS`; the
+static entry runs the serial plan at every frame since 2026-12-03 (static code is one
+thread's), which fits to N = 9. The table's static row was timed with theta's ops on threads.
 
 The AGM's time over the series' on a generic X at N = 5 (below 1 the AGM wins):
 
@@ -225,5 +227,6 @@ in-order path; each count's time over the best's, and the series' (`ln_dyn_at`) 
 
 The table of 2026-11-07 above predates the tuner, which found the AGM ahead from about 32 limbs
 on one thread on the M1. Dispatch reads two measured bounds, not a model of the speedup: `ln.<dyn|static>_agm_limbs` on
-one thread and `ln.<dyn|static>_agm_par_until` on a pool (`trans.md`). An Amdahl fraction
+one thread and `ln.dyn_agm_par_until` on a pool (`trans.md`; `ln_static` reads the one-thread
+bound alone). An Amdahl fraction
 (p = 0.85) scaling the one-thread cutoff was tried first and replaced.

@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use crate::utils::utils::{lsb, signed_shl, signed_shr};
-use std::ops::{Deref, DerefMut, Div, Neg, Rem};
+use core::ops::{Deref, DerefMut, Div, Neg, Rem};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SmallBuf {
@@ -494,7 +494,7 @@ macro_rules! impl_commutative_peq_pord{
             }
 
             impl<const $G: usize> PartialOrd<$big<$G>> for $prim {
-                fn partial_cmp(&self, rhs: &$big<$G>) -> Option<std::cmp::Ordering> {
+                fn partial_cmp(&self, rhs: &$big<$G>) -> Option<core::cmp::Ordering> {
                     Some(rhs.partial_cmp(self).unwrap().reverse())
                 }
             }
@@ -508,7 +508,7 @@ macro_rules! impl_commutative_peq_pord{
                 }
             }
             impl PartialOrd<$big> for $prim {
-                fn partial_cmp(&self, rhs: &$big) -> Option<std::cmp::Ordering> {
+                fn partial_cmp(&self, rhs: &$big) -> Option<core::cmp::Ordering> {
                     Some(rhs.partial_cmp(self).unwrap().reverse())
                 }
             }

@@ -31,7 +31,7 @@ const TOP: (f64, u64) = (4096.0, 1 << 21);
 // Candidates a unit of a set's weight: about 14,000 in all.
 pub(super) const PER_UNIT: usize = 90;
 // A frame or a tree of this many limbs may run on the pool: the shape is timed on one thread too.
-// Under every pool gate (the least is `mul.ntt_par_conv`).
+// Under every pool gate that reads a frame's limbs.
 const POOL_FROM: usize = 128;
 
 /// A level's range: frames to this many limbs and a probe's work to this much (the user's

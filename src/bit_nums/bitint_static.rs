@@ -3,10 +3,10 @@ use super::traits::{Abs, DivRem, FromErr, FromStrErr, LogI, PowI, SmallBuf, Sqr,
 use crate::bit_nums::ubitint_static::UBitIntStatic;
 use crate::utils::{div::*, mul::*, utils::*};
 use crate::{impl_commutative, impl_commutative_div_rem, impl_commutative_peq_pord};
-use std::f64::consts::{LN_10, LN_2};
-use std::fmt;
-use std::ops::*;
-use std::str::FromStr;
+use core::f64::consts::{LN_10, LN_2};
+use core::fmt;
+use core::ops::*;
+use core::str::FromStr;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BitIntStatic<const N: usize> {
@@ -160,32 +160,11 @@ impl<const N: usize> fmt::Display for BitIntStatic<N> {
         if self.is_zero() {
             return write!(f, "0");
         }
-
-        const CHUNK_DIVISOR: u64 = 10_000_000_000_000_000_000;
-        const CHUNK_DIGITS: usize = 19;
-
-        let mut chunks: Vec<u64> = Vec::new();
-        let mut ubi = self.unsigned_abs();
-
-        while !ubi.is_zero() {
-            let (div, rem) = ubi.div_rem(CHUNK_DIVISOR);
-            chunks.push(rem);
-            ubi = div;
-        }
-
         if self.sign {
             write!(f, "-")?;
         }
-
-        if let Some(&first) = chunks.last() {
-            write!(f, "{}", first)?;
-        }
-
-        for &chunk in chunks.iter().rev().skip(1) {
-            write!(f, "{:0width$}", chunk, width = CHUNK_DIGITS)?;
-        }
-
-        Ok(())
+        // The magnitude's digits are the unsigned type's, from its stack rows.
+        write!(f, "{}", self.unsigned_abs())
     }
 }
 
@@ -207,18 +186,18 @@ impl<const N: usize, T: I> PartialEq<T> for BitIntStatic<N> {
     }
 }
 impl<const N: usize> PartialOrd for BitIntStatic<N> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         if self.sign ^ other.sign {
-            return Some(scmp(self.sign, std::cmp::Ordering::Greater));
+            return Some(scmp(self.sign, core::cmp::Ordering::Greater));
         }
         Some(scmp(self.sign, cmp_buf(&self.data, &other.data)))
     }
 }
 
 impl<const N: usize, T: I> PartialOrd<T> for BitIntStatic<N> {
-    fn partial_cmp(&self, other: &T) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &T) -> Option<core::cmp::Ordering> {
         if self.sign ^ other.sign() {
-            return Some(scmp(self.sign, std::cmp::Ordering::Greater));
+            return Some(scmp(self.sign, core::cmp::Ordering::Greater));
         }
         Some(scmp(
             self.sign,
@@ -232,7 +211,7 @@ impl_commutative_peq_pord!(const N, BitIntStatic, i128, i64);
 impl<const N: usize> Eq for BitIntStatic<N> {}
 
 impl<const N: usize> Ord for BitIntStatic<N> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.partial_cmp(other).unwrap()
     }
 }

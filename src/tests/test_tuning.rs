@@ -139,7 +139,8 @@ fn pick2(t: &[u32], s: u64, l: u64) -> usize {
 fn test_kara_default_is_todays_boundary() {
     use crate::tuning::resolved::mul::{KARA as RESOLVED, KARA_ROWS};
     use crate::tuning::schema_types::DefaultValue;
-    use crate::tuning::table::{row_index, Table2};
+    use crate::tuning::resolve::row_index;
+    use crate::tuning::table::Table2;
     use crate::utils::mul::{is_school_at, school_at};
     assert_eq!(row_index(RESOLVED), KARA_ROWS, "the generated index is the resolved table's");
     // The schema's default, whatever a preset resolves it to.
@@ -153,6 +154,136 @@ fn test_kara_default_is_todays_boundary() {
             assert_eq!(pick2(table, s as u64, l as u64) == 0, want, "pick2 {l}x{s}");
         }
     }
+}
+
+// --- The NTT crate's tuning (section `ntt`) ---
+
+// The crate's `Tuning` fields the `ntt` section sets, a cut's two parts by the crate's names for
+// them, each with a value to tell it by.
+const NTT_SET: [(&str, usize); 5] =
+    [("pool_from", 1001), ("split_from", 1002), ("cut_light.least", 1003), ("cut_light.count", 1004), ("load_top_from", 1005)];
+
+// And those it leaves the crate's preset's, each for its reason (the schema's `ntt` doc): the
+// 60-bit tier's and the tier boundary act past what a tune can time, no plan reads `line`, and
+// the rest are the GPU's.
+const NTT_LEFT: [&str; 11] = [
+    "pool_from64",
+    "wide",
+    "trip",
+    "turn64",
+    "line",
+    "leaf_roots64",
+    "device_from",
+    "device_group",
+    "device_wide",
+    "device_native64",
+    "device_memory64",
+];
+
+// Every field the crate's `Tuning` names is one the section sets or one this file lists as left
+// alone, so a field the crate adds fails here until someone decides which it is. A tuned section
+// sets exactly its fields on a pool of the width it was tuned at, only the one-pass load at
+// another width, never the pool's fields on one thread, and nothing while untuned.
+#[test]
+fn test_ntt_knobs_cover_the_crates_fields() {
+    use crate::utils::NttKnobs;
+    use bigbits_ntt::Tuning;
+    // A field's names: its own, or a cut's two parts.
+    let parts = |name: &str| -> Vec<String> {
+        match Tuning::preset(4).named(name) {
+            Some(_) => vec![name.to_string()],
+            None => vec![format!("{name}.least"), format!("{name}.count")],
+        }
+    };
+    let names: Vec<String> = Tuning::NAMES.iter().flat_map(|n| parts(n)).collect();
+    let left = NTT_LEFT;
+    for name in &names {
+        let set = NTT_SET.iter().any(|(n, _)| n == name);
+        assert!(set != left.contains(&name.as_str()), "`{name}` must be set by the section or listed as left, and not both");
+    }
+    for (name, _) in NTT_SET {
+        assert!(names.iter().any(|n| n == name), "the crate has no field `{name}`");
+    }
+    for name in left {
+        assert!(names.iter().any(|n| n == name), "the crate has no field `{name}`");
+    }
+
+    let knobs = |threads| NttKnobs { threads, pool_from: 1001, split_from: 1002, cut_light: (1003, 1004), load_top_from: 1005 };
+    for width in [1usize, 2, 4, 6, 8, 12, 64] {
+        let preset = Tuning::preset(width);
+        assert_eq!(knobs(0).at(width), preset, "untuned at {width} thread(s)");
+        for tuned_at in [1usize, 2, 4, 8, 12] {
+            let t = knobs(tuned_at).at(width);
+            let pool = width > 1 && width == tuned_at;
+            for name in &names {
+                let want = match NTT_SET.iter().find(|(n, _)| n == name) {
+                    Some(&(n, v)) if n == "load_top_from" || pool => Some(Some(v)),
+                    _ => preset.named(name),
+                };
+                assert_eq!(t.named(name), want, "`{name}` on {width} thread(s), tuned at {tuned_at}");
+            }
+        }
+    }
+}
+
+// The schema's valid ranges for the section are the crate's own clamps: every valid value reaches
+// the crate's field as it is, and the first value under a range is one the crate would move.
+#[test]
+fn test_ntt_knob_ranges_are_the_crates_clamps() {
+    use bigbits_ntt::Tuning;
+    let base = Tuning::preset(4);
+    for (field, knob) in [
+        ("pool_from", "ntt.pool_from"),
+        ("split_from", "ntt.split_from"),
+        ("cut_light.least", "ntt.cut_light_least"),
+        ("cut_light.count", "ntt.cut_light_count"),
+        ("load_top_from", "ntt.load_top_from"),
+    ] {
+        let Range::Int { min, max } = tuning::knob(knob).unwrap_or_else(|| panic!("no knob `{knob}`")).valid else {
+            panic!("`{knob}` is an integer knob");
+        };
+        assert_eq!(max, usize::MAX as u64, "`{knob}`");
+        for v in [min, min + 1, 4096, usize::MAX as u64] {
+            let set = base.with_named(field, Some(v as usize)).unwrap_or_else(|| panic!("the crate has no field `{field}`"));
+            assert_eq!(set.named(field), Some(Some(v as usize)), "`{knob}` = {v} reaches `{field}` unclamped");
+        }
+        if min > 0 {
+            let under = base.with_named(field, Some(min as usize - 1)).unwrap();
+            assert_ne!(under.named(field), Some(Some(min as usize - 1)), "`{knob}`'s range starts above the crate's clamp");
+        }
+    }
+}
+
+// A call `utils::ntt_tuning` keeps off the pool without asking its width reaches no floor: at
+// the most coefficients NttKnobs::calm allows, a product's work (three times its plan's points,
+// the most of any call's) is under every pool width's preset floor, and under the section's own
+// floor where it is tuned.
+#[test]
+fn test_ntt_calm_calls_reach_no_pool_floor() {
+    use crate::utils::NttKnobs;
+    use bigbits_ntt::{Bound, Product, SpectrumPlan, Tuning};
+    let knobs = |threads, pool_from| NttKnobs { threads, pool_from, split_from: 4096, cut_light: (4096, 4), load_top_from: 512 };
+    for kn in [knobs(0, 49152), knobs(4, 49152), knobs(8, 3000), knobs(8, 200), knobs(2, 0), knobs(1, 0)] {
+        let calm = kn.calm();
+        let floors = (2..=128usize).filter_map(|w| kn.at(w).pool_from()).min().expect("a pool has a floor");
+        for coefs in [calm, calm.saturating_sub(1), calm / 2, 2] {
+            if coefs < 2 || coefs > calm {
+                continue;
+            }
+            for la in [1, coefs / 2] {
+                let points = Product::table_len(la, coefs - la, &Tuning::preset(1)).unwrap();
+                assert!(3 * points < floors, "{kn:?}: a product of {coefs} coefficients has {} of work, floor {floors}", 3 * points);
+            }
+            for bound in [Bound::Terms(coefs as u64), Bound::Signed(176)] {
+                let points = SpectrumPlan::table_len32(coefs, bound).unwrap();
+                assert!(points < floors, "{kn:?}: a spectrum of {coefs} coefficients has {points} points, floor {floors}");
+            }
+        }
+    }
+    // Untuned, a call the crate's widest floor could take is past calm: nothing is held off the
+    // pool that a preset would send there.
+    let untuned = knobs(0, 0);
+    assert!(untuned.calm() > 64, "calm is {} coefficients", untuned.calm());
 }
 
 // --- The runtime prediction layer (Phase 2) ---
@@ -178,7 +309,7 @@ fn test_table_lookups() {
         ((0, 0), 0),    // below every row: the first row's first
     ] {
         assert_eq!(pick2(&t2, s, l), want, "pick2 at ({s}, {l})");
-        let rows = crate::tuning::table::row_index(&t2);
+        let rows = crate::tuning::resolve::row_index(&t2);
         let leaked = crate::tuning::table::Table2 { t: Box::leak(Box::new(t2)), rows: Box::leak(rows.into_boxed_slice()) };
         assert_eq!(leaked.pick(s as usize, l as usize), want, "Table2::pick at ({s}, {l})");
     }
@@ -205,6 +336,36 @@ fn test_param_sweep_choice() {
     let (kept, ev) = pick_param(2, &cands, &t, Some(&Value::Int(0)), 0.13);
     assert!(kept == 0 && ev.contains("kept") && ev.contains("mean 15.00%"), "{ev}");
     assert_eq!(pick_param(2, &cands, &t, Some(&Value::Int(0)), 0.12).0, 1);
+}
+
+// A pool's floor sits one past the last size at which the pooled side loses in any reading, each
+// reading less its own harness: a size that gains back to back and loses apart is under it, and
+// a gain at a smaller size does not bring it down.
+#[cfg(feature = "tune")]
+#[test]
+fn test_roof_sweep_rule() {
+    use crate::tuning::tuner::sweep::roof;
+    let sizes = [10usize, 20, 30, 40];
+    // Apart, a call holds 100 ns of the probe's own.
+    let harness = |_: usize, reading: usize| if reading == 0 { 0.0 } else { 100.0 };
+    // (lower, upper) back to back, then apart, a size.
+    let t = [
+        5.0, 4.0, 105.0, 104.0, // 10: a gain both ways
+        10.0, 9.0, 110.0, 113.0, // 20: a gain back to back, 30% lost apart (13 against 10)
+        20.0, 15.0, 120.0, 114.0, // 30: a gain both ways
+        30.0, 20.0, 130.0, 119.0, // 40: the same
+    ];
+    assert_eq!(roof(&sizes, 2, &harness, &t, 0.03), 21);
+    // With the wait left in, 113 against 110 is inside the band and the loss is not seen.
+    assert_eq!(roof(&sizes, 2, &|_, _| 0.0, &t, 0.03), 10);
+    // Back to back alone, nothing loses: the sweep's bottom.
+    let back: Vec<f64> = t.chunks(4).flat_map(|c| [c[0], c[1]]).collect();
+    assert_eq!(roof(&sizes, 1, &harness, &back, 0.03), 10);
+    // A loss at the top puts the floor past the sweep, and one inside the band is no loss.
+    let mut top = t;
+    top[13] = 31.0;
+    assert_eq!(roof(&sizes, 2, &harness, &top, 0.02), 41);
+    assert_eq!(roof(&sizes, 2, &harness, &top, 0.04), 21);
 }
 
 #[cfg(feature = "tune")]
@@ -660,6 +821,12 @@ fn test_check_gate_verdicts() {
     for sec in ["mul", "div", "divgrid", "sqrt", "series", "consts", "trans"] {
         assert!(in_gate(s, "mul", sec), "everything is built on mul: {sec}");
     }
+    // The NTT's tuning is under mul, so its gate holds every item, its own among them; its own
+    // items call the NTT's entries, which no other section's knob reaches.
+    for sec in ["ntt", "mul", "batch", "div", "divgrid", "sqrt", "series", "consts", "trans"] {
+        assert!(in_gate(s, "ntt", sec), "everything is built on the NTT's tuning: {sec}");
+    }
+    assert!(!in_gate(s, "mul", "ntt") && !in_gate(s, "batch", "ntt"));
     assert!(in_gate(s, "div", "divgrid") && in_gate(s, "div", "sqrt") && in_gate(s, "div", "trans") && !in_gate(s, "div", "mul"));
     assert!(in_gate(s, "bin_split", "series") && in_gate(s, "bin_split", "consts") && in_gate(s, "bin_split", "trans") && !in_gate(s, "bin_split", "sqrt"));
     assert!(in_gate(s, "ln", "trans") && !in_gate(s, "ln", "consts") && !in_gate(s, "ln", "sqrt"));
@@ -1144,6 +1311,7 @@ pub(super) mod random {
     /// Each migrated section adds its check here.
     pub(crate) const SECTION_CHECKS: &[(&str, Check)] =
         &[
+            ("ntt", crate::tests::test_mul::ntt_random_knob_check),
             ("mul", crate::tests::test_mul::random_knob_check),
             ("batch", crate::tests::test_batch::random_knob_check),
             ("div", crate::tests::test_div::random_knob_check),
@@ -1166,10 +1334,12 @@ pub(super) mod random {
         ("batch.fft_par", 8192),
         ("batch.terms_to", 300),
         ("batch.sparse_to", 300),
-        ("mul.ntt_par_conv", 4096),
-        ("mul.ntt_par", 4096),
-        ("mul.ntt_par_radix3", 4096),
-        ("mul.ntt_par_radix5", 4096),
+        ("ntt.threads", 16),
+        ("ntt.pool_from", 65536),
+        ("ntt.split_from", 8192),
+        ("ntt.cut_light_least", 8192),
+        ("ntt.cut_light_count", 64),
+        ("ntt.load_top_from", 8192),
         ("mul.karatsuba_sqr", 300),
         ("mul.fft_sqr", 500),
         ("mul.static_ntt_sqr", 500),
@@ -1212,24 +1382,18 @@ pub(super) mod random {
         ("consts.dyn_ln2_par_half", 1100),
         ("consts.dyn_pi_par", 1100),
         ("consts.dyn_pi_par_half", 1100),
-        ("consts.static_ln2_par", 1100),
-        ("consts.static_pi_par", 1100),
         ("theta.dyn_par_limbs", 64),
-        ("theta.static_par_limbs", 64),
         ("agm.dyn_tail_terms", 19),
         ("agm.static_tail_terms", 19),
         ("exp.dyn_chunk_par_work", 4096),
         ("exp.dyn_chunk_min_bits", 64),
-        ("exp.static_chunk_par_work", 4096),
         ("exp.static_chunk_min_bits", 64),
         ("ln.dyn_chunk_min_bits", 64),
         ("ln.static_chunk_min_bits", 64),
         ("ln.dyn_chunk_par_work", 4096),
-        ("ln.static_chunk_par_work", 4096),
         ("ln.dyn_agm_limbs", 64),
         ("ln.static_agm_limbs", 64),
         ("ln.dyn_agm_par_until", 4096),
-        ("ln.static_agm_par_until", 4096),
     ];
     const DEFAULT_CAP: u64 = 1024;
 

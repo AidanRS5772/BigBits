@@ -140,7 +140,7 @@ else at 1/p (2^-40 to 2^-52).
 
 ## The residue check
 
-`fft_entry` and `fft_sqr_entry` then check the result by residues mod the NTT primes
+`fft_entry` and `fft_sqr_entry` then check the result by residues mod the verifier's primes
 (`verify.rs`, described in `mul.md`): a mismatch is redone on the NTT and counted in
 `fft_residue_reroutes()`, which should stay 0, since it means the fold check let a wrong result
 through. Always in debug builds; in release when `FFT_RESIDUE_CHECK` is set. It catches any wrong
@@ -271,7 +271,7 @@ under the first wrong output.
 
 **The fold check** runs per output on Σ ±2^δ·x_a·x_b mod `FFT_FOLD_PLAIN` (δ the term's shift past
 its form's base; nothing wraps in a batch), with each input's remainder taken once a call. The
-residue check compares the written output, signed, against the same sum mod the NTT primes. An
+residue check compares the written output, signed, against the same sum mod the verifier's primes. An
 output that fails either is redone alone, term by term.
 
 **The sweep** (2026-11-16, the M1, the NEON kernels, with pre-shifts): eleven sets of forms over

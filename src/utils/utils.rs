@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 use crate::tuning::k;
 use crate::utils::{rows_dispatch, Rows};
-use std::arch::asm;
+use core::arch::asm;
 
+#[cfg(feature = "std")]
 #[inline(always)]
 pub fn trim_lz(vec: &mut Vec<u64>) {
     if let Some(idx) = vec.iter().rposition(|&x| x != 0) {
@@ -22,10 +23,11 @@ pub fn buf_len(val: &[u64]) -> usize {
 }
 
 #[inline(always)]
-pub fn scmp(s: bool, ord: std::cmp::Ordering) -> std::cmp::Ordering {
+pub fn scmp(s: bool, ord: core::cmp::Ordering) -> core::cmp::Ordering {
     return if s { ord.reverse() } else { ord };
 }
 
+#[cfg(feature = "std")]
 #[inline(always)]
 pub fn push_prim2(buf: &mut Vec<u64>, mut prim: u128) {
     if prim > 0 {
@@ -43,7 +45,7 @@ pub fn combine_u64(x0: u64, x1: u64) -> u128 {
 }
 
 pub fn eq_buf(lhs: &[u64], rhs: &[u64]) -> bool {
-    use std::cmp::Ordering::*;
+    use core::cmp::Ordering::*;
 
     match lhs.len().cmp(&rhs.len()) {
         Greater => {
@@ -67,8 +69,8 @@ pub fn eq_buf(lhs: &[u64], rhs: &[u64]) -> bool {
     return true;
 }
 
-pub fn cmp_buf(lhs: &[u64], rhs: &[u64]) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
+pub fn cmp_buf(lhs: &[u64], rhs: &[u64]) -> core::cmp::Ordering {
+    use core::cmp::Ordering::*;
 
     match lhs.len().cmp(&rhs.len()) {
         Greater => {

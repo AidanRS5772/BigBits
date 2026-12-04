@@ -1,7 +1,9 @@
-use std::arch::asm;
+use core::arch::asm;
 
 use crate::tuning::k;
-use crate::utils::{mul::*, rows_dispatch, utils::*, DynScratch, Rows, StaticScratch};
+use crate::utils::{fmath, mul::*, rows_dispatch, utils::*, Rows, StaticScratch};
+#[cfg(feature = "std")]
+use crate::utils::DynScratch;
 
 /// Algorithm selected by dispatch or supplied to a prepared division driver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,7 +63,7 @@ pub(crate) fn div_alg_dispatch(r: &DivisionRequest, c: DivCutoffs) -> DivAlg {
     let bz = if q.max(d) < c.karatsuba_transform {
         (q as f64) * c.karatsuba_bz_nr > d as f64
     } else {
-        let (log_q, log_d) = ((q as f64).log2(), (d as f64).log2());
+        let (log_q, log_d) = (fmath::log2(q as f64), fmath::log2(d as f64));
         log_q * c.transform_bz_nr > log_d * log_d
     };
     if !bz && nr_split(d + q - 1, q).is_some() {
@@ -80,6 +82,7 @@ pub(crate) fn div_alg_dispatch(r: &DivisionRequest, c: DivCutoffs) -> DivAlg {
 /// `div.bz_ns_*`), BZ's built on mul's equations (`MulEq::mul_ns`) and on Knuth's. Dynamic BZ runs
 /// its top block padded where these predict it cheaper than Knuth (`bz_top_padded`): a choice
 /// inside the algorithm, which the division's network (`div_pick.net`) doesn't make.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DivEq {
     /// Knuth, with or without the remainder (it forms it either way): [q d, q, d, 1].
@@ -92,6 +95,7 @@ pub(crate) struct DivEq {
     pub(crate) bz_leaf: usize,
 }
 
+#[cfg(feature = "std")]
 impl DivEq {
     pub(crate) fn read() -> Self {
         DivEq {
@@ -167,16 +171,17 @@ impl DivEq {
 /// rule would choose (0: the rule, 1: padded where the divisor is past the leaf, 2: Knuth). Like
 /// a knob, never changed while a division runs.
 #[cfg(feature = "tune")]
-pub(crate) static BZ_TOP_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) static BZ_TOP_FORCE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 // bz_div_core_dyn's top block of `top` quotient limbs: padded where the fitted equations predict
 // it cheaper than Knuth (the choice has two inputs, d and top).
+#[cfg(feature = "std")]
 fn dyn_bz_top_padded(dlen: usize, top: usize) -> bool {
     if dlen <= k::div::bz() {
         return false;
     }
     #[cfg(feature = "tune")]
-    match BZ_TOP_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+    match BZ_TOP_FORCE.load(core::sync::atomic::Ordering::Relaxed) {
         1 => return true,
         2 => return false,
         _ => {}
@@ -186,10 +191,12 @@ fn dyn_bz_top_padded(dlen: usize, top: usize) -> bool {
 
 // div_dyn's and div_rem_dyn's choice for a request (`rem`: with the remainder), by the logical
 // quotient width q_len + 1 and the effective divisor width.
+#[cfg(feature = "std")]
 pub(crate) fn dyn_div_alg(r: &DivisionRequest, rem: bool) -> DivAlg {
     dyn_div_choice(r.q_len + 1, r.d_len, rem)
 }
 
+#[cfg(feature = "std")]
 #[inline(always)]
 fn dyn_div_choice(q: usize, d: usize, rem: bool) -> DivAlg {
     // Knuth without reading the network where nothing else can run.
@@ -208,6 +215,7 @@ fn dyn_div_choice(q: usize, d: usize, rem: bool) -> DivAlg {
 
 /// The picks of `div.dyn_small` and `div.dyn_rem_small`, in order: the last hands the division
 /// to the network (`div_pick.net`).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub const DIV_SMALL_PICKS: [Option<DivAlg>; 4] = [Some(DivAlg::Knuth), Some(DivAlg::BZ), Some(DivAlg::NR), None];
 
@@ -215,6 +223,7 @@ pub const DIV_SMALL_PICKS: [Option<DivAlg>; 4] = [Some(DivAlg::Knuth), Some(DivA
 /// (change points over (d, q)), at an explicit table and BZ leaf (invariant 6): None where it
 /// hands the division to the network, or names an algorithm that can't take the shape (NR
 /// needs nr_split's room, BZ a divisor past its leaf), so any valid table is correct.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_div_small(table: &crate::tuning::table::Table2, q: usize, d: usize, bz_leaf: usize) -> Option<DivAlg> {
     let alg = DIV_SMALL_PICKS.get(table.pick(d, q)).copied().flatten()?;
@@ -223,6 +232,7 @@ pub fn dyn_div_small(table: &crate::tuning::table::Table2, q: usize, d: usize, b
 
 /// Whether `alg` can take a division of logical quotient width q by d limbs: Knuth always, NR
 /// with nr_split's room, BZ at a divisor past its leaf.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_div_can(alg: DivAlg, q: usize, d: usize, bz_leaf: usize) -> bool {
     match alg {
@@ -234,6 +244,7 @@ pub fn dyn_div_can(alg: DivAlg, q: usize, d: usize, bz_leaf: usize) -> bool {
 
 /// Whether the dynamic quotient dispatch has a choice at the shape, without reading an equation
 /// (`dyn_div_contested`, for the tuner's table).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_div_has_choice(q: usize, d: usize, bz_leaf: usize) -> bool {
     dyn_div_contested(q, d, bz_leaf)
@@ -241,11 +252,13 @@ pub fn dyn_div_has_choice(q: usize, d: usize, bz_leaf: usize) -> bool {
 
 // Whether NR or BZ can take the shape at all, without reading an equation: NR needs nr_split's
 // room (a quotient of 8 limbs or more), and BZ a divisor past its leaf.
+#[cfg(feature = "std")]
 fn dyn_div_contested(q: usize, d: usize, bz_leaf: usize) -> bool {
     q > 1 && (nr_split(d + q - 1, q).is_some() || d > bz_leaf)
 }
 
 /// The ways the division's pick network picks among, in its logits' order (and the tables').
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub const DIV_WAYS: [DivAlg; 3] = [DivAlg::Knuth, DivAlg::BZ, DivAlg::NR];
 
@@ -254,6 +267,7 @@ pub const DIV_WAYS: [DivAlg; 3] = [DivAlg::Knuth, DivAlg::BZ, DivAlg::NR];
 /// lay them out, and where the quotient and the divisor sit in their octaves. No thread count:
 /// a division's products are the FFT's to 131,066 output limbs, and nothing under them reads the
 /// pool.
+#[cfg(feature = "std")]
 pub const DIV_NET_INPUTS: [&str; 12] = [
     "q", "d", "n", // size
     "ratio", // ratio
@@ -262,10 +276,15 @@ pub const DIV_NET_INPUTS: [&str; 12] = [
     "nr_mid", "nr_hi", // nr
     "q_octave", "d_octave", // transform position
 ];
+#[cfg(feature = "std")]
 pub const DIV_NET_GROUPS: [(&str, usize); 6] = [("size", 3), ("ratio", 1), ("remainder", 1), ("bz", 3), ("nr", 2), ("transform position", 2)];
+#[cfg(feature = "std")]
 const DIV_NET_IN: usize = DIV_NET_INPUTS.len();
+#[cfg(feature = "std")]
 const DIV_NET_HIDDEN: usize = crate::tuning::schema::DIV_NET.1 as usize;
+#[cfg(feature = "std")]
 const DIV_NET_OUT: usize = crate::tuning::schema::DIV_NET.2 as usize;
+#[cfg(feature = "std")]
 const _: () = assert!(DIV_NET_IN == crate::tuning::schema::DIV_NET.0 as usize);
 
 /// What the division's pick reads besides the shape: the network and the knobs its inputs are
@@ -291,6 +310,7 @@ impl DivKnobs {
 /// BZ's whole 2/1 blocks, its top block's share of the divisor and the levels from d to the leaf
 /// (`bz_div_core_dyn`'s layout); NR's reciprocal precision h + 2 (h = q / 2 + 1) against where
 /// its middle and high products leave schoolbook (`dyn_mid_dispatch_at`, `hi_alg`).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
 pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV_NET_IN] {
@@ -320,6 +340,7 @@ pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV
 }
 
 /// The ways that can take a division of logical quotient width q by d limbs, in DIV_WAYS' order.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_div_ways(q: usize, d: usize, bz_leaf: usize) -> [bool; 3] {
     DIV_WAYS.map(|alg| dyn_div_can(alg, q, d, bz_leaf))
@@ -328,6 +349,7 @@ pub fn dyn_div_ways(q: usize, d: usize, bz_leaf: usize) -> [bool; 3] {
 /// The network's pick for a division of logical quotient width q by d limbs (`rem`: with the
 /// remainder) at explicit knobs (invariant 6): the greatest logit among the algorithms that can
 /// take the shape, so any finite weights are correct.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
 pub fn dyn_div_pick_at(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> DivAlg {
@@ -337,6 +359,7 @@ pub fn dyn_div_pick_at(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> DivAlg {
 
 /// The live dispatch's choice for a division of logical quotient width q by d limbs (`rem`: with
 /// the remainder), as `div_dyn` and `div_rem_dyn` make it: for the tuner's record of it.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_div_live(q: usize, d: usize, rem: bool) -> DivAlg {
     dyn_div_choice(q, d, rem)
@@ -355,6 +378,7 @@ pub(crate) fn rcp_alg_dispatch(precision: usize, knuth_nr_cutoff: usize) -> RcpA
 /// `q` must contain at least [`div_quotient_len`] limbs. With an exact-sized
 /// output the additional structural quotient limb is returned; a longer
 /// output absorbs it and the function returns zero.
+#[cfg(feature = "std")]
 pub fn div_dyn(n: &[u64], d: &[u64], q: &mut [u64]) -> u64 {
     let Some(r) = division_preflight(n, d, q) else {
         return 0;
@@ -364,6 +388,7 @@ pub fn div_dyn(n: &[u64], d: &[u64], q: &mut [u64]) -> u64 {
 
 /// Dynamic division with the same quotient contract as [`div_dyn`], leaving
 /// the exact remainder in `n`.
+#[cfg(feature = "std")]
 pub fn div_rem_dyn(n: &mut [u64], d: &[u64], q: &mut [u64]) -> u64 {
     let Some(r) = division_preflight(n, d, q) else {
         return 0;
@@ -391,6 +416,7 @@ pub fn div_rem_static<const N: usize>(n: &mut [u64], d: &[u64], q: &mut [u64]) -
 /// Computes the highest `q.len()` limbs of the quotient body and returns the
 /// structural overflow limb. If the complete body fits, this delegates to
 /// [`div_dyn`] and follows its overflow-absorption behavior.
+#[cfg(feature = "std")]
 pub fn hi_div_dyn(n: &[u64], d: &[u64], q: &mut [u64]) -> u64 {
     let requested = q.len();
     let Some(r) = division_request(n, d, q, Some(requested)) else {
@@ -408,6 +434,7 @@ pub fn hi_div_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> u64
     div_prepared_static::<N>(n, d, q, r, div_alg_dispatch(&r, DivCutoffs::static_div()))
 }
 
+#[cfg(feature = "std")]
 pub fn rcp_dyn(d: &[u64], rcp: &mut [u64]) {
     if !reciprocal_preflight(d, rcp) {
         return;
@@ -425,12 +452,14 @@ pub fn rcp_static<const N: usize>(d: &[u64], rcp: &mut [u64]) {
 /// The reciprocal a dynamic NR division leaves for the next division by a longer prefix of the same
 /// divisor, as a Zimmermann root's stages are: each divisor is the previous stage's whole root. Its
 /// limbs x[..=p] are the normalized reciprocal at precision p (p = 0: none yet).
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub struct RcpCarry<'a> {
     x: &'a mut [u64],
     p: usize,
 }
 
+#[cfg(feature = "std")]
 impl<'a> RcpCarry<'a> {
     pub fn new(x: &'a mut [u64]) -> Self {
         Self { x, p: 0 }
@@ -449,6 +478,7 @@ impl<'a> RcpCarry<'a> {
 }
 
 /// [`div_dyn`], reading and leaving `carry`.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn div_carry_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: &mut RcpCarry) -> u64 {
     let Some(r) = division_preflight(n, d, q) else {
@@ -458,6 +488,7 @@ pub fn div_carry_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: &mut RcpCarry) 
 }
 
 /// [`div_rem_dyn`], reading and leaving `carry`.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn div_rem_carry_dyn(n: &mut [u64], d: &[u64], q: &mut [u64], carry: &mut RcpCarry) -> u64 {
     let Some(r) = division_preflight(n, d, q) else {
@@ -611,6 +642,7 @@ fn nr_first(
 
 /// Executes the request returned by preflight for these operands and output.
 /// Failed NR attempts retry through BZ without modifying the input numerator.
+#[cfg(feature = "std")]
 pub fn div_prepared_dyn(
     n: &[u64],
     d: &[u64],
@@ -621,6 +653,7 @@ pub fn div_prepared_dyn(
     div_prepared_carry_dyn(n, d, q, request, algorithm, None)
 }
 
+#[cfg(feature = "std")]
 fn div_prepared_carry_dyn(
     n: &[u64],
     d: &[u64],
@@ -678,6 +711,7 @@ fn div_prepared_carry_dyn(
 
 /// Executes a prepared request with the selected algorithm. A failed NR
 /// attempt retries through BZ with the original prepared operands.
+#[cfg(feature = "std")]
 pub fn div_rem_prepared_dyn(
     n: &mut [u64],
     d: &[u64],
@@ -688,6 +722,7 @@ pub fn div_rem_prepared_dyn(
     div_rem_prepared_carry_dyn(n, d, q, request, algorithm, None)
 }
 
+#[cfg(feature = "std")]
 fn div_rem_prepared_carry_dyn(
     n: &mut [u64],
     d: &[u64],
@@ -887,6 +922,7 @@ pub fn div_rem_prepared_static<const N: usize>(
 
 /// Executes a nonempty reciprocal request after [`reciprocal_preflight`]; Knuth is
 /// both the classical path and NR's retry.
+#[cfg(feature = "std")]
 pub fn rcp_prepared_dyn(d: &[u64], rcp: &mut [u64], algorithm: RcpAlg) {
     let d = reciprocal_divisor_window(d, rcp.len());
     if algorithm == RcpAlg::NR && nr_rcp_attempt_dyn(d, rcp) {
@@ -1274,7 +1310,7 @@ pub fn div_3_2(
 ) {
     let q_len = q.len();
     let (d_lo, d_hi) = d.split_at(d_lo_len);
-    if cmp_buf(&n[d.len()..], d_hi) == std::cmp::Ordering::Less {
+    if cmp_buf(&n[d.len()..], d_hi) == core::cmp::Ordering::Less {
         div_2_1(&mut n[d_lo_len..], d_hi, q, scratch, mul_alg);
     } else {
         q.fill(u64::MAX);
@@ -1328,14 +1364,18 @@ pub fn div_2_1(
 pub fn bz_top_block_knuth_work(dlen: usize, qlen: usize) -> f64 {
     (dlen as f64) * (qlen as f64)
 }
+// A 2/1 block's work for static BZ's top block, in the form of the tier mul_static runs d x d
+// on (its own dispatch: static code reads no dynamic equation).
 pub fn bz_2_1_cost(d: usize) -> f64 {
-    match dyn_dispatch(d, d) {
-        MulDynDispatch::Prim | MulDynDispatch::Prim2 | MulDynDispatch::School => {
-            d as f64 * d as f64
+    let df = d as f64;
+    match static_dispatch_at(d, d, &MulKnobs::static_read()) {
+        StaticDispatch::Prim | StaticDispatch::Prim2 | StaticDispatch::School => df * df,
+        StaticDispatch::Karatsuba => {
+            k::div::bz_2_1_school_to_karatsuba() * fmath::powf(df, 1.5849625007)
         }
-        MulDynDispatch::Karatsuba => k::div::bz_2_1_school_to_karatsuba() * (d as f64).powf(1.5849625007),
-        MulDynDispatch::FFT | MulDynDispatch::NTT => {
-            k::div::bz_2_1_karatsuba_to_fft() * (d as f64) * (d as f64).log2() * (d as f64).log2()
+        StaticDispatch::NTT => {
+            let log = fmath::log2(df);
+            k::div::bz_2_1_karatsuba_to_fft() * df * log * log
         }
     }
 }
@@ -1398,6 +1438,7 @@ fn bz_div_core(
     overflow
 }
 
+#[cfg(feature = "std")]
 fn bz_div_core_dyn(
     n: &mut [u64],
     d: &[u64],
@@ -1753,6 +1794,7 @@ fn nr_split(n_len: usize, q_len: usize) -> Option<(usize, usize)> {
 // band is p + 1 limbs, so anything wider rejects it and the caller starts the chain over. A zero
 // reciprocal is the one bad seed its band can't see (d 0 has no error limbs); the quotient's band
 // rejects that, and the driver retries through BZ.
+#[cfg(feature = "std")]
 fn nr_rcp_resume(
     c: &RcpCarry,
     d_work: &[u64],
@@ -1789,6 +1831,7 @@ fn nr_rcp_resume(
 
 // Newton division's estimate: a half-precision reciprocal and one quotient refinement put q within
 // one of the true quotient.
+#[cfg(feature = "std")]
 fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCarry>) -> NrEstimate {
     let Some((h, l)) = nr_split(n.len(), q.len()) else {
         return NrEstimate::Failed;
@@ -1977,6 +2020,7 @@ fn rcp_prim(d: u64, rcp: &mut [u64]) {
 // in place of a verification product and correction pass.
 const NR_RCP_GUARD_LIMBS: usize = 2;
 
+#[cfg(feature = "std")]
 fn nr_rcp_attempt_dyn(d: &[u64], rcp: &mut [u64]) -> bool {
     let work_len = rcp.len() + NR_RCP_GUARD_LIMBS;
     let sh = d[d.len() - 1].leading_zeros() as u8;

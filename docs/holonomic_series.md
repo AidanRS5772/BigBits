@@ -96,8 +96,8 @@ New:
 2. **`DynNodeHolo<S>` / `StaticNodeHolo<N, S>`.** Three changes from today: signed entries (merges
    need signed adds); one bit exponent per matrix (static nodes normalize to the largest entry, and
    since a product entry is a sum of r signed products that can cancel, the
-   `test_static_nodes_keep_bits` analysis has to be redone); more stack (r² + kr + 1 N-arrays, so
-   `static_split_stack` scales with it).
+   `test_static_nodes_keep_bits` analysis has to be redone); more stack (r² + kr + 1 N-arrays a
+   node, and a static tree's nodes are on its caller's stack: `scratch.md`, "Stack depth").
 3. **Multi-output finalize**: a `JointNode: Node` with
    `finalize_joint(ctx, zeros: [usize; K], outs: [&mut [u64]; K]) -> [bool; K]`, a `Joint::<S>`
    context and `series_eval_joint_{dyn,static}`. All outputs share one absolute frame, which the
