@@ -26,7 +26,12 @@ scratch into the product (silent corruption). They truncate to `long.len()` now.
 `test_karatsuba_entry_unbalanced`, `test_karatsuba_core_recurse_boundary_sizing`,
 `test_karatsuba_entry_unbalanced_random_sweep`,
 `test_karatsuba_mul_prim_dispatch_ignores_stale_out_tail`. Verified first with an independent Python
-differential-fuzz model: worth doing again for any change near this buffer arithmetic.
+differential-fuzz model: worth doing again for any change near this buffer arithmetic. Since
+2026-12-04 there is neither a chunking kernel nor the fold: the core splits at ⌊l/2⌋, the
+recursion cuts an unbalanced product, and the one shape whose cross term has no room
+(s = ⌊l/2⌋ + 1) is cut at s (`karatsuba_split`; `docs/mul.md`, "Karatsuba"). The boundary's test
+is `test_karatsuba_split_boundary_shapes`, which replaced
+`test_karatsuba_core_recurse_boundary_sizing`.
 
 **High products truncating without guard limbs (`rcp_*` breaking its < B contract from R = 727).**
 Above the partial cutoff `hi_mul_*`/`hi_sqr_*` truncated each operand to exactly `out.len()` limbs;

@@ -51,7 +51,12 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 
 ## Files
 
-**`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts), and
+**`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, `split_buf`,
+`split_buf_mut` and `safe_split_buf` against slicing by their sizes; `add_into` and `sub_into`
+against a copy then `add_buf` / `sub_buf`, with y shorter and carries past its end; `add_rsh1`,
+`sub_rsh1` and `rsub_rsh1` against `add_buf` / `sub_buf` then `shr_buf` at every length to 40, so
+each remainder of the asm kernels' blocks (8 limbs on x86-64, 4 on AArch64) with up to four blocks;
+`inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
 the residues mod B^m − 1 against division by the all-ones divisor. `test_plog2_and_octave`: a
 network's two input functions (`utils/net.rs`) at known values, never falling, and within 0.0861
 of log2. `test_net_logits_and_pick`: the run-time network against b2 + W2 relu(b1 + W1 x)
@@ -368,6 +373,31 @@ boundary finders for algorithm transitions.
   build without `FFT_RESIDUE_CHECK`).
 - *Dispatch limits:* each dynamic entry runs a worst-case and a random operand at each limit and
   one past it.
+- *Karatsuba's split* (`test_karatsuba_split_boundary_shapes`): every short length from two under
+  half of the long side to three past it, on both parities, as the product itself and as what
+  halving a longer one lands on, with all-ones and structured operands, into an exact output
+  and wider ones. It fails if a Karatsuba level is taken a limb past half, or if the unbalanced
+  cut returns its top limb from an output that should hold it. The static entry's scratch exactly
+  what an unbalanced shape asks, and a limb or two short of it, is
+  `test_karatsuba_static_unbalanced_scratch_fallback` (at the default table only). The sizing
+  itself is `test_karatsuba_scratch_covers_need`: `find_karatsuba_scratch` at every shape to 260
+  limbs, both orders, at least what a walk over every product a level can make takes, under the
+  live table. It fails if a schoolbook stand-in reserves nothing (55 limbs short at 107 × 55 on
+  the default table).
+- *Toom-3* (`test_toom_3_*`), against schoolbook through both entries at a forced cut, into an
+  exact output and wider ones that start as garbage, the static entry on exactly the scratch
+  `find_toom_3_scratch_at` asks (debug-filled, so a short sizing panics and a limb read before it
+  is written shows): every Toom shape to 72 limbs at cuts 5 and 9 (`_forced_cut_sweep`); the
+  shapes where a level changes variant (s at k, k + 1, 2k, 2k + 1) on each length of a's last
+  piece, with operands built piece by piece so the value at −1 takes either sign, the sums carry
+  or not, the tops are the most they hold, pieces are zero or a power of two
+  (`_variant_boundaries_worst_operands`); each variant at the GUESS cut (`_entries_at_guess_cut`).
+  They fail if a step's sign, the (3,1) overlap, a limb spilled past an exact output, vinf's top
+  limb or a level's slots are wrong (each checked by breaking it). `test_addsub_divexact_by3`
+  (`test_utils.rs`: the sum and the division by 3 of v2 ∓ vm1, either sign, random and structured
+  quotients at every length to 40), and in `test_static_scratch.rs` the 2N guard over every product that fits N
+  at cuts 5, 13 and the GUESS, and `toom_3_entry_static` among the products that ignore their
+  scratch's fill.
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
   folded NTT square at and past its limit.
 - *The NTT entries* (`ntt_entry_*`, `ntt_sqr_entry_*`, `ntt_mid_mul_*`; the transforms are the

@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 use crate::tuning::k;
-use bigbits_ntt::{Bound, NttError, Product, Sign, Spectrum, SpectrumPlan, Tuning};
 use crate::utils::verify::Residues;
 use crate::utils::{utils::*, *};
+use bigbits_ntt::{Bound, NttError, Product, Sign, Spectrum, SpectrumPlan, Tuning};
 use core::arch::asm;
 use core::cell::RefCell;
 use core::f64::consts::PI;
@@ -1177,7 +1177,9 @@ fn mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     }
     if out.len() > len {
         out[len] = top;
-        out[len + 1..].fill(0);
+        if out.len() > len + 1 {
+            out[len + 1..].fill(0);
+        }
         return 0;
     }
     top
@@ -1186,128 +1188,119 @@ fn mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 rows_dispatch!(pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_rows);
 
 //KARATSUBA MULTIPLICATION
-// Mid tier complexity overhead is still relatively small, Mid tier algorithm. It handles unbalanced inputs through a
-// chunking and non-chunking version. The chunking boundary happens at 2s = l this is given to us
-// by the nature of algorithm and doesn't need to be determined through testing.
+// Mid tier complexity overhead is still relatively small, Mid tier algorithm. Each level cuts the
+// long side (karatsuba_split): a short side that reaches past the cut makes a Karatsuba level, and
+// one that does not is multiplied whole by each part of the long side, so the recursion chunks
+// unbalanced inputs. The cut follows from the buffer arithmetic and doesn't need to be determined
+// through testing.
 // Time:
 // Karatsuba: O(l^a - (l-s)^a)
-// Chunking Karatsuba: O(ls^(a-1))
+// Unbalanced (s <= l/2 + 1): O(ls^(a-1))
 // where a = log_2(3) = 1.586...
-// Space:
-// Karatsuba: Omega(2l + 6log_2(l))
-// Chunking Karatsuba: Omega(4s + 6log_2(s))
+// Space (find_karatsuba_scratch):
+// Karatsuba: about 2l
+// Unbalanced: about s log_2(l/s) + 2s
 
+// long + short into sum (long no shorter, sum a limb longer): the sum, a limb longer if it carries.
+#[inline(always)]
+fn sum_into<'a>(sum: &'a mut [u64], long: &[u64], short: &[u64]) -> &'a [u64] {
+    let n = long.len();
+    let carry = add_into(&mut sum[..n], long, short) as usize;
+    sum[n] = carry as u64;
+    &sum[..n + carry]
+}
+
+// a0 b + a1 b B^split (a split at split, b no longer than split), into out (>= a + b - 1 limbs):
+// a0 b into out[..split + s] (a limb wide, so nothing above is written), the s limbs a1 b overlaps
+// kept in keep (at least s limbs), a1 b into out[split..], and the kept limbs added back.
+#[inline(always)]
+fn split_mul(
+    a: &[u64],
+    b: &[u64],
+    split: usize,
+    out: &mut [u64],
+    keep: &mut [u64],
+    tmp: &mut [u64],
+    mut mul: impl FnMut(&[u64], &[u64], &mut [u64], &mut [u64]) -> u64,
+) -> u64 {
+    let s = b.len();
+    let (a0, a1) = a.split_at(split);
+    mul(a0, b, &mut out[..split + s], tmp);
+    let overlap = &mut keep[..s];
+    overlap.copy_from_slice(&out[split..split + s]);
+    let of = mul(a1, b, &mut out[split..], tmp);
+    of + add_buf(&mut out[split..], overlap) as u64
+}
+
+// a x b (a no shorter) cut at karatsuba_split's split, into out (>= a + b - 1 limbs); cross is
+// at least karatsuba_split's length.
 pub fn karatsuba_core(
     a: &[u64],
     b: &[u64],
-    half: usize,       // (long + 1) / 2
-    out: &mut [u64],   // >= long + short - 1
-    cross: &mut [u64], // >= 2*half + 1
-    scratch: &mut [u64],
-) -> u64 {
-    let (a0, a1) = a.split_at(half);
-    let (b0, b1) = b.split_at(half);
-
-    {
-        let (a_sum, b_sum) = out[..2 * half + 2].split_at_mut(half + 1);
-        let mut l_len = half;
-        let mut s_len = half;
-
-        a_sum[..l_len].copy_from_slice(a0);
-        if add_buf(&mut a_sum[..l_len], a1) {
-            a_sum[l_len] = 1;
-            l_len += 1;
-        }
-
-        b_sum[..s_len].copy_from_slice(b0);
-        if add_buf(&mut b_sum[..s_len], b1) {
-            b_sum[s_len] = 1;
-            s_len += 1;
-        }
-
-        karatsuba_mul(&a_sum[..l_len], &b_sum[..s_len], cross, scratch);
-    }
-
-    let (z0, z2) = out.split_at_mut(2 * half);
-    karatsuba_mul(a0, b0, z0, scratch);
-    let mut overflow = karatsuba_mul(a1, b1, z2, scratch);
-    let z2_len = buf_len(z2);
-
-    sub_buf(cross, z0);
-    sub_buf(cross, &z2[..z2_len]);
-    // overflow is the product limb at z2.len(), not at z2's trimmed length.
-    if overflow > 0 {
-        sub_prim(&mut cross[z2.len()..], overflow);
-    }
-    let out_cross = &mut out[half..];
-    if out_cross.len() >= cross.len() {
-        if add_buf(out_cross, cross) {
-            overflow += 1;
-        }
-        return overflow;
-    }
-
-    let fit = out_cross.len();
-    let carry = add_buf(out_cross, &cross[..fit]) as u64;
-    let omitted = cross[fit];
-    debug_assert_eq!(buf_len(&cross[fit + 1..]), 0);
-    let (overflow, of1) = overflow.overflowing_add(omitted);
-    let (overflow, of2) = overflow.overflowing_add(carry);
-    debug_assert!(!of1 && !of2);
-    overflow
-}
-
-pub fn chunking_karatsuba(
-    long: &[u64],
-    short: &[u64],
+    split: usize,
     out: &mut [u64],
+    cross: &mut [u64],
     scratch: &mut [u64],
 ) -> u64 {
-    out.fill(0);
-    let s = short.len();
-    let l = long.len();
-    let half = (s + 1) / 2;
-    let chunks = (l - s + 1) / s;
-    {
-        let (val_cross, rest) = scratch.split_at_mut(2 * s + 2 * half + 1);
-        let (cross, val) = val_cross.split_at_mut(2 * half + 1);
-        for i in 0..chunks {
-            let of = s * i;
-            karatsuba_core(&long[of..of + s], short, half, val, cross, rest);
-            add_buf(&mut out[of..], &val);
-        }
+    if b.len() <= split {
+        return split_mul(a, b, split, out, cross, scratch, karatsuba_mul);
     }
-    let of = chunks * s;
-    let last_chunk = &long[of..];
-    let (val, rest) = scratch.split_at_mut(last_chunk.len() + s - 1);
-    let mut overflow = karatsuba_mul(last_chunk, short, val, rest);
-    if add_buf(&mut out[of..], val) {
-        overflow += 1;
+    let (a0, a1) = a.split_at(split);
+    // z0 + (cx - z0 - z2) B^split + z2 B^(2 split) for z0 = a0 b0, z2 = a1 b1 and
+    // cx = (a0 + a1)(b0 + b1). Each sum starts from its longer part (b1 passes b0 only at an odd
+    // l = s). cx is under 4 B^(a1 + b_long): it fits cross, and out[split..] of an exact out as
+    // b >= split + 2.
+    let (b0, b1) = b.split_at(split);
+    let (b_long, b_short) = if b1.len() > split { (b1, b0) } else { (b0, b1) };
+    let cross = &mut cross[..a1.len() + b_long.len() + 1];
+    let (a_sum, b_sum) = out[..cross.len() + 1].split_at_mut(a1.len() + 1);
+    karatsuba_mul(
+        sum_into(a_sum, a1, a0),
+        sum_into(b_sum, b_long, b_short),
+        cross,
+        scratch,
+    );
+
+    let (z0, z2) = out.split_at_mut(2 * split);
+    karatsuba_mul(a0, b0, z0, scratch);
+    let of = karatsuba_mul(a1, b1, z2, scratch);
+    sub_buf(cross, z0);
+    sub_buf(cross, &z2[..buf_len(z2)]);
+    // z2's top limb, at z2.len() and not at its trimmed length.
+    if of > 0 {
+        sub_prim(&mut cross[z2.len()..], of);
     }
-    return overflow;
+    of + add_buf(&mut out[split..], cross) as u64
 }
 
-// is_school's boundary for any cutoffs. For s > half it is the parabola
-// s <= 1.125 c - (l - 1.5 c)^2 / (2 c), computed as its exact expansion 1.5 l - l^2 / (2 c): the
-// old form cancelled two terms of size c, which read a large c (1e30 and up) as "never schoolbook"
-// instead of 1.5 l, "always" (the random-knob test found it recursing forever). Both give the same
-// boundary at every l below 2^21 for c from 3 to 100. c >= 3 keeps 3 x 3 on schoolbook, where a
-// Karatsuba level's cross product is 3 x 3 again.
+// karatsuba_core's split of l x s (l >= s, l >= 4) and its cross buffer's length. A short side two
+// limbs past half = l / 2 makes a Karatsuba level (one limb past, its cross term would reach the
+// top limb an exact out returns); a shorter one leaves the long side cut at max(half, s), and
+// cross holds the s limbs where its two products overlap.
+#[inline(always)]
+pub fn karatsuba_split(l: usize, s: usize) -> (usize, usize) {
+    let half = l / 2;
+    if s >= half + 2 {
+        return (half, l - half + half.max(s - half) + 1);
+    }
+    (half.max(s), s)
+}
+
+// is_school's boundary at explicit cutoffs: s <= chunk to half of l, then the parabola
+// s <= 1.125 c - (l - 1.5 c)^2 / (2 c), expanded to 1.5 l - l^2 / (2 c) so a huge c (the
+// random-knob test's) reads as 1.5 l and not as never. c >= 3 keeps 3 x 3, whose cross product is
+// 3 x 3 again, on schoolbook.
 #[inline(always)]
 pub fn is_school_at(l: usize, s: usize, chunk: usize, c: f64) -> bool {
-    let half = (l + 1) / 2;
-    if s <= half {
-        s <= chunk
-    } else {
-        let l = l as f64;
-        let boundary = fmath::ceil(1.5 * l - l * l / (2.0 * c)) as usize;
-        s <= boundary
+    if s <= (l + 1) / 2 {
+        return s <= chunk;
     }
+    let l = l as f64;
+    s <= fmath::ceil(1.5 * l - l * l / (2.0 * c)) as usize
 }
 
-// Schoolbook or Karatsuba for l x s (l >= s) by the table `mul.kara` (read once per call or
-// recursion level): Karatsuba's sub-products, its scratch sizing and the product dispatchers'
-// schoolbook tier all ask this, so they agree. Its default is is_school_at(l, s, 63, 52.0).
+// Schoolbook for l x s (l >= s) by `mul.kara`'s table, which Karatsuba's levels, its scratch sizing
+// and the product dispatchers all ask, so they agree. Its default is is_school_at(l, s, 63, 52.0).
 pub fn is_school(l: usize, s: usize) -> bool {
     school_at(k::mul::kara(), l, s)
 }
@@ -1321,103 +1314,322 @@ pub fn school_at(kara: &crate::tuning::table::Table2, l: usize, s: usize) -> boo
 fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let (l, s) = (long.len(), short.len());
-    if s == 1 {
-        // mul_prim takes exactly its slice, so out is cut to l first: a wider out (a scratch
-        // buffer sized past l + s - 1) would feed what lies past l into the product.
+    if s == 1 || s == 2 {
+        // In place on out[..l] (past l, a wider out's limbs would join the product), then out's
+        // contract for the top limb.
         out[..l].copy_from_slice(long);
-        let of = mul_prim(&mut out[..l], short[0]);
-        if out.len() > l {
-            out[l] = of;
-            out[l + 1..].fill(0);
-            return 0;
+        let top = if s == 1 {
+            mul_prim(&mut out[..l], short[0])
+        } else {
+            let of = mul_prim2(&mut out[..l], combine_u64(short[0], short[1]));
+            out[l] = of as u64;
+            (of >> 64) as u64
+        };
+        let n = l + s - 1;
+        if out.len() == n {
+            return top;
         }
-        return of;
-    }
-    if s == 2 {
-        // As for one limb; the u128 it returns is the two limbs past l.
-        out[..l].copy_from_slice(long);
-        let of = mul_prim2(&mut out[..l], combine_u64(short[0], short[1]));
-        let (of_lo, of_hi) = (of as u64, (of >> 64) as u64);
-        if out.len() > l {
-            out[l] = of_lo;
-            if out.len() > l + 1 {
-                out[l + 1] = of_hi;
-                out[l + 2..].fill(0);
-                return 0;
-            }
-            return of_hi;
-        }
-        return of_lo;
+        out[n] = top;
+        out[n + 1..].fill(0);
+        return 0;
     }
     if is_school(l, s) {
         return mul_buf(long, short, out);
     }
-    if s <= (l + 1) / 2 {
-        // Chunks of s limbs. Its buffers: a chunk's value and cross term, then the last chunk's
-        // product.
-        let last = l - (l - s + 1) / s * s;
-        if scratch.len() < (2 * s + 2 * ((s + 1) / 2) + 1).max(last + s - 1) {
-            return mul_buf(long, short, out);
-        }
-        return chunking_karatsuba(long, short, out, scratch);
-    }
-    let half = (l + 1) / 2;
-    if scratch.len() < 2 * half + 1 {
-        // See find_karatsuba_scratch: only a non-monotone `mul.kara` table gets here.
-        return mul_buf(long, short, out);
-    }
-    let (cross, rest) = scratch.split_at_mut(2 * half + 1);
-    karatsuba_core(long, short, half, out, cross, rest)
+    let (split, cross_len) = karatsuba_split(l, s);
+    let (cross, rest) = scratch.split_at_mut(cross_len);
+    karatsuba_core(long, short, split, out, cross, rest)
 }
 
-// Scratch karatsuba_mul needs for l x s, by one largest stand-in per level (the cross product at
-// half + 1 square). That holds for the boundaries dispatch has used, but not for every `mul.kara`
-// table: one that makes a smaller sub-product Karatsuba and a larger one schoolbook can need more.
-// karatsuba_mul therefore falls back to schoolbook wherever its scratch is too short, so any table
-// is correct and such a table is only slower.
-pub fn find_karatsuba_scratch(l_in: usize, s_in: usize) -> usize {
-    let (l, s) = if l_in >= s_in {
-        (l_in, s_in)
-    } else {
-        (s_in, l_in)
-    };
-
+// The scratch karatsuba_mul needs for l x s, either order: none where it takes no Karatsuba level.
+pub fn find_karatsuba_scratch(l: usize, s: usize) -> usize {
+    let (l, s) = (l.max(s), l.min(s));
     if s <= 2 || is_school(l, s) {
         return 0;
     }
+    karatsuba_level_scratch(l, s)
+}
 
-    if s <= (l + 1) / 2 {
-        let half = (s + 1) / 2;
-        let phase1 = 2 * s + 2 * half + 1 + find_karatsuba_scratch(half + 1, half + 1);
-        let chunks = (l - s + 1) / s;
-        let last_len = l - chunks * s;
-        let phase2 = (last_len + s - 1) + find_karatsuba_scratch(last_len, s);
-
-        phase1.max(phase2)
+// One karatsuba_core level's scratch at l x s (l >= s, l >= 4), whatever `mul.kara` says of it: its
+// cross buffer and the most its products ask. A Karatsuba level's low and cross products go by one
+// stand-in, the cross product with both sums carried, which keeps its own cross buffer even where
+// it is schoolbook: a ragged boundary can make a product a limb smaller Karatsuba. That asks up to
+// 55 limbs past the need, and never under it on the default table or the M1's.
+pub fn karatsuba_level_scratch(l: usize, s: usize) -> usize {
+    let (split, cross) = karatsuba_split(l, s);
+    let inner = if s > split {
+        let (cl, cs) = (l - split + 1, split.max(s - split) + 1);
+        let stand_in = if is_school(cl, cs) {
+            karatsuba_split(cl, cs).1
+        } else {
+            karatsuba_level_scratch(cl, cs)
+        };
+        stand_in.max(find_karatsuba_scratch(l - split, s - split))
+    } else if l == 2 * split {
+        find_karatsuba_scratch(split, s)
     } else {
-        let half = (l + 1) / 2;
-        let inner = find_karatsuba_scratch(half + 1, half + 1)
-            .max(find_karatsuba_scratch(l - half, s - half));
-        2 * half + 1 + inner
-    }
+        find_karatsuba_scratch(split, s).max(find_karatsuba_scratch(l - split, s))
+    };
+    cross + inner
 }
 
 #[cfg(feature = "std")]
 pub fn karatsuba_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    let mut scratch_guard = DynScratch::acquire();
-    let scratch_sz = find_karatsuba_scratch(long.len(), short.len());
-    karatsuba_mul(long, short, out, scratch_guard.get(scratch_sz))
+    let n = find_karatsuba_scratch(long.len(), short.len());
+    karatsuba_mul(long, short, out, DynScratch::acquire().get(n))
 }
 
-// karatsuba_entry_dyn on stack scratch. A product that fits N limbs asks for under 2 N (the most is
-// near l = 3 s, about 1.8 N); a table that asks for more runs short at its deepest level, where
+// karatsuba_entry_dyn on stack scratch. A product that fits N needs under 2 N under any table
+// (about 1.3 N at most on the shipping ones, near l = 2 s); operands past N can run short, where
 // karatsuba_mul takes schoolbook.
 pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    type Scratch<const N: usize> = StaticScratch<N, 2>;
-    let scratch_sz = find_karatsuba_scratch(long.len(), short.len()).min(Scratch::<N>::LEN);
-    let mut scratch = Scratch::<N>::new();
+    let n = find_karatsuba_scratch(long.len(), short.len()).min(StaticScratch::<N, 2>::LEN);
+    let mut scratch = StaticScratch::<N, 2>::new();
     // SAFETY: karatsuba_mul writes each scratch limb it reads, as the pooled scratch needs too.
-    karatsuba_mul(long, short, out, unsafe { scratch.get(scratch_sz) })
+    karatsuba_mul(long, short, out, unsafe { scratch.get(n) })
+}
+
+//TOOM-3 MULTIPLICATION
+// Above Karatsuba. Each level cuts the long side into three pieces of k = ceil(l/3) limbs and,
+// by how many pieces of k the short side has, evaluates at 0, 1, -1, 2 and infinity (Toom-(3,3)),
+// at 0, 1, -1 and infinity (Toom-(3,2)), or cuts the long side alone (Toom-(3,1)). Under the cut, 
+// karatsuba_mul. Reached by its entries only.
+// Time: O(l^b), b = log_3(5) = 1.465
+// Space (find_toom_3_scratch): about 2.5 l balanced; a level 5k + 4, 4k + 2 or s.
+
+// Toom-3's cut on the short side, under which karatsuba_mul takes a product. GUESS: not timed.
+pub const TOOM_3_GUESS: usize = 200;
+
+// Whether toom_3_mul takes a Toom level at l x s (l >= s); s >= 5 keeps a2 nonempty.
+#[inline(always)]
+pub fn is_toom_3_at(_l: usize, s: usize, cut: usize) -> bool {
+    s >= cut.max(5)
+}
+
+// x less a zero top limb: an evaluated sum is k + 1 limbs only where it carries.
+#[inline(always)]
+fn trim_top(x: &[u64]) -> &[u64] {
+    &x[..x.len() - (x[x.len() - 1] == 0) as usize]
+}
+
+// |x - y| into d, zero past it (d no shorter than x, x than y), and whether x < y (x's limbs past
+// y's are then zero).
+#[inline(always)]
+fn abs_diff_into(d: &mut [u64], x: &[u64], y: &[u64]) -> bool {
+    let neg = cmp_buf(x, y) == core::cmp::Ordering::Less;
+    let (hi, lo) = if neg { (y, &x[..y.len()]) } else { (x, y) };
+    sub_into(&mut d[..hi.len()], hi, lo);
+    if hi.len() < d.len() {
+        d[hi.len()..].fill(0);
+    }
+    neg
+}
+
+// src B^at into out, the limbs that fit; returns what lands past out's end (the carry and src's
+// limb at out.len()), owed to the top limb. src's limbs past that are zero.
+#[inline(always)]
+fn add_at(out: &mut [u64], at: usize, src: &[u64]) -> u64 {
+    let fit = (out.len() - at).min(src.len());
+    let carry = add_buf(&mut out[at..], &src[..fit]) as u64;
+    debug_assert!(src[fit..].iter().skip(1).all(|&x| x == 0));
+    carry + src.get(fit).copied().unwrap_or(0)
+}
+
+// x0 + x1 X + x2 X^2 (x0, x1 of k limbs, x2 at most k; g of k limbs) at 1 and -1, into k + 1
+// limbs by way of g = x0 + x2 (tops at most 2 and 1), and whether the value at -1 is negative.
+fn toom_3_eval([x0, x1, x2]: [&[u64]; 3], g: &mut [u64], s1: &mut [u64], sm1: &mut [u64]) -> bool {
+    let k = x0.len();
+    let (g, x1) = (&mut g[..k], &x1[..k]);
+    let gk = add_into(g, x0, x2) as u64;
+    s1[k] = gk + add_into(&mut s1[..k], g, x1) as u64;
+    let neg = gk == 0 && cmp_buf(g, x1) == core::cmp::Ordering::Less;
+    let (hi, lo) = if neg { (x1, &*g) } else { (&*g, x1) };
+    let borrow = sub_into(&mut sm1[..k], hi, lo) as u64;
+    sm1[k] = if neg { 0 } else { gk - borrow };
+    neg
+}
+
+// Toom-(3,3): a = a0 + a1 X + a2 X^2, b likewise, X = B^k, s > 2k. vm1 and v2 in scratch; v0, v1
+// and vinf in out, v1's top limb under vinf's first. Never inlined, nor toom_32: inlined in
+// toom_3_mul, their asm add and sub loops ran up to half again as long.
+#[inline(never)]
+fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut: usize) -> u64 {
+    let (kk, w) = (k + 1, 2 * k + 1);
+    let ([a0, a1], a2) = split_buf(a, [k, k]);
+    let ([b0, b1], b2) = split_buf(b, [k, k]);
+    // Scratch: vm1 (g before it), v2 (asm1 and bsm1 before it, a limb past its end), as1. Out: bs1,
+    // as2 and bs2 until the products land on them.
+    let ([wm, mid, as1], rest) = split_buf_mut(tmp, [w, w + 1, kk]);
+    let ([bs1, as2, bs2], _) = split_buf_mut(&mut *out, [kk, kk, kk]);
+    let (asm1, bsm1) = mid.split_at_mut(kk);
+    let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
+    as2[k] = as1[k] + add_into(&mut as2[..k], &as1[..k], a1) as u64; // at 2: s1 + x1 + 3 x2, its top at most 6
+    add_mul(as2, a2, 3);
+    let neg = sa != toom_3_eval([b0, b1, b2], &mut wm[..k], bs1, bsm1);
+    bs2[k] = bs1[k] + add_into(&mut bs2[..k], &bs1[..k], b1) as u64;
+    add_mul(bs2, b2, 3);
+    // Each product of evaluations fits its 2k + 1 limbs, so returns 0.
+    toom_3_mul(trim_top(asm1), trim_top(bsm1), wm, rest, cut);
+    toom_3_mul(trim_top(as2), trim_top(bs2), &mut mid[..w], rest, cut);
+    // v1 into out[2k..4k + 1] over as2 and bs2, then v0.
+    let ([bs1, _, w1], _) = split_buf_mut(&mut *out, [kk, k - 1, w]);
+    toom_3_mul(trim_top(as1), trim_top(bs1), w1, rest, cut);
+    let ([v0, w1], _) = split_buf_mut(&mut *out, [2 * k, w]);
+    toom_3_mul(a0, b0, v0, rest, cut);
+
+    // The interpolation. In brackets, a value's coefficients of (c4, c3, c2, c1, c0).
+    let w2 = &mut mid[..w];
+    addsub_divexact_by3(w2, wm, neg); // (v2 - vm1) / 3 [5 3 1 1 0], from [15 9 3 3 0]
+    if neg {
+        add_rsh1(wm, w1);
+    } else {
+        rsub_rsh1(wm, w1);
+    } // (v1 - vm1) / 2 [0 1 0 1 0]
+    sub_buf(w1, v0); // [1 1 1 1 0]
+    sub_rsh1(w2, w1); // [2 1 0 0 0]
+    sub_buf(w1, wm); // [1 0 1 0 0]
+
+    // vinf = a2 b2 into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
+    let top1 = out[4 * k];
+    let lv = (a2.len() + b2.len()).min(out.len() - 4 * k);
+    let mut of = toom_3_mul(a2, b2, &mut out[4 * k..], rest, cut);
+    let (lo, hi) = out.split_at_mut(4 * k);
+    let vinf = &hi[..lv];
+    // c3 = t2 - 2 vinf.
+    sub_mul(w2, vinf, 2);
+    if of != 0 {
+        sub_prim(&mut w2[lv..], of << 1);
+        sub_prim(&mut w2[lv + 1..], of >> 63);
+    }
+    // c2 = t1 - vinf: out[2k..4k], and top1 less what borrows past it (of is 0 where lv = 2k).
+    let w1 = &mut lo[2 * k..];
+    let borrow = sub_buf(w1, vinf) as u64 + sub_prim(&mut w1[lv..], of) as u64;
+    sub_buf(wm, w2); // c1 = tm1 - c3
+    of += add_prim(&mut out[4 * k..], top1 - borrow) as u64;
+    of += add_at(out, k, wm);
+    of + add_at(out, 3 * k, w2)
+}
+
+// Toom-(3,2): a = a0 + a1 X + a2 X^2, b = b0 + b1 X, X = B^k, l / 2 < s <= 2k (so s > k for l >= 5).
+// v1 and vm1 in scratch, v0 and vinf in out with the gap between them filled from c2.
+#[inline(never)]
+fn toom_32(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut: usize) -> u64 {
+    let (kk, w) = (k + 1, 2 * k + 1);
+    let ([a0, a1], a2) = split_buf(a, [k, k]);
+    let ([b0], b1) = split_buf(b, [k]);
+    // Scratch: v1 (asm1 and bsm1 before it) and vm1 (g before it). Out: as1 and bs1.
+    let ([w1, wm], rest) = split_buf_mut(tmp, [w, w]);
+    let ([as1, bs1], _) = split_buf_mut(&mut *out, [kk, kk]);
+    let (asm1, bsm1) = w1.split_at_mut(kk);
+    let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
+    bs1[k] = add_into(&mut bs1[..k], b0, b1) as u64;
+    let neg = sa != abs_diff_into(bsm1, b0, b1);
+    toom_3_mul(trim_top(asm1), bsm1, wm, rest, cut);
+    toom_3_mul(trim_top(as1), trim_top(bs1), w1, rest, cut);
+    toom_3_mul(a0, b0, &mut out[..2 * k], rest, cut);
+    // vinf = a2 b1: out[3k..3k + lv] and of.
+    let lv = (a2.len() + b1.len()).min(out.len() - 3 * k);
+    let mut of = toom_3_mul(a2, b1, &mut out[3 * k..], rest, cut);
+
+    // (v1 - |vm1|) / 2 and |vm1| plus it are c0 + c2 and c1 + c3 where vm1 < 0, and the other way
+    // round where it is not.
+    sub_rsh1(w1, wm);
+    add_buf(wm, w1);
+    let (c02, c13) = if neg { (w1, wm) } else { (wm, w1) };
+    // c2 = c02 - v0: its low k limbs straight into the gap out[2k..3k], the rest in place.
+    let (v0, gap) = out[..3 * k].split_at_mut(2 * k);
+    let borrow = sub_into(gap, &c02[..k], &v0[..k]);
+    sub_buf(&mut c02[k..], &v0[k..]);
+    sub_prim(&mut c02[k..], borrow as u64);
+    sub_buf(c13, &out[3 * k..3 * k + lv]);
+    sub_prim(&mut c13[lv..], of); // c1
+    of += add_at(out, 3 * k, &c02[k..]);
+    of + add_at(out, k, c13)
+}
+
+// a x b, either order, into out (>= a + b - 1 limbs): under the cut karatsuba_mul, for s <= l / 2
+// a 2-way half-cut on the long side, else Toom-(3,3) or Toom-(3,2) at k = ceil(l / 3).
+fn toom_3_mul(a: &[u64], b: &[u64], out: &mut [u64], tmp: &mut [u64], cut: usize) -> u64 {
+    let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let (l, s) = (a.len(), b.len());
+    if !is_toom_3_at(l, s, cut) {
+        return karatsuba_mul(a, b, out, tmp);
+    }
+    if s <= l / 2 {
+        let (keep, rest) = tmp.split_at_mut(s);
+        return split_mul(a, b, l / 2, out, keep, rest, |x, y, o, t| {
+            toom_3_mul(x, y, o, t, cut)
+        });
+    }
+    let k = l.div_ceil(3);
+    if s > 2 * k {
+        toom_33(a, b, k, out, tmp, cut)
+    } else {
+        toom_32(a, b, k, out, tmp, cut)
+    }
+}
+
+// The scratch toom_3_mul needs for l x s, either order, at the GUESS cut.
+pub fn find_toom_3_scratch(l: usize, s: usize) -> usize {
+    find_toom_3_scratch_at(l, s, TOOM_3_GUESS)
+}
+
+// find_toom_3_scratch at an explicit cut: a level's slots and the most its products ask, over
+// every shape an evaluated one takes (k or k + 1 a side: a smaller one can ask more near Karatsuba).
+pub fn find_toom_3_scratch_at(l: usize, s: usize, cut: usize) -> usize {
+    let (l, s) = (l.max(s), l.min(s));
+    if !is_toom_3_at(l, s, cut) {
+        return find_karatsuba_scratch(l, s);
+    }
+    let f = |x, y| find_toom_3_scratch_at(x, y, cut);
+    if s <= l / 2 {
+        let half = l / 2;
+        let lo = f(half, s);
+        let hi = if l - half == half { lo } else { f(l - half, s) };
+        return s + lo.max(hi);
+    }
+    let k = l.div_ceil(3);
+    let la2 = l - 2 * k;
+    let (level, t) = if s > 2 * k {
+        (5 * k + 4, s - 2 * k)
+    } else {
+        (4 * k + 2, s - k)
+    };
+    let mut sub = f(k, k).max(f(k + 1, k)).max(f(k + 1, k + 1));
+    if la2 != k || t != k {
+        sub = sub.max(f(la2, t));
+    }
+    level + sub
+}
+
+#[cfg(feature = "std")]
+pub fn toom_3_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
+    toom_3_entry_dyn_at(long, short, out, TOOM_3_GUESS)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "std")]
+pub fn toom_3_entry_dyn_at(long: &[u64], short: &[u64], out: &mut [u64], cut: usize) -> u64 {
+    let n = find_toom_3_scratch_at(long.len(), short.len(), cut);
+    toom_3_mul(long, short, out, DynScratch::acquire().get(n), cut)
+}
+
+// toom_3_entry_dyn on stack scratch: up to 2N limbs.
+pub fn toom_3_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
+    toom_3_entry_static_at::<N>(long, short, out, TOOM_3_GUESS)
+}
+
+#[doc(hidden)]
+pub fn toom_3_entry_static_at<const N: usize>(
+    long: &[u64],
+    short: &[u64],
+    out: &mut [u64],
+    cut: usize,
+) -> u64 {
+    let n = find_toom_3_scratch_at(long.len(), short.len(), cut);
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: toom_3_mul writes each scratch limb it reads, as the pooled scratch needs too.
+    toom_3_mul(long, short, out, unsafe { scratch.get(n) }, cut)
 }
 
 //FFT MULTIPLICATION
@@ -1448,7 +1660,12 @@ struct FFTCache {
 // A packed transform's plans for both directions at m points, the twiddles of its 2m digits and
 // the points rustfft's scratch takes, as handles of their own.
 #[cfg(feature = "std")]
-type FftShared = (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, Arc<[Complex<f64>]>, usize);
+type FftShared = (
+    Arc<dyn Fft<f64>>,
+    Arc<dyn Fft<f64>>,
+    Arc<[Complex<f64>]>,
+    usize,
+);
 
 #[cfg(feature = "std")]
 impl FFTCache {
@@ -1465,7 +1682,10 @@ impl FFTCache {
     ) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, &[Complex<f64>], usize) {
         let fwd = self.planner.plan_fft_forward(n);
         let bwd = self.planner.plan_fft_inverse(n / 2);
-        let tw = self.twidles.entry(n).or_insert_with(|| fft_twidles(n).into());
+        let tw = self
+            .twidles
+            .entry(n)
+            .or_insert_with(|| fft_twidles(n).into());
         let scratch_sz = n + fwd
             .get_inplace_scratch_len()
             .max(bwd.get_inplace_scratch_len());
@@ -1477,7 +1697,12 @@ impl FFTCache {
     fn packed(
         &mut self,
         m: usize,
-    ) -> (Arc<dyn Fft<f64>>, Arc<dyn Fft<f64>>, &Arc<[Complex<f64>]>, usize) {
+    ) -> (
+        Arc<dyn Fft<f64>>,
+        Arc<dyn Fft<f64>>,
+        &Arc<[Complex<f64>]>,
+        usize,
+    ) {
         let fwd = self.planner.plan_fft_forward(m);
         let bwd = self.planner.plan_fft_inverse(m);
         let tw = self
@@ -1511,7 +1736,9 @@ impl FFTCache {
 // A scratch buffer's limbs as points, two limbs a point.
 #[cfg(feature = "std")]
 fn as_points(limbs: &mut [u64]) -> &mut [Complex<f64>] {
-    unsafe { core::slice::from_raw_parts_mut(limbs.as_mut_ptr() as *mut Complex<f64>, limbs.len() / 2) }
+    unsafe {
+        core::slice::from_raw_parts_mut(limbs.as_mut_ptr() as *mut Complex<f64>, limbs.len() / 2)
+    }
 }
 
 #[cfg(feature = "std")]
@@ -2849,7 +3076,10 @@ pub(crate) const fn ntt_spectrum_words(tables: usize) -> usize {
 // The plan made on a static caller's tables takes the spectra set aside for it.
 #[inline]
 fn ntt_spectrum_holds(plan: &SpectrumPlan, words: usize) {
-    assert!(plan.spectrum_len() == words, "a spectrum is not half its plan's tables");
+    assert!(
+        plan.spectrum_len() == words,
+        "a spectrum is not half its plan's tables"
+    );
 }
 
 // Whether a transform on a spectrum plan reaches the pool under `t`: its work, the primes' points
@@ -3500,7 +3730,9 @@ fn sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
     let top = double_add_sqr_diag(buf, &mut out[..len], 0);
     if out.len() > len {
         out[len] = top;
-        out[len + 1..].fill(0);
+        if out.len() > len + 1 {
+            out[len + 1..].fill(0);
+        }
         return 0;
     }
     top
@@ -4998,24 +5230,10 @@ pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64
     // See the parity comment in powi_dyn_entry.
     if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
         out[..buf.len()].copy_from_slice(buf);
-        powi_core(
-            buf,
-            reverse_pow,
-            out,
-            tmp,
-            sqr_static::<N>,
-            mul_static::<N>,
-        )
+        powi_core(buf, reverse_pow, out, tmp, sqr_static::<N>, mul_static::<N>)
     } else {
         tmp[..buf.len()].copy_from_slice(buf);
-        powi_core(
-            buf,
-            reverse_pow,
-            tmp,
-            out,
-            sqr_static::<N>,
-            mul_static::<N>,
-        )
+        powi_core(buf, reverse_pow, tmp, out, sqr_static::<N>, mul_static::<N>)
     }
 }
 
@@ -5202,7 +5420,9 @@ impl<const I: usize, const O: usize> BatchLive<I, O> {
     fn out_lens(&self) -> [usize; O] {
         core::array::from_fn(|k| {
             let of = self.of(k);
-            let top = of.iter().map(|&(a, b, c)| 64 * (self.lens[a] + self.lens[b]) as u64 + c.sh);
+            let top = of
+                .iter()
+                .map(|&(a, b, c)| 64 * (self.lens[a] + self.lens[b]) as u64 + c.sh);
             batch_sum_limbs(top.max().unwrap_or(0), of.len() as u32)
         })
     }
@@ -6523,7 +6743,14 @@ fn batch_slots<const I: usize, const O: usize>(live: &BatchLive<I, O>) -> ([usiz
         }
     }
     let mut used = 0;
-    let slot = read.map(|read| if read { used += 1; used - 1 } else { usize::MAX });
+    let slot = read.map(|read| {
+        if read {
+            used += 1;
+            used - 1
+        } else {
+            usize::MAX
+        }
+    });
     (slot, used)
 }
 
@@ -6616,12 +6843,16 @@ fn fft_batch_forward<const I: usize>(
     (fwd, tw, fft_scratch): (&dyn Fft<f64>, &[Complex<f64>], usize),
     helpers: usize,
 ) {
-    each_task(helpers, spectra.chunks_exact_mut(m).zip(batch_read(slot)), |(x, i), guard| {
-        debug_assert!(2 * ys[i].len() <= m);
-        decompose_packed(ys[i], x);
-        fwd.process_with_scratch(x, as_points(guard.get(2 * fft_scratch)));
-        fft_batch_unpack(x, tw);
-    });
+    each_task(
+        helpers,
+        spectra.chunks_exact_mut(m).zip(batch_read(slot)),
+        |(x, i), guard| {
+            debug_assert!(2 * ys[i].len() <= m);
+            decompose_packed(ys[i], x);
+            fwd.process_with_scratch(x, as_points(guard.get(2 * fft_scratch)));
+            fft_batch_unpack(x, tw);
+        },
+    );
 }
 
 // The fold check's state through a stage's inverses: its prime, and the operands' remainders,
@@ -6731,25 +6962,52 @@ fn fft_batch_apart<const I: usize, const O: usize>(
 
     let mut guard = DynScratch::acquire();
     let spectra = as_points(guard.get(2 * m * used));
-    fft_batch_forward(inputs, &slot, spectra, m, (fwd, tw, fft_scratch), helpers(used));
+    fft_batch_forward(
+        inputs,
+        &slot,
+        spectra,
+        m,
+        (fwd, tw, fft_scratch),
+        helpers(used),
+    );
 
     // Each product from its two spectra, whole, into a buffer of its own: one inverse, the fold
     // check and the write. `got` is whether it passed, and its rounding, by its number.
-    let pairs = || (0..I).flat_map(|a| (a..I).map(move |b| (a, b))).filter(|&(a, b)| index[a][b] != usize::MAX);
+    let pairs = || {
+        (0..I)
+            .flat_map(|a| (a..I).map(move |b| (a, b)))
+            .filter(|&(a, b)| index[a][b] != usize::MAX)
+    };
     let mut made = DynScratch::acquire();
     let mut bufs = made.get_split_vec(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
     debug_assert_eq!(bufs.iter().map(|buf| buf.len()).sum::<usize>(), limbs);
-    let stage = FftBatchInverse { ys: inputs, slot: &slot, spectra: &*spectra, m, n, bwd, tw, fft_scratch, checked };
+    let stage = FftBatchInverse {
+        ys: inputs,
+        slot: &slot,
+        spectra: &*spectra,
+        m,
+        n,
+        bwd,
+        tw,
+        fft_scratch,
+        checked,
+    };
     let mut got = [[(false, FftRounding::default()); I]; I];
-    let tasks = pairs().zip(bufs.iter_mut().map(|buf| &mut **buf)).zip(got.as_flattened_mut());
-    stage.each(par.then(|| helpers(products)), tasks, |(((a, b), buf), cell), work, fold| {
-        let (y, rounding) = stage.sum(|| core::iter::once((a, b, false, 0)), work, fold);
-        if let Some(y) = y {
-            let neg = fft_batch_write(y, buf, 0);
-            debug_assert!(!neg, "a product is no sum");
-        }
-        *cell = (y.is_some(), rounding);
-    });
+    let tasks = pairs()
+        .zip(bufs.iter_mut().map(|buf| &mut **buf))
+        .zip(got.as_flattened_mut());
+    stage.each(
+        par.then(|| helpers(products)),
+        tasks,
+        |(((a, b), buf), cell), work, fold| {
+            let (y, rounding) = stage.sum(|| core::iter::once((a, b, false, 0)), work, fold);
+            if let Some(y) = y {
+                let neg = fft_batch_write(y, buf, 0);
+                debug_assert!(!neg, "a product is no sum");
+            }
+            *cell = (y.is_some(), rounding);
+        },
+    );
     let got = |a: usize, b: usize| got.as_flattened()[index[a][b]];
 
     // The outputs whose products all passed, summed as term by term sums them.
@@ -6761,14 +7019,24 @@ fn fft_batch_apart<const I: usize, const O: usize>(
         debug_assert_eq!(from, 0, "an output in full reads its products whole");
         prod.copy_from_slice(&bufs[index[a][b]][..prod.len()]);
     };
-    let signs = batch_terms(inputs, forms, outputs, &whole, &[0; O], sums.get(most), copy);
+    let signs = batch_terms(
+        inputs,
+        forms,
+        outputs,
+        &whole,
+        &[0; O],
+        sums.get(most),
+        copy,
+    );
     core::array::from_fn(|k| {
-        let worst = live.of(k).iter().map(|&(a, b, _)| got(a, b).1).fold(FftRounding::default(), |w, r| {
-            FftRounding {
-                err: w.err.max(r.err),
-                fold_failed: w.fold_failed || r.fold_failed,
-            }
-        });
+        let worst =
+            live.of(k)
+                .iter()
+                .map(|&(a, b, _)| got(a, b).1)
+                .fold(FftRounding::default(), |w, r| FftRounding {
+                    err: w.err.max(r.err),
+                    fold_failed: w.fold_failed || r.fold_failed,
+                });
         // (An output with no live term passes, and term by term left it alone.)
         (passed(k).then_some(signs[k]), worst)
     })
@@ -6807,10 +7075,27 @@ fn fft_batch<const I: usize, const O: usize>(
     let mut guard = DynScratch::acquire();
     let spectra = as_points(guard.get(2 * m * used));
     let helpers = |tasks: usize| if par { tasks - 1 } else { 0 };
-    fft_batch_forward(&ys, &slot, spectra, m, (fwd, tw, fft_scratch), helpers(used));
+    fft_batch_forward(
+        &ys,
+        &slot,
+        spectra,
+        m,
+        (fwd, tw, fft_scratch),
+        helpers(used),
+    );
 
     // Each output from the spectra: its terms' sum, one inverse, the checks and the write.
-    let stage = FftBatchInverse { ys: &ys, slot: &slot, spectra: &*spectra, m, n, bwd, tw, fft_scratch, checked };
+    let stage = FftBatchInverse {
+        ys: &ys,
+        slot: &slot,
+        spectra: &*spectra,
+        m,
+        n,
+        bwd,
+        tw,
+        fft_scratch,
+        checked,
+    };
     let mut done = [(Some(false), FftRounding::default()); O];
     let tasks = outputs
         .iter_mut()
@@ -6818,15 +7103,19 @@ fn fft_batch<const I: usize, const O: usize>(
         .zip(shape.base)
         .enumerate()
         .filter_map(|(k, ((out, done), base))| base.map(|base| (k, base, &mut **out, done)));
-    stage.each(par.then(|| helpers(outs)), tasks, |(k, base, out, done), work, fold| {
-        let (y, rounding) = stage.sum(|| batch_fused(shape, live, k), work, fold);
-        // Written in place unless the output moves down.
-        let neg = y.map(|y| match shape.down[k] {
-            0 => fft_batch_write(y, out, base),
-            down => fft_batch_write_shifted(y, out, (base, down)),
-        });
-        *done = (neg, rounding);
-    });
+    stage.each(
+        par.then(|| helpers(outs)),
+        tasks,
+        |(k, base, out, done), work, fold| {
+            let (y, rounding) = stage.sum(|| batch_fused(shape, live, k), work, fold);
+            // Written in place unless the output moves down.
+            let neg = y.map(|y| match shape.down[k] {
+                0 => fft_batch_write(y, out, base),
+                down => fft_batch_write_shifted(y, out, (base, down)),
+            });
+            *done = (neg, rounding);
+        },
+    );
     done
 }
 
@@ -7003,7 +7292,15 @@ fn batch_terms_dyn<const I: usize, const O: usize>(
             };
         }
     };
-    batch_terms(inputs, forms, outputs, which, floor, guard.get(most), product)
+    batch_terms(
+        inputs,
+        forms,
+        outputs,
+        which,
+        floor,
+        guard.get(most),
+        product,
+    )
 }
 
 // batch_terms on sqr_static and mul_static, a product made in its output or in a buffer of N
@@ -7025,7 +7322,15 @@ fn batch_terms_static<const N: usize, const I: usize, const O: usize>(
         debug_assert_eq!(top, 0, "a product longer than N limbs");
     };
     // SAFETY: a product is written whole before batch_terms reads it.
-    batch_terms(inputs, forms, outputs, which, &[0; O], unsafe { prod.get(N) }, product)
+    batch_terms(
+        inputs,
+        forms,
+        outputs,
+        which,
+        &[0; O],
+        unsafe { prod.get(N) },
+        product,
+    )
 }
 
 // Whether a written output (its magnitude, and its sign) holds its form's value mod the
@@ -7086,7 +7391,12 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
     let given = inputs.map(|x| x.len());
     let inputs = inputs.map(|x| &x[..buf_len(x)]);
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let cut = batch_call_cuts(&given, &live, forms, &outputs.each_ref().map(|out| out.len()));
+    let cut = batch_call_cuts(
+        &given,
+        &live,
+        forms,
+        &outputs.each_ref().map(|out| out.len()),
+    );
     if cut == [0; O] {
         return batch_run(&inputs, forms, &live, &[0; O], &mut outputs, forced, kn);
     }
@@ -7104,7 +7414,15 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
                 _ => &mut **scratch,
             }
         });
-        batch_run(&cut_inputs, &win.forms, &cut_live, &win.floor, &mut work, forced, kn)
+        batch_run(
+            &cut_inputs,
+            &win.forms,
+            &cut_live,
+            &win.floor,
+            &mut work,
+            forced,
+            kn,
+        )
     };
     for k in (0..O).filter(|&k| cut[k] != 0) {
         let window = scratch[k].get(cut[k] - win.base[k]..).unwrap_or(&[]);
@@ -7166,11 +7484,19 @@ impl<const I: usize, const O: usize> BatchWindows<I, O> {
             }
             for (a, b, c, limbs) in kept(k) {
                 let up = (limbs + drop[a] + drop[b] - base[k]) as u64;
-                cut_forms[k].0[a][b] = Some(Coef { sh: 64 * up + c.sh % 64, neg: c.neg });
+                cut_forms[k].0[a][b] = Some(Coef {
+                    sh: 64 * up + c.sh % 64,
+                    neg: c.neg,
+                });
             }
         }
         let floor = core::array::from_fn(|k| floor[k].saturating_sub(base[k]));
-        BatchWindows { drop, forms: cut_forms, base, floor }
+        BatchWindows {
+            drop,
+            forms: cut_forms,
+            base,
+            floor,
+        }
     }
 }
 
@@ -7287,19 +7613,43 @@ fn batch_run<const I: usize, const O: usize>(
         };
         let ran = match pick {
             BatchPick::Terms => {
-                let route = if single { BatchRoute::Single } else { BatchRoute::Terms };
+                let route = if single {
+                    BatchRoute::Single
+                } else {
+                    BatchRoute::Terms
+                };
                 batch_terms_dyn(inputs, forms, outputs, &member, floor).map(|neg| (neg, route))
             }
-            BatchPick::Ntt(ntt) => {
-                ntt_batch_dyn(inputs, part, outputs, &ntt, &ntt_tuning(ntt.digits as usize))
-                    .map(|neg| (neg, BatchRoute::Ntt))
-            }
-            BatchPick::Fft(fft) => {
-                fft_batch_checked(inputs, forms, part, outputs, &fft, BatchRoute::Fft, true, kn.par.0, true)
-            }
-            BatchPick::Apart(fft) => {
-                fft_batch_checked(inputs, forms, part, outputs, &fft, BatchRoute::Apart, true, kn.par.0, true)
-            }
+            BatchPick::Ntt(ntt) => ntt_batch_dyn(
+                inputs,
+                part,
+                outputs,
+                &ntt,
+                &ntt_tuning(ntt.digits as usize),
+            )
+            .map(|neg| (neg, BatchRoute::Ntt)),
+            BatchPick::Fft(fft) => fft_batch_checked(
+                inputs,
+                forms,
+                part,
+                outputs,
+                &fft,
+                BatchRoute::Fft,
+                true,
+                kn.par.0,
+                true,
+            ),
+            BatchPick::Apart(fft) => fft_batch_checked(
+                inputs,
+                forms,
+                part,
+                outputs,
+                &fft,
+                BatchRoute::Apart,
+                true,
+                kn.par.0,
+                true,
+            ),
         };
         for k in (0..O).filter(|&k| member[k]) {
             done[k] = ran[k];
@@ -7314,7 +7664,12 @@ fn batch_run<const I: usize, const O: usize>(
 /// floor, where the dispatcher's entry costs more than it can save: two knobs and no operand
 /// are read.
 pub fn batch_floored(longest: usize, terms: usize, transforms: usize) -> bool {
-    batch_terms_at(longest, terms, transforms, (k::batch::terms_to(), k::batch::sparse_to()))
+    batch_terms_at(
+        longest,
+        terms,
+        transforms,
+        (k::batch::terms_to(), k::batch::sparse_to()),
+    )
 }
 
 // A component that is one product: ±2^sh x_a x_b from the product or square entry, straight into
@@ -7351,8 +7706,16 @@ pub fn fft_batch_mul<const I: usize, const O: usize>(
     outputs: [&mut [u64]; O],
 ) -> [bool; O] {
     let fft_par = k::batch::fft_par();
-    fft_batch_mul_at(inputs, forms, outputs, BatchSplit::Solved, true, true, fft_par)
-        .map(|(neg, _)| neg)
+    fft_batch_mul_at(
+        inputs,
+        forms,
+        outputs,
+        BatchSplit::Solved,
+        true,
+        true,
+        fft_par,
+    )
+    .map(|(neg, _)| neg)
 }
 
 // How an output was come by: a single product's own entry; a shared transform's own (the FFT's;
@@ -7465,7 +7828,17 @@ pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
         return signs.map(|neg| (neg, BatchRoute::Terms));
     }
     batch_clear_empty(&mut outputs, &shape);
-    fft_batch_checked(&inputs, forms, &live, &mut outputs, &shape, BatchRoute::Fft, fold, fft_par, false)
+    fft_batch_checked(
+        &inputs,
+        forms,
+        &live,
+        &mut outputs,
+        &shape,
+        BatchRoute::Fft,
+        fold,
+        fft_par,
+        false,
+    )
 }
 
 // fft_batch_mul_at with each product on an inverse transform of its own (fft_batch_apart), for
@@ -7486,7 +7859,17 @@ pub(crate) fn fft_batch_apart_mul_at<const I: usize, const O: usize>(
         return signs.map(|neg| (neg, BatchRoute::Terms));
     }
     batch_clear_empty(&mut outputs, &shape);
-    fft_batch_checked(&inputs, forms, &live, &mut outputs, &shape, BatchRoute::Apart, true, fft_par, false)
+    fft_batch_checked(
+        &inputs,
+        forms,
+        &live,
+        &mut outputs,
+        &shape,
+        BatchRoute::Apart,
+        true,
+        fft_par,
+        false,
+    )
 }
 
 /// [`fft_batch_mul`] without any check or redo, at any size the memory holds: the FFT's own
@@ -7664,7 +8047,11 @@ fn ntt_batch_output<const I: usize, const O: usize>(
     sum: &mut [u64],
     [lo, mid, hi]: [&mut [u64]; 3],
 ) {
-    let of = |i: usize| spectra[slot[i]].as_ref().expect("a live term's input has a spectrum");
+    let of = |i: usize| {
+        spectra[slot[i]]
+            .as_ref()
+            .expect("a live term's input has a spectrum")
+    };
     let mut fused = plan.zeroed(sum);
     for (a, b, neg, rest) in batch_fused(shape, live, k) {
         let sign = if neg { Sign::Minus } else { Sign::Plus };
@@ -7727,7 +8114,10 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
     let mut negs = [false; O];
     ntt_placed(pooled, || {
         let mut spectra: [Option<Spectrum>; I] = core::array::from_fn(|_| None);
-        let forwards = spectra.iter_mut().zip(store.chunks_exact_mut(words)).zip(batch_read(&slot));
+        let forwards = spectra
+            .iter_mut()
+            .zip(store.chunks_exact_mut(words))
+            .zip(batch_read(&slot));
         each_task(helpers(used), forwards, |((spectrum, words), i), _| {
             *spectrum = Some(plan.forward(ys[i], words))
         });
@@ -7738,17 +8128,22 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
             .zip(shape.base)
             .enumerate()
             .filter_map(|(k, ((out, neg), base))| base.map(|base| (k, base, &mut **out, neg)));
-        each_task(helpers(shape.outs()), tasks, |(k, base, out, neg), guard| {
-            let moves = (base, shape.down[k]);
-            let acc_len = batch_acc_len(out, moves);
-            // A coefficient at or past acc's top adds nothing to it.
-            let reach = span.min(acc_len);
-            let [sum, lo, mid, hi, acc] = guard.get_splits([words, reach, reach, reach, acc_len]);
-            let band = [&mut *lo, &mut *mid, &mut *hi];
-            ntt_batch_output(&plan, spectra, &slot, shape, live, k, sum, band);
-            ntt_batch_accumulate(lo, mid, hi, acc);
-            *neg = batch_finish(acc, out, moves);
-        });
+        each_task(
+            helpers(shape.outs()),
+            tasks,
+            |(k, base, out, neg), guard| {
+                let moves = (base, shape.down[k]);
+                let acc_len = batch_acc_len(out, moves);
+                // A coefficient at or past acc's top adds nothing to it.
+                let reach = span.min(acc_len);
+                let [sum, lo, mid, hi, acc] =
+                    guard.get_splits([words, reach, reach, reach, acc_len]);
+                let band = [&mut *lo, &mut *mid, &mut *hi];
+                ntt_batch_output(&plan, spectra, &slot, shape, live, k, sum, band);
+                ntt_batch_accumulate(lo, mid, hi, acc);
+                *neg = batch_finish(acc, out, moves);
+            },
+        );
     });
     // Debug builds check each output by its residues mod the verifier's primes, as mul_dyn checks
     // an NTT product.
@@ -7810,7 +8205,9 @@ pub(crate) fn ntt_batch_mul_dyn_at<const I: usize, const O: usize>(
         return signs.map(|neg| (neg, BatchRoute::Terms));
     }
     batch_clear_empty(&mut outputs, &shape);
-    let t = t.copied().unwrap_or_else(|| ntt_tuning(shape.digits as usize));
+    let t = t
+        .copied()
+        .unwrap_or_else(|| ntt_tuning(shape.digits as usize));
     ntt_batch_dyn(&inputs, &live, &mut outputs, &shape, &t).map(|neg| (neg, BatchRoute::Ntt))
 }
 
@@ -8154,7 +8551,9 @@ impl BatchKnobs<'_> {
         if square {
             let window = (2 * la - 1).saturating_sub(from);
             return match hi_alg(2 * la - 1, window, self.partial.1) {
-                HiAlg::Guarded => (2 * (la - la.min(window)).min(HI_MUL_GUARD_LIMBS) * la.min(window)) as f64,
+                HiAlg::Guarded => {
+                    (2 * (la - la.min(window)).min(HI_MUL_GUARD_LIMBS) * la.min(window)) as f64
+                }
                 _ => 0.0,
             };
         }
@@ -8163,7 +8562,8 @@ impl BatchKnobs<'_> {
         match hi_alg(l + s - 1, window, self.partial.0) {
             HiAlg::Guarded => {
                 let (lc, sc) = (l.min(window), s.min(window));
-                ((l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc) as f64
+                ((l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc)
+                    as f64
             }
             _ => 0.0,
         }
@@ -8177,8 +8577,14 @@ pub fn batch_fft_counts<const I: usize, const O: usize>(
     forms: &[Form<I>; O],
     lens: &[usize; I],
 ) -> (usize, BatchCounts) {
-    let (m, live) = (find_fft_size(shape.digits as usize) / 2, BatchLive::new(forms, lens));
-    (m, BatchCounts::of(shape, &live, batch_slots(&live).1, &FFT_DIGITS))
+    let (m, live) = (
+        find_fft_size(shape.digits as usize) / 2,
+        BatchLive::new(forms, lens),
+    );
+    (
+        m,
+        BatchCounts::of(shape, &live, batch_slots(&live).1, &FFT_DIGITS),
+    )
 }
 
 /// What the dynamic dispatcher does with a component that isn't one product, and the shape its
@@ -8215,7 +8621,14 @@ pub fn batch_pick_at<const I: usize, const O: usize>(
         return batch_pick(&inputs, forms, &[true; O], &live, kn, &[0; O]);
     }
     let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
-    batch_pick(&cut_inputs, &win.forms, &[true; O], &cut_live, kn, &win.floor)
+    batch_pick(
+        &cut_inputs,
+        &win.forms,
+        &[true; O],
+        &cut_live,
+        kn,
+        &win.floor,
+    )
 }
 
 /// Whether a component goes term by term with no shape worked out and no price read, at an
@@ -8230,7 +8643,8 @@ pub fn batch_terms_at(
     transforms: usize,
     (terms_to, sparse_to): (usize, usize),
 ) -> bool {
-    (terms <= transforms && longest <= terms_to) || (2 * terms <= transforms && longest <= sparse_to)
+    (terms <= transforms && longest <= terms_to)
+        || (2 * terms <= transforms && longest <= sparse_to)
 }
 
 // batch_pick_at for the outputs `which` selects of a batch whose inputs are trimmed, `live`
@@ -8248,12 +8662,27 @@ fn batch_pick<const I: usize, const O: usize>(
     // Under the floors term by term, unpriced: the floor is there to spare the decision. Past
     // them the pick is the network's (`batch_pick.net`) among the ways that can run, whatever
     // its weights are.
-    let ways = batch_ways(&batch_tops(inputs, &live.lens), forms, which, live, kn, floor);
+    let ways = batch_ways(
+        &batch_tops(inputs, &live.lens),
+        forms,
+        which,
+        live,
+        kn,
+        floor,
+    );
     if ways.floored {
         return BatchPick::Terms;
     }
     let x = batch_net_inputs(&ways, live, floor, kn, rayon::current_num_threads);
-    match (crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 3>(kn.net, &x, ways.can()), &ways.shared, &ways.apart) {
+    match (
+        crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 3>(
+            kn.net,
+            &x,
+            ways.can(),
+        ),
+        &ways.shared,
+        &ways.apart,
+    ) {
         (1, Some((shared, _)), _) => *shared,
         (2, _, Some((apart, _, _))) => BatchPick::Apart(*apart),
         _ => BatchPick::Terms,
@@ -8305,21 +8734,52 @@ fn batch_ways<const I: usize, const O: usize>(
             (read[a], read[b]) = (true, true);
         }
     }
-    let longest = (0..I).filter(|&i| read[i]).map(|i| live.lens[i]).max().unwrap_or(0);
+    let longest = (0..I)
+        .filter(|&i| read[i])
+        .map(|i| live.lens[i])
+        .max()
+        .unwrap_or(0);
     let used = read.iter().filter(|&&read| read).count();
     let floored = batch_terms_at(longest, count, used + outs, (kn.terms_to, kn.sparse_to));
-    let mut ways = BatchWays { longest, used, outs, count, floored, terms: [0.0; 4], shared: None, apart: None };
+    let mut ways = BatchWays {
+        longest,
+        used,
+        outs,
+        count,
+        floored,
+        terms: [0.0; 4],
+        shared: None,
+        apart: None,
+    };
     if floored {
         return ways;
     }
     ways.terms = kn.terms_counts_of(forms, &live.lens, which, floor);
-    let fft = batch_shape_tops(&FFT_DIGITS, tops, live, BatchSplit::Solved, FFT_BATCH_MAX_SIZE as u64);
+    let fft = batch_shape_tops(
+        &FFT_DIGITS,
+        tops,
+        live,
+        BatchSplit::Solved,
+        FFT_BATCH_MAX_SIZE as u64,
+    );
     if fft.sound {
-        ways.shared = Some((BatchPick::Fft(fft), BatchCounts::of(&fft, live, used, &FFT_DIGITS)));
+        ways.shared = Some((
+            BatchPick::Fft(fft),
+            BatchCounts::of(&fft, live, used, &FFT_DIGITS),
+        ));
     } else {
-        let ntt = batch_shape_tops(&NTT_DIGITS, tops, live, BatchSplit::Solved, NTT_BATCH_MAX_SIZE);
+        let ntt = batch_shape_tops(
+            &NTT_DIGITS,
+            tops,
+            live,
+            BatchSplit::Solved,
+            NTT_BATCH_MAX_SIZE,
+        );
         if ntt.sound {
-            ways.shared = Some((BatchPick::Ntt(ntt), BatchCounts::of(&ntt, live, used, &NTT_DIGITS)));
+            ways.shared = Some((
+                BatchPick::Ntt(ntt),
+                BatchCounts::of(&ntt, live, used, &NTT_DIGITS),
+            ));
         }
     }
     // Its products apart, for a component in full with a sum to split (an output of two terms or
@@ -8340,13 +8800,26 @@ fn batch_ways<const I: usize, const O: usize>(
 /// each input's and each term's lengths added nothing in range and cost a form set never timed.
 #[cfg(feature = "std")]
 pub const BATCH_NET_INPUTS: [&str; 21] = [
-    "longest", "shortest", "mean", // size
-    "inputs", "outputs", "terms", "products", // counts
-    "pass_whole", "pass_bits", // passes
-    "shared", "ntt", "digits", "digits_octave", "shifted", // shared
-    "apart", "apart_digits", "apart_octave", // apart
-    "windowed", "floor", // window
-    "shift", // shift
+    "longest",
+    "shortest",
+    "mean", // size
+    "inputs",
+    "outputs",
+    "terms",
+    "products", // counts
+    "pass_whole",
+    "pass_bits", // passes
+    "shared",
+    "ntt",
+    "digits",
+    "digits_octave",
+    "shifted", // shared
+    "apart",
+    "apart_digits",
+    "apart_octave", // apart
+    "windowed",
+    "floor",   // window
+    "shift",   // shift
     "threads", // pool
 ];
 #[cfg(feature = "std")]
@@ -8375,13 +8848,18 @@ const _: () = assert!(BATCH_NET_IN == crate::tuning::schema::BATCH_NET.0 as usiz
 // pool, and its thread-count input is one thread's.
 #[cfg(feature = "std")]
 fn batch_net_pool<const I: usize, const O: usize>(ways: &BatchWays<I, O>, kn: &BatchKnobs) -> bool {
-    let fft = |digits: u64, handed: usize| fft_batch_par_at(handed * (find_fft_size(digits as usize) / 2), kn.par.0);
+    let fft = |digits: u64, handed: usize| {
+        fft_batch_par_at(handed * (find_fft_size(digits as usize) / 2), kn.par.0)
+    };
     let shared = match &ways.shared {
         Some((BatchPick::Fft(fft_shape), counts)) => fft(fft_shape.digits, counts.handed()),
         Some((BatchPick::Ntt(ntt), _)) => ntt.digits as usize > kn.par.1,
         _ => false,
     };
-    let apart = ways.apart.as_ref().is_some_and(|(shape, made, _)| fft(shape.digits, batch_handed(ways.used, *made)));
+    let apart = ways
+        .apart
+        .as_ref()
+        .is_some_and(|(shape, made, _)| fft(shape.digits, batch_handed(ways.used, *made)));
     shared || apart || 2 * ways.longest > kn.par.1
 }
 
@@ -8410,7 +8888,12 @@ fn batch_net_inputs<const I: usize, const O: usize>(
     let size = |v: usize| plog2(v as u64);
     let more = |v: f64| plog2(v as u64 + 1);
     x[0..3].copy_from_slice(&[size(ways.longest), size(shortest), size(sum / n.max(1))]);
-    x[3..7].copy_from_slice(&[ways.used as f32, ways.outs as f32, ways.count as f32, ways.terms[2] as f32]);
+    x[3..7].copy_from_slice(&[
+        ways.used as f32,
+        ways.outs as f32,
+        ways.count as f32,
+        ways.terms[2] as f32,
+    ]);
     x[7..9].copy_from_slice(&[more(ways.terms[0]), more(ways.terms[1])]);
     if let Some((pick, counts)) = &ways.shared {
         let (ntt, digits) = match pick {
@@ -8418,14 +8901,28 @@ fn batch_net_inputs<const I: usize, const O: usize>(
             BatchPick::Fft(s) | BatchPick::Apart(s) => (0.0, s.digits),
             BatchPick::Terms => (0.0, 0),
         };
-        x[9..14].copy_from_slice(&[1.0, ntt, plog2(digits), octave(digits), counts.shifted as f32]);
+        x[9..14].copy_from_slice(&[
+            1.0,
+            ntt,
+            plog2(digits),
+            octave(digits),
+            counts.shifted as f32,
+        ]);
     }
     if let Some((apart, _, _)) = &ways.apart {
         x[14..17].copy_from_slice(&[1.0, plog2(apart.digits), octave(apart.digits)]);
     }
     let low = floor.iter().copied().max().unwrap_or(0);
-    x[17..20].copy_from_slice(&[(low > 0) as u8 as f32, more(low as f64), more(shift as f64 / 64.0)]);
-    x[BATCH_NET_IN - 1] = if batch_net_pool(ways, kn) { plog2(threads() as u64) } else { 0.0 };
+    x[17..20].copy_from_slice(&[
+        (low > 0) as u8 as f32,
+        more(low as f64),
+        more(shift as f64 / 64.0),
+    ]);
+    x[BATCH_NET_IN - 1] = if batch_net_pool(ways, kn) {
+        plog2(threads() as u64)
+    } else {
+        0.0
+    };
     x
 }
 
@@ -8454,11 +8951,14 @@ impl BatchFacts {
     /// The network's pick on a pool of `threads`.
     #[cfg(feature = "std")]
     pub fn net_pick(&self, net: &[f32], threads: usize) -> usize {
-        let mut x: [f32; BATCH_NET_IN] = self.x.as_slice().try_into().expect("the network's inputs");
+        let mut x: [f32; BATCH_NET_IN] =
+            self.x.as_slice().try_into().expect("the network's inputs");
         if self.pool {
             x[BATCH_NET_IN - 1] = crate::utils::net::plog2(threads as u64);
         }
-        crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 3>(net, &x, self.can)
+        crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 3>(
+            net, &x, self.can,
+        )
     }
 }
 
@@ -8502,11 +9002,29 @@ fn batch_facts<const I: usize, const O: usize>(
             continue;
         }
         let part = &*live.only(&member);
-        let ways = batch_ways(&batch_tops(inputs, &part.lens), forms, &member, part, kn, floor);
+        let ways = batch_ways(
+            &batch_tops(inputs, &part.lens),
+            forms,
+            &member,
+            part,
+            kn,
+            floor,
+        );
         let floored = ways.floored;
         let ntt = matches!(ways.shared, Some((BatchPick::Ntt(_), _)));
-        let x = if floored { Vec::new() } else { batch_net_inputs(&ways, part, floor, kn, || 1).to_vec() };
-        all.push(BatchFacts { x, pool: !floored && batch_net_pool(&ways, kn), can: ways.can(), floored, ntt, longest: ways.longest });
+        let x = if floored {
+            Vec::new()
+        } else {
+            batch_net_inputs(&ways, part, floor, kn, || 1).to_vec()
+        };
+        all.push(BatchFacts {
+            x,
+            pool: !floored && batch_net_pool(&ways, kn),
+            can: ways.can(),
+            floored,
+            ntt,
+            longest: ways.longest,
+        });
     }
     all
 }

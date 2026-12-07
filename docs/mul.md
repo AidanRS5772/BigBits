@@ -100,8 +100,8 @@ series' equations and the batch's prices; it went with them on 2026-12-01 (`mul`
 `mul.kara` on the M1: Karatsuba from 44 limbs for squares and 49 at l = 4s; every row from s = 61
 is Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` boundary. A preset
 replaces it, so **tests must find boundaries with `is_school`, never from default values**.
-`karatsuba_mul` falls back to schoolbook where its scratch is too short, so any valid table is
-correct. `mul.chunking_karatsuba` and `mul.karatsuba` only scale `mul_work` now (the static series
+`karatsuba_mul` falls back to schoolbook where its scratch is too short (a static entry's operands
+past N, or a table the sizing misjudges: below), so any valid table is correct. `mul.chunking_karatsuba` and `mul.karatsuba` only scale `mul_work` now (the static series
 model's product count); `mul.karatsuba` ≥ 3 keeps 3 × 3 on schoolbook, as a Karatsuba level's cross
 product there is 3 × 3 again.
 
@@ -134,17 +134,128 @@ takes its transform whenever its own soundness predicate holds, at any size. See
 
 ## Karatsuba
 
-`karatsuba_core`'s Recurse path adds the part of the cross term that fits `out[half..]` and folds
-its carry and the first omitted limb into the one overflow limb (higher omitted limbs are provably
-zero), so `find_karatsuba_scratch` reserves nothing for it. `chunking_karatsuba`'s last chunk can be
-up to 2s − 2 limbs, which lands on the Chunking/Recurse boundary. Three silent wrong-result bugs
-lived here (`fixed_bugs.md`); random operands reach none of them. Any change near this buffer
-arithmetic needs structured operands (zero halves, powers of two) against schoolbook `mul_buf`.
+`karatsuba_mul` is the dispatcher at every node: a short side of one or two limbs is
+`mul_prim`'s or `mul_prim2`'s, the table's schoolbook shapes are `mul_buf`'s, and every other
+shape is one level of `karatsuba_core` at the cut `karatsuba_split` gives (l ≥ s, l ≥ 4,
+half = ⌊l/2⌋):
+
+- **s ≥ half + 2: a Karatsuba level at half.** z0 = a0·b0 and z2 = a1·b1 are made in place and
+  (a0 + a1)(b0 + b1) in the cross buffer. The high parts are the longer ones (a1 by a limb for an
+  odd l; b1 only in an odd square shape), so each sum starts from its longer part (`sum_into`).
+  The cross buffer is l − half + max(half, s − half) + 1 limbs, the cross product is under
+  4 B^(that − 1), and all of it fits `out[half..]` of an exactly sized output: the last step is
+  one add. A limb closer, at s = half + 1, it has no room: for an even l the middle term's top
+  limb is the product's own top limb, which an exactly sized output returns, and for an odd l
+  the cross product is a limb longer than `out[half..]`. (Until 2026-12-04 the core split at
+  ⌈l/2⌉ and folded what did not fit into its returned limb.)
+- **s ≤ half + 1: the long side alone is cut, at max(half, s)** (`split_mul`, shared with Toom-3),
+  the first point from half that leaves the short side whole. a0·b goes to `out[..cut + s]`, a limb
+  wider than it, so nothing above it is filled; the s limbs of it that a1·b overlaps are kept in the
+  cross buffer (s limbs); a1·b goes to `out[cut..]` under the output's own contract (an exactly
+  sized output returns its top limb, a wider one holds it), and the kept limbs are added back. The
+  recursion is what chunks an unbalanced product: there is no chunking kernel since 2026-12-04
+  (`chunking_karatsuba` cut the long side into pieces of s limbs).
+
+`find_karatsuba_scratch` is 0 where `karatsuba_mul` takes no Karatsuba level and
+`karatsuba_level_scratch` elsewhere: a level's cross buffer and the most its sub-products ask. A
+Karatsuba level can make six products (z0, z2, and the cross product with each sum carried or
+not, a limb apart); the sizing reads z2 and one stand-in for the other five, the cross product
+with both sums carried, and a cut reads both of its products (one where they are equal). Every
+table is non-monotone at its boundary (on the default, 54 × 54 is Karatsuba and 55 × 54
+schoolbook), so the stand-in can be schoolbook where a product a limb smaller is Karatsuba:
+**a schoolbook stand-in still reserves its own cross buffer** (since 2026-12-05), as if it took
+one level. That covers the need at every Karatsuba shape to l = 3000 on the default table and the
+M1's, and asks past it by 42 limbs on average (55 at most) on the default and 33 (49) on the M1's.
+Before, a schoolbook stand-in reserved nothing, and the sizing fell short for some operands at
+6,454 of 4.3 million shapes on the default (55 limbs at most, at 107 × 55) and 871,671 on the
+M1's; the product that fell back was always one at the boundary (54 × 54 at most). An exact walk
+over every product, remembered, was built and dropped the same day: two to eight times this
+sizing's time, 1.0-1.5% of a call at the smallest Karatsuba shapes (`tuning_implementation.md`,
+"Karatsuba's scratch sizing"). `examples/nn_collect.rs` sizes a forced level by the same
+function. A balanced product asks about 2l and an unbalanced one about s·log2(l/s) + 2s, near
+chunking's 4s; a product that fits N needs at most about 1.32 N at the default boundary and
+1.33 N at the M1's (near l = 2s), which the sizing asks within 0.02 N, and under any table at most
+1.79 times its length (12 × 8, with Karatsuba from 4 limbs; 1.50 from 128 limbs), so the static
+guard of 2N, which caps the request, is never short within contract.
+`test_karatsuba_scratch_covers_need` holds the sizing to a walk over every product under the live
+table.
+
+The knobs and equations still say chunking for s ≤ ⌈l/2⌉ (`mul.chunk_rec_*`,
+`mul.chunking_karatsuba`, `mul.ntt_chunking_karatsuba`, `chunking_karatsuba_cost`): the form
+l·s^(e−1) is the recursion's too, but `mul.kara` and both Karatsuba fits were measured on the
+kernel that went, and nothing was retuned.
+
+Three silent wrong-result bugs lived here (`fixed_bugs.md`); random operands reach none of them.
+Any change near this buffer arithmetic needs structured operands (zero halves, powers of two,
+all-ones) against schoolbook `mul_buf`, into an exact output and a wider one
+(`test_karatsuba_split_boundary_shapes`).
 
 The static entries are the dynamic ones on stack scratch: `karatsuba_entry_static` gives
 `karatsuba_mul` up to 2N limbs (a product that fits N asks for under 2N), and
 `karatsuba_sqr_entry_static` N + 192. Until 2026-11-17 their scratch stopped at N and static-only
 variants covered the shapes that needed more.
+
+## Toom-3
+
+Built 2026-12-05 and **not dispatched**: `mul_dyn` and `mul_static` never take it. It is reached
+by `toom_3_entry_dyn` and `toom_3_entry_static<N>` (and their `_at` twins, which take the cut),
+until the multiplication stack's change chooses among its algorithms. Its square is not built.
+
+`toom_3_mul` is the dispatcher at every node: a short side under the cut (`is_toom_3_at`:
+`TOOM_3_GUESS`, 200 limbs, a GUESS nothing timed; never under 5, which keeps l ≥ 5 and a's last
+piece nonempty) goes to `karatsuba_mul`; for s ≤ ⌊l/2⌋ it cuts the long side in two (`split_mul`,
+shared with `karatsuba_core`), and past half it takes `toom_33` or `toom_32` at k = ⌈l/3⌉:
+a = a0 + a1 X + a2 X², X = B^k, a2 of la2 = l − 2k limbs (k − 2 to k). By shape:
+
+- **s > 2k: Toom-(3,3)**, at 0, 1, −1, 2 and ∞. The evaluations (`toom_3_eval`, from
+  g = x0 + x2: s1 = g + x1, |sm1| = |g − x1| and its sign; then, in `toom_33`, s2 = s1 + x1 + 3 x2
+  by `add_mul`'s row, which costs less than a shift and a subtraction) take k + 1 limbs
+  with tops of at most 2, 1 and 6, and are multiplied **as they are**: a sum is a limb longer
+  than k only where it carries (`trim_top`, Karatsuba's `sum_into` likewise), so each of v1, vm1
+  and v2 is k × k, (k + 1) × k or (k + 1) × (k + 1) by its operands, into a slot of 2k + 1 limbs
+  that holds any of them. GMP's layout: bs1, as2 and bs2 sit in `out[..3k + 3]` until the
+  products overwrite them; scratch holds vm1 (`[0, 2k + 1)`, g before it), v2 (`[2k + 1, 4k + 2)`,
+  asm1 and bsm1 before it) and as1 (`[4k + 3, 5k + 4)`), and the recursion past 5k + 4. The
+  products run vm1, v2, v1 (into `out[2k..4k + 1]`), v0 (`out[..2k]`), so each one's inputs are
+  read before anything lands on them. The interpolation is GMP's sequence (in coefficients of
+  c4..c0): v2 − vm1 [15 9 3 3 0], ÷ 3 [5 3 1 1 0] (one pass, `addsub_divexact_by3`: GMP's
+  `bdiv_dbm1`, the product by (B − 1)/3 off the carry chain), (v1 − vm1)/2 [0 1 0 1 0] (`add_rsh1`
+  where vm1 < 0, `rsub_rsh1` where vm1 ≥ 0), v1 − v0 [1 1 1 1 0], (t − t1)/2 [2 1 0 0 0]
+  (`sub_rsh1`), t1 − tm1 [1 0 1 0 0]; then vinf = a2 b2 goes to `out[4k..]` over v1's top limb,
+  which is kept aside, and c3 = t2 − 2 vinf, c2 = t1 − vinf, c1 = tm1 − c3. vinf is
+  `out[4k..4k + lv]` and the limb the product returned. The three rsh1 kernels and
+  `addsub_divexact_by3` are asm on both architectures (`utils.rs`), each one pass with its carry
+  chain in CF (C on AArch64), kept in a register across what clobbers it: x86-64's `shrd` and the
+  step's `sub`/`sbb`; AArch64's `extr` leaves C alone.
+- **⌊l/2⌋ < s ≤ 2k: Toom-(3,2)**, at 0, 1, −1 and ∞ (b = b0 + b1 X, b1 of t = s − k limbs; since
+  l ≥ 5, s > ⌊l/2⌋ implies s > k so b1 is at least about l/6 limbs): as1 and
+  bs1 in `out[..2k + 2]`; v1 (asm1 and bsm1 before it) and vm1 (g before it) in scratch, 4k + 2
+  limbs; v0 at `out[..2k]` and vinf = a2 b1 at `out[3k..]`. (v1 − |vm1|)/2 (`sub_rsh1`) and |vm1|
+  plus it are c0 + c2 and c1 + c3 where vm1 is negative and the other way round where it is not, so
+  no sign is a reverse subtraction; c2's low k limbs fill the gap `out[2k..3k]`.
+- **s ≤ ⌊l/2⌋: 2-way half-cut** (`split_mul` at ⌊l/2⌋, shared with `karatsuba_core`): a0 b and a1 b
+  at 0 and ⌊l/2⌋, keeping the s overlap limbs in scratch and adding them back. Beats Toom-(3,2) in
+  both recursive work and linear overhead up to s = ⌊l/2⌋ and replaces Toom-(3,1).
+
+Every coefficient is added in by `add_at`, which adds what fits and hands back what lands past
+the output's end: c3 (in Toom-(3,2), c2) can put a unit into the limb an exactly sized output
+returns, when b's last piece is one limb (checked in a Python model over every shape to l = 59
+before it was built). The returned limb is a wrapping sum of the vinf product's own and those.
+
+**Scratch** (`find_toom_3_scratch_at`): a level's slots (5k + 4, 4k + 2 or s) and the most its
+products ask, recursing. As a sum's length follows its carries, the sizing reads **all three
+shapes an evaluated product can take** (the user's choice of 2026-12-05: no stand-in and no
+fallback), about 3^depth calls (depth log3(l / cut)) with Karatsuba's sizing at the leaves. On
+the default table (k + 1) × (k + 1) alone always asks the most of the three, to k = 1500 at cuts
+5, 9, 13 and 200; on the M1's, at the cut of 200, a smaller shape asks more at 22 values of k
+(by up to 77 limbs at k = 48, by up to 24 at sizes a Toom level reaches, from k = 88), where
+Karatsuba's own boundary puts (k + 1) × (k + 1) on schoolbook and (k + 1) × k on Karatsuba. A
+balanced product asks about 2.5 l; one that fits N, about 1.25 N; the static entry gives 2N.
+
+**Harness:** `benches/toom3_profile.rs` (`cargo bench --bench toom3_profile -- time [FILTER] |
+check | loop CASE SECONDS | list`): the entries and Karatsuba's at the same shapes, each
+variant at the top level, the sizing alone, and the limb kernels the interpolation calls
+(`kern/*`: the rsh1s and the ÷3 at 2k + 1 limbs, inc and dec); `loop` is for samply.
 
 ## The 16-bit FFT
 

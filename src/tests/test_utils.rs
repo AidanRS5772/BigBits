@@ -1,4 +1,4 @@
-use super::{rand_vec, to_u128};
+use super::{rand_vec, structured_vec, to_u128};
 use crate::utils::utils::*;
 use crate::utils::DynScratch;
 use std::cmp::Ordering::*;
@@ -172,6 +172,181 @@ fn test_combine_u64_roundtrip() {
         let lo = val as u64;
         let hi = (val >> 64) as u64;
         assert_eq!(combine_u64(lo, hi), val, "roundtrip failed for {val}");
+    }
+}
+
+// ─── split_buf, split_buf_mut, safe_split_buf ───────────────────────────────
+
+#[test]
+fn test_split_buf_by_sizes() {
+    // Empty pieces, an empty rest, all of buf in the pieces.
+    let cases: [[usize; 2]; 6] = [[3, 3], [0, 0], [0, 10], [10, 0], [4, 0], [5, 5]];
+    let buf: Vec<u64> = (0..10).collect();
+    for sizes in cases {
+        let ([p0, p1], rest) = split_buf(&buf, sizes);
+        let (a, b) = (sizes[0], sizes[0] + sizes[1]);
+        assert_eq!((p0, p1, rest), (&buf[..a], &buf[a..b], &buf[b..]), "sizes {sizes:?}");
+
+        let mut copy = buf.clone();
+        let ([m0, m1], mrest) = split_buf_mut(&mut copy, sizes);
+        assert_eq!((&*m0, &*m1, &*mrest), (p0, p1, rest), "sizes {sizes:?}");
+        // The pieces are writable and land where split_buf reads them.
+        m1.fill(u64::MAX);
+        assert!(copy[a..b].iter().all(|&x| x == u64::MAX), "sizes {sizes:?}");
+
+        assert_eq!(safe_split_buf(&buf, sizes), ([Some(p0), Some(p1)], rest), "sizes {sizes:?}");
+    }
+}
+
+#[test]
+fn test_safe_split_buf_runs_out() {
+    let buf: Vec<u64> = (0..10).collect();
+    // The second piece does not fit: the rest is all after the first.
+    assert_eq!(safe_split_buf(&buf, [4, 7]), ([Some(&buf[..4]), None], &buf[4..]));
+    // A piece after one that did not fit is None even where it would fit.
+    assert_eq!(safe_split_buf(&buf, [11, 1]), ([None, None], &buf[..]));
+}
+
+#[test]
+#[should_panic]
+fn test_split_buf_mut_past_end_panics() {
+    let mut buf = [0u64; 4];
+    split_buf_mut(&mut buf, [2, 3]);
+}
+
+// ─── add_into, sub_into ─────────────────────────────────────────────────────
+
+// Against a copy then add_buf / sub_buf: y as long as x and shorter, carries and borrows that run
+// past y's end and out of x (all ones, zeros), and random limbs.
+#[test]
+fn test_add_into_sub_into() {
+    let kinds = |n: usize, seed: u64| [vec![u64::MAX; n], vec![0; n], rand_vec(n, seed)];
+    for n in 1..12 {
+        for m in 0..=n {
+            for (i, x) in kinds(n, n as u64 * 13).into_iter().enumerate() {
+                for (j, y) in kinds(m, m as u64 * 17 + 5).into_iter().enumerate() {
+                    for add in [true, false] {
+                        let mut want = x.clone();
+                        let wc = if add {
+                            add_buf(&mut want, &y)
+                        } else {
+                            sub_buf(&mut want, &y)
+                        };
+                        let mut d = vec![0xdead_beef; n];
+                        let c = if add {
+                            add_into(&mut d, &x, &y)
+                        } else {
+                            sub_into(&mut d, &x, &y)
+                        };
+                        assert_eq!((d, c), (want, wc), "n {n} m {m} kinds {i} {j} add {add}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── addsub_divexact_by3 ────────────────────────────────────────────────────
+
+// 3 q, less or plus a y added or taken first, divided back to q, for q random, all ones, zero,
+// and limbs at B / 3 and 2B / 3.
+#[test]
+fn test_addsub_divexact_by3() {
+    let third = u64::MAX / 3;
+    let mut cases: Vec<Vec<u64>> = vec![
+        vec![0; 4],
+        vec![u64::MAX; 7],
+        vec![1],
+        vec![third, third + 1, 2 * third, 2 * third + 1],
+    ];
+    cases.extend((1..40).map(|n| rand_vec(n, n as u64 * 31)));
+    let mut rng = rand::SeedableRng::seed_from_u64(0xb3_d1u64);
+    cases.extend((1..40).map(|n| structured_vec(n, &mut rng)));
+    for q in cases {
+        let n = q.len();
+        let mut t = q.clone();
+        t.push(0);
+        add_buf(&mut t, &q);
+        add_buf(&mut t, &q);
+        // (3q + y - y) / 3 with y under B^n, (3q - y + y) / 3 with y = 3q / 2, and y = 0.
+        let mut y = rand_vec(n + 1, n as u64 * 7 + 1);
+        y[n] = 0;
+        let mut half = t.clone();
+        shr_buf(&mut half, 1);
+        for (y, add) in [(y, false), (half, true), (vec![0; n + 1], false)] {
+            let mut x = t.clone();
+            if add {
+                sub_buf(&mut x, &y);
+            } else {
+                add_buf(&mut x, &y);
+            }
+            addsub_divexact_by3(&mut x, &y, add);
+            assert_eq!(x[..n], q[..], "(3q ∓ y ± y) / 3 for q = {q:x?}, add {add}");
+            assert_eq!(x[n], 0);
+        }
+    }
+}
+
+// ─── add_rsh1 / sub_rsh1 / rsub_rsh1 ────────────────────────────────────────
+
+#[test]
+fn test_addsub_rsh1() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut e = Vec::<u64>::new();
+    add_rsh1(&mut e, &[]);
+    sub_rsh1(&mut e, &[]);
+    rsub_rsh1(&mut e, &[]);
+
+    let mut rng = StdRng::seed_from_u64(0x7003_a5b1);
+    // Every length to 40: each remainder of the kernels' 8- (x86) and 4-limb (aarch64) blocks, with
+    // up to four blocks.
+    for n in 1..=40 {
+        let mut cases: Vec<(Vec<u64>, Vec<u64>)> = vec![
+            (vec![0; n], vec![0; n]),
+            (vec![u64::MAX; n], vec![u64::MAX; n]),
+            (vec![u64::MAX; n], vec![0; n]),
+            (vec![0; n], vec![u64::MAX; n]),
+            (vec![u64::MAX; n], vec![1; n]),
+            (vec![1; n], vec![u64::MAX; n]),
+        ];
+        for seed in 0..8u64 {
+            let a = rand_vec(n, seed * 97 + n as u64);
+            let b = rand_vec(n, seed * 131 + n as u64 + 1);
+            cases.push((a, b));
+            let sa = structured_vec(n, &mut rng);
+            let sb = structured_vec(n, &mut rng);
+            cases.push((sa, sb));
+        }
+        for (a, b) in cases {
+            // add_rsh1: (a + b) >> 1 including carry out of limb n - 1.
+            let mut want = a.clone();
+            let c = add_buf(&mut want, &b);
+            shr_buf(&mut want, 1);
+            if c {
+                want[n - 1] |= 1u64 << 63;
+            }
+            let mut got = a.clone();
+            add_rsh1(&mut got, &b);
+            assert_eq!(got, want, "add_rsh1 n={n}");
+
+            // Order (hi, lo) so hi >= lo for sub_rsh1 and rsub_rsh1.
+            let (hi, lo) = if cmp_buf(&a, &b) != Less {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+            let mut want_sub = hi.clone();
+            assert!(!sub_buf(&mut want_sub, lo));
+            shr_buf(&mut want_sub, 1);
+
+            let mut got_sub = hi.clone();
+            sub_rsh1(&mut got_sub, lo);
+            assert_eq!(got_sub, want_sub, "sub_rsh1 n={n}");
+
+            let mut got_rsub = lo.clone();
+            rsub_rsh1(&mut got_rsub, hi);
+            assert_eq!(got_rsub, want_sub, "rsub_rsh1 n={n}");
+        }
     }
 }
 
@@ -528,6 +703,32 @@ fn test_dec_buf_no_borrow() {
     let mut v = vec![u64::MAX];
     assert!(!dec_buf(&mut v));
     assert_eq!(v, vec![u64::MAX - 1]);
+}
+
+// Every place the carry or borrow can stop, to 9 limbs: k limbs that wrap (all ones for inc_buf,
+// zeros for dec_buf), then one that does not, then the rest; and k = len, where it carries out.
+#[test]
+fn test_inc_buf_dec_buf_stop_sweep() {
+    for len in 1..=9 {
+        for k in 0..=len {
+            for (inc, wrap) in [(true, u64::MAX), (false, 0)] {
+                let mut v = rand_vec(len, (len * 10 + k) as u64);
+                v[..k].fill(wrap);
+                if k < len && v[k] == wrap {
+                    v[k] ^= 1;
+                }
+                let mut want = v.clone();
+                for l in want.iter_mut().take(k) {
+                    *l = !wrap;
+                }
+                if k < len {
+                    want[k] = if inc { v[k] + 1 } else { v[k] - 1 };
+                }
+                let c = if inc { inc_buf(&mut v) } else { dec_buf(&mut v) };
+                assert_eq!((v, c), (want, k == len), "len {len} k {k} inc {inc}");
+            }
+        }
+    }
 }
 
 #[test]

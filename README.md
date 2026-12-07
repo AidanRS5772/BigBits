@@ -37,7 +37,7 @@ The dispatcher picks among these tiers using 2D boundaries over the `(long_len, 
 
 1. **Single- and two-limb products** use 64×64→128-bit assembly primitives.
 2. **Schoolbook** multiplication uses an assembly inner loop.
-3. **Karatsuba** is recursive, and it splits unbalanced operands into chunks.
+3. **Karatsuba** is recursive, and it halves the long side of unbalanced operands until they balance.
 4. **FFT** is a real-valued FFT via `rustfft` (dynamic path only).
 5. **NTT** is a crate of its own, [`bigbits-ntt`](https://github.com/AidanRS5772/bigbits-ntt): transforms modulo five or six primes under 2^30 in SIMD lanes, and three primes under 2^60 past their reach, recombined with CRT. On the dynamic path large transforms run in parallel with Rayon.
 

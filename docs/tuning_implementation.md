@@ -918,7 +918,8 @@ that for schoolbook, one Karatsuba level and `mul.kara`. What it found:
 - The tuner must ask for performance cores: on efficiency cores fits read 2.5× slow.
 - A table on a hot path needs a row index (`Table2`): a linear scan of 88 change points cost 3–21%.
 - `find_karatsuba_scratch` assumes a monotone boundary, so `karatsuba_mul` falls back to schoolbook
-  where scratch is short and any valid table is correct.
+  where scratch is short and any valid table is correct. (Since 2026-12-05 the sizing covers the
+  need on the default table and the M1's: "Karatsuba's scratch sizing".)
 - A model must not decide differences below its own error: a fit-error margin fixed the leaf
   boundary, where the two sides tie over a wide range, and then made the steep Karatsuba-to-FFT
   crossing worse.
@@ -1763,6 +1764,128 @@ of 16 MB.
 
 **Not checked:** the M1 and Rosetta (a cross-compiled `cargo check` for AArch64 Linux, with
 `std` and without); a target with no operating system; a tune of anything.
+
+### Karatsuba's unbalanced products by its own recursion (2026-12-04)
+
+Not a tune: no value was measured. The user's rewrite of `karatsuba_core` by hand, toward a
+dispatcher to come: one core that takes a level at a split of the long side, a Karatsuba level
+where the short side passes the split and a cut of the long side alone where it does not, so
+that the recursion chunks an unbalanced product and `chunking_karatsuba` goes. The split is
+⌊l/2⌋ (it was ⌈l/2⌉), which the user chose so that the last add needs no fold of a limb that
+does not fit.
+
+What fitting it took (`docs/mul.md`, "Karatsuba"):
+
+- **The sums start from the high parts**, the longer ones at ⌊l/2⌋ (`add_buf` asserts its
+  left side is the longer: the low part first panicked at every odd length).
+- **The cross buffer is the cross product's own length** (l − half + max(half, s − half) + 1),
+  not 2·half + 1, and only that much is added.
+- **s = half + 1 cannot take a Karatsuba level without the fold** (for an even l the middle
+  term's top limb is the product's own; for an odd l the cross product is a limb too long), so
+  `karatsuba_split` cuts the long side at s there. That keeps the one-add tail; the other way
+  was to keep the fold for that shape.
+- **The unbalanced cut holds its top limb in a wider output.** As first written it returned
+  a1·b's top limb whatever the output's width, and the recursion hands wider outputs down.
+- **The cut keeps only the overlap** (the cleanup the same day, `/simplify`): a0·b goes to
+  `out[..cut + s]`, the s limbs a1·b overlaps are kept aside, and a1·b goes straight to
+  `out[cut..]`. As first built a0·b took all of `out` (its leaf zero-filled everything above
+  it, and a Karatsuba level under it scanned those zeros back in `buf_len(z2)`) and a1·b went
+  whole to the cross buffer and was added: a review's model put that at about 1.5 l limb
+  passes a cut level, 6% of 1001 × 64 and 13% of 16001 × 64 (estimates, not timed). Products
+  are bit for bit the same.
+- **Scratch**: a cut's cross buffer is its s kept limbs, so an unbalanced product asks about
+  s·log2(l/s) + 2s, near chunking's 4s (as first built, before the cleanup, about
+  l + s·log2(l/s) + 2s). At most about 1.3 N for a product that fits N at the default boundary
+  (it was 1.8 N), under 1.5 N with Karatsuba from 4 limbs, so the static guard of 2N stands.
+  `find_karatsuba_scratch` walks both products of a cut whose halves differ, where chunking's
+  sizing was two calls (a pair form that walks O(depth) was proposed and left: at most about
+  0.8% of a product, an estimate).
+
+Checked first on a limb-exact model in Python (checked buffer lengths, unwritten scratch, every
+shape from 3 limbs to 34 with Karatsuba from 4 limbs, exact and wider outputs, all-ones and
+structured operands), as `fixed_bugs.md` asks of a change to this arithmetic; then the suite.
+
+**Not done.** `mul.kara` and both Karatsuba fits (`mul.kara_rec_*`, `mul.chunk_rec_*`), the
+static ratios (`mul.ntt_karatsuba`, `mul.ntt_chunking_karatsuba`) and every table and network
+over shapes that reach Karatsuba were measured on the kernel that went. No version was moved
+(no knob and no equation's form changed) and nothing was timed, old against new.
+
+### Karatsuba's scratch sizing (2026-12-05)
+
+After the user asked when `karatsuba_mul`'s scratch-short fallback fires. A probe (every path of
+the recursion, each sum carried or not, at every Karatsuba shape to l = 3000) found the stand-in
+sizing short for some operands at 6,454 of 4.3 million shapes on the default table and 871,671 of
+4.36 million on the M1's: both tables are non-monotone at their boundary, so a level's cross
+product a limb under the stand-in (the cross product with both sums carried) could be Karatsuba
+where the stand-in was schoolbook and reserved nothing. Each time the product that fell back was
+one at the boundary (54 × 54 at most on the default, 50 × 48 on the M1's), a near tie. The static
+guard was never short within contract.
+
+**An exact walk, built and dropped.** On the user's word it walked every distinct product a level
+can make and remembered the Karatsuba shapes (a fixed array of 64, as static code needs): equal
+to the need at every shape to l = 3000 on both tables, meeting a few dozen shapes (55 at
+16000 × 16000). Its cost, on the i7 with the machine in light use (`taskset` to one core, medians
+of nine batches, runs up to 10% apart): 15-18 ns at 56 × 56 to 96 × 96, 68-77 ns at 112 × 112 to
+200 × 200, 44-50 ns at 107 × 55, 190-230 ns at 256 × 256 and 300 × 160, against 10-15, 24-32,
+11-15, 50-67 and 30-39 ns for the stand-in sizing: 1.0-1.5% of `karatsuba_entry_dyn`'s call at
+the smallest Karatsuba shapes where the stand-in's was at most 0.9%. Visiting each distinct
+product once rather than all six took 15-25% off; reading the table once a walk, nothing
+measurable. The user judged it too dear: a fallback that fires rarely is better than that much
+time spent sizing, and the sizing may ask too much where it is inexact, never too little.
+
+**What is kept: a schoolbook stand-in reserves its own cross buffer**, as if it took one level
+whose products are schoolbook. No table read is added (the stand-in's split is arithmetic), and
+it timed as the stand-in sizing did (10-12 ns at 56 × 56 and 107 × 55, 23 at 112 × 112, 29-50 at
+300 × 160 and 256 × 256, 228 at 1024 × 1024). It covers the need at every Karatsuba shape to
+l = 3000 on both tables, asking past it by 42 limbs on average and 55 at most on the default
+(54% of the need at most, at 55 × 55) and 33 and 49 on the M1's; at most 1.333 and 1.336 times
+the product's length, against 1.321 and 1.329 needed. It is not a bound for every table: one it
+misjudges falls back to schoolbook as before, correct and a little slower there.
+
+Also tried and left: a bound that ignores the table below the top (every shape from 4 limbs
+Karatsuba), following only the largest product. It fell short at about 3,000 shapes per table
+(the need without a table is not monotone either) and asked 80 to 100 limbs past the need on
+average. Under any table a product needs at most 1.79 times its length (12 × 8; 1.50 from 128
+limbs), so the static guard of 2N is never short within contract.
+
+### Toom-3's limb kernels in asm; inc and dec one loop (2026-12-07)
+
+On the user's word that `add_rsh1` (with `sub_rsh1`, `rsub_rsh1`) and `addsub_divexact_by3` read
+better as asm, and that inc and dec could share a back end. All four were safe Rust in chunks
+that LLVM matched to carry chains. **On AArch64 it does not**: `borrowing_sub` compiles to
+`subs`, `cset`, `subs`, `csinc` a limb (no `sbcs` chain), so `sub_rsh1`, `rsub_rsh1` and the ÷3
+of a difference ran a dependency two or three deep a limb (`carrying_add` got its `adcs`). On
+x86-64 the loops were GMP's shape already: rsh1 4 limbs a block with its carry saved and
+restored on the chain each block (`setb`, `movzx`, `bt`), and the ÷3 8 limbs a block at its
+bound, the step's `sub` then `sbb`, 2 cycles a limb.
+
+**What was built** (`utils.rs`): each kernel one asm template a mode, one per architecture.
+x86-64's rsh1 runs 8 limbs a block (13 registers) with CF kept in a register (`sbb r, r`, then
+`add r, r`) across the `shrd`s, its top limb by `rcr`; its ÷3 4 limbs a block, CF kept the same way
+across `mul`, `sub` and `sbb` (8 a block would need 14 registers, for a few percent at most).
+AArch64's run 4 limbs a block by `ldp`/`stp`; `extr` leaves C alone, so rsh1 keeps nothing, and
+the ÷3 keeps C by `cset` and `cmp` around its `subs`/`sbc` steps. Inc and dec are one loop
+(`carry_asm::<ADD>`): add 1 or all ones, stop at the first limb that does not wrap (to 0, or to
+all ones), on a compare and not a flag, so one body serves both on both architectures.
+
+**Timed on the i7** (pinned to a core, every function page-aligned, minimum of 5 to 7 rounds
+taken in turn, the machine in light use): the rsh1 kernels at 401 to 1,601 limbs 0.75 to 0.89
+of their time, at 3,201 and 6,401 0.94 to 1.08 (both read at L2's pace); the ÷3 0.93 to 1.03;
+an inc and a dec of one limb 0.83, carried through 4 and 64 limbs 0.65 and 0.74. In Toom-3
+(samply, about 20,000 samples a shape) the rsh1s' share fell from 1.18-1.82% to 0.97-1.57% of
+`toom/600x600`, `2400x2400`, `900x600` and `3000x400`, and the ÷3's moved by 0.12 points at most
+either way. End to end, within the noise: `toom/*` 0.973 to 1.009, `kara/*` 0.990 to 1.001. The
+harness's digest did not move. **AArch64 was compiled (release, and without `std`) and its
+disassembly read, but neither run nor timed**: there was no M1 and no emulator. It needs
+`cargo test --lib` there before it is trusted.
+
+**Not built: an asm `inc_into`/`dec_into` for `addsub_into`'s tail.** The tail (the carry loop
+past y's end and the copy after it, with libc's memcpy) measured 0.04-0.25% of every product
+profiled (`toom/*` above, `kara/600x600`, `800x250`, `2400x1600`). The long tails (a Karatsuba
+level's sum on an unbalanced shape, up to half the long side; Toom-(3,2)'s b0 + b1) are mostly
+the copy, which memcpy does faster than any carry loop could; the short ones (0 to 2 limbs, in
+the evaluations) cost a call. Left: `add_asm` and `sub_asm` are still two loops that differ by
+`adc` and `sbb` alone, which one template could serve as the rsh1s' does.
 
 ## Lessons
 

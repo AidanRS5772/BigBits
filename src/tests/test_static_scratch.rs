@@ -1,20 +1,20 @@
 //! StaticScratch (utils/mod.rs): the guard itself, the bounds its users size their guards by, and
 //! the static entries' independence from whatever their scratch held.
 
+#[cfg(debug_assertions)]
+use super::SCRATCH_POISON_LOCK;
 use super::{rand_nonzero_vec, structured_vec};
 use crate::tuning::resolved;
 use crate::utils::consts::consts::{ln2_static_sum, pi_static_sum};
 use crate::utils::div::*;
 use crate::utils::mul::*;
-use bigbits_ntt::{Bound, Product, SpectrumPlan, Tuning};
 use crate::utils::series::*;
 use crate::utils::sqrt::*;
-use crate::utils::trans::*;
-use crate::utils::{StaticScratch, NTT_ONE};
 #[cfg(debug_assertions)]
 use crate::utils::static_scratch_poison;
-#[cfg(debug_assertions)]
-use super::SCRATCH_POISON_LOCK;
+use crate::utils::trans::*;
+use crate::utils::{StaticScratch, NTT_ONE};
+use bigbits_ntt::{Bound, Product, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
@@ -74,7 +74,11 @@ fn test_static_scratch_buffers_are_disjoint_and_in_order() {
         low.fill(1);
         high.fill(2);
         tail.fill(3);
-        assert!(low.iter().all(|&l| l == 1) && high.iter().all(|&l| l == 2) && tail.iter().all(|&l| l == 3));
+        assert!(
+            low.iter().all(|&l| l == 1)
+                && high.iter().all(|&l| l == 2)
+                && tail.iter().all(|&l| l == 3)
+        );
         // One buffer across both copies, which neither holds alone.
         assert_eq!(unsafe { g.get(7 * I) }.len(), 7 * I);
     }
@@ -108,7 +112,9 @@ fn test_static_scratch_splits_reject_size_overflow() {
 #[cfg(debug_assertions)]
 #[test]
 fn test_static_scratch_debug_poison() {
-    let _lock = SCRATCH_POISON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = SCRATCH_POISON_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let default = static_scratch_poison(0x1111_2222_3333_4444);
     assert!(default != 0 && default != u64::MAX);
 
@@ -116,10 +122,18 @@ fn test_static_scratch_debug_poison() {
     let s = unsafe { g.get(6) };
     assert!(s.iter().all(|&l| l == 0x1111_2222_3333_4444));
     s.fill(0);
-    assert_eq!(static_scratch_poison(!0x1111_2222_3333_4444), 0x1111_2222_3333_4444);
+    assert_eq!(
+        static_scratch_poison(!0x1111_2222_3333_4444),
+        0x1111_2222_3333_4444
+    );
     let [a, b] = unsafe { g.get_splits([2, 3]) };
-    assert!(a.iter().chain(b.iter()).all(|&l| l == !0x1111_2222_3333_4444));
-    assert!(unsafe { g.rows() }[0].iter().all(|&l| l == !0x1111_2222_3333_4444));
+    assert!(a
+        .iter()
+        .chain(b.iter())
+        .all(|&l| l == !0x1111_2222_3333_4444));
+    assert!(unsafe { g.rows() }[0]
+        .iter()
+        .all(|&l| l == !0x1111_2222_3333_4444));
 
     static_scratch_poison(default);
 }
@@ -148,7 +162,10 @@ fn test_static_ntt_guards_hold_every_product() {
                     let tables = Product::table_len(la, lb, &t).unwrap();
                     let aside = Product::SCRATCH_SLOPE / 2 * full + Product::SCRATCH_EXTRA;
                     let work = Product::new(la, lb, &t).unwrap().scratch_len();
-                    assert!(work <= aside, "N = {N}, {la} by {lb}: {work} limbs past {aside}");
+                    assert!(
+                        work <= aside,
+                        "N = {N}, {la} by {lb}: {work} limbs past {aside}"
+                    );
                     assert!(
                         tables + aside <= cap,
                         "N = {N}, {la} by {lb}: {tables} + {aside} limbs against {cap}"
@@ -179,13 +196,25 @@ fn test_static_ntt_guards_hold_every_product() {
 fn test_ntt_spectrum_words_are_the_plans() {
     let lens = (1..=4100).chain((1..=400).map(|i| 4100 + i * i * 7));
     for len in lens {
-        for bound in [Bound::Terms(1), Bound::Terms(len as u64), Bound::Signed(128), NTT_BATCH_WIDEST] {
+        for bound in [
+            Bound::Terms(1),
+            Bound::Terms(len as u64),
+            Bound::Signed(128),
+            NTT_BATCH_WIDEST,
+        ] {
             let Ok(tables) = SpectrumPlan::table_len32(len, bound) else {
-                assert!(SpectrumPlan::cpu32(len, bound, &NTT_ONE).is_err(), "len = {len}, {bound:?}");
+                assert!(
+                    SpectrumPlan::cpu32(len, bound, &NTT_ONE).is_err(),
+                    "len = {len}, {bound:?}"
+                );
                 continue;
             };
             let plan = SpectrumPlan::cpu32(len, bound, &NTT_ONE).unwrap();
-            assert_eq!(ntt_spectrum_words(tables), plan.spectrum_len(), "len = {len}, {bound:?}");
+            assert_eq!(
+                ntt_spectrum_words(tables),
+                plan.spectrum_len(),
+                "len = {len}, {bound:?}"
+            );
         }
     }
 }
@@ -200,9 +229,15 @@ fn test_static_batch_guards_hold_every_span() {
         for span in 1..=N {
             for bound in [Bound::Signed(128), NTT_BATCH_WIDEST] {
                 let need = SpectrumPlan::table_len32(span, bound).unwrap();
-                assert!(need <= tables, "N = {N}, span = {span}, {bound:?}: {need} words of tables");
+                assert!(
+                    need <= tables,
+                    "N = {N}, span = {span}, {bound:?}: {need} words of tables"
+                );
                 let need = ntt_spectrum_words(need);
-                assert!(need <= spectrum, "N = {N}, span = {span}, {bound:?}: a spectrum of {need}");
+                assert!(
+                    need <= spectrum,
+                    "N = {N}, span = {span}, {bound:?}: a spectrum of {need}"
+                );
             }
         }
     }
@@ -230,10 +265,16 @@ fn test_static_batch_guards_hold_every_span() {
 fn test_static_ntt_guards_hold_newtons_middle_products() {
     fn run<const N: usize>(past: bool) {
         for s in 3..=N / 2 + 2 {
-            assert!(static_mid_ntt_lens::<N>(s).is_some(), "N = {N}, short = {s}");
+            assert!(
+                static_mid_ntt_lens::<N>(s).is_some(),
+                "N = {N}, short = {s}"
+            );
         }
         if past {
-            assert!(static_mid_ntt_lens::<N>(N - 2).is_none(), "N = {N}: a short operand of N - 2 limbs");
+            assert!(
+                static_mid_ntt_lens::<N>(N - 2).is_none(),
+                "N = {N}: a short operand of N - 2 limbs"
+            );
         }
     }
     run::<4>(false);
@@ -269,6 +310,31 @@ fn test_static_karatsuba_guards_hold_every_product() {
     }
 }
 
+// toom_3_entry_static's guard (2 N) holds what find_toom_3_scratch_at asks for a product that fits N
+// limbs, at the GUESS cut and at forced ones, which take Toom levels from a few limbs.
+#[test]
+fn test_static_toom_3_guard_holds_every_product() {
+    let runs: [(usize, &[usize]); 3] = [
+        (5, &[24, 64, 200, 400]),
+        (13, &[64, 200, 400]),
+        (TOOM_3_GUESS, &[513, 1024]),
+    ];
+    for (cut, ns) in runs {
+        for &n in ns {
+            let mut most = 0;
+            for s in 1..=(n + 1) / 2 {
+                for l in s..=n + 1 - s {
+                    most = most.max(find_toom_3_scratch_at(l, s, cut));
+                }
+            }
+            assert!(
+                most <= 2 * n,
+                "cut {cut}, N = {n}: a product asks for {most} limbs"
+            );
+        }
+    }
+}
+
 // ─── the entries the guards changed ─────────────────────────────────────────
 
 // The static Karatsuba entries on products whose scratch passes N (which took static-only
@@ -287,7 +353,11 @@ fn test_karatsuba_static_scratch_past_n() {
             let want_c = mul_buf(&a, &b, &mut want);
             let mut got = vec![0; l + s - 1];
             let c = karatsuba_entry_static::<N>(&a, &b, &mut got);
-            assert_eq!((got, c), (want, want_c), "karatsuba_entry_static::<{N}> {l}x{s}");
+            assert_eq!(
+                (got, c),
+                (want, want_c),
+                "karatsuba_entry_static::<{N}> {l}x{s}"
+            );
         }
         if l == s {
             let a = rand_nonzero_vec(l, seed + 2);
@@ -295,7 +365,11 @@ fn test_karatsuba_static_scratch_past_n() {
             let want_c = sqr_buf(&a, &mut want);
             let mut got = vec![0; 2 * l - 1];
             let c = karatsuba_sqr_entry_static::<N>(&a, &mut got);
-            assert_eq!((got, c), (want, want_c), "karatsuba_sqr_entry_static::<{N}> {l}");
+            assert_eq!(
+                (got, c),
+                (want, want_c),
+                "karatsuba_sqr_entry_static::<{N}> {l}"
+            );
         }
     }
     // Near-square (the most scratch a level asks), l = 3 s (the most overall), and chunking.
@@ -316,7 +390,11 @@ fn test_ntt_static_transform_past_n() {
         assert!(l + s - 1 <= N);
         // Five primes or more, each at more points than the product has limbs.
         let points = Product::table_len(l, s, &NTT_ONE).unwrap();
-        assert!(points > 5 * (l + s), "N = {N}: {points} points for {} limbs", l + s);
+        assert!(
+            points > 5 * (l + s),
+            "N = {N}: {points} points for {} limbs",
+            l + s
+        );
         let mut rng = StdRng::seed_from_u64(seed);
         for (a, b) in [
             (rand_nonzero_vec(l, seed), rand_nonzero_vec(s, seed + 1)),
@@ -327,7 +405,11 @@ fn test_ntt_static_transform_past_n() {
             let want_c = mul_buf(&a, &b, &mut want);
             let mut got = vec![0; l + s - 1];
             let c = ntt_entry_static::<N>(&a, &b, &mut got);
-            assert_eq!((&got, c), (&want, want_c), "ntt_entry_static::<{N}> {l}x{s}");
+            assert_eq!(
+                (&got, c),
+                (&want, want_c),
+                "ntt_entry_static::<{N}> {l}x{s}"
+            );
             // A wider output takes the top limb.
             let mut wide = vec![7; l + s + 2];
             assert_eq!(ntt_entry_static::<N>(&a, &b, &mut wide), 0);
@@ -363,8 +445,14 @@ fn test_ntt_mid_mul_static_range_and_fallback() {
         }
         let mut rng = StdRng::seed_from_u64(seed);
         for (long, short) in [
-            (rand_nonzero_vec(2 * s - 1, seed), rand_nonzero_vec(s, seed + 1)),
-            (structured_vec(2 * s - 1, &mut rng), structured_vec(s, &mut rng)),
+            (
+                rand_nonzero_vec(2 * s - 1, seed),
+                rand_nonzero_vec(s, seed + 1),
+            ),
+            (
+                structured_vec(2 * s - 1, &mut rng),
+                structured_vec(s, &mut rng),
+            ),
             (vec![u64::MAX; 2 * s - 1], vec![u64::MAX; s]),
         ] {
             let mut want = vec![0; s];
@@ -375,7 +463,11 @@ fn test_ntt_mid_mul_static_range_and_fallback() {
             };
             let mut got = vec![0; s];
             let c = ntt_mid_mul_static::<N>(&long, &short, &mut got);
-            assert_eq!((got, c), (want, want_c), "ntt_mid_mul_static::<{N}> short = {s}");
+            assert_eq!(
+                (got, c),
+                (want, want_c),
+                "ntt_mid_mul_static::<{N}> short = {s}"
+            );
         }
     }
     // A long operand within N, and the few limbs past it Newton's windows reach (nonzero ones too:
@@ -415,11 +507,12 @@ fn test_static_bz_frames() {
         assert_eq!((&q, c), (&want_q, want_c), "div BZ {what}");
     }
     // The frame bz_div_core_static picks for an nl / dl division of operands with no zero limbs.
-    let frame = |nl: usize, dl: usize| match (use_bz_for_top_block(dl, (nl - dl) % dl + 1), dl <= N / 2) {
-        (false, _) => 0,
-        (true, true) => 1,
-        (true, false) => 2,
-    };
+    let frame =
+        |nl: usize, dl: usize| match (use_bz_for_top_block(dl, (nl - dl) % dl + 1), dl <= N / 2) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        };
     let shapes = (3..N).flat_map(|dl| [N, N - 1, N - dl / 2].map(move |nl| (nl, dl)));
     let mut rng = StdRng::seed_from_u64(400);
     for want in 0..3 {
@@ -430,7 +523,10 @@ fn test_static_bz_frames() {
         assert!(!picks.is_empty(), "no shape takes frame {want} at N = {N}");
         // The smallest, the largest and one between.
         for &(nl, dl) in [picks[0], picks[picks.len() / 2], picks[picks.len() - 1]].iter() {
-            check(&rand_nonzero_vec(nl, 410 + nl as u64), &rand_nonzero_vec(dl, 420 + dl as u64));
+            check(
+                &rand_nonzero_vec(nl, 410 + nl as u64),
+                &rand_nonzero_vec(dl, 420 + dl as u64),
+            );
             check(&vec![u64::MAX; nl], &vec![u64::MAX; dl]);
             // Structured operands may shorten the effective divisor: any frame, same answer.
             check(&structured_vec(nl, &mut rng), &structured_vec(dl, &mut rng));
@@ -457,12 +553,18 @@ mod poison {
                 static_scratch_poison(self.0);
             }
         }
-        let _lock = SCRATCH_POISON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = SCRATCH_POISON_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _restore = Restore(static_scratch_poison(PATTERNS[0]));
         let first = f();
         for &p in &PATTERNS[1..] {
             static_scratch_poison(p);
-            assert_eq!(f(), first, "{what}: the output changes with the scratch's fill {p:#x}");
+            assert_eq!(
+                f(),
+                first,
+                "{what}: the output changes with the scratch's fill {p:#x}"
+            );
         }
     }
 
@@ -492,9 +594,10 @@ mod poison {
         fn run<const N: usize>(l: usize, s: usize, seed: u64) {
             for (a, b) in pairs(l, s, seed) {
                 let what = format!("N = {N}, {l}x{s}");
-                let entries: [(&str, fn(&[u64], &[u64], &mut [u64]) -> u64); 3] = [
+                let entries: [(&str, fn(&[u64], &[u64], &mut [u64]) -> u64); 4] = [
                     ("mul_static", mul_static::<N>),
                     ("karatsuba_entry_static", karatsuba_entry_static::<N>),
+                    ("toom_3_entry_static", toom_3_entry_static::<N>),
                     ("ntt_entry_static", ntt_entry_static::<N>),
                 ];
                 for (name, mul) in entries {
@@ -507,7 +610,10 @@ mod poison {
                 if l == s {
                     let sqrs: [(&str, fn(&[u64], &mut [u64]) -> u64); 3] = [
                         ("sqr_static", sqr_static::<N>),
-                        ("karatsuba_sqr_entry_static", karatsuba_sqr_entry_static::<N>),
+                        (
+                            "karatsuba_sqr_entry_static",
+                            karatsuba_sqr_entry_static::<N>,
+                        ),
                         ("ntt_sqr_entry_static", ntt_sqr_entry_static::<N>),
                     ];
                     for (name, sqr) in sqrs {
@@ -597,20 +703,35 @@ mod poison {
             let forms = [
                 z().with::<0, 1>(Coef::ONE),
                 z().with::<2, 3>(Coef::NEG_ONE),
-                z().with::<0, 2>(Coef { sh: 7, neg: false }).with::<1, 3>(Coef::NEG_ONE),
+                z().with::<0, 2>(Coef { sh: 7, neg: false })
+                    .with::<1, 3>(Coef::NEG_ONE),
             ];
-            let kinds: [Vec<Vec<u64>>; 4] = std::array::from_fn(|i| operands(lens[i], seed + i as u64));
+            let kinds: [Vec<Vec<u64>>; 4] =
+                std::array::from_fn(|i| operands(lens[i], seed + i as u64));
             for round in 0..kinds[0].len() {
                 // A different kind of operand for each input.
-                let ins: [&[u64]; 4] = std::array::from_fn(|i| &kinds[i][(round + i) % kinds[i].len()][..]);
+                let ins: [&[u64]; 4] =
+                    std::array::from_fn(|i| &kinds[i][(round + i) % kinds[i].len()][..]);
                 let what = format!("N = {N}, {lens:?}, round {round}");
-                let route = ntt_batch_mul_static_at::<N, 4, 3>(ins, &forms, [&mut [0; N], &mut [0; N], &mut [0; N]], BatchSplit::Solved, None);
-                assert_eq!(route.unwrap().map(|(_, route)| route), [BatchRoute::Ntt; 3], "{what}");
+                let route = ntt_batch_mul_static_at::<N, 4, 3>(
+                    ins,
+                    &forms,
+                    [&mut [0; N], &mut [0; N], &mut [0; N]],
+                    BatchSplit::Solved,
+                    None,
+                );
+                assert_eq!(
+                    route.unwrap().map(|(_, route)| route),
+                    [BatchRoute::Ntt; 3],
+                    "{what}"
+                );
                 for (name, static_ntt) in [("the NTT batch", 0), ("term by term", usize::MAX)] {
                     same_under_every_fill(&format!("batch_mul_static, {name}, {what}"), || {
                         let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
                         let [x, y, w] = &mut outs;
-                        let done = batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], static_ntt).unwrap();
+                        let done =
+                            batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], static_ntt)
+                                .unwrap();
                         (outs, done)
                     });
                 }
@@ -634,11 +755,14 @@ mod poison {
         for (i, buf) in operands(5, 30).into_iter().enumerate() {
             for pow in [0usize, 1, 2, 7, 12, 13] {
                 let (_, len) = powi_sz(&buf, pow);
-                same_under_every_fill(&format!("powi_static_entry operand {i}, power {pow}"), || {
-                    let mut out = vec![0x33; len];
-                    powi_static_entry::<96>(&buf, pow, &mut out);
-                    out
-                });
+                same_under_every_fill(
+                    &format!("powi_static_entry operand {i}, power {pow}"),
+                    || {
+                        let mut out = vec![0x33; len];
+                        powi_static_entry::<96>(&buf, pow, &mut out);
+                        out
+                    },
+                );
             }
         }
     }
@@ -673,12 +797,16 @@ mod poison {
                             .map(|r| div_prepared_static::<N>(&n, &d, &mut q, r, alg));
                         (q, c)
                     });
-                    same_under_every_fill(&format!("div_rem_prepared_static {alg:?} {what}"), || {
-                        let (mut r, mut q) = (n.clone(), vec![0; ql + 1]);
-                        let c = division_preflight(&r, &d, &mut q)
-                            .map(|rq| div_rem_prepared_static::<N>(&mut r, &d, &mut q, rq, alg));
-                        (r, q, c)
-                    });
+                    same_under_every_fill(
+                        &format!("div_rem_prepared_static {alg:?} {what}"),
+                        || {
+                            let (mut r, mut q) = (n.clone(), vec![0; ql + 1]);
+                            let c = division_preflight(&r, &d, &mut q).map(|rq| {
+                                div_rem_prepared_static::<N>(&mut r, &d, &mut q, rq, alg)
+                            });
+                            (r, q, c)
+                        },
+                    );
                 }
             }
         }
@@ -803,22 +931,30 @@ mod poison {
         for (o, seed) in [(1usize, 80u64), (20, 81), (60, 82), (N - 4, 83)] {
             for (i, x) in operands(o.min(30) + 2, seed).into_iter().enumerate() {
                 for m in [-(x.len() as i64), -1] {
-                    same_under_every_fill(&format!("exp_static {o} limbs, m = {m} (operand {i})"), || {
-                        let mut out = vec![0; o];
-                        let r = exp_static::<N>(&x, m, &mut out);
-                        (out, r)
-                    });
+                    same_under_every_fill(
+                        &format!("exp_static {o} limbs, m = {m} (operand {i})"),
+                        || {
+                            let mut out = vec![0; o];
+                            let r = exp_static::<N>(&x, m, &mut out);
+                            (out, r)
+                        },
+                    );
                 }
                 for m in [-(x.len() as i64), -(x.len() as i64) + 1, 3] {
-                    same_under_every_fill(&format!("ln_static {o} limbs, m = {m} (operand {i})"), || {
-                        let mut out = vec![0; o];
-                        let r = ln_static::<N>(&x, m, &mut out);
-                        (out, r)
-                    });
+                    same_under_every_fill(
+                        &format!("ln_static {o} limbs, m = {m} (operand {i})"),
+                        || {
+                            let mut out = vec![0; o];
+                            let r = ln_static::<N>(&x, m, &mut out);
+                            (out, r)
+                        },
+                    );
                     let what = format!("ln_agm_static_at {o} limbs, m = {m} (operand {i})");
                     same_under_every_fill(&what, || {
                         let mut out = vec![0; o];
-                        let r = ln_agm_static_at::<N, { resolved::ln::STATIC_AGM_TERMS }>(&x, m, &mut out);
+                        let r = ln_agm_static_at::<N, { resolved::ln::STATIC_AGM_TERMS }>(
+                            &x, m, &mut out,
+                        );
                         (out, r)
                     });
                 }
@@ -838,10 +974,12 @@ mod poison {
                         ThetaMode::Parallel { threads: false },
                         ThetaMode::Parallel { threads: true },
                     ] {
-                        let what = format!("theta_static_at {mode:?}, l = {l}, {w2}/{w3} (operand {i})");
+                        let what =
+                            format!("theta_static_at {mode:?}, l = {l}, {w2}/{w3} (operand {i})");
                         same_under_every_fill(&what, || {
                             let (mut th2, mut th3) = (vec![0; w2], vec![0; w3]);
-                            let r = theta_static_at::<N, 3>(&x, bits(&x) + l, &mut th2, &mut th3, mode);
+                            let r =
+                                theta_static_at::<N, 3>(&x, bits(&x) + l, &mut th2, &mut th3, mode);
                             (th2, th3, r)
                         });
                     }

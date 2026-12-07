@@ -133,7 +133,9 @@ harnesses still run in a worktree at `faa9971`.
 ## The utils layer
 
 - **`mul.rs`** — schoolbook (asm rows) → Karatsuba → FFT (`rustfft`, 16-bit balanced digits,
-  dynamic only) → NTT (the `bigbits-ntt` crate's plans). Also squares, high products (`hi_*`, within an ulp or
+  dynamic only) → NTT (the `bigbits-ntt` crate's plans). Toom-3 (2026-12-05) is built and
+  reached by its entries alone (`toom_3_entry_*`), not dispatched until the multiplication
+  stack's change; its cut is a GUESS constant. Also squares, high products (`hi_*`, within an ulp or
   a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
   checked (fold check, residues in debug) and redone on the NTT when a check fails. The NTT is
   the `bigbits-ntt` crate (below): `mul.rs` makes a plan a call (`Product` for products and
@@ -188,7 +190,8 @@ harnesses still run in a worktree at `faa9971`.
   for theta's powers. The static entries sum their chunks in turn, run theta's serial plan and
   take the AGM by the one-thread rule (`ln_agm_serial`).
 - **`consts/`** — ln 2 and π: compile-time tables to 1024 limbs, a growable cache past them.
-- **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1.
+- **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1;
+  its limb loops are asm, Toom-3's rsh1s and exact ÷3 among them, inc and dec one loop (`carry_asm`).
 - **`fmath.rs`** — the float functions `core` lacks (`ln`, `log2`, `powf`, `sqrt`, `floor`,
   `ceil`, `round`), on `core` alone, each held to `std`'s by `test_fmath.rs`. `sqrt` and the
   rounding give `std`'s bits. `log2`, `ln` and `powf` are **quick, good to 16 bits, and use
@@ -377,6 +380,10 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   hand-off and not by its arithmetic: for the x86 tune. Not built for a target with no operating
   system, and not checked on the M1 (`docs/tuning_implementation.md`, "Static code without
   std").
+- **The AArch64 asm in `utils.rs` has been compiled but never run** (2026-12-07): the rsh1s, the
+  exact ÷3 and inc/dec's one loop, and the three-operand `add_asm_aarch`/`sub_asm_aarch` of
+  2026-12-06. Run `cargo test --lib` on the M1 before trusting an aarch64 build
+  (`docs/tuning_implementation.md`, "Toom-3's limb kernels in asm").
 - **The static number types are wrong past N = 1 in several operators** (found 2026-12-03 by
   `tests/no_std.rs`; older than the `no_std` work, not fixed: the test they should pass is its
   ignored `number_types_products_sums_and_parsing`). `UBitIntStatic` and `BitIntStatic` `*`,
@@ -399,6 +406,16 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - Products and squares haven't been swept with worst-case operands on the 2^19-digit FFT transform;
   AVX2 is unmeasured for FFT soundness on a real CPU (the batch alone has been swept under
   Rosetta's AVX2: `docs/fft_precision.md`).
+- **Karatsuba cuts an unbalanced product by its own recursion since 2026-12-04** (the user's
+  rewrite of `karatsuba_core`: a split at ⌊l/2⌋, a Karatsuba level from s = half + 2, the long
+  side alone cut under it; `chunking_karatsuba` is gone), **and nothing was retuned or timed
+  for it**: `mul.kara`, both Karatsuba fits, the static ratios against the NTT and every table
+  and network over shapes that reach Karatsuba were measured on the kernel that went. An
+  unbalanced product's scratch is about s·log2(l/s) + 2s (chunking's about 4s), and its
+  sizing covers the need on the default table and the M1's since 2026-12-05 (a few dozen limbs
+  past it), so the scratch-short fallback is reached only by a static entry's operands past N or
+  by another table (`docs/mul.md`, "Karatsuba"; `docs/tuning_implementation.md`, "Karatsuba's
+  unbalanced products by its own recursion" and "Karatsuba's scratch sizing").
 - **The NTT is the crate's second API since 2026-12-03, and nothing was retuned for it.**
   Every value measured through the first NTT is stale until the retune at the end (the user's
   word of 2026-12-02 on retunes): `mul`'s static NTT cutoffs and the FFT/NTT boundary's

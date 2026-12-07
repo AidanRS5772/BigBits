@@ -1232,55 +1232,51 @@ fn test_karatsuba_entry_unbalanced() {
 }
 
 #[test]
-fn test_karatsuba_core_recurse_boundary_sizing() {
-    // karatsuba_core's cross-term reconstruction needs out.len() >= 3*half+1,
-    // which exceeds the standard a.len()+b.len()-1 convention whenever
-    // b.len() sits just above half of a.len() (the exact Chunking/Recurse
-    // dispatch boundary). chunking_karatsuba's last chunk (length in
-    // [s-1, 2s-2]) can land exactly there, so directly engineer l to place
-    // last_chunk.len() at its extremes for many s and chunk counts, on both
-    // parities of last_chunk.len() — this is a differential-fuzz regression
-    // test for a real, previously-panicking bug (not a synthetic edge case).
-    // Short lengths from the live boundary (the first s that chunks at l = 4s), whatever a
-    // preset makes it, on both parities.
+fn test_karatsuba_split_boundary_shapes() {
+    // karatsuba_core takes a Karatsuba level only where the level's cross term fits out[half..]
+    // of an exactly sized output: from s = half + 2, for half = l / 2. At s = half + 1 the long
+    // side is cut at s, and up to half at half (karatsuba_split). Every s around that boundary on
+    // both parities of l, as the product itself and as what the halving of a longer one lands
+    // on, into an exact output and into wider ones (which hold the limb the exact one returns).
+    // All-ones operands carry both sums and take the middle term to its most; structured ones
+    // leave sub-products with zero top limbs. This buffer arithmetic has panicked and has been
+    // silently wrong before (docs/fixed_bugs.md), on shapes random sweeps do not single out.
+    // Short lengths from the live boundary (the first s that is Karatsuba at l = 4s), whatever a
+    // preset makes it.
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(90_000);
     let s0 = flat_branch().1 + 1;
     let mut trials = 0usize;
-    for s in [s0, s0 + 1, s0 + 5, s0 + 12, s0 + 13, s0 + 40, s0 + 41] {
-        for chunks in [1usize, 2, 3, 5] {
-            for last_len_target in [s.saturating_sub(1), s, 2 * s - 3, 2 * s - 2] {
-                if last_len_target == 0 {
+    for base in [2 * s0, 2 * s0 + 1, 2 * s0 + 6, 2 * s0 + 7, 2 * s0 + 40, 2 * s0 + 41] {
+        for s in base / 2 - 2..=base / 2 + 3 {
+            for (doublings, odd) in [(0usize, 0usize), (1, 0), (1, 1), (2, 3), (3, 0), (3, 5)] {
+                let l = (base << doublings) + odd;
+                if is_school(l, s) {
                     continue;
                 }
-                let l = chunks * s + last_len_target;
-                if is_school(l, s) || s > (l + 1) / 2 {
-                    continue; // doesn't reach the chunking path for this shape
-                }
-                let actual_chunks = (l - s + 1) / s;
-                let actual_last_len = l - actual_chunks * s;
-                assert_eq!(actual_last_len, last_len_target);
-
-                for seed in 0u64..3 {
-                    trials += 1;
-                    let long = rand_nonzero_vec(l, 90_000 + seed + l as u64 * 7 + s as u64 * 13);
-                    let short = rand_nonzero_vec(s, 91_000 + seed + l as u64 * 7 + s as u64 * 13);
-                    let mut out = vec![0u64; l + s - 1];
-                    let c = karatsuba_entry_dyn(&long, &short, &mut out);
+                let ones = (vec![u64::MAX; l], vec![u64::MAX; s]);
+                let structured = (0..3).map(|_| (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng)));
+                for (long, short) in std::iter::once(ones).chain(structured) {
                     let (exp_buf, exp_carry) = mul_ref_parts(&long, &short);
-                    assert_eq_result(
-                        &out,
-                        c,
-                        &exp_buf,
-                        exp_carry,
-                        &format!(
-                            "karatsuba boundary l={l} s={s} last_len={actual_last_len} seed={seed}"
-                        ),
-                    );
+                    for extra in [0usize, 1, 3] {
+                        trials += 1;
+                        let mut out = vec![0xdead_beef_u64; l + s - 1 + extra];
+                        let c = karatsuba_entry_dyn(&long, &short, &mut out);
+                        let mut want = exp_buf.clone();
+                        let mut want_carry = exp_carry;
+                        if extra > 0 {
+                            want.push(exp_carry);
+                            want.resize(l + s - 1 + extra, 0);
+                            want_carry = 0;
+                        }
+                        assert_eq_result(&out, c, &want, want_carry, &format!("karatsuba boundary l={l} s={s} extra={extra}"));
+                    }
                 }
             }
         }
     }
     assert!(
-        trials > 50,
+        trials > 500,
         "sweep should exercise many shapes, got {trials}"
     );
 }
@@ -3629,9 +3625,9 @@ fn test_karatsuba_static_fallback_scratch() {
 }
 
 #[test]
-fn test_karatsuba_static_chunking_scratch_fallback() {
+fn test_karatsuba_static_unbalanced_scratch_fallback() {
     fn check<const N: usize>(l: usize, s: usize, seed: u64, label: &str) {
-        assert!(s <= (l + 1) / 2, "case must use chunking Karatsuba");
+        assert!(s <= l / 2 + 1, "case must cut the long side alone");
         assert!(!is_school(l, s), "case must not use schoolbook");
 
         let long = rand_nonzero_vec(l, seed);
@@ -3642,7 +3638,7 @@ fn test_karatsuba_static_chunking_scratch_fallback() {
         assert_eq_result(&out, carry, &expected, expected_carry, label);
     }
 
-    // The shapes sit just past the default boundary's chunking limit (s = 64), and the scratch
+    // The shapes sit just past the default boundary's unbalanced limit (s = 64), and the scratch
     // sizes below follow from that boundary. Under a preset with another `mul.kara` the N values
     // would no longer sit at the capacity edge, so the test runs only at the default.
     use crate::tuning::schema_types::DefaultValue;
@@ -3651,18 +3647,55 @@ fn test_karatsuba_static_chunking_scratch_fallback() {
         return;
     }
 
-    // Scratch of exactly N limbs, on chunking Karatsuba.
-    assert_eq!(find_karatsuba_scratch(134, 64), 204);
-    check::<204>(134, 64, 12_000, "static chunking exact scratch capacity");
+    // karatsuba_entry_static::<N> has 2 N limbs of scratch, under what find_karatsuba_scratch asks
+    // (168, 164 and 216 here) and capped there. Exactly the need: no level runs short.
+    assert_eq!(karatsuba_need(134, 64), 132);
+    check::<66>(134, 64, 12_000, "static unbalanced, scratch exact");
 
-    // The old fallback called karatsuba_core directly with half > short.len(),
-    // panicking while splitting the short operand. N is the output's length.
-    assert!(find_karatsuba_scratch(127, 64) > 190);
-    check::<190>(127, 64, 12_100, "static chunking fallback boundary");
+    // Cut at s (s = l / 2 + 1), a limb short: the 64 x 64 level under the cut takes schoolbook.
+    assert_eq!(karatsuba_need(127, 64), 129);
+    check::<64>(127, 64, 12_100, "static unbalanced, cut at s, scratch short");
 
-    // Exercise more than one full short-sized chunk before the remainder.
-    assert_eq!(find_karatsuba_scratch(197, 64), 203);
-    check::<202>(197, 64, 12_200, "static chunking fallback multiple chunks");
+    // A cut over Karatsuba levels, two limbs short.
+    assert_eq!(karatsuba_need(197, 64), 164);
+    check::<81>(197, 64, 12_200, "static unbalanced, cut over Karatsuba levels, scratch short");
+}
+
+// The most scratch any operands take in karatsuba_mul under the live `mul.kara`: every product a
+// level can make (each of the cross product's sums carried or not), with no memo.
+fn karatsuba_need(a: usize, b: usize) -> usize {
+    let (l, s) = (a.max(b), a.min(b));
+    if s <= 2 || is_school(l, s) {
+        return 0;
+    }
+    let (split, cross) = karatsuba_split(l, s);
+    let kids = if s > split {
+        let (a1, b1) = (l - split, s - split);
+        let b_long = split.max(b1);
+        vec![(split, split), (a1, b1), (a1, b_long), (a1 + 1, b_long), (a1, b_long + 1), (a1 + 1, b_long + 1)]
+    } else {
+        vec![(split, s), (l - split, s)]
+    };
+    cross + kids.into_iter().map(|(x, y)| karatsuba_need(x, y)).max().unwrap()
+}
+
+// find_karatsuba_scratch covers what any operands take under the live `mul.kara`, at every shape
+// to 260 limbs in both orders. Until 2026-12-05 a schoolbook stand-in reserved nothing, which fell
+// 55 limbs short at 107 x 55 on the default table, where 54 x 54 is Karatsuba and 55 x 54 is not.
+// A table this fails is still correct (karatsuba_mul takes schoolbook where scratch runs short),
+// only slower there.
+#[test]
+fn test_karatsuba_scratch_covers_need() {
+    let mut kara = 0;
+    for l in 3..=260 {
+        for s in 1..=l {
+            let need = karatsuba_need(l, s);
+            assert!(find_karatsuba_scratch(l, s) >= need, "{l} x {s}: {need} needed");
+            assert!(find_karatsuba_scratch(s, l) >= need, "{s} x {l}: {need} needed");
+            kara += (need > 0) as usize;
+        }
+    }
+    assert!(kara > 1000, "only {kara} Karatsuba shapes to 260 limbs");
 }
 
 // ─── Section 17b: Karatsuba Overflow Offset ─────────────────────────────────
@@ -3816,6 +3849,136 @@ fn test_karatsuba_structured_operands() {
         exp_carry,
         "karatsuba_entry_dyn structured 151x151",
     );
+}
+
+// ─── Section 17c: Toom-3 ────────────────────────────────────────────────────
+
+// The Toom-3 entries at a forced cut against schoolbook, into an exact output and into wider ones
+// that start as garbage. The static entry's scratch is exactly what find_toom_3_scratch_at asks and
+// is filled with a pattern in a debug build, so a sizing that runs short panics and a limb read
+// before it is written shows.
+fn check_toom_3(a: &[u64], b: &[u64], cut: usize, label: &str) {
+    let n = a.len() + b.len() - 1;
+    assert!(n <= 256, "check_toom_3 runs the static entry at N = 256");
+    let (want, want_c) = mul_ref_parts(a, b);
+    for extra in [0usize, 1, 3] {
+        let (mut expect, mut expect_c) = (want.clone(), want_c);
+        if extra > 0 {
+            expect.push(want_c);
+            expect.resize(n + extra, 0);
+            expect_c = 0;
+        }
+        let mut out = vec![0xdead_beef_u64; n + extra];
+        let c = toom_3_entry_dyn_at(a, b, &mut out, cut);
+        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 dyn {label} cut={cut} extra={extra}"));
+        let mut out = vec![0xdead_beef_u64; n + extra];
+        let c = toom_3_entry_static_at::<256>(a, b, &mut out, cut);
+        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 static {label} cut={cut} extra={extra}"));
+    }
+}
+
+// Every Toom shape to 72 limbs at two forced cuts, so most products recurse through several Toom
+// levels of each variant before Karatsuba takes them; a third of them structured and both orders.
+#[test]
+fn test_toom_3_forced_cut_sweep() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(91_000);
+    for cut in [5usize, 9] {
+        for l in 5..=72 {
+            for s in cut..=l {
+                if (l + s) % 3 == 0 {
+                    let (a, b) = (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng));
+                    check_toom_3(&a, &b, cut, &format!("structured {l}x{s}"));
+                    check_toom_3(&b, &a, cut, &format!("structured {s}x{l}"));
+                } else {
+                    let seed = (l * 1000 + s) as u64;
+                    let (a, b) = (rand_nonzero_vec(l, seed), rand_nonzero_vec(s, seed + 500_000));
+                    check_toom_3(&a, &b, cut, &format!("random {l}x{s}"));
+                }
+            }
+        }
+    }
+}
+
+// The shapes where a Toom level changes variant (s at l / 2, l / 2 + 1, 2k, 2k + 1), on each
+// length of a's last piece (k - 2, k - 1, k), with operands built piece by piece: every value at -1
+// of either sign, sums that carry and sums that do not (so each evaluated product takes each of its
+// shapes), the most each evaluation's top limb can hold, zero pieces and a power of two atop each
+// piece. t = 1 puts a unit of c3 into the limb an exact output returns.
+#[test]
+fn test_toom_3_variant_boundaries_worst_operands() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(92_000);
+    const M: u64 = u64::MAX;
+    // Pieces of k limbs from the bottom, each limb its piece's value; the top limb nonzero.
+    fn pieces(len: usize, k: usize, p: [u64; 3]) -> Vec<u64> {
+        let mut v: Vec<u64> = (0..len).map(|i| p[(i / k).min(2)]).collect();
+        v[len - 1] |= 1;
+        v
+    }
+    fn piece_tops(len: usize, k: usize) -> Vec<u64> {
+        let mut v = vec![0; len];
+        for i in [k - 1, 2 * k - 1, len - 1] {
+            if i < len {
+                v[i] = 1 << 63;
+            }
+        }
+        v
+    }
+    let mut shapes = 0;
+    for k in [5usize, 6, 11, 20] {
+        for l in [3 * k - 2, 3 * k - 1, 3 * k] {
+            assert_eq!(l.div_ceil(3), k);
+            let half = l / 2;
+            for s in [k, half, half + 1, 2 * k - 1, 2 * k, 2 * k + 1, 2 * k + 2, l - 1, l] {
+                if s > l {
+                    continue;
+                }
+                shapes += 1;
+                let kinds = |n: usize, rng: &mut StdRng| {
+                    vec![
+                        pieces(n, k, [M, M, M]),
+                        pieces(n, k, [0, M, 0]),
+                        pieces(n, k, [M, 0, M]),
+                        pieces(n, k, [0, 0, 0]),
+                        piece_tops(n, k),
+                        super::structured_vec(n, rng),
+                    ]
+                };
+                let (aa, bb) = (kinds(l, &mut rng), kinds(s, &mut rng));
+                for (i, a) in aa.iter().enumerate() {
+                    for (j, b) in bb.iter().enumerate() {
+                        check_toom_3(a, b, 5, &format!("k={k} {l}x{s} kinds ({i}, {j})"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(shapes > 80, "only {shapes} shapes");
+}
+
+// The entries at the GUESS cut, on each variant at the top level, against schoolbook.
+#[test]
+fn test_toom_3_entries_at_guess_cut() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(93_000);
+    for (l, s) in [(200, 200), (301, 299), (450, 220), (500, 300), (700, 200), (700, 690)] {
+        assert!(is_toom_3_at(l, s, TOOM_3_GUESS), "{l}x{s} must take a Toom level");
+        let operands = [
+            (rand_nonzero_vec(l, l as u64), rand_nonzero_vec(s, s as u64 + 1)),
+            (vec![u64::MAX; l], vec![u64::MAX; s]),
+            (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng)),
+        ];
+        for (a, b) in operands {
+            let (want, want_c) = mul_ref_parts(&a, &b);
+            let mut out = vec![0xdead_beef_u64; l + s - 1];
+            let c = toom_3_entry_dyn(&a, &b, &mut out);
+            assert_eq_result(&out, c, &want, want_c, &format!("toom_3_entry_dyn {l}x{s}"));
+            let mut out = vec![0xdead_beef_u64; l + s - 1];
+            let c = toom_3_entry_static::<1400>(&a, &b, &mut out);
+            assert_eq_result(&out, c, &want, want_c, &format!("toom_3_entry_static {l}x{s}"));
+        }
+    }
 }
 
 // ─── Section 18: hi_mul_static Above Cutoff ─────────────────────────────────

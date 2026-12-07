@@ -18,9 +18,13 @@
 use big_bits::tuning::k;
 use big_bits::tuning::tuner::design::scatter;
 use big_bits::tuning::tuner::measure::{pad, prefer_fast_cores, PadBuf};
-use big_bits::utils::div::{div_dyn, div_prepared_dyn, div_rem_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_can, DivAlg};
+use big_bits::utils::div::{
+    div_dyn, div_prepared_dyn, div_rem_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_can,
+    DivAlg,
+};
 use big_bits::utils::mul::{
-    chunking_karatsuba, dyn_dispatch, fft_entry, find_karatsuba_scratch, karatsuba_core, mul_buf, mul_dyn, ntt_entry_dyn, MulDynDispatch,
+    dyn_dispatch, fft_entry, karatsuba_core, karatsuba_level_scratch, karatsuba_split, mul_buf,
+    mul_dyn, ntt_entry_dyn, MulDynDispatch,
 };
 use big_bits::utils::FFT_16BIT_CUTOFF;
 use std::hint::black_box;
@@ -121,7 +125,11 @@ fn time_rep(probes: &mut [Probe], cfg: &Cfg, seed: u64) -> Vec<(f64, f64)> {
             samples[i].push(per);
         }
     }
-    samples.into_iter().zip(cost).map(|(s, c)| (median(s), c)).collect()
+    samples
+        .into_iter()
+        .zip(cost)
+        .map(|(s, c)| (median(s), c))
+        .collect()
 }
 
 /// What a dispatcher's collection is: its shapes, and a shape's probes in a rep.
@@ -143,7 +151,10 @@ fn collect(space: &dyn Space, cfg: &Cfg, out: &str) {
     let algs = space.algs();
     let na = algs.len();
     let mut f = std::io::BufWriter::new(std::fs::File::create(out).expect("the output file"));
-    let cols: Vec<String> = algs.iter().flat_map(|a| (0..cfg.reps).map(move |r| format!("{a}_r{r}"))).collect();
+    let cols: Vec<String> = algs
+        .iter()
+        .flat_map(|a| (0..cfg.reps).map(move |r| format!("{a}_r{r}")))
+        .collect();
     writeln!(f, "{}\t{}\tcost_s", space.header(), cols.join("\t")).unwrap();
     let n = space.shapes();
     let started = Instant::now();
@@ -151,7 +162,10 @@ fn collect(space: &dyn Space, cfg: &Cfg, out: &str) {
     while at < n {
         // A chunk: shapes in sequence to the buffer budget, 256 at most.
         let (mut end, mut limbs) = (at, 0);
-        while end < n && end - at < 256 && (end == at || limbs + space.limbs(end) <= cfg.chunk_limbs) {
+        while end < n
+            && end - at < 256
+            && (end == at || limbs + space.limbs(end) <= cfg.chunk_limbs)
+        {
             limbs += space.limbs(end);
             end += 1;
         }
@@ -173,9 +187,14 @@ fn collect(space: &dyn Space, cfg: &Cfg, out: &str) {
                 // Elimination: an algorithm far behind its shape's best is not timed again.
                 for i in 0..m {
                     let first = |a: usize| ns[(i * na + a) * cfg.reps];
-                    let best = (0..na - 1).map(first).filter(|v| v.is_finite()).fold(f64::INFINITY, f64::min);
+                    let best = (0..na - 1)
+                        .map(first)
+                        .filter(|v| v.is_finite())
+                        .fold(f64::INFINITY, f64::min);
                     for a in 0..na - 1 {
-                        keep[i * na + a] = first(a).is_finite() && first(a) <= cfg.elim * best && first(a) < cfg.slow_ns;
+                        keep[i * na + a] = first(a).is_finite()
+                            && first(a) <= cfg.elim * best
+                            && first(a) < cfg.slow_ns;
                     }
                 }
             }
@@ -183,13 +202,32 @@ fn collect(space: &dyn Space, cfg: &Cfg, out: &str) {
         for i in 0..m {
             let row = &mut ns[i * na * cfg.reps..(i + 1) * na * cfg.reps];
             space.settle(row);
-            let cells: Vec<String> = row.iter().map(|v| if v.is_finite() { format!("{v:.3}") } else { "nan".into() }).collect();
-            writeln!(f, "{}\t{}\t{:.6}", space.row(at + i), cells.join("\t"), cost[i] * 1e-9).unwrap();
+            let cells: Vec<String> = row
+                .iter()
+                .map(|v| {
+                    if v.is_finite() {
+                        format!("{v:.3}")
+                    } else {
+                        "nan".into()
+                    }
+                })
+                .collect();
+            writeln!(
+                f,
+                "{}\t{}\t{:.6}",
+                space.row(at + i),
+                cells.join("\t"),
+                cost[i] * 1e-9
+            )
+            .unwrap();
         }
         f.flush().unwrap();
         at = end;
         chunk_no += 1;
-        eprint!("\r  {at}/{n} shapes, {:.0} s", started.elapsed().as_secs_f64());
+        eprint!(
+            "\r  {at}/{n} shapes, {:.0} s",
+            started.elapsed().as_secs_f64()
+        );
     }
     eprintln!();
 }
@@ -198,28 +236,16 @@ type Mul = fn(&[u64], &[u64], &mut [u64]) -> u64;
 
 /// The scratch `kara_level` needs for l x s, or None where a Karatsuba level has no room (3 x 3).
 fn kara_level_scratch(l: usize, s: usize) -> Option<usize> {
-    let half = (l + 1) / 2;
-    if s <= half {
-        let (h, last) = ((s + 1) / 2, l - (l - s + 1) / s * s);
-        Some((2 * s + 2 * h + 1 + find_karatsuba_scratch(h + 1, h + 1)).max(last + s - 1 + find_karatsuba_scratch(last, s)))
-    } else if l + s - 1 >= 2 * half + 2 {
-        Some(2 * half + 1 + find_karatsuba_scratch(half + 1, half + 1).max(find_karatsuba_scratch(l - half, s - half)))
-    } else {
-        None
-    }
+    (l >= 4).then(|| karatsuba_level_scratch(l, s))
 }
 
 /// One Karatsuba level at l x s whatever `mul.kara` says of the shape, its sub-products by the
 /// table: `karatsuba_entry_dyn` asks the table about its own shape first, so inside the table's
 /// schoolbook region it would time schoolbook.
 fn kara_level(long: &[u64], short: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
-    let half = (long.len() + 1) / 2;
-    if short.len() <= half {
-        chunking_karatsuba(long, short, out, scratch)
-    } else {
-        let (cross, rest) = scratch.split_at_mut(2 * half + 1);
-        karatsuba_core(long, short, half, out, cross, rest)
-    }
+    let (split, cross) = karatsuba_split(long.len(), short.len());
+    let (cross, rest) = scratch.split_at_mut(cross);
+    karatsuba_core(long, short, split, out, cross, rest)
 }
 
 /// `mul_dyn` over (l, s): schoolbook, a Karatsuba level, the transform the shape may take (the
@@ -277,12 +303,23 @@ impl Space for MulSpace {
         let (l, s) = self.shapes[i];
         let fs: [Mul; 4] = [mul_buf, mul_buf, Self::transform(l, s), mul_dyn];
         for (alg, f) in fs.into_iter().enumerate().filter(|&(a, _)| keep[a]) {
-            let (a, b, mut o) = (pad(l, l as u64 * 53, rep), pad(s, s as u64 * 59, rep), pad(l + s - 1, 19, rep));
+            let (a, b, mut o) = (
+                pad(l, l as u64 * 53, rep),
+                pad(s, s as u64 * 59, rep),
+                pad(l + s - 1, 19, rep),
+            );
             let run: Box<dyn FnMut()> = if alg == 1 {
-                let Some(size) = kara_level_scratch(l, s) else { continue };
+                let Some(size) = kara_level_scratch(l, s) else {
+                    continue;
+                };
                 let mut scratch = pad(size, 29, rep);
                 Box::new(move || {
-                    black_box(kara_level(black_box(&a), black_box(&b), &mut o, &mut scratch));
+                    black_box(kara_level(
+                        black_box(&a),
+                        black_box(&b),
+                        &mut o,
+                        &mut scratch,
+                    ));
                 })
             } else {
                 Box::new(move || {
@@ -310,7 +347,10 @@ impl DivSpace {
     fn new(from: usize, n: usize, max: f64) -> Self {
         let leaf = k::div::bz();
         let mut shapes: Vec<(bool, usize, usize)> = Vec::new();
-        for (j, (q, d)) in scatter(from, n, (2.0, max), (1.0, max)).into_iter().enumerate() {
+        for (j, (q, d)) in scatter(from, n, (2.0, max), (1.0, max))
+            .into_iter()
+            .enumerate()
+        {
             let (rem, q, d) = (j % 2 == 1, q.round() as usize, d.round() as usize);
             let choice = DIV_ALGS[1..].iter().any(|&a| dyn_div_can(a, q, d, leaf));
             if choice && !shapes.contains(&(rem, q, d)) {
@@ -354,11 +394,17 @@ impl Space for DivSpace {
         let (rem, q, d) = self.shapes[i];
         // 0-2: the algorithm forced; 3: the numerator's copy (the harness); 4: the entry.
         for alg in 0..5 {
-            if (alg < 3 && (!keep[alg] || !dyn_div_can(DIV_ALGS[alg], q, d, self.leaf))) || (alg == 3 && !rem) {
+            if (alg < 3 && (!keep[alg] || !dyn_div_can(DIV_ALGS[alg], q, d, self.leaf)))
+                || (alg == 3 && !rem)
+            {
                 continue;
             }
             let dv = placed_divisor(d, rep);
-            let (n0, mut n, mut quo) = (numerator(q, d, rep), numerator(q, d, rep), pad(q - 1, 7, rep));
+            let (n0, mut n, mut quo) = (
+                numerator(q, d, rep),
+                numerator(q, d, rep),
+                pad(q - 1, 7, rep),
+            );
             let run: Box<dyn FnMut()> = match alg {
                 3 => Box::new(move || {
                     n.copy_from_slice(&n0);
@@ -379,7 +425,11 @@ impl Space for DivSpace {
                             n.copy_from_slice(&n0);
                         }
                         let r = division_preflight(&n, &dv, &mut quo).expect("a nonempty request");
-                        let top = if rem { div_rem_prepared_dyn(&mut n, &dv, &mut quo, r, a) } else { div_prepared_dyn(&n, &dv, &mut quo, r, a) };
+                        let top = if rem {
+                            div_rem_prepared_dyn(&mut n, &dv, &mut quo, r, a)
+                        } else {
+                            div_prepared_dyn(&n, &dv, &mut quo, r, a)
+                        };
                         black_box(top);
                     })
                 }
@@ -402,11 +452,15 @@ impl Space for DivSpace {
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 fn num<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
-    flag(args, name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("bad {name}")))
+    flag(args, name).map_or(default, |v| {
+        v.parse().unwrap_or_else(|_| panic!("bad {name}"))
+    })
 }
 
 // The efficiency cores: macOS confines a background-QoS thread to them.
@@ -427,11 +481,19 @@ fn prefer_slow_cores() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "nn_collect mul|div --out FILE [--n N] [--reps 3] [--from 0] [--cores fast|slow] [--elim 4] [--batch-us 250]";
-    let Some(cmd) = args.first() else { panic!("{usage}") };
+    let Some(cmd) = args.first() else {
+        panic!("{usage}")
+    };
     let out = flag(&args, "--out").unwrap_or_else(|| panic!("{usage}"));
     let slow = flag(&args, "--cores").is_some_and(|c| c == "slow");
-    let cores: fn() = if slow { prefer_slow_cores } else { prefer_fast_cores };
-    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(64 << 20).start_handler(move |_| cores());
+    let cores: fn() = if slow {
+        prefer_slow_cores
+    } else {
+        prefer_fast_cores
+    };
+    let mut pool = rayon::ThreadPoolBuilder::new()
+        .stack_size(64 << 20)
+        .start_handler(move |_| cores());
     if slow {
         // The M1's four efficiency cores.
         pool = pool.num_threads(num(&args, "--threads", 4));
@@ -451,7 +513,13 @@ fn main() {
     let from = num(&args, "--from", 0usize);
     match cmd.as_str() {
         "mul" => {
-            let space = MulSpace::new(from, num(&args, "--n", 5000), num(&args, "--smax", 12000.0), num(&args, "--rmax", 32.0), num(&args, "--lmax", 200_000));
+            let space = MulSpace::new(
+                from,
+                num(&args, "--n", 5000),
+                num(&args, "--smax", 12000.0),
+                num(&args, "--rmax", 32.0),
+                num(&args, "--lmax", 200_000),
+            );
             eprintln!("mul: {} shapes", space.shapes.len());
             collect(&space, &cfg, &out);
         }

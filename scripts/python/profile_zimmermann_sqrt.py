@@ -27,7 +27,7 @@ def phase(frames, symbol):
         (("rustfft", "fft_", "sqr_recombine", "scale_and_round", "decompose", "recombine"), "FFT kernels (shared)"),
         (("ntt", "mont", "mul_reduce", "shuffle"), "NTT kernels (shared)"),
         (("mul_asm", "mul_elem", "mul_buf", "mul_prim", "karatsuba", "hi_mul", "mid_mul"), "multiplication kernels (shared)"),
-        (("add_buf", "sub_buf", "add_asm", "sub_asm", "inc_asm", "dec_asm", "add_prim", "sub_prim", "inc_buf", "dec_buf"), "limb addition/subtraction (shared)"),
+        (("add_buf", "sub_buf", "add_asm", "sub_asm", "carry_asm", "add_prim", "sub_prim", "inc_buf", "dec_buf"), "limb addition/subtraction (shared)"),
         (("shl_", "shr_"), "limb shifts (shared)"),
         (("cmp_buf", "buf_len", "eq_buf"), "comparison/trimming (shared)"),
         (("DynScratch", "SCRATCH_POOL", "RefCell", "alloc::alloc", "__rust_alloc", "__rust_dealloc", "_int_malloc", "malloc", "free"), "scratch/allocation"),

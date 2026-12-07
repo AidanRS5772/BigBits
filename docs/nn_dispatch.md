@@ -67,7 +67,8 @@ Two things the collection had to get right:
 
 - **A forced Karatsuba must force.** `karatsuba_entry_dyn` asks `mul.kara` about its own shape
   first, so inside the table's schoolbook region it times schoolbook. The collector calls
-  `karatsuba_core` or `chunking_karatsuba`: one level, its sub-products by the table.
+  `karatsuba_core` at `karatsuba_split`'s split (`karatsuba_core` or `chunking_karatsuba` when
+  these timings were taken): one level, its sub-products by the table.
 - **A hopeless algorithm is charged, not hidden.** One the series tuner did not time (50 times
   the best) is charged 50 times the best, and stays a pick the network can make.
 

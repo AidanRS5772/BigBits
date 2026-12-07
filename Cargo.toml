@@ -68,6 +68,11 @@ harness = false
 required-features = ["std"]
 
 [[bench]]
+name = "toom3_profile"
+harness = false
+required-features = ["std"]
+
+[[bench]]
 name = "tuning_bias"
 harness = false
 required-features = ["std"]
