@@ -214,6 +214,60 @@ fn test_split_buf_mut_past_end_panics() {
     split_buf_mut(&mut buf, [2, 3]);
 }
 
+// ─── add_buf, sub_buf at every length ───────────────────────────────────────
+
+// Against a limb loop at every length to 40: each head of the asm's 4-limb blocks (both
+// architectures) under up to nine blocks, lhs as long as rhs or up to two limbs longer (carry_asm
+// past rhs's end, over limbs that carry or borrow on), with carries and borrows that run the whole
+// length.
+#[test]
+fn test_add_buf_sub_buf_every_length() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0xadd5_0b);
+    let reference = |x: &[u64], y: &[u64], add: bool| {
+        let mut c = false;
+        let v: Vec<u64> = (0..x.len())
+            .map(|i| {
+                let yi = y.get(i).copied().unwrap_or(0);
+                let (s, o1) = if add { x[i].overflowing_add(yi) } else { x[i].overflowing_sub(yi) };
+                let (s, o2) = if add { s.overflowing_add(c as u64) } else { s.overflowing_sub(c as u64) };
+                c = o1 | o2;
+                s
+            })
+            .collect();
+        (v, c)
+    };
+    for m in 1..=40 {
+        let mut one = vec![0; m];
+        one[0] = 1;
+        let r = rand_vec(m, m as u64 * 41 + 3);
+        let mut neg_r = r.clone();
+        twos_comp(&mut neg_r);
+        let mut pairs = vec![
+            (vec![u64::MAX; m], one.clone()),
+            (vec![0; m], one),
+            (r.clone(), neg_r),
+            (r.clone(), r),
+            (vec![u64::MAX; m], vec![u64::MAX; m]),
+        ];
+        for seed in 0..6u64 {
+            pairs.push((structured_vec(m, &mut rng), structured_vec(m, &mut rng)));
+            pairs.push((rand_vec(m, seed * 7 + m as u64), rand_vec(m, seed * 11 + m as u64 + 1)));
+        }
+        for (x, y) in pairs {
+            for extra in 0..=2 {
+                for add in [true, false] {
+                    let mut lhs = x.clone();
+                    lhs.resize(m + extra, if add { u64::MAX } else { 0 });
+                    let want = reference(&lhs, &y, add);
+                    let c = if add { add_buf(&mut lhs, &y) } else { sub_buf(&mut lhs, &y) };
+                    assert_eq!((lhs, c), want, "m {m} extra {extra} add {add} x {x:x?} y {y:x?}");
+                }
+            }
+        }
+    }
+}
+
 // ─── add_into, sub_into ─────────────────────────────────────────────────────
 
 // Against a copy then add_buf / sub_buf: y as long as x and shorter, carries and borrows that run

@@ -175,165 +175,142 @@ pub fn lsb(val: u64, sh: i32) -> u64 {
     }
 }
 
-// dst[..len] = lhs[..len] + rhs[..len], returning the carry out.
-// SAFETY: dst, lhs, rhs must be valid for len limbs; dst may equal lhs or rhs (every limb is
-// loaded before its store) but must not otherwise overlap them.
+// x86-64's add and sub, one template: 4 limbs a block, counted in rcx, then a limb at a time (mov,
+// lea, dec and jrcxz leave CF alone, so it runs through). CF clear is nothing owed for adc and sbb
+// alike, and the CF it returns is the carry or the borrow out. Any len, 0 included.
+#[cfg(target_arch = "x86_64")]
+macro_rules! aors_x86 {
+    ($op:literal, $d:expr, $l:expr, $r:expr, $len:expr) => {{
+        let c: u8;
+        asm!(
+            "clc",
+            "jrcxz 3f",
+            "2:",
+            "mov {t0}, [{l}]",
+            concat!($op, " {t0}, [{r}]"),
+            "mov [{d}], {t0}",
+            "mov {t1}, [{l} + 8]",
+            concat!($op, " {t1}, [{r} + 8]"),
+            "mov [{d} + 8], {t1}",
+            "mov {t0}, [{l} + 16]",
+            concat!($op, " {t0}, [{r} + 16]"),
+            "mov [{d} + 16], {t0}",
+            "mov {t1}, [{l} + 24]",
+            concat!($op, " {t1}, [{r} + 24]"),
+            "mov [{d} + 24], {t1}",
+            "lea {l}, [{l} + 32]",
+            "lea {r}, [{r} + 32]",
+            "lea {d}, [{d} + 32]",
+            "dec rcx",
+            "jnz 2b",
+            "3:",
+            "mov rcx, {rem}",
+            "jrcxz 5f",
+            "4:",
+            "mov {t0}, [{l}]",
+            concat!($op, " {t0}, [{r}]"),
+            "mov [{d}], {t0}",
+            "lea {l}, [{l} + 8]",
+            "lea {r}, [{r} + 8]",
+            "lea {d}, [{d} + 8]",
+            "dec rcx",
+            "jnz 4b",
+            "5:",
+            "setc {c}",
+            d = inout(reg) $d => _,
+            l = inout(reg) $l => _,
+            r = inout(reg) $r => _,
+            inout("rcx") $len >> 2 => _,
+            rem = in(reg) $len & 3,
+            c = lateout(reg_byte) c,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            options(nostack),
+        );
+        c != 0
+    }};
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 unsafe fn add_asm_x86(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
-    let carry: u8;
-    asm!(
-        "clc",
-        "jrcxz 3f",
-        "2:",
-        "mov {t0}, [{l}]",
-        "adc {t0}, [{r}]",
-        "mov [{d}], {t0}",
-        "mov {t1}, [{l} + 8]",
-        "adc {t1}, [{r} + 8]",
-        "mov [{d} + 8], {t1}",
-        "mov {t0}, [{l} + 16]",
-        "adc {t0}, [{r} + 16]",
-        "mov [{d} + 16], {t0}",
-        "mov {t1}, [{l} + 24]",
-        "adc {t1}, [{r} + 24]",
-        "mov [{d} + 24], {t1}",
-        "lea {l}, [{l} + 32]",
-        "lea {r}, [{r} + 32]",
-        "lea {d}, [{d} + 32]",
-        "dec rcx",
-        "jnz 2b",
-        "3:",
-        "mov rcx, {rem}",
-        "jrcxz 5f",
-        "4:",
-        "mov {t0}, [{l}]",
-        "adc {t0}, [{r}]",
-        "mov [{d}], {t0}",
-        "lea {l}, [{l} + 8]",
-        "lea {r}, [{r} + 8]",
-        "lea {d}, [{d} + 8]",
-        "dec rcx",
-        "jnz 4b",
-        "5:",
-        "setc {c}",
-        d = inout(reg) dst => _,
-        l = inout(reg) lhs => _,
-        r = inout(reg) rhs => _,
-        inout("rcx") len >> 2 => _,
-        rem = in(reg) len & 3,
-        c = lateout(reg_byte) carry,
-        t0 = out(reg) _,
-        t1 = out(reg) _,
-        options(nostack),
-    );
-    carry != 0
+    aors_x86!("adc", dst, lhs, rhs, len)
 }
 
-// dst[..len] = lhs[..len] - rhs[..len], returning the borrow out.
-// SAFETY: same aliasing and validity contract as add_asm_x86.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 unsafe fn sub_asm_x86(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
-    let borrow: u8;
-    asm!(
-        "clc",
-        "jrcxz 3f",
-        "2:",
-        "mov {t0}, [{l}]",
-        "sbb {t0}, [{r}]",
-        "mov [{d}], {t0}",
-        "mov {t1}, [{l} + 8]",
-        "sbb {t1}, [{r} + 8]",
-        "mov [{d} + 8], {t1}",
-        "mov {t0}, [{l} + 16]",
-        "sbb {t0}, [{r} + 16]",
-        "mov [{d} + 16], {t0}",
-        "mov {t1}, [{l} + 24]",
-        "sbb {t1}, [{r} + 24]",
-        "mov [{d} + 24], {t1}",
-        "lea {l}, [{l} + 32]",
-        "lea {r}, [{r} + 32]",
-        "lea {d}, [{d} + 32]",
-        "dec rcx",
-        "jnz 2b",
-        "3:",
-        "mov rcx, {rem}",
-        "jrcxz 5f",
-        "4:",
-        "mov {t0}, [{l}]",
-        "sbb {t0}, [{r}]",
-        "mov [{d}], {t0}",
-        "lea {l}, [{l} + 8]",
-        "lea {r}, [{r} + 8]",
-        "lea {d}, [{d} + 8]",
-        "dec rcx",
-        "jnz 4b",
-        "5:",
-        "setc {c}",
-        d = inout(reg) dst => _,
-        l = inout(reg) lhs => _,
-        r = inout(reg) rhs => _,
-        inout("rcx") len >> 2 => _,
-        rem = in(reg) len & 3,
-        c = lateout(reg_byte) borrow,
-        t0 = out(reg) _,
-        t1 = out(reg) _,
-        options(nostack),
-    );
-    borrow != 0
+    aors_x86!("sbb", dst, lhs, rhs, len)
+}
+
+// aarch64's add and sub, one template: a limb, then a pair, by tbz on len's low bits, then 4 limbs a
+// block by ldp/stp (tbz, cbz, ldp and stp leave the flags alone, so C runs through). $c0 is C
+// before the first limb: 0 for adcs (no carry), 1 for sbcs (no borrow). Any len, 0 included.
+#[cfg(target_arch = "aarch64")]
+macro_rules! aors_aarch {
+    ($op:literal, $c0:expr, $d:expr, $l:expr, $r:expr, $len:expr) => {{
+        let c: u64;
+        asm!(
+            "cmp {c}, #1",
+            "tbz {n}, #0, 2f",
+            "ldr {a0}, [{l}], #8",
+            "ldr {b0}, [{r}], #8",
+            concat!($op, " {a0}, {a0}, {b0}"),
+            "str {a0}, [{d}], #8",
+            "2:",
+            "tbz {n}, #1, 3f",
+            "ldp {a0}, {a1}, [{l}], #16",
+            "ldp {b0}, {b1}, [{r}], #16",
+            concat!($op, " {a0}, {a0}, {b0}"),
+            concat!($op, " {a1}, {a1}, {b1}"),
+            "stp {a0}, {a1}, [{d}], #16",
+            "3:",
+            "lsr {n}, {n}, #2",
+            "cbz {n}, 5f",
+            "4:",
+            "ldp {a0}, {a1}, [{l}], #16",
+            "ldp {a2}, {a3}, [{l}], #16",
+            "ldp {b0}, {b1}, [{r}], #16",
+            "ldp {b2}, {b3}, [{r}], #16",
+            concat!($op, " {a0}, {a0}, {b0}"),
+            concat!($op, " {a1}, {a1}, {b1}"),
+            concat!($op, " {a2}, {a2}, {b2}"),
+            concat!($op, " {a3}, {a3}, {b3}"),
+            "stp {a0}, {a1}, [{d}], #16",
+            "stp {a2}, {a3}, [{d}], #16",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 4b",
+            "5:",
+            "cset {c}, cs",
+            d = inout(reg) $d => _,
+            l = inout(reg) $l => _,
+            r = inout(reg) $r => _,
+            n = inout(reg) $len => _,
+            c = inout(reg) $c0 => c,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            b0 = out(reg) _,
+            b1 = out(reg) _,
+            b2 = out(reg) _,
+            b3 = out(reg) _,
+            options(nostack),
+        );
+        c != $c0
+    }};
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn add_asm_aarch(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
-    let carry: u64;
-    asm!(
-        "adds xzr, xzr, xzr",
-        "2:",
-        "ldr {tmp1}, [{l}], #8",
-        "ldr {tmp2}, [{r}], #8",
-        "adcs {tmp1}, {tmp1}, {tmp2}",
-        "str {tmp1}, [{d}], #8",
-        "sub {len}, {len}, #1",
-        "cbnz {len}, 2b",
-        "cset {c}, cs",
-        d = inout(reg) dst => _,
-        l = inout(reg) lhs => _,
-        r = inout(reg) rhs => _,
-        len = inout(reg) len => _,
-        c = lateout(reg) carry,
-        tmp1 = out(reg) _,
-        tmp2 = out(reg) _,
-        options(nostack)
-    );
-    carry != 0
+    aors_aarch!("adcs", 0u64, dst, lhs, rhs, len)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn sub_asm_aarch(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
-    let carry: u64;
-    asm!(
-        "cmp xzr, xzr",
-        "2:",
-        "ldr {tmp1}, [{l}], #8",
-        "ldr {tmp2}, [{r}], #8",
-        "sbcs {tmp1}, {tmp1}, {tmp2}",
-        "str {tmp1}, [{d}], #8",
-        "sub {len}, {len}, #1",
-        "cbnz {len}, 2b",
-        "cset {c}, cs",
-        d = inout(reg) dst => _,
-        l = inout(reg) lhs => _,
-        r = inout(reg) rhs => _,
-        len = inout(reg) len => _,
-        c = lateout(reg) carry,
-        tmp1 = out(reg) _,
-        tmp2 = out(reg) _,
-        options(nostack)
-    );
-    carry == 0
+    aors_aarch!("sbcs", 1u64, dst, lhs, rhs, len)
 }
 
 // buf[..len] + step in place (len >= 1), carrying while a limb wraps to wrap, and whether the top
@@ -387,6 +364,9 @@ unsafe fn carry_asm_aarch(buf: *mut u64, len: usize, step: u64, wrap: u64) -> bo
     last == wrap
 }
 
+// dst[..len] = lhs[..len] + rhs[..len], and the carry out.
+// SAFETY: dst, lhs, rhs must be valid for len limbs; dst may equal lhs or rhs (each kernel loads
+// every limb before its store) but must not otherwise overlap them.
 #[inline(always)]
 unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -400,6 +380,7 @@ unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -
     }
 }
 
+// dst[..len] = lhs[..len] - rhs[..len], and the borrow out. SAFETY: add_asm's contract.
 #[inline(always)]
 unsafe fn sub_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
     #[cfg(target_arch = "aarch64")]

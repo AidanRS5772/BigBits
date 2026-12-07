@@ -1877,7 +1877,8 @@ an inc and a dec of one limb 0.83, carried through 4 and 64 limbs 0.65 and 0.74.
 either way. End to end, within the noise: `toom/*` 0.973 to 1.009, `kara/*` 0.990 to 1.001. The
 harness's digest did not move. **AArch64 was compiled (release, and without `std`) and its
 disassembly read, but neither run nor timed**: there was no M1 and no emulator. It needs
-`cargo test --lib` there before it is trusted.
+`cargo test --lib` there before it is trusted. (Run and timed on the M1 the same day: the next
+section.)
 
 **Not built: an asm `inc_into`/`dec_into` for `addsub_into`'s tail.** The tail (the carry loop
 past y's end and the copy after it, with libc's memcpy) measured 0.04-0.25% of every product
@@ -1885,7 +1886,67 @@ profiled (`toom/*` above, `kara/600x600`, `800x250`, `2400x1600`). The long tail
 level's sum on an unbalanced shape, up to half the long side; Toom-(3,2)'s b0 + b1) are mostly
 the copy, which memcpy does faster than any carry loop could; the short ones (0 to 2 limbs, in
 the evaluations) cost a call. Left: `add_asm` and `sub_asm` are still two loops that differ by
-`adc` and `sbb` alone, which one template could serve as the rsh1s' does.
+`adc` and `sbb` alone, which one template could serve as the rsh1s' does. (One template on each
+architecture since: the next section.)
+
+### The AArch64 kernels run and timed on the M1; add and sub 4 limbs a block (2026-12-07)
+
+On the user's word, the same day, that the kernels above work and are fast on AArch64. **Run:**
+`cargo test --lib` on the M1 before any change, 685 passed: every AArch64 kernel of the section
+above was right as built.
+
+**Timed** in a scratch harness: verbatim copies of the kernels, each first held to a `u128`
+reference at every length to 70 and past it, three-operand and in place on either operand;
+cycles a limb by a chain of dependent `add`s (3.20 GHz), on mains power. The rsh1s ran 1.03 to
+1.05 cycles a limb from 128 limbs and the ÷3 2.00 from 512, each at its chain's floor (the
+`adcs` chain, 1 a limb; h's `subs` then `sbc`, 2). Inc and dec take about 6.5 cycles an op on
+one limb (the same limb stored and loaded again) and 1.1 a limb carried through 64. Nothing to
+gain there: their cost at short lengths (at 8 limbs, 1.7 cycles a limb for the rsh1s and 2.3 for
+the ÷3) is under any call Toom-3 makes, which hands them 2k + 1 ≥ 135 limbs.
+
+**Add and sub were not at theirs.** `add_asm_aarch` and `sub_asm_aarch` ran a limb a loop: 1.10
+to 1.43 cycles a limb from 32 to 4,096 limbs, 2.7 to 2.9 at 8. They are now one template
+(`aors_aarch`): a limb and then a pair by `tbz` on the length's low bits, then 4 limbs a block by
+`ldp`/`stp`, any length (0 included). A call whose every pointer waits on the last call's carry,
+in cycles a call:
+
+| limbs | 16 | 64 | 128 | 1,024 | 4,096 |
+|---|---|---|---|---|---|
+| a limb a loop | 34 | 87 | 183 | 1,184 | 4,825 |
+| 4 a block | 29 | 79 | 143 | 1,039 | 4,112 |
+
+8 a block tied 4 at every length and holds 12 registers to 4's 8, so 4 was kept: the function is
+inlined at every call. `#[inline]` stays: `#[inline(never)]`, as x86-64's has, read 0.2 to 0.5%
+slower end to end. With only one operand's address waiting on the carry, the in-place timings
+read erratic bumps (24 limbs: 43 cycles for 34), the next call's loads of x running ahead of the
+last call's stores to it; every pointer tied, they went.
+
+End to end (`toom3_profile time`: the tree before, the change inlined and out of line, alternated
+over four rounds; minimum a case, paired ratios within about 1%): `toom/*` 0.924 to 0.962,
+`kara/*` 0.923 to 0.958, `static/*` 0.926 to 0.952; the items of the kernels not changed (the
+control) 0.97 to 1.01. The digest did not move (0x7fdd3dd1bb93c5bf). Every path through
+`add_buf`, `sub_buf`, `add_into` and `sub_into` takes the new loop, dynamic and static; nothing
+was retuned for it (Karatsuba's fits and `mul.kara` were stale already: "Karatsuba's unbalanced
+products by its own recursion"). `test_add_buf_sub_buf_every_length` holds both architectures'
+loops to a limb loop at every length to 40; a fault planted in the one-limb head failed it at
+its first case.
+
+**One template on each architecture** (the user's word the same day: macros on both or on
+neither). x86-64's add and sub are `aors_x86`, as the rsh1s and the ÷3 are a template on each.
+Its code for `add_asm_x86` and `sub_asm_x86` (`--emit asm` for x86_64-apple-darwin, before and
+after) is the same instruction for instruction, so the i7's timings stand. `aors_aarch` then took
+its siblings' convention: `$c0`, C's value for nothing owed, set by `cmp {c}, #1`, and the macro
+returns `c != $c0`. That is a `mov` of the constant more at entry than the `adds xzr` / `subs
+xzr` it replaced, and was not timed again. The contract both share (dst may be lhs or rhs) is on
+`add_asm` and `sub_asm`.
+
+**Measured, not built: two carry chains.** NZCV is renamed, so a chain whose C is kept (`cset`)
+and restored (`cmp c, #1`) around 4-limb chunks of another runs beside it. The low and high
+halves so interleaved, then the low half's carry carried into the high half: 916 cycles a call at
+1,024 limbs for 1,039 (0.87 cycles a limb), 12% fewer from 48 limbs, more at 32. It needs that
+fix-up, a split for every length and a floor. Its end-to-end worth was not measured: from the
+4-limb block's (15 to 25% fewer cycles in the loops, 4 to 8% off a product), perhaps 2 to 3%.
+For the user's word.
 
 ## Lessons
 

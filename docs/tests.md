@@ -52,9 +52,12 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 ## Files
 
 **`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, `split_buf`,
-`split_buf_mut` and `safe_split_buf` against slicing by their sizes; `add_into` and `sub_into`
-against a copy then `add_buf` / `sub_buf`, with y shorter and carries past its end; `add_rsh1`,
-`sub_rsh1` and `rsub_rsh1` against `add_buf` / `sub_buf` then `shr_buf` at every length to 40, so
+`split_buf_mut` and `safe_split_buf` against slicing by their sizes; `add_buf` and `sub_buf` against
+a limb loop at every length to 40, so each head of the asm's 4-limb blocks (both architectures)
+under up to nine blocks, lhs up to two limbs longer, with carries and borrows that run the whole
+length (`test_add_buf_sub_buf_every_length`); `add_into` and `sub_into` against a copy then
+`add_buf` / `sub_buf`, with y shorter and carries past its end; `add_rsh1`, `sub_rsh1` and
+`rsub_rsh1` against `add_buf` / `sub_buf` then `shr_buf` at every length to 40, so
 each remainder of the asm kernels' blocks (8 limbs on x86-64, 4 on AArch64) with up to four blocks;
 `inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
 the residues mod B^m − 1 against division by the all-ones divisor. `test_plog2_and_octave`: a

@@ -191,7 +191,8 @@ harnesses still run in a worktree at `faa9971`.
   take the AGM by the one-thread rule (`ln_agm_serial`).
 - **`consts/`** — ln 2 and π: compile-time tables to 1024 limbs, a growable cache past them.
 - **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1;
-  its limb loops are asm, Toom-3's rsh1s and exact ÷3 among them, inc and dec one loop (`carry_asm`).
+  its limb loops are asm, Toom-3's rsh1s and exact ÷3 among them, inc and dec one loop (`carry_asm`),
+  add and sub one template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a block).
 - **`fmath.rs`** — the float functions `core` lacks (`ln`, `log2`, `powf`, `sqrt`, `floor`,
   `ceil`, `round`), on `core` alone, each held to `std`'s by `test_fmath.rs`. `sqrt` and the
   rounding give `std`'s bits. `log2`, `ln` and `powf` are **quick, good to 16 bits, and use
@@ -380,10 +381,6 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   hand-off and not by its arithmetic: for the x86 tune. Not built for a target with no operating
   system, and not checked on the M1 (`docs/tuning_implementation.md`, "Static code without
   std").
-- **The AArch64 asm in `utils.rs` has been compiled but never run** (2026-12-07): the rsh1s, the
-  exact ÷3 and inc/dec's one loop, and the three-operand `add_asm_aarch`/`sub_asm_aarch` of
-  2026-12-06. Run `cargo test --lib` on the M1 before trusting an aarch64 build
-  (`docs/tuning_implementation.md`, "Toom-3's limb kernels in asm").
 - **The static number types are wrong past N = 1 in several operators** (found 2026-12-03 by
   `tests/no_std.rs`; older than the `no_std` work, not fixed: the test they should pass is its
   ignored `number_types_products_sums_and_parsing`). `UBitIntStatic` and `BitIntStatic` `*`,
