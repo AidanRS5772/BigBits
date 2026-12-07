@@ -410,9 +410,13 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   and network over shapes that reach Karatsuba were measured on the kernel that went. An
   unbalanced product's scratch is about s·log2(l/s) + 2s (chunking's about 4s), and its
   sizing covers the need on the default table and the M1's since 2026-12-05 (a few dozen limbs
-  past it), so the scratch-short fallback is reached only by a static entry's operands past N or
-  by another table (`docs/mul.md`, "Karatsuba"; `docs/tuning_implementation.md`, "Karatsuba's
-  unbalanced products by its own recursion" and "Karatsuba's scratch sizing").
+  past it). **`karatsuba_mul` has no scratch-short fallback since 2026-12-07**: a static entry's
+  operands past N, or a table the sizing misjudges, panic there, so not every valid `mul.kara`
+  is correct (`random_knobs` was seen failing on it). `docs/mul.md`, "Karatsuba";
+  `docs/tuning_implementation.md`, "Karatsuba's unbalanced products by its own recursion",
+  "Karatsuba's scratch sizing" and "Karatsuba's scratch-short fallback removed". The square
+  (`karatsuba_sqr_core`) takes the product's balanced split since 2026-12-07 ("Karatsuba's
+  square in line with the product").
 - **The NTT is the crate's second API since 2026-12-03, and nothing was retuned for it.**
   Every value measured through the first NTT is stale until the retune at the end (the user's
   word of 2026-12-02 on retunes): `mul`'s static NTT cutoffs and the FFT/NTT boundary's

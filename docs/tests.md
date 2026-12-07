@@ -381,12 +381,18 @@ boundary finders for algorithm transitions.
   halving a longer one lands on, with all-ones and structured operands, into an exact output
   and wider ones. It fails if a Karatsuba level is taken a limb past half, or if the unbalanced
   cut returns its top limb from an output that should hold it. The static entry's scratch exactly
-  what an unbalanced shape asks, and a limb or two short of it, is
-  `test_karatsuba_static_unbalanced_scratch_fallback` (at the default table only). The sizing
-  itself is `test_karatsuba_scratch_covers_need`: `find_karatsuba_scratch` at every shape to 260
-  limbs, both orders, at least what a walk over every product a level can make takes, under the
-  live table. It fails if a schoolbook stand-in reserves nothing (55 limbs short at 107 × 55 on
-  the default table).
+  what an unbalanced shape asks is `test_karatsuba_static_unbalanced_scratch_exact` (at the
+  default table only; its cases a limb or two short went with `karatsuba_mul`'s scratch-short
+  fallback, 2026-12-07). The sizing itself is `test_karatsuba_scratch_covers_need`:
+  `find_karatsuba_scratch` at every shape to 260 limbs, both orders, at least what a walk over
+  every product a level can make takes, under the live table. It fails if a schoolbook stand-in
+  reserves nothing (55 limbs short at 107 × 55 on the default table).
+- *Karatsuba's square* (`test_karatsuba_sqr_split_shapes`): both square entries at every length
+  from 4 to 40, around the live `mul.karatsuba_sqr` and around twice it, on all-ones operands,
+  zero and all-ones halves, and structured ones, into an exact output and wider ones that start
+  as garbage. It fails if the cross term is taken at a split it does not fit (the ceiling split
+  panicked at 5), if a sum starts from the shorter half, or if part of the output is left
+  unwritten now that nothing zeroes it.
 - *Toom-3* (`test_toom_3_*`), against schoolbook through both entries at a forced cut, into an
   exact output and wider ones that start as garbage, the static entry on exactly the scratch
   `find_toom_3_scratch_at` asks (debug-filled, so a short sizing panics and a limb read before it

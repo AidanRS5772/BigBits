@@ -2047,12 +2047,12 @@ fn test_ntt_sqr_dyn_twiddle_cache_order() {
 
 // ─── Section 8: sqr_dyn / sqr_vec Dispatch Sanity ───────────────────────────
 // Dyn sqr dispatch: School → FFT → NTT (no karatsuba in dyn path).
-// karatsuba_sqr_entry_dyn takes one Karatsuba level at any length from 6, with
+// karatsuba_sqr_entry_dyn takes one Karatsuba level at any length from 4, with
 // leaves dispatched at mul.karatsuba_sqr, so it is exact on both sides of it.
 #[test]
 fn test_karatsuba_sqr_entry_dyn() {
     let k = k::mul::karatsuba_sqr();
-    for (i, &n) in [6, 7, 8, 9, 15, 16, k - 1, k, k + 1, 2 * k + 1, 2 * k + 2, 4 * k + 3]
+    for (i, &n) in [4, 5, 6, 7, 8, 9, 15, 16, k - 1, k, k + 1, 2 * k + 1, 2 * k + 2, 4 * k + 3]
         .iter()
         .enumerate()
     {
@@ -2070,6 +2070,53 @@ fn test_karatsuba_sqr_entry_dyn() {
             );
         }
     }
+}
+
+// karatsuba_sqr_core splits at n / 2 (karatsuba_split(n, n)): the high half is the longer at an
+// odd n, the cross term fits out[split..] of an exact output from n = 4, and nothing zeroes out
+// first, so z0 and z2 must cover it. Both entries at every length to 40 (at the ceiling split
+// before 2026-12-07 the cross term did not fit at 3 and 5), around the live cutoff (the top
+// level's halves straddle it) and twice it (its cross square does), on all-ones operands (the
+// sum carries, the middle term at its most), halves of zeros and ones, and structured ones, into
+// an exact output and wider ones that start as garbage (which hold the limb the exact one
+// returns).
+#[test]
+fn test_karatsuba_sqr_split_shapes() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(91_000);
+    let k = k::mul::karatsuba_sqr();
+    let mut sizes: Vec<usize> = (4..=40).chain(k - 2..=k + 3).chain(2 * k - 4..=2 * k + 5).chain([4 * k + 1, 4 * k + 2]).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    let mut trials = 0usize;
+    for n in sizes.into_iter().filter(|&n| n >= 4 && 2 * n + 3 <= 1024) {
+        let (lo, hi) = (n / 2, n - n / 2);
+        let mut operands = vec![
+            vec![u64::MAX; n],
+            [vec![0; lo], vec![u64::MAX; hi]].concat(),
+            [vec![u64::MAX; lo], vec![0; hi - 1], vec![1]].concat(),
+        ];
+        operands.extend((0..3).map(|_| super::structured_vec(n, &mut rng)));
+        for a in &operands {
+            let (exp_buf, exp_carry) = sqr_ref_parts(a);
+            for extra in [0usize, 1, 3] {
+                let (mut want, mut want_carry) = (exp_buf.clone(), exp_carry);
+                if extra > 0 {
+                    want.push(exp_carry);
+                    want.resize(2 * n - 1 + extra, 0);
+                    want_carry = 0;
+                }
+                let mut out = vec![0xdead_beef_u64; 2 * n - 1 + extra];
+                let c = karatsuba_sqr_entry_dyn(a, &mut out);
+                assert_eq_result(&out, c, &want, want_carry, &format!("karatsuba_sqr_entry_dyn n={n} extra={extra}"));
+                out.fill(0xdead_beef);
+                let c = karatsuba_sqr_entry_static::<1024>(a, &mut out);
+                assert_eq_result(&out, c, &want, want_carry, &format!("karatsuba_sqr_entry_static n={n} extra={extra}"));
+                trials += 1;
+            }
+        }
+    }
+    assert!(trials > 600, "sweep should exercise many shapes, got {trials}");
 }
 
 // Dyn sqr dispatch: School → Karatsuba → FFT → NTT.
@@ -3624,8 +3671,11 @@ fn test_karatsuba_static_fallback_scratch() {
     at!(sqr_at, cap, n);
 }
 
+// karatsuba_mul has no scratch-short fallback (2026-12-07): a scratch short of the need panics, so
+// what is left here is a static guard of exactly the need on an unbalanced shape. The two cases
+// a limb or two short (127 x 64 at N = 64, 197 x 64 at N = 81) went with the fallback.
 #[test]
-fn test_karatsuba_static_unbalanced_scratch_fallback() {
+fn test_karatsuba_static_unbalanced_scratch_exact() {
     fn check<const N: usize>(l: usize, s: usize, seed: u64, label: &str) {
         assert!(s <= l / 2 + 1, "case must cut the long side alone");
         assert!(!is_school(l, s), "case must not use schoolbook");
@@ -3648,17 +3698,9 @@ fn test_karatsuba_static_unbalanced_scratch_fallback() {
     }
 
     // karatsuba_entry_static::<N> has 2 N limbs of scratch, under what find_karatsuba_scratch asks
-    // (168, 164 and 216 here) and capped there. Exactly the need: no level runs short.
+    // (168 here) and capped there. Exactly the need: no level runs short.
     assert_eq!(karatsuba_need(134, 64), 132);
     check::<66>(134, 64, 12_000, "static unbalanced, scratch exact");
-
-    // Cut at s (s = l / 2 + 1), a limb short: the 64 x 64 level under the cut takes schoolbook.
-    assert_eq!(karatsuba_need(127, 64), 129);
-    check::<64>(127, 64, 12_100, "static unbalanced, cut at s, scratch short");
-
-    // A cut over Karatsuba levels, two limbs short.
-    assert_eq!(karatsuba_need(197, 64), 164);
-    check::<81>(197, 64, 12_200, "static unbalanced, cut over Karatsuba levels, scratch short");
 }
 
 // The most scratch any operands take in karatsuba_mul under the live `mul.kara`: every product a
@@ -3682,8 +3724,8 @@ fn karatsuba_need(a: usize, b: usize) -> usize {
 // find_karatsuba_scratch covers what any operands take under the live `mul.kara`, at every shape
 // to 260 limbs in both orders. Until 2026-12-05 a schoolbook stand-in reserved nothing, which fell
 // 55 limbs short at 107 x 55 on the default table, where 54 x 54 is Karatsuba and 55 x 54 is not.
-// A table this fails is still correct (karatsuba_mul takes schoolbook where scratch runs short),
-// only slower there.
+// A table this fails panics where its scratch runs short: karatsuba_mul has no scratch-short
+// fallback since 2026-12-07.
 #[test]
 fn test_karatsuba_scratch_covers_need() {
     let mut kara = 0;

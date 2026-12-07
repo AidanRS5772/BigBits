@@ -14,7 +14,7 @@ use crate::utils::fmath::{Own, Std};
 use crate::utils::mul::{
     chunking_karatsuba_cost, karatsuba_entry_static, karatsuba_sqr_entry_static, ntt_entry_static, ntt_sqr_entry_static, fft_entry,
     fft_mul_size, fft_sqr_entry, fft_transform_work, karatsuba_cost,
-    karatsuba_entry_dyn, karatsuba_sqr_core, karatsuba_sqr_entry_dyn, mul_buf, school_at, sqr_buf,
+    karatsuba_entry_dyn, karatsuba_split, karatsuba_sqr_core, karatsuba_sqr_entry_dyn, mul_buf, school_at, sqr_buf,
 };
 use std::hint::black_box;
 
@@ -165,10 +165,10 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         sizes
             .iter()
             .flat_map(|&n| {
-                let h = n.div_ceil(2);
+                let (h, cross_len) = karatsuba_split(n, n);
                 let (a, a2) = (pad(n, n as u64 * 47, pass), pad(n, n as u64 * 47, pass));
                 let (mut o, mut o2) = (pad(2 * n - 1, 25, pass), pad(2 * n - 1, 27, pass));
-                let (mut cross, mut scratch) = (pad(2 * h + 1, 29, pass), pad(8, 31, pass));
+                let (mut cross, mut scratch) = (pad(cross_len, 29, pass), pad(8, 31, pass));
                 [
                     Probe::new("sqr_buf", move || {
                         black_box(sqr_buf(black_box(&a), &mut o));

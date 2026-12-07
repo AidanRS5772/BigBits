@@ -100,8 +100,14 @@ series' equations and the batch's prices; it went with them on 2026-12-01 (`mul`
 `mul.kara` on the M1: Karatsuba from 44 limbs for squares and 49 at l = 4s; every row from s = 61
 is Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` boundary. A preset
 replaces it, so **tests must find boundaries with `is_school`, never from default values**.
-`karatsuba_mul` falls back to schoolbook where its scratch is too short (a static entry's operands
-past N, or a table the sizing misjudges: below), so any valid table is correct. `mul.chunking_karatsuba` and `mul.karatsuba` only scale `mul_work` now (the static series
+`karatsuba_mul` has no fallback where its scratch is too short (since `c73c96d`, 2026-12-07; it
+took schoolbook there before): it cuts its cross buffer from the scratch unchecked, and a scratch
+short of the need panics. Within contract that is not reached on the default table or the M1's
+(the sizing covers every shape to l = 3000 on both, and a static entry's guard of 2N every
+product that fits N: below). A static entry's operands past N, or a table the sizing misjudges,
+can reach it, so a valid table is no longer correct for certain: `random_knobs` was seen failing
+on that panic in the profiling passes of 2026-12-05 and 06 (not rerun since).
+`mul.chunking_karatsuba` and `mul.karatsuba` only scale `mul_work` now (the static series
 model's product count); `mul.karatsuba` ≥ 3 keeps 3 × 3 on schoolbook, as a Karatsuba level's cross
 product there is 3 × 3 again.
 
@@ -112,8 +118,8 @@ approximate, like every static decision.
 **Squares.** `sqr_dyn`: `sqr_buf` (≤ `mul.karatsuba_sqr`) → `karatsuba_sqr_entry_dyn`
 (≤ `mul.fft_sqr`) → FFT (≤ `FFT_SQR_16BIT_CUTOFF`, 65533 operand limbs) → NTT. `sqr_static`: school →
 Karatsuba (≤ `mul.static_ntt_sqr`) → NTT. A square has one input, so its crossovers are sweeps. Both
-Karatsuba square entries take one level at any length from 6: at 3 and 5 `karatsuba_sqr_core`'s
-cross term doesn't fit `out[half..]`.
+Karatsuba square entries take one level at any length from 4: at 3 `karatsuba_sqr_core`'s cross
+term doesn't fit `out[split..]` (Karatsuba, below).
 
 **High products.** `hi_mul_buf` runs its columns kernel up to `mul.hi_mul_row` limbs of window and
 its rows kernel above (`mul.hi_sqr_row` for squares); the guarded product takes over above the
@@ -189,6 +195,17 @@ Three silent wrong-result bugs lived here (`fixed_bugs.md`); random operands rea
 Any change near this buffer arithmetic needs structured operands (zero halves, powers of two,
 all-ones) against schoolbook `mul_buf`, into an exact output and a wider one
 (`test_karatsuba_split_boundary_shapes`).
+
+**The square** (`karatsuba_sqr_core`) is the product's balanced level on one operand, at
+`karatsuba_split(n, n)`'s split and cross length (⌊n/2⌋, 2⌈n/2⌉ + 1): the high half is the
+longer at an odd n, the sum starts from it (`sum_into`), the cross term fits `out[split..]` of an
+exactly sized output from n = 4, and the last step is one add. z0 and z2 tile the output and each
+is written whole, so nothing is zeroed first. Its cutoff is one number (`mul.karatsuba_sqr`), so a
+level's largest sub-square, the cross square with its sum carried, stands in for the others and
+`find_karatsuba_sqr_scratch_sz` asks what the most demanding operands take. (Until 2026-12-07 it
+split at ⌈n/2⌉, built its sum by a copy and an add, and zeroed its output first; the entries then
+took no level at 3 or 5.) `test_karatsuba_sqr_split_shapes` holds it to schoolbook on structured
+operands.
 
 The static entries are the dynamic ones on stack scratch: `karatsuba_entry_static` gives
 `karatsuba_mul` up to 2N limbs (a product that fits N asks for under 2N), and

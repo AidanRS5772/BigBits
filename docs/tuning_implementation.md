@@ -917,9 +917,10 @@ that for schoolbook, one Karatsuba level and `mul.kara`. What it found:
   reciprocal; a per-row term in schoolbook).
 - The tuner must ask for performance cores: on efficiency cores fits read 2.5× slow.
 - A table on a hot path needs a row index (`Table2`): a linear scan of 88 change points cost 3–21%.
-- `find_karatsuba_scratch` assumes a monotone boundary, so `karatsuba_mul` falls back to schoolbook
-  where scratch is short and any valid table is correct. (Since 2026-12-05 the sizing covers the
-  need on the default table and the M1's: "Karatsuba's scratch sizing".)
+- `find_karatsuba_scratch` assumes a monotone boundary, so `karatsuba_mul` fell back to schoolbook
+  where scratch was short and any valid table was correct. (Since 2026-12-05 the sizing covers the
+  need on the default table and the M1's: "Karatsuba's scratch sizing". The fallback went on
+  2026-12-07: "Karatsuba's scratch-short fallback removed".)
 - A model must not decide differences below its own error: a fit-error margin fixed the leaf
   boundary, where the two sides tie over a wide range, and then made the steep Karatsuba-to-FFT
   crossing worse.
@@ -1840,7 +1841,8 @@ it timed as the stand-in sizing did (10-12 ns at 56 × 56 and 107 × 55, 23 at 1
 l = 3000 on both tables, asking past it by 42 limbs on average and 55 at most on the default
 (54% of the need at most, at 55 × 55) and 33 and 49 on the M1's; at most 1.333 and 1.336 times
 the product's length, against 1.321 and 1.329 needed. It is not a bound for every table: one it
-misjudges falls back to schoolbook as before, correct and a little slower there.
+misjudges fell back to schoolbook as before, correct and a little slower there (and panics since
+the fallback went: "Karatsuba's scratch-short fallback removed").
 
 Also tried and left: a bound that ignores the table below the top (every shape from 4 limbs
 Karatsuba), following only the largest product. It fell short at about 3,000 shapes per table
@@ -1947,6 +1949,45 @@ halves so interleaved, then the low half's carry carried into the high half: 916
 fix-up, a split for every length and a floor. Its end-to-end worth was not measured: from the
 4-limb block's (15 to 25% fewer cycles in the loops, 4 to 8% off a product), perhaps 2 to 3%.
 For the user's word.
+
+### Karatsuba's scratch-short fallback removed (2026-12-07)
+
+`karatsuba_mul`'s checks that took schoolbook where its scratch was shorter than a level asks
+went in `c73c96d` (with Toom-3's optimization) and were not recorded then; the docs were brought
+in line on the user's word of 2026-12-07, which kept the removal. A level now cuts its cross
+buffer from the scratch unchecked, so a short scratch panics (`mid > len`). Within contract
+nothing reaches it on the default table or the M1's ("Karatsuba's scratch sizing"); a static
+entry's operands past N can, and so can a table the sizing misjudges, which breaks invariant 1
+for `mul.kara`: the profiling passes of 2026-12-05 and 06 saw `random_knobs` fail on it (not
+rerun since). `test_karatsuba_static_unbalanced_scratch_fallback` failed on its two scratch-short
+cases (127 × 64 at N = 64, 197 × 64 at N = 81); they were dropped, and its exact case kept as
+`test_karatsuba_static_unbalanced_scratch_exact`. `karatsuba_sqr_entry_static` keeps its own
+check at the entry (schoolbook where the guard is short).
+
+### Karatsuba's square in line with the product (2026-12-07)
+
+On the user's word, after asking what of the product's rewrite ("Karatsuba's unbalanced products
+by its own recursion") applies to the square. Not a tune; nothing was timed.
+
+- **The split is ⌊n/2⌋**, `karatsuba_split(n, n)`'s, with its cross length (2⌈n/2⌉ + 1, as
+  before). The high half is the longer at an odd n; the sub-squares are the same sizes as at
+  ⌈n/2⌉, with z0 and z2 swapped, so the sizing's stand-in (⌈n/2⌉ + 1) and the cost stand. The
+  cross term now fits `out[split..]` of an exactly sized output from n = 4: at the ceiling split
+  an odd n needed 7 (5 had a cross term a limb too long), so the entries take a level from 4,
+  where they took none at 3 or 5.
+- **The sum is `sum_into`'s**, from the longer (high) half in one pass (`add_into`), where it
+  was a copy and an `add_buf`.
+- **The output is not zeroed first.** z0 and z2 tile it and each is written whole (`sqr_buf`
+  fills a wider output past its top limb, and a level fills its own), so the 2n-limb fill a
+  level was a dead write.
+
+The tail is the product's: `sub_prim` for z2's top limb, one add, its carry returned. The
+tuner's forced level (`mul.karatsuba_sqr`'s sweep) takes its split from `karatsuba_split`; at
+the ceiling split the new core would panic at an odd n (its sum would start from the shorter
+half). `mul.karatsuba_sqr`'s minimum stays 5, though a level needs only 4 limbs now (3 would be
+valid; its doc still says 6), left for the tuner's turn. `test_karatsuba_sqr_split_shapes` holds
+both entries to schoolbook on structured operands into exact and garbage-filled wider outputs;
+`test_karatsuba_sqr_entry_dyn` takes 4 and 5.
 
 ## Lessons
 

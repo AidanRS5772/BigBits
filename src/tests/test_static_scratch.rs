@@ -287,8 +287,8 @@ fn test_static_ntt_guards_hold_newtons_middle_products() {
 }
 
 // karatsuba_entry_static's guard holds what find_karatsuba_scratch asks for a product that fits N
-// limbs, at the live table (any table is correct: karatsuba_mul takes schoolbook where it runs
-// short), and karatsuba_sqr_entry_static's what a square that fits N asks.
+// limbs, at the live table (karatsuba_mul panics where it runs short: it has no fallback), and
+// karatsuba_sqr_entry_static's what a square that fits N asks.
 #[test]
 fn test_static_karatsuba_guards_hold_every_product() {
     for n in [8usize, 24, 64, 200, 513, 1024] {
@@ -303,9 +303,7 @@ fn test_static_karatsuba_guards_hold_every_product() {
         assert!(most <= 2 * n, "N = {n}: a product asks for {most} limbs");
     }
     for n in [8usize, 24, 64, 200, 513, 1024, 4200, 16600, 1 << 20] {
-        let len = (n + 1) / 2;
-        let half = (len + 1) / 2;
-        let need = 2 * half + 1 + find_karatsuba_sqr_scratch_sz(half + 1);
+        let need = karatsuba_sqr_level_scratch((n + 1) / 2);
         assert!(need <= n + 192, "N = {n}: a square asks for {need} limbs");
     }
 }

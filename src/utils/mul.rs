@@ -1381,7 +1381,7 @@ pub fn karatsuba_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 
 
 // karatsuba_entry_dyn on stack scratch. A product that fits N needs under 2 N under any table
 // (about 1.3 N at most on the shipping ones, near l = 2 s); operands past N can run short, where
-// karatsuba_mul takes schoolbook.
+// karatsuba_mul panics (out of contract: it has no scratch-short fallback).
 pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
     let n = find_karatsuba_scratch(long.len(), short.len()).min(StaticScratch::<N, 2>::LEN);
     let mut scratch = StaticScratch::<N, 2>::new();
@@ -3741,86 +3741,88 @@ fn sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
 rows_dispatch!(pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_rows);
 
 //KARATSUBA SQUARE
+// karatsuba_core's balanced level on one operand: the split and cross buffer are
+// karatsuba_split(n, n)'s, split = n / 2, so the high half is the longer and the cross term fits
+// out[split..] of an exactly sized output from n = 4, and the last step is one add. The cutoff is
+// one number, so a level's largest sub-square (the cross square, its sum carried) stands in for
+// the others and the sizing asks what the most demanding operands take, no more.
 
-// pub(crate) so the tuner can time one level (a forced entry, docs/tuning_system.md).
+// x² cut at split (karatsuba_split(n, n), n >= 4), into out (>= 2n - 1 limbs); cross is
+// karatsuba_split's length. pub(crate) so the tuner can time one level (a forced entry,
+// docs/tuning_system.md).
 pub(crate) fn karatsuba_sqr_core(
     buf: &[u64],
-    half: usize,
+    split: usize,
     out: &mut [u64],
     cross: &mut [u64],
     scratch: &mut [u64],
 ) -> u64 {
-    let (x0, x1) = buf.split_at(half);
-    {
-        let sum = &mut out[..=half];
-        sum[..half].copy_from_slice(x0);
-        let mut sum_len = half;
-        if add_buf(&mut sum[..half], x1) {
-            sum[half] = 1;
-            sum_len += 1;
-        }
-
-        karatsuba_sqr_mul(&sum[..sum_len], cross, scratch);
-    }
-    out.fill(0);
-    let (z0, z2) = out.split_at_mut(2 * half);
+    let (x0, x1) = buf.split_at(split);
+    // z0 + (cx - z0 - z2) B^split + z2 B^(2 split) for z0 = x0², z2 = x1², cx = (x1 + x0)². z0 and
+    // z2 tile out, each written whole, so nothing is zeroed first.
+    karatsuba_sqr_mul(sum_into(&mut out[..=x1.len()], x1, x0), cross, scratch);
+    let (z0, z2) = out.split_at_mut(2 * split);
     karatsuba_sqr_mul(x0, z0, scratch);
-    let mut overflow = karatsuba_sqr_mul(x1, z2, scratch);
-    let z2_len = buf_len(z2);
+    let of = karatsuba_sqr_mul(x1, z2, scratch);
     sub_buf(cross, z0);
-    sub_buf(cross, &z2[..z2_len]);
-    if overflow > 0 {
-        sub_buf(&mut cross[z2.len()..], &[overflow]);
+    sub_buf(cross, &z2[..buf_len(z2)]);
+    // z2's top limb, at z2.len() and not at its trimmed length.
+    if of > 0 {
+        sub_prim(&mut cross[z2.len()..], of);
     }
-    if add_buf(&mut out[half..], &cross) {
-        overflow += 1;
-    }
-
-    return overflow;
+    of + add_buf(&mut out[split..], cross) as u64
 }
 
 fn karatsuba_sqr_mul(buf: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
-    if buf.len() <= k::mul::karatsuba_sqr() {
+    let n = buf.len();
+    if n <= k::mul::karatsuba_sqr() {
         return sqr_buf(buf, out);
     }
-    let half = (buf.len() + 1) / 2;
-    let (cross, rest) = scratch.split_at_mut(2 * half + 1);
-    karatsuba_sqr_core(buf, half, out, cross, rest)
+    let (split, cross_len) = karatsuba_split(n, n);
+    let (cross, rest) = scratch.split_at_mut(cross_len);
+    karatsuba_sqr_core(buf, split, out, cross, rest)
 }
 
+// The scratch karatsuba_sqr_mul needs for n limbs: none where it takes no Karatsuba level.
 pub fn find_karatsuba_sqr_scratch_sz(n: usize) -> usize {
     if n <= k::mul::karatsuba_sqr() {
         return 0;
     }
-    let half = (n + 1) / 2;
-    (2 * half + 1) + find_karatsuba_sqr_scratch_sz(half + 1)
+    karatsuba_sqr_level_scratch(n)
 }
 
-// One Karatsuba level at the top, as karatsuba_sqr_entry_static takes, at any
-// buf.len() from 6 (at 3 and 5 the cross term is a limb wider than out[half..]).
+// One karatsuba_sqr_core level's scratch at n (n >= 4), whatever `mul.karatsuba_sqr` says of it:
+// its cross buffer and what its largest sub-square asks (the cross square with its sum carried).
+pub fn karatsuba_sqr_level_scratch(n: usize) -> usize {
+    karatsuba_split(n, n).1 + find_karatsuba_sqr_scratch_sz(n - n / 2 + 1)
+}
+
+// One Karatsuba level at the top, as karatsuba_sqr_entry_static takes, at any buf.len() from 4
+// (at 3 the cross term is a limb wider than out[split..]).
 #[cfg(feature = "std")]
 pub fn karatsuba_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
-    let half = (buf.len() + 1) / 2;
+    let n = buf.len();
+    let (split, cross_len) = karatsuba_split(n, n);
     let mut scratch_guard = DynScratch::acquire();
-    let scratch = scratch_guard.get(2 * half + 1 + find_karatsuba_sqr_scratch_sz(half + 1));
-    let (cross, rest) = scratch.split_at_mut(2 * half + 1);
-    karatsuba_sqr_core(buf, half, out, cross, rest)
+    let scratch = scratch_guard.get(karatsuba_sqr_level_scratch(n));
+    let (cross, rest) = scratch.split_at_mut(cross_len);
+    karatsuba_sqr_core(buf, split, out, cross, rest)
 }
 
 // karatsuba_sqr_entry_dyn on stack scratch. A square that fits N limbs asks for N plus about three
 // limbs a level; one that asks for more than the guard holds (out of contract) is schoolbook.
 pub fn karatsuba_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
     type Scratch<const N: usize> = StaticScratch<N, 1, 192>;
-    let half = (buf.len() + 1) / 2;
-    let cross_sz = 2 * half + 1;
-    let scratch_sz = cross_sz + find_karatsuba_sqr_scratch_sz(half + 1);
+    let n = buf.len();
+    let (split, cross_len) = karatsuba_split(n, n);
+    let scratch_sz = karatsuba_sqr_level_scratch(n);
     if scratch_sz > Scratch::<N>::LEN {
         return sqr_buf(buf, out);
     }
     let mut scratch = Scratch::<N>::new();
     // SAFETY: karatsuba_sqr_core writes each scratch limb it reads, as the pooled scratch needs.
-    let (cross, rest) = unsafe { scratch.get(scratch_sz) }.split_at_mut(cross_sz);
-    karatsuba_sqr_core(buf, half, out, cross, rest)
+    let (cross, rest) = unsafe { scratch.get(scratch_sz) }.split_at_mut(cross_len);
+    karatsuba_sqr_core(buf, split, out, cross, rest)
 }
 
 //FFT SQUARE
