@@ -800,6 +800,125 @@ fn test_base_rows_asm_carry_borrow_and_tails() {
     }
 }
 
+// Rows::diag (a square's last pass: out = 2 out + bit + Σ x[k]² B^(2k)) for Base and, where the
+// CPU has it, Adx, against plain u128 arithmetic. out is either the off-diagonal half a square
+// makes of x or an arbitrary value, where the total stays under B^(2n); each x and out pattern
+// carries through every limb (all ones, top bits set) or not at all (zeros), with bit 0 and 1,
+// at every remainder of the four-limb passes. Guard limbs past out must be left alone.
+#[test]
+fn test_rows_diag_carries_tails_and_guards() {
+    use crate::utils::{Base, Rows};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,adx")]
+    unsafe fn adx_diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        unsafe { <crate::utils::Adx as Rows>::diag(x, out, bit) }
+    }
+    let mut rng = StdRng::seed_from_u64(0x6469_6167);
+    let mut checked = 0;
+    for n in (1..=41).chain([63, 64, 65, 66, 67, 68, 129]) {
+        let m = 2 * n - 1;
+        for xp in 0..6 {
+            let x: Vec<u64> = (0..n)
+                .map(|i| match xp {
+                    0 => u64::MAX,
+                    1 => 0,
+                    2 => 1 << (i % 64),
+                    3 => [u64::MAX, 0][i % 2],
+                    4 => 1 << 63,
+                    _ => rng.gen(),
+                })
+                .collect();
+            // The off-diagonal half: Σ_{i<j} x_i x_j B^(i+j), which fits 2n - 1 limbs.
+            let mut half = vec![0u64; m + 1];
+            for i in 0..n {
+                let mut carry = 0u128;
+                for j in i + 1..n {
+                    let t = half[i + j] as u128 + x[i] as u128 * x[j] as u128 + carry;
+                    half[i + j] = t as u64;
+                    carry = t >> 64;
+                }
+                let mut k = i + n;
+                while carry != 0 {
+                    let t = half[k] as u128 + carry;
+                    half[k] = t as u64;
+                    carry = t >> 64;
+                    k += 1;
+                }
+            }
+            assert_eq!(half[m], 0);
+            for op in 0..5 {
+                let initial: Vec<u64> = (0..m)
+                    .map(|i| match op {
+                        0 => half[i],
+                        1 => u64::MAX,
+                        2 => 1 << 63,
+                        3 => [u64::MAX, 1 << 63, 0][i % 3],
+                        _ => rng.gen(),
+                    })
+                    .collect();
+                for bit in 0..2 {
+                    // 2 out + bit + Σ x² in 2n + 1 limbs.
+                    let mut r = vec![0u64; m + 2];
+                    let mut b = bit;
+                    for j in 0..m {
+                        r[j] = initial[j] << 1 | b;
+                        b = initial[j] >> 63;
+                    }
+                    r[m] = b;
+                    for (k, &v) in x.iter().enumerate() {
+                        let sq = v as u128 * v as u128;
+                        let mut carry = 0u128;
+                        for (j, part) in [sq as u64, (sq >> 64) as u64].into_iter().enumerate() {
+                            let t = r[2 * k + j] as u128 + part as u128 + carry;
+                            r[2 * k + j] = t as u64;
+                            carry = t >> 64;
+                        }
+                        let mut j = 2 * k + 2;
+                        while carry != 0 {
+                            let t = r[j] as u128 + carry;
+                            r[j] = t as u64;
+                            carry = t >> 64;
+                            j += 1;
+                        }
+                    }
+                    if r[m + 1] != 0 {
+                        // Past B^(2n): out of diag's contract (no square's pass gets there).
+                        assert_ne!(op, 0);
+                        continue;
+                    }
+                    let want: Vec<u64> = [0xa55a_a55a_a55a_a55a]
+                        .into_iter()
+                        .chain(r[..m].iter().copied())
+                        .chain([0xa55a_a55a_a55a_a55a; 2])
+                        .collect();
+                    let mut kinds: Vec<(&str, u64, Vec<u64>)> = Vec::new();
+                    let mut got = want.clone();
+                    got[1..m + 1].copy_from_slice(&initial);
+                    let top = unsafe { Base::diag(&x, &mut got[1..m + 1], bit) };
+                    kinds.push(("Base", top, got));
+                    #[cfg(target_arch = "x86_64")]
+                    if crate::utils::adx_available() {
+                        let mut got = want.clone();
+                        got[1..m + 1].copy_from_slice(&initial);
+                        let top = unsafe { adx_diag(&x, &mut got[1..m + 1], bit) };
+                        kinds.push(("Adx", top, got));
+                    }
+                    for (kind, top, got) in kinds {
+                        assert_eq!(
+                            (&got, top),
+                            (&want, r[m]),
+                            "{kind} n={n} x pattern={xp} out pattern={op} bit={bit}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 2000, "{checked} cases checked");
+}
+
 #[test]
 fn test_mul_prim_by_zero() {
     let mut v = vec![42u64, 7];
@@ -3895,13 +4014,13 @@ fn test_karatsuba_structured_operands() {
 
 // ─── Section 17c: Toom-3 ────────────────────────────────────────────────────
 
-// The Toom-3 entries at a forced cut against schoolbook, into an exact output and into wider ones
-// that start as garbage. The static entry's scratch is exactly what find_toom_3_scratch_at asks and
-// is filled with a pattern in a debug build, so a sizing that runs short panics and a limb read
-// before it is written shows.
-fn check_toom_3(a: &[u64], b: &[u64], cut: usize, label: &str) {
+// The Toom-3 entries against schoolbook, into an exact output and into wider ones that start as
+// garbage. The static entry's scratch is exactly what find_toom_3_scratch asks and is filled with
+// a pattern in a debug build, so a sizing that runs short panics and a limb read before it is
+// written shows.
+fn check_toom_3(a: &[u64], b: &[u64], label: &str) {
     let n = a.len() + b.len() - 1;
-    assert!(n <= 256, "check_toom_3 runs the static entry at N = 256");
+    assert!(n + 3 <= 1300, "check_toom_3 runs the static entry at N = 1300");
     let (want, want_c) = mul_ref_parts(a, b);
     for extra in [0usize, 1, 3] {
         let (mut expect, mut expect_c) = (want.clone(), want_c);
@@ -3911,33 +4030,35 @@ fn check_toom_3(a: &[u64], b: &[u64], cut: usize, label: &str) {
             expect_c = 0;
         }
         let mut out = vec![0xdead_beef_u64; n + extra];
-        let c = toom_3_entry_dyn_at(a, b, &mut out, cut);
-        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 dyn {label} cut={cut} extra={extra}"));
+        let c = toom_3_entry_dyn(a, b, &mut out);
+        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 dyn {label} extra={extra}"));
         let mut out = vec![0xdead_beef_u64; n + extra];
-        let c = toom_3_entry_static_at::<256>(a, b, &mut out, cut);
-        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 static {label} cut={cut} extra={extra}"));
+        let c = toom_3_entry_static::<1300>(a, b, &mut out);
+        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 static {label} extra={extra}"));
     }
 }
 
-// Every Toom shape to 72 limbs at two forced cuts, so most products recurse through several Toom
-// levels of each variant before Karatsuba takes them; a third of them structured and both orders.
+// Every Toom shape from the cut to 24 limbs past it (one Toom level over Karatsuba), and the
+// balanced and near-balanced ones around three times it (where the level's products take a Toom
+// level of their own); a third of them structured and both orders.
 #[test]
-fn test_toom_3_forced_cut_sweep() {
+fn test_toom_3_sweep_near_cut() {
     use rand::{rngs::StdRng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(91_000);
-    for cut in [5usize, 9] {
-        for l in 5..=72 {
-            for s in cut..=l {
-                if (l + s) % 3 == 0 {
-                    let (a, b) = (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng));
-                    check_toom_3(&a, &b, cut, &format!("structured {l}x{s}"));
-                    check_toom_3(&b, &a, cut, &format!("structured {s}x{l}"));
-                } else {
-                    let seed = (l * 1000 + s) as u64;
-                    let (a, b) = (rand_nonzero_vec(l, seed), rand_nonzero_vec(s, seed + 500_000));
-                    check_toom_3(&a, &b, cut, &format!("random {l}x{s}"));
-                }
-            }
+    let c = TOOM_3_GUESS;
+    let shapes = (c..=c + 24)
+        .flat_map(|l| (c..=l).map(move |s| (l, s)))
+        .chain((3 * c - 4..=3 * c + 4).flat_map(|l| [(l, l), (l, l - 1), (l, l - 3)]));
+    for (l, s) in shapes {
+        assert!(is_toom_3(l, s), "{l}x{s} must take a Toom level");
+        if (l + s) % 3 == 0 {
+            let (a, b) = (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng));
+            check_toom_3(&a, &b, &format!("structured {l}x{s}"));
+            check_toom_3(&b, &a, &format!("structured {s}x{l}"));
+        } else {
+            let seed = (l * 1000 + s) as u64;
+            let (a, b) = (rand_nonzero_vec(l, seed), rand_nonzero_vec(s, seed + 500_000));
+            check_toom_3(&a, &b, &format!("random {l}x{s}"));
         }
     }
 }
@@ -3946,7 +4067,8 @@ fn test_toom_3_forced_cut_sweep() {
 // length of a's last piece (k - 2, k - 1, k), with operands built piece by piece: every value at -1
 // of either sign, sums that carry and sums that do not (so each evaluated product takes each of its
 // shapes), the most each evaluation's top limb can hold, zero pieces and a power of two atop each
-// piece. t = 1 puts a unit of c3 into the limb an exact output returns.
+// piece. t = 1 puts a unit of c3 into the limb an exact output returns. At k from a third of the
+// cut, the shapes that reach it; at k at the cut, every shape, its products Toom levels too.
 #[test]
 fn test_toom_3_variant_boundaries_worst_operands() {
     use rand::{rngs::StdRng, SeedableRng};
@@ -3968,12 +4090,13 @@ fn test_toom_3_variant_boundaries_worst_operands() {
         v
     }
     let mut shapes = 0;
-    for k in [5usize, 6, 11, 20] {
+    let c = TOOM_3_GUESS;
+    for k in [c.div_ceil(3), c.div_ceil(2), c] {
         for l in [3 * k - 2, 3 * k - 1, 3 * k] {
             assert_eq!(l.div_ceil(3), k);
             let half = l / 2;
             for s in [k, half, half + 1, 2 * k - 1, 2 * k, 2 * k + 1, 2 * k + 2, l - 1, l] {
-                if s > l {
+                if s > l || !is_toom_3(l, s) {
                     continue;
                 }
                 shapes += 1;
@@ -3990,13 +4113,13 @@ fn test_toom_3_variant_boundaries_worst_operands() {
                 let (aa, bb) = (kinds(l, &mut rng), kinds(s, &mut rng));
                 for (i, a) in aa.iter().enumerate() {
                     for (j, b) in bb.iter().enumerate() {
-                        check_toom_3(a, b, 5, &format!("k={k} {l}x{s} kinds ({i}, {j})"));
+                        check_toom_3(a, b, &format!("k={k} {l}x{s} kinds ({i}, {j})"));
                     }
                 }
             }
         }
     }
-    assert!(shapes > 80, "only {shapes} shapes");
+    assert!(shapes > 30, "only {shapes} shapes");
 }
 
 // The entries at the GUESS cut, on each variant at the top level, against schoolbook.
@@ -4005,7 +4128,7 @@ fn test_toom_3_entries_at_guess_cut() {
     use rand::{rngs::StdRng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(93_000);
     for (l, s) in [(200, 200), (301, 299), (450, 220), (500, 300), (700, 200), (700, 690)] {
-        assert!(is_toom_3_at(l, s, TOOM_3_GUESS), "{l}x{s} must take a Toom level");
+        assert!(is_toom_3(l, s), "{l}x{s} must take a Toom level");
         let operands = [
             (rand_nonzero_vec(l, l as u64), rand_nonzero_vec(s, s as u64 + 1)),
             (vec![u64::MAX; l], vec![u64::MAX; s]),
@@ -4020,6 +4143,101 @@ fn test_toom_3_entries_at_guess_cut() {
             let c = toom_3_entry_static::<1400>(&a, &b, &mut out);
             assert_eq_result(&out, c, &want, want_c, &format!("toom_3_entry_static {l}x{s}"));
         }
+    }
+}
+
+// The Toom-3 square's entries against schoolbook, as check_toom_3 holds the product's.
+fn check_toom_3_sqr(a: &[u64], label: &str) {
+    let n = 2 * a.len() - 1;
+    assert!(n + 3 <= 1300, "check_toom_3_sqr runs the static entry at N = 1300");
+    let (want, want_c) = sqr_ref_parts(a);
+    for extra in [0usize, 1, 3] {
+        let (mut expect, mut expect_c) = (want.clone(), want_c);
+        if extra > 0 {
+            expect.push(want_c);
+            expect.resize(n + extra, 0);
+            expect_c = 0;
+        }
+        let mut out = vec![0xdead_beef_u64; n + extra];
+        let c = toom_3_sqr_entry_dyn(a, &mut out);
+        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3_sqr dyn {label} extra={extra}"));
+        let mut out = vec![0xdead_beef_u64; n + extra];
+        let c = toom_3_sqr_entry_static::<1300>(a, &mut out);
+        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3_sqr static {label} extra={extra}"));
+    }
+}
+
+// Every length from the cut to 40 past it (one Toom level over the Karatsuba square, each length of
+// a2), and around three times it (where each of the five squares takes a Toom level or not by a
+// limb): random, structured and all-ones operands.
+#[test]
+fn test_toom_3_sqr_sweep_near_cut() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(94_000);
+    let c = TOOM_3_SQR_GUESS;
+    for n in (c..=c + 40).chain(3 * c - 6..=3 * c + 6) {
+        assert!(is_toom_3_sqr(n), "{n} must take a Toom level");
+        check_toom_3_sqr(&rand_nonzero_vec(n, n as u64 + 95_000), &format!("random {n}"));
+        check_toom_3_sqr(&super::structured_vec(n, &mut rng), &format!("structured {n}"));
+        check_toom_3_sqr(&vec![u64::MAX; n], &format!("all-ones {n}"));
+    }
+}
+
+// Each length of a2 (k - 2, k - 1, k) at k a third of the cut (one Toom level) and at the cut (its
+// squares Toom levels too), with x built piece by piece: t = a0 + a2 that carries and that does
+// not, t under a1 and over it (a(-1)'s sign, which squares away), a1 zero (p1 = pm1), a2 of a
+// single unit (vinf 1), the most each evaluation's top limb holds (a(2)'s 6 with all ones), and a
+// power of two atop each piece.
+#[test]
+fn test_toom_3_sqr_worst_operands() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(96_000);
+    const M: u64 = u64::MAX;
+    fn pieces(len: usize, k: usize, p: [u64; 3]) -> Vec<u64> {
+        let mut v: Vec<u64> = (0..len).map(|i| p[(i / k).min(2)]).collect();
+        v[len - 1] |= 1;
+        v
+    }
+    let c = TOOM_3_SQR_GUESS;
+    let mut lengths = 0;
+    for k in [c.div_ceil(3), c] {
+        for n in [3 * k - 2, 3 * k - 1, 3 * k] {
+            if !is_toom_3_sqr(n) {
+                continue;
+            }
+            assert_eq!(n.div_ceil(3), k);
+            lengths += 1;
+            let mut tops = vec![0; n];
+            for i in [k - 1, 2 * k - 1, n - 1] {
+                tops[i] = 1 << 63;
+            }
+            let kinds = [
+                pieces(n, k, [M, M, M]),
+                pieces(n, k, [0, M, 0]),
+                pieces(n, k, [M, 0, M]),
+                pieces(n, k, [M, M, 0]),
+                pieces(n, k, [0, 0, 0]),
+                tops,
+                super::structured_vec(n, &mut rng),
+            ];
+            for (i, a) in kinds.iter().enumerate() {
+                check_toom_3_sqr(a, &format!("k={k} n={n} kind {i}"));
+            }
+        }
+    }
+    assert!(lengths >= 4, "only {lengths} lengths");
+}
+
+// The square's entries agree with the product's on the same operand at the cut and past it.
+#[test]
+fn test_toom_3_sqr_equals_toom_3_mul() {
+    for n in [TOOM_3_SQR_GUESS, 301, 450, 640] {
+        let a = rand_nonzero_vec(n, n as u64 + 97_000);
+        let mut sq = vec![0; 2 * n - 1];
+        let c_sq = toom_3_sqr_entry_dyn(&a, &mut sq);
+        let mut pr = vec![0; 2 * n - 1];
+        let c_pr = toom_3_entry_dyn(&a, &a, &mut pr);
+        assert_eq_result(&sq, c_sq, &pr, c_pr, &format!("toom_3 square against product {n}"));
     }
 }
 

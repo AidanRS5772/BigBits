@@ -308,28 +308,22 @@ fn test_static_karatsuba_guards_hold_every_product() {
     }
 }
 
-// toom_3_entry_static's guard (2 N) holds what find_toom_3_scratch_at asks for a product that fits N
-// limbs, at the GUESS cut and at forced ones, which take Toom levels from a few limbs.
+// toom_3_entry_static's guard (2 N) holds what find_toom_3_scratch asks for a product that fits N
+// limbs, and toom_3_sqr_entry_static's what find_toom_3_sqr_scratch asks for a square that does.
 #[test]
 fn test_static_toom_3_guard_holds_every_product() {
-    let runs: [(usize, &[usize]); 3] = [
-        (5, &[24, 64, 200, 400]),
-        (13, &[64, 200, 400]),
-        (TOOM_3_GUESS, &[513, 1024]),
-    ];
-    for (cut, ns) in runs {
-        for &n in ns {
-            let mut most = 0;
-            for s in 1..=(n + 1) / 2 {
-                for l in s..=n + 1 - s {
-                    most = most.max(find_toom_3_scratch_at(l, s, cut));
-                }
+    for n in [513usize, 1024] {
+        let mut most = 0;
+        for s in 1..=(n + 1) / 2 {
+            for l in s..=n + 1 - s {
+                most = most.max(find_toom_3_scratch(l, s));
             }
-            assert!(
-                most <= 2 * n,
-                "cut {cut}, N = {n}: a product asks for {most} limbs"
-            );
         }
+        assert!(most <= 2 * n, "N = {n}: a product asks for {most} limbs");
+    }
+    for n in [513usize, 1024, 4200, 16600] {
+        let most = (1..=(n + 1) / 2).map(find_toom_3_sqr_scratch).max().unwrap();
+        assert!(most <= 2 * n, "N = {n}: a square asks for {most} limbs");
     }
 }
 
@@ -606,12 +600,13 @@ mod poison {
                     });
                 }
                 if l == s {
-                    let sqrs: [(&str, fn(&[u64], &mut [u64]) -> u64); 3] = [
+                    let sqrs: [(&str, fn(&[u64], &mut [u64]) -> u64); 4] = [
                         ("sqr_static", sqr_static::<N>),
                         (
                             "karatsuba_sqr_entry_static",
                             karatsuba_sqr_entry_static::<N>,
                         ),
+                        ("toom_3_sqr_entry_static", toom_3_sqr_entry_static::<N>),
                         ("ntt_sqr_entry_static", ntt_sqr_entry_static::<N>),
                     ];
                     for (name, sqr) in sqrs {

@@ -376,6 +376,17 @@ boundary finders for algorithm transitions.
   build without `FFT_RESIDUE_CHECK`).
 - *Dispatch limits:* each dynamic entry runs a worst-case and a random operand at each limit and
   one past it.
+- *The square's diagonal pass* (`test_rows_diag_carries_tails_and_guards`): `Rows::diag` for Base
+  and (where the CPU has it) Adx, against plain `u128` arithmetic.
+  - **Lengths:** 1 to 41 limbs, and 63 to 68 and 129, so every remainder of the four-limb block.
+  - **out:** the off-diagonal half a square makes, or an arbitrary value whose total stays under
+    B^(2n).
+  - **x and out patterns:** all ones, zeros, powers of two, alternating, top bits set, and random,
+    with bit 0 and 1.
+  - **Guards:** limbs past out must not change.
+  - **Faults it caught when planted in the ADX kernel:** the final OF fold dropped, and an `add`
+    in place of the tail's `adcx`.
+  - On AArch64 it is the asm's only test of its own; it has not run there yet.
 - *Karatsuba's split* (`test_karatsuba_split_boundary_shapes`): every short length from two under
   half of the long side to three past it, on both parities, as the product itself and as what
   halving a longer one lands on, with all-ones and structured operands, into an exact output
@@ -393,20 +404,30 @@ boundary finders for algorithm transitions.
   as garbage. It fails if the cross term is taken at a split it does not fit (the ceiling split
   panicked at 5), if a sum starts from the shorter half, or if part of the output is left
   unwritten now that nothing zeroes it.
-- *Toom-3* (`test_toom_3_*`), against schoolbook through both entries at a forced cut, into an
-  exact output and wider ones that start as garbage, the static entry on exactly the scratch
-  `find_toom_3_scratch_at` asks (debug-filled, so a short sizing panics and a limb read before it
-  is written shows): every Toom shape to 72 limbs at cuts 5 and 9 (`_forced_cut_sweep`); the
-  shapes where a level changes variant (s at k, k + 1, 2k, 2k + 1) on each length of a's last
-  piece, with operands built piece by piece so the value at −1 takes either sign, the sums carry
-  or not, the tops are the most they hold, pieces are zero or a power of two
-  (`_variant_boundaries_worst_operands`); each variant at the GUESS cut (`_entries_at_guess_cut`).
-  They fail if a step's sign, the (3,1) overlap, a limb spilled past an exact output, vinf's top
-  limb or a level's slots are wrong (each checked by breaking it). `test_addsub_divexact_by3`
-  (`test_utils.rs`: the sum and the division by 3 of v2 ∓ vm1, either sign, random and structured
-  quotients at every length to 40), and in `test_static_scratch.rs` the 2N guard over every product that fits N
-  at cuts 5, 13 and the GUESS, and `toom_3_entry_static` among the products that ignore their
-  scratch's fill.
+- *Toom-3* (`test_toom_3_*`), against schoolbook through both entries, into an exact output and
+  wider ones that start as garbage, the static entry on exactly the scratch `find_toom_3_scratch`
+  asks (debug-filled, so a short sizing panics and a limb read before it is written shows). The
+  cut is a constant since 2026-12-07, so they run at the GUESS: every shape from the cut to 24
+  limbs past it, and balanced and near-balanced ones around three times it, where the products
+  take a Toom level too (`_sweep_near_cut`; it replaced every shape to 72 limbs at forced cuts 5
+  and 9); the shapes where a level changes variant (s at k, k + 1, 2k, 2k + 1) on each length of
+  a's last piece, at k from a third of the cut to the cut, with operands built piece by piece so
+  the value at −1 takes either sign, the sums carry or not, the tops are the most they hold,
+  pieces are zero or a power of two (`_variant_boundaries_worst_operands`); each variant at the
+  GUESS cut (`_entries_at_guess_cut`). They fail if a step's sign, the (3,1) overlap, a limb
+  spilled past an exact output, vinf's top limb or a level's slots are wrong (each checked by
+  breaking it, at the forced cuts). `test_addsub_divexact_by3` (`test_utils.rs`: the sum and the
+  division by 3 of v2 ∓ vm1, either sign, random and structured quotients at every length to
+  40), and in `test_static_scratch.rs` the 2N guard over every product and every square that
+  fits N, and both static entries among those that ignore their scratch's fill.
+- *Toom-3's square* (`test_toom_3_sqr_*`), against schoolbook through both entries as the
+  product's are: every length from the cut to 40 past it and around three times it, random,
+  structured and all-ones (`_sweep_near_cut`); each length of a2 at k a third of the cut and at
+  the cut, x built piece by piece so t = a0 + a2 carries or not, t is under a1 or over it, a1 is
+  zero, a2 a unit, a(2)'s top limb is at its most, or a power of two tops each piece
+  (`_worst_operands`); and the square against the product on the same operand
+  (`_equals_toom_3_mul`). They fail if vinf's top limb is not doubled into c3 or not taken from
+  c2, or if c2's borrow is not taken from v1's top limb (each checked by breaking it).
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
   folded NTT square at and past its limit.
 - *The NTT entries* (`ntt_entry_*`, `ntt_sqr_entry_*`, `ntt_mid_mul_*`; the transforms are the

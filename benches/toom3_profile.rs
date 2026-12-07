@@ -1,5 +1,6 @@
 //! Toom-3's timing and profiling harness: its entries (and Karatsuba's at the same shapes, for
-//! reference) over each variant at the top level and a run of balanced sizes, its scratch
+//! reference) over each variant at the top level and a run of balanced sizes, its square's
+//! entries (`toomsqr/*`, `staticsqr/*`) against the Karatsuba square's (`karasqr/*`), its scratch
 //! sizing alone, and the limb kernels its interpolation calls (`kern/*`, on x of l limbs).
 //!
 //!   toom3_profile time [FILTER]          min, median and max ns a call over rounds, per case
@@ -7,7 +8,8 @@
 //!   toom3_profile loop CASE SECONDS      one case over and over, for a sampling profiler
 //!   toom3_profile list                   the cases
 use big_bits::utils::mul::{
-    find_toom_3_scratch, karatsuba_entry_dyn, mul_buf, toom_3_entry_dyn, toom_3_entry_static,
+    find_toom_3_scratch, find_toom_3_sqr_scratch, karatsuba_entry_dyn, karatsuba_sqr_entry_dyn,
+    mul_buf, toom_3_entry_dyn, toom_3_entry_static, toom_3_sqr_entry_dyn, toom_3_sqr_entry_static,
 };
 use big_bits::utils::utils::{
     add_rsh1, addsub_divexact_by3, dec_buf, inc_buf, rsub_rsh1, sub_rsh1,
@@ -20,6 +22,11 @@ enum Alg {
     Kara,
     Static,
     Sizing,
+    // Squares of a (l = s): b is a.
+    ToomSqr,
+    KaraSqr,
+    StaticSqr,
+    SqrSizing,
     Kern(Kern),
 }
 
@@ -87,6 +94,18 @@ fn cases() -> Vec<Case> {
     ] {
         add("sizing", Alg::Sizing, l, s);
     }
+    for &n in &balanced {
+        add("toomsqr", Alg::ToomSqr, n, n);
+    }
+    for &n in &balanced {
+        add("karasqr", Alg::KaraSqr, n, n);
+    }
+    for n in [600, 2400] {
+        add("staticsqr", Alg::StaticSqr, n, n);
+    }
+    for n in [200, 600, 2400, 9600] {
+        add("sizingsqr", Alg::SqrSizing, n, n);
+    }
     for (name, kern) in [
         ("add_rsh1", Kern::AddRsh1),
         ("sub_rsh1", Kern::SubRsh1),
@@ -131,6 +150,14 @@ fn run_static(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     }
 }
 
+// The static square entry at the smallest N each case fits.
+fn run_static_sqr(a: &[u64], out: &mut [u64]) -> u64 {
+    match 2 * a.len() - 1 {
+        n if n <= 1200 => toom_3_sqr_entry_static::<1200>(a, out),
+        _ => toom_3_sqr_entry_static::<4800>(a, out),
+    }
+}
+
 // One call of the case; the product's limbs go to out.
 #[inline(never)]
 fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -139,6 +166,10 @@ fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         Alg::Kara => karatsuba_entry_dyn(black_box(a), black_box(b), black_box(out)),
         Alg::Static => run_static(black_box(a), black_box(b), black_box(out)),
         Alg::Sizing => find_toom_3_scratch(black_box(c.l), black_box(c.s)) as u64,
+        Alg::ToomSqr => toom_3_sqr_entry_dyn(black_box(a), black_box(out)),
+        Alg::KaraSqr => karatsuba_sqr_entry_dyn(black_box(a), black_box(out)),
+        Alg::StaticSqr => run_static_sqr(black_box(a), black_box(out)),
+        Alg::SqrSizing => find_toom_3_sqr_scratch(black_box(c.l)) as u64,
         Alg::Kern(k) => {
             let (x, y) = (black_box(&mut out[..c.l]), black_box(b));
             match k {
@@ -161,10 +192,11 @@ fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 }
 
 fn inputs(c: &Case) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
-    let (a, b) = (
-        operand(c.l, c.l as u64 * 7919),
-        operand(c.s, c.s as u64 * 104_729 + 1),
-    );
+    let a = operand(c.l, c.l as u64 * 7919);
+    let b = match c.alg {
+        Alg::ToomSqr | Alg::KaraSqr | Alg::StaticSqr => a.clone(),
+        _ => operand(c.s, c.s as u64 * 104_729 + 1),
+    };
     let fill = match c.alg {
         Alg::Kern(Kern::IncDecAll) => u64::MAX,
         _ => 0,
@@ -213,7 +245,7 @@ fn main() {
         }
         Some("check") => {
             let mut digest = 0xcbf2_9ce4_8422_2325u64;
-            for c in all.iter().filter(|c| !matches!(c.alg, Alg::Sizing | Alg::Kern(_))) {
+            for c in all.iter().filter(|c| !matches!(c.alg, Alg::Sizing | Alg::SqrSizing | Alg::Kern(_))) {
                 let (a, b, mut out) = inputs(c);
                 let top = call(c, &a, &b, &mut out);
                 let mut want = vec![0; c.l + c.s - 1];

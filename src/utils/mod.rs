@@ -33,13 +33,20 @@ impl core::fmt::Display for CapacityError {
 impl core::error::Error for CapacityError {}
 
 // Row kernels on out[..l.len()]: += s l (add) and = s l (set) return the limb that belongs at
-// out[l.len()], -= s l (sub) the borrow owed by it. Base runs on every CPU of the architecture
+// out[l.len()], -= s l (sub) the borrow owed by it. diag is a square's last pass: out[..2n - 1] =
+// 2 out + bit + Σ x[k]² B^(2k) for x of n >= 1 limbs and bit 0 or 1, returning the limb that
+// belongs at out[2n - 1]; plain Rust by default. Base runs on every CPU of the architecture
 // (AArch64 asm, plain Rust elsewhere); Adx's mulx/adcx/adox rows (x86) assemble only inside
 // bmi2/adx functions, which can't inline into others. The impls live in mul.rs with the asm.
 pub(crate) trait Rows {
     unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64;
     unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64;
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64;
+
+    #[inline(always)]
+    unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        mul::double_add_sqr_diag(x, out, bit)
+    }
 }
 
 pub(crate) struct Base;

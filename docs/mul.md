@@ -121,6 +121,16 @@ Karatsuba (≤ `mul.static_ntt_sqr`) → NTT. A square has one input, so its cro
 Karatsuba square entries take one level at any length from 4: at 3 `karatsuba_sqr_core`'s cross
 term doesn't fit `out[split..]` (Karatsuba, below).
 
+`sqr_buf` (and `hi_sqr_buf`'s rows) adds the off-diagonal half by rows, then doubles it and adds
+the squares x[k]² in one pass, `Rows::diag`:
+- **x86-64 with ADX** (`adx_sqr_diag`): asm with two carry chains, the doubling on OF (`adox o, o`
+  takes the bit below) and the squares on CF (`adcx`, starting at the bit in).
+- **AArch64:** asm with one `adcs` chain, the doubling by `extr` and `orr`, which leave C alone.
+- **x86-64 without ADX, and other targets:** the Rust loop (`double_add_sqr_diag`, the trait's
+  default).
+- Unrolled `carrying_add` in Rust was tried first and dropped: on AArch64 LLVM branched on the
+  carry (`tuning_implementation.md`, "The square's diagonal pass in asm").
+
 **High products.** `hi_mul_buf` runs its columns kernel up to `mul.hi_mul_row` limbs of window and
 its rows kernel above (`mul.hi_sqr_row` for squares); the guarded product takes over above the
 partial cutoffs.
@@ -215,12 +225,15 @@ variants covered the shapes that needed more.
 ## Toom-3
 
 Built 2026-12-05 and **not dispatched**: `mul_dyn` and `mul_static` never take it. It is reached
-by `toom_3_entry_dyn` and `toom_3_entry_static<N>` (and their `_at` twins, which take the cut),
-until the multiplication stack's change chooses among its algorithms. Its square is not built.
+by `toom_3_entry_dyn` and `toom_3_entry_static<N>`, and its square (below) by
+`toom_3_sqr_entry_dyn` and `toom_3_sqr_entry_static<N>`, until the multiplication stack's change
+chooses among its algorithms. The cut is a constant the recursion reads, not an argument (since
+2026-12-07: the `_at` twins that took one went with it), so a test can no longer force small Toom
+levels; Toom-3's tests run at the GUESS.
 
-`toom_3_mul` is the dispatcher at every node: a short side under the cut (`is_toom_3_at`:
-`TOOM_3_GUESS`, 200 limbs, a GUESS nothing timed; never under 5, which keeps l ≥ 5 and a's last
-piece nonempty) goes to `karatsuba_mul`; for s ≤ ⌊l/2⌋ it cuts the long side in two (`split_mul`,
+`toom_3_mul` is the dispatcher at every node: a short side under the cut (`is_toom_3`:
+`TOOM_3_GUESS`, 200 limbs, a GUESS nothing timed; a compile-time assert keeps it at least 5, so
+l ≥ 5 and a's last piece is nonempty) goes to `karatsuba_mul`; for s ≤ ⌊l/2⌋ it cuts the long side in two (`split_mul`,
 shared with `karatsuba_core`), and past half it takes `toom_33` or `toom_32` at k = ⌈l/3⌉:
 a = a0 + a1 X + a2 X², X = B^k, a2 of la2 = l − 2k limbs (k − 2 to k). By shape:
 
@@ -259,20 +272,48 @@ the output's end: c3 (in Toom-(3,2), c2) can put a unit into the limb an exactly
 returns, when b's last piece is one limb (checked in a Python model over every shape to l = 59
 before it was built). The returned limb is a wrapping sum of the vinf product's own and those.
 
-**Scratch** (`find_toom_3_scratch_at`): a level's slots (5k + 4, 4k + 2 or s) and the most its
+**Scratch** (`find_toom_3_scratch`): a level's slots (5k + 4, 4k + 2 or s) and the most its
 products ask, recursing. As a sum's length follows its carries, the sizing reads **all three
 shapes an evaluated product can take** (the user's choice of 2026-12-05: no stand-in and no
 fallback), about 3^depth calls (depth log3(l / cut)) with Karatsuba's sizing at the leaves. On
 the default table (k + 1) × (k + 1) alone always asks the most of the three, to k = 1500 at cuts
-5, 9, 13 and 200; on the M1's, at the cut of 200, a smaller shape asks more at 22 values of k
+5, 9, 13 and 200 (measured 2026-12-05, while the cut was an argument); on the M1's, at the cut of 200, a smaller shape asks more at 22 values of k
 (by up to 77 limbs at k = 48, by up to 24 at sizes a Toom level reaches, from k = 88), where
 Karatsuba's own boundary puts (k + 1) × (k + 1) on schoolbook and (k + 1) × k on Karatsuba. A
 balanced product asks about 2.5 l; one that fits N, about 1.25 N; the static entry gives 2N.
 
+**The square** (`toom_3_sqr`, built 2026-12-07; `TOOM_3_SQR_GUESS`, 200 limbs, its own GUESS,
+`is_toom_3_sqr`; under it `karatsuba_sqr_mul`) cuts x of n limbs as a product's long side is
+cut: a = a0 + a1 X + a2 X², X = B^k, k = ⌈n/3⌉, a2 of r = n − 2k limbs (k − 2 to k), and takes
+**five squares** at 0, 1, −1, 2 and ∞, as GMP's `mpn_toom3_sqr` does:
+
+- p1 = a(1) and |pm1| = |a(−1)| by `toom_3_eval` (the sign ignored: it squares away), and
+  p2 = a(2) = p1 + a1 + 3 a2 as `toom_33` makes it (`add_mul`'s row); k + 1 limbs with tops of at
+  most 2, 1 and 6, squared as they are (`trim_top`) into slots of 2k + 1.
+- The interpolation is `toom_33`'s with vm1 ≥ 0: the ÷3 subtracts (`addsub_divexact_by3` with
+  `add` false) and (v1 − vm1)/2 is `rsub_rsh1`, so no step depends on a sign. vinf = a2² goes to
+  `out[4k..]` over v1's top limb, kept aside, and c3, c2 and c1 follow as in `toom_33`.
+- **Layout.** Scratch: vm1 (`[0, 2k + 1)`, g before it) and v2 (`[2k + 1, 4k + 2)`, |pm1| before
+  it), 4k + 2 a level, then the recursion. Out: p1 in `out[..k + 1]` and p2 in
+  `out[2k..3k + 1]`; the squares run vm1, v2, v1 (into `out[2k..4k + 1]`), v0 (`out[..2k]`), so
+  each one's input is read before anything lands on it.
+- **Scratch** (`find_toom_3_sqr_scratch`): the level's 4k + 2 and the most its squares ask over
+  every length one takes (k and k + 1, and r), the Karatsuba square's sizing under the cut. Every
+  square that fits N asks under 2N at N of 513, 1,024, 4,200 and 16,600
+  (`test_static_toom_3_guard_holds_every_product`); the static entry gives 2N.
+
+Four squares and one product (Chung and Hasan's asymmetric SQR3: S3 = 2 a1 a2 in place of the
+square at 2, no ÷3 and fewer passes) was built first the same day and replaced on an estimate,
+not a timing: a product costs more than a square at k by (1 − σ) M(k), σ = S/M about 0.6 to 0.7
+here, which grows as k^1.58, while the passes it saves are about 11 to 15 cycles a limb of k
+(`tuning_implementation.md`, "Toom-3's square").
+
 **Harness:** `benches/toom3_profile.rs` (`cargo bench --bench toom3_profile -- time [FILTER] |
 check | loop CASE SECONDS | list`): the entries and Karatsuba's at the same shapes, each
-variant at the top level, the sizing alone, and the limb kernels the interpolation calls
-(`kern/*`: the rsh1s and the ÷3 at 2k + 1 limbs, inc and dec); `loop` is for samply.
+variant at the top level, the square's entries against the Karatsuba square's
+(`toomsqr/*`, `staticsqr/*`, `karasqr/*`; the filter `sqr` takes them all), both sizings alone,
+and the limb kernels the interpolation calls (`kern/*`: the rsh1s and the ÷3 at 2k + 1 limbs,
+inc and dec); `loop` is for samply.
 
 ## The 16-bit FFT
 

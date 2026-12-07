@@ -1989,6 +1989,98 @@ valid; its doc still says 6), left for the tuner's turn. `test_karatsuba_sqr_spl
 both entries to schoolbook on structured operands into exact and garbage-filled wider outputs;
 `test_karatsuba_sqr_entry_dyn` takes 4 and 5.
 
+### Toom-3's square: five squares, after four squares and a product; its cut a constant (2026-12-07)
+
+On the user's word, on the branch `toom-3_sqr_CH`. Not a tune; nothing was timed.
+
+**Built first: four squares and one product** (Chung and Hasan's asymmetric SQR3, to set against
+an all-square form on another branch). S0 = a0², S1 = (t + a1)², S2 = |t − a1|², S3 = a1 (2 a2),
+S4 = a2², t = a0 + a2; T = (S1 + S2)/2, c1 = S1 − T − S3, c2 = T − S0 − S4. About 13k + 5r limbs
+of passing a level (18k at r = k), all adds, subtracts and fused shifts, against about 25k for the
+all-square form with its ÷3 and the `add_mul` and `sub_mul` rows; 3k + r + 2 of scratch.
+
+**Replaced the same day by five squares**, after the user asked which to expect to win, since
+the stack under it is not tuned enough to time the two. The two differ by one call and the
+passes: the product form wins where M(k) − S(k) = (1 − σ) M(k) is under what it saves, about 11 to
+15 cycles a limb of k. Estimated, not measured, from the row kernel's 1 to 1.3 cycles a limb
+product: σ = S/M about 0.64 at k = 67 (the square schoolbook, the product one Karatsuba level),
+M − S about 1,600 cycles against 750 to 1,000 saved; at k = 200 about 9,000 against 2,200 to
+3,000. The product's extra grows as k^1.58 and the saving as k, and the product recurses as a
+product (`toom_33`'s two evaluations a level). The product form would break even only with σ
+about 0.8 at the cut and nearer 1 above it. BigBits' ÷3 is already one fused pass
+(`addsub_divexact_by3`), which takes most of what the asymmetric form saves; GMP's
+`mpn_toom3_sqr` keeps five squares. Measurable without the stack tuned if wanted:
+`karatsuba_sqr_entry_dyn` against `karatsuba_entry_dyn` at k = 67 to 700 for σ, and
+`toom3_profile`'s `kern/*` for the passes.
+
+**What is built** (`docs/mul.md`, "Toom-3", the square): `toom_33` with a = b. p2 = p1 + a1 +
+3 a2 as `toom_33` makes it (`add_mul`), not ((p1 + a2) << 1) − a0, which takes a shift and a
+subtraction; the interpolation is `toom_33`'s with vm1 ≥ 0. Scratch 4k + 2 a level (vm1 and v2;
+p1 and p2 wait in the output).
+
+**The cut is a constant** (the user's edit, begun on this branch and finished here: an argument
+"ugly and not needed"). `toom_3_mul`, `toom_33` and `toom_32` read `TOOM_3_GUESS`; `is_toom_3_at`
+is `is_toom_3`, `find_toom_3_scratch_at` is `find_toom_3_scratch`, and `toom_3_entry_dyn_at`
+and `toom_3_entry_static_at` are gone. The square has its own, `TOOM_3_SQR_GUESS` (200). What
+it cost the tests: Toom levels from 5 and 9 limbs can no longer be forced, so the sweep of every
+shape to 72 limbs is now every shape from the cut to 24 past it and a band at three times it,
+and the worst-operand shapes run at k from a third of the cut to the cut (45 shapes, from 108).
+The breakages they were checked against (a step's sign, the (3,1) overlap, the spilled limb,
+vinf's top limb) were checked at the forced cuts and not again at the GUESS.
+
+Checked, for each form: the suite with the square's tests (`docs/tests.md`, "Toom-3's square"),
+three faults planted in its tail each caught (for five squares: vinf's top limb not doubled into
+c3, not taken from c2, and c2's borrow not taken from v1's top limb), `scripts/no_std.sh`, and
+`toom3_profile check` on every case, the square's with them.
+
+### The square's diagonal pass in asm (2026-12-07)
+
+The profile-driven pass over the Toom-3 square (on the user's word; artifacts, untracked:
+`.prof-opt/2026-12-07-toom3-sqr/`).
+
+**What the profile showed.** The square's time is 85–90% under the cut, in `sqr_buf`. Of that,
+6.8–8.5% of `toomsqr/*` was `double_add_sqr_diag`: more than any of the Toom level's own passes,
+which take 10–16% in all.
+- Each diagonal limb ran about 22 instructions.
+- Its carry ran through `add`, `adc`, `setb`, `or` and `movzx` each limb, two u128
+  `overflowing_add`s ORed, so the loop was chain-bound at about 5 cycles a limb.
+
+**Tried first, in Rust:** `carrying_add` over `as_chunks::<4>`.
+- **x86-64:** eight `adc` a block. Alone it ran 1.65–1.83× faster at 34–68 limbs.
+- **AArch64: no `adcs` chain.** LLVM fused the low add into `madd` and rebuilt the carry with
+  compares and a branch on it (`b.hs`, `tbz`) at every step. That is likely slower than the old
+  loop, which is branchless there (`adds`, `adcs`, `cset`, `orr`).
+- Every unrolled form tried did the same: the u128 `carrying_add`, the squares first, a limb a
+  step. Only a one-limb loop compiled branchless, and it is 1.17–1.22× on x86-64.
+
+**Built, on the user's choice of an asm kernel per architecture:** `Rows::diag`, a fourth row
+method:
+- **x86-64 ADX** (`adx_sqr_diag`): the doubling on OF (`adox o, o`) and the squares on CF
+  (`adcx`), with CF set to the bit in by `neg`. Four limbs of x a block. The loop is counted with
+  `lea` and `jrcxz`, its test at the bottom because `jrcxz` reaches only 127 bytes and the block
+  is 210.
+- **AArch64:** one `adcs` chain; `extr` and `orr` double, and `sub`/`cbnz` count; four a block.
+- **x86-64 without ADX, and other targets:** the trait's default, the Rust loop as it was. Not
+  timeable here: the i7 has ADX, and nothing forces the other rows.
+
+**Measured on the i7** (every function page-aligned, pinned to core 2, minimum of 5 to 7
+interleaved rounds; the desktop in use and one thermal zone at 81 °C, so round spreads of 2–25%):
+
+| cases | time ratio, after / before |
+|---|---|
+| `toomsqr/*` | 0.954 to 0.975 (0.956 at 1200, where the first run read 0.995) |
+| `karasqr/*` | 0.931 to 0.954 |
+| `staticsqr/*` | 0.954 to 0.988 |
+| `toom/*` products, which take no diagonal pass | 0.987 to 1.009 |
+
+- **In place** (samply, about 32,000 samples): the pass fell from 6.80% to 3.84% of
+  `toomsqr/600x600` and from 8.48% to 5.10% of `2400x2400`, 1.74–1.85× faster where it stands.
+  The row loop's skid samples fell too, from 1.83% to 1.19%.
+- **Unchanged:** the digest (0x05e586d1521efae4) and the approximate entries' no_std digest.
+- **AArch64 was compiled and its asm read, but neither run nor timed.** It needs
+  `cargo test --lib` on the M1 (`test_rows_diag_carries_tails_and_guards` exercises its asm)
+  before it is trusted.
+
 ## Lessons
 
 Each is from something that went wrong.

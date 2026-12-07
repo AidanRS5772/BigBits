@@ -135,7 +135,9 @@ harnesses still run in a worktree at `faa9971`.
 - **`mul.rs`** — schoolbook (asm rows) → Karatsuba → FFT (`rustfft`, 16-bit balanced digits,
   dynamic only) → NTT (the `bigbits-ntt` crate's plans). Toom-3 (2026-12-05) is built and
   reached by its entries alone (`toom_3_entry_*`), not dispatched until the multiplication
-  stack's change; its cut is a GUESS constant. Also squares, high products (`hi_*`, within an ulp or
+  stack's change; its cut is a GUESS constant the recursion reads (no `_at` entries since
+  2026-12-07). Its square (2026-12-07: five squares, `toom_3_sqr_entry_*`, its own GUESS cut)
+  likewise. Also squares, high products (`hi_*`, within an ulp or
   a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
   checked (fold check, residues in debug) and redone on the NTT when a check fails. The NTT is
   the `bigbits-ntt` crate (below): `mul.rs` makes a plan a call (`Product` for products and

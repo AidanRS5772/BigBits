@@ -631,6 +631,12 @@ impl Rows for Adx {
         debug_assert!(out.len() >= l.len());
         adx_sub_row(s, l.as_ptr(), out.as_mut_ptr(), l.len())
     }
+
+    #[inline(always)]
+    unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        debug_assert!(!x.is_empty() && out.len() == 2 * x.len() - 1 && bit <= 1);
+        adx_sqr_diag(x.as_ptr(), out.as_mut_ptr(), x.len(), bit)
+    }
 }
 
 // out[..len] += s * l[..len] + c, returning the top limb.
@@ -699,6 +705,110 @@ unsafe fn adx_add_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) 
         h0 = inout(reg) c => top,
         h1 = out(reg) _,
         lo = out(reg) _,
+        options(nostack),
+    );
+    top
+}
+
+// out[..2n - 1] = 2 out + bit + Σ x[k]² B^(2k) for x of n >= 1 limbs (bit 0 or 1), returning
+// the limb that belongs at out[2n - 1]. adox (OF) doubles out, each limb plus itself and the
+// top bit of the one below, and adcx (CF), starting at bit, adds the squares limb by limb.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn adx_sqr_diag(x: *const u64, out: *mut u64, n: usize, bit: u64) -> u64 {
+    let top: u64;
+    asm!(
+        "neg {b}",                              // CF = bit, OF = 0
+        // Four limbs of x below its top one per pass; the test at the bottom, as jrcxz reaches
+        // only 127 bytes.
+        "jmp 6f",
+        "2:",
+        "mov rdx, [{x}]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o}]",
+        "mov {o1}, [{o} + 8]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o}], {o0}",
+        "mov [{o} + 8], {o1}",
+        "mov rdx, [{x} + 8]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o} + 16]",
+        "mov {o1}, [{o} + 24]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o} + 16], {o0}",
+        "mov [{o} + 24], {o1}",
+        "mov rdx, [{x} + 16]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o} + 32]",
+        "mov {o1}, [{o} + 40]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o} + 32], {o0}",
+        "mov [{o} + 40], {o1}",
+        "mov rdx, [{x} + 24]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o} + 48]",
+        "mov {o1}, [{o} + 56]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o} + 48], {o0}",
+        "mov [{o} + 56], {o1}",
+        "lea {x}, [{x} + 32]",
+        "lea {o}, [{o} + 64]",
+        "lea rcx, [rcx - 1]",
+        "6:",
+        "jrcxz 3f",
+        "jmp 2b",
+        "3:",
+        // The other (n - 1) % 4, one a pass, leaving by jrcxz as rcx runs out.
+        "mov rcx, {rem}",
+        "4:",
+        "jrcxz 5f",
+        "mov rdx, [{x}]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o}]",
+        "mov {o1}, [{o} + 8]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o}], {o0}",
+        "mov [{o} + 8], {o1}",
+        "lea {x}, [{x} + 8]",
+        "lea {o}, [{o} + 16]",
+        "lea rcx, [rcx - 1]",
+        "jmp 4b",
+        "5:",
+        // x's top limb: its square's low limb into out's last, its high limb returned with
+        // both carries (out + bit + x² < B^(2n), so no carry out). rcx is zero here.
+        "mov rdx, [{x}]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o}]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "mov [{o}], {o0}",
+        "adcx {h}, rcx",
+        "adox {h}, rcx",
+        inout("rcx") (n - 1) / 4 => _,
+        rem = in(reg) (n - 1) % 4,
+        x = inout(reg) x => _,
+        o = inout(reg) out => _,
+        b = inout(reg) bit => _,
+        h = out(reg) top,
+        l = out(reg) _,
+        o0 = out(reg) _,
+        o1 = out(reg) _,
+        out("rdx") _,
         options(nostack),
     );
     top
@@ -1035,6 +1145,107 @@ impl Rows for Base {
             options(nostack),
         );
         borrow
+    }
+
+    // One carry chain, the squares': each limb is doubled by shifts (extr and orr take the
+    // bit below), which leave C alone, as do the loop's sub and cbnz.
+    #[inline(always)]
+    unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        debug_assert!(!x.is_empty() && out.len() == 2 * x.len() - 1 && bit <= 1);
+        let (n, x, out) = (x.len(), x.as_ptr(), out.as_mut_ptr());
+        let top: u64;
+        asm!(
+            "cmn xzr, xzr",                     // C = 0
+            // Four limbs of x below its top one per pass.
+            "cbz {n}, 3f",
+            "2:",
+            "ldp {a0}, {a1}, [{x}]",
+            "ldp {a2}, {a3}, [{x}, #16]",
+            "ldp {p}, {q}, [{o}]",
+            "mul {l}, {a0}, {a0}",
+            "umulh {h}, {a0}, {a0}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}]",
+            "ldp {p}, {q}, [{o}, #16]",
+            "mul {l}, {a1}, {a1}",
+            "umulh {h}, {a1}, {a1}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}, #16]",
+            "ldp {p}, {q}, [{o}, #32]",
+            "mul {l}, {a2}, {a2}",
+            "umulh {h}, {a2}, {a2}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}, #32]",
+            "ldp {p}, {q}, [{o}, #48]",
+            "mul {l}, {a3}, {a3}",
+            "umulh {h}, {a3}, {a3}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}, #48]",
+            "add {x}, {x}, #32",
+            "add {o}, {o}, #64",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 2b",
+            "3:",
+            // The other (n - 1) % 4, one a pass.
+            "cbz {rem}, 5f",
+            "4:",
+            "ldr {a0}, [{x}], #8",
+            "ldp {p}, {q}, [{o}]",
+            "mul {l}, {a0}, {a0}",
+            "umulh {h}, {a0}, {a0}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}], #16",
+            "sub {rem}, {rem}, #1",
+            "cbnz {rem}, 4b",
+            "5:",
+            // x's top limb: its square's low limb into out's last, its high limb returned
+            // with out's top bit and the carry (out + bit + x² < B^(2n), so no carry out).
+            "ldr {a0}, [{x}]",
+            "ldr {p}, [{o}]",
+            "mul {l}, {a0}, {a0}",
+            "umulh {h}, {a0}, {a0}",
+            "lsr {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "adcs {p}, {p}, {l}",
+            "str {p}, [{o}]",
+            "adc {h}, {h}, {q}",
+            x = inout(reg) x => _,
+            o = inout(reg) out => _,
+            n = inout(reg) (n - 1) / 4 => _,
+            rem = inout(reg) (n - 1) % 4 => _,
+            c = inout(reg) bit => _,
+            h = out(reg) top,
+            l = out(reg) _,
+            p = out(reg) _,
+            q = out(reg) _,
+            t = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            options(nostack),
+        );
+        top
     }
 }
 
@@ -1392,18 +1603,20 @@ pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: 
 //TOOM-3 MULTIPLICATION
 // Above Karatsuba. Each level cuts the long side into three pieces of k = ceil(l/3) limbs and,
 // by how many pieces of k the short side has, evaluates at 0, 1, -1, 2 and infinity (Toom-(3,3)),
-// at 0, 1, -1 and infinity (Toom-(3,2)), or cuts the long side alone (Toom-(3,1)). Under the cut, 
+// at 0, 1, -1 and infinity (Toom-(3,2)), or cuts the long side alone (Toom-(3,1)). Under the cut,
 // karatsuba_mul. Reached by its entries only.
 // Time: O(l^b), b = log_3(5) = 1.465
 // Space (find_toom_3_scratch): about 2.5 l balanced; a level 5k + 4, 4k + 2 or s.
 
 // Toom-3's cut on the short side, under which karatsuba_mul takes a product. GUESS: not timed.
 pub const TOOM_3_GUESS: usize = 200;
+// A Toom level needs 5 limbs: under that a's last piece is empty.
+const _: () = assert!(TOOM_3_GUESS >= 5 && TOOM_3_SQR_GUESS >= 5);
 
-// Whether toom_3_mul takes a Toom level at l x s (l >= s); s >= 5 keeps a2 nonempty.
+// Whether toom_3_mul takes a Toom level at l x s (l >= s).
 #[inline(always)]
-pub fn is_toom_3_at(_l: usize, s: usize, cut: usize) -> bool {
-    s >= cut.max(5)
+pub fn is_toom_3(_l: usize, s: usize) -> bool {
+    s >= TOOM_3_GUESS
 }
 
 // x less a zero top limb: an evaluated sum is k + 1 limbs only where it carries.
@@ -1453,7 +1666,7 @@ fn toom_3_eval([x0, x1, x2]: [&[u64]; 3], g: &mut [u64], s1: &mut [u64], sm1: &m
 // and vinf in out, v1's top limb under vinf's first. Never inlined, nor toom_32: inlined in
 // toom_3_mul, their asm add and sub loops ran up to half again as long.
 #[inline(never)]
-fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut: usize) -> u64 {
+fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64]) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(a, [k, k]);
     let ([b0, b1], b2) = split_buf(b, [k, k]);
@@ -1469,13 +1682,13 @@ fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut
     bs2[k] = bs1[k] + add_into(&mut bs2[..k], &bs1[..k], b1) as u64;
     add_mul(bs2, b2, 3);
     // Each product of evaluations fits its 2k + 1 limbs, so returns 0.
-    toom_3_mul(trim_top(asm1), trim_top(bsm1), wm, rest, cut);
-    toom_3_mul(trim_top(as2), trim_top(bs2), &mut mid[..w], rest, cut);
+    toom_3_mul(trim_top(asm1), trim_top(bsm1), wm, rest);
+    toom_3_mul(trim_top(as2), trim_top(bs2), &mut mid[..w], rest);
     // v1 into out[2k..4k + 1] over as2 and bs2, then v0.
     let ([bs1, _, w1], _) = split_buf_mut(&mut *out, [kk, k - 1, w]);
-    toom_3_mul(trim_top(as1), trim_top(bs1), w1, rest, cut);
+    toom_3_mul(trim_top(as1), trim_top(bs1), w1, rest);
     let ([v0, w1], _) = split_buf_mut(&mut *out, [2 * k, w]);
-    toom_3_mul(a0, b0, v0, rest, cut);
+    toom_3_mul(a0, b0, v0, rest);
 
     // The interpolation. In brackets, a value's coefficients of (c4, c3, c2, c1, c0).
     let w2 = &mut mid[..w];
@@ -1492,7 +1705,7 @@ fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut
     // vinf = a2 b2 into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
     let top1 = out[4 * k];
     let lv = (a2.len() + b2.len()).min(out.len() - 4 * k);
-    let mut of = toom_3_mul(a2, b2, &mut out[4 * k..], rest, cut);
+    let mut of = toom_3_mul(a2, b2, &mut out[4 * k..], rest);
     let (lo, hi) = out.split_at_mut(4 * k);
     let vinf = &hi[..lv];
     // c3 = t2 - 2 vinf.
@@ -1513,23 +1726,23 @@ fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut
 // Toom-(3,2): a = a0 + a1 X + a2 X^2, b = b0 + b1 X, X = B^k, l / 2 < s <= 2k (so s > k for l >= 5).
 // v1 and vm1 in scratch, v0 and vinf in out with the gap between them filled from c2.
 #[inline(never)]
-fn toom_32(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut: usize) -> u64 {
+fn toom_32(a: &[u64], b: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64]) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(a, [k, k]);
     let ([b0], b1) = split_buf(b, [k]);
     // Scratch: v1 (asm1 and bsm1 before it) and vm1 (g before it). Out: as1 and bs1.
-    let ([w1, wm], rest) = split_buf_mut(tmp, [w, w]);
+    let ([w1, wm], rest) = split_buf_mut(scratch, [w, w]);
     let ([as1, bs1], _) = split_buf_mut(&mut *out, [kk, kk]);
     let (asm1, bsm1) = w1.split_at_mut(kk);
     let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
     bs1[k] = add_into(&mut bs1[..k], b0, b1) as u64;
     let neg = sa != abs_diff_into(bsm1, b0, b1);
-    toom_3_mul(trim_top(asm1), bsm1, wm, rest, cut);
-    toom_3_mul(trim_top(as1), trim_top(bs1), w1, rest, cut);
-    toom_3_mul(a0, b0, &mut out[..2 * k], rest, cut);
+    toom_3_mul(trim_top(asm1), bsm1, wm, rest);
+    toom_3_mul(trim_top(as1), trim_top(bs1), w1, rest);
+    toom_3_mul(a0, b0, &mut out[..2 * k], rest);
     // vinf = a2 b1: out[3k..3k + lv] and of.
     let lv = (a2.len() + b1.len()).min(out.len() - 3 * k);
-    let mut of = toom_3_mul(a2, b1, &mut out[3 * k..], rest, cut);
+    let mut of = toom_3_mul(a2, b1, &mut out[3 * k..], rest);
 
     // (v1 - |vm1|) / 2 and |vm1| plus it are c0 + c2 and c1 + c3 where vm1 < 0, and the other way
     // round where it is not.
@@ -1549,39 +1762,35 @@ fn toom_32(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], cut
 
 // a x b, either order, into out (>= a + b - 1 limbs): under the cut karatsuba_mul, for s <= l / 2
 // a 2-way half-cut on the long side, else Toom-(3,3) or Toom-(3,2) at k = ceil(l / 3).
-fn toom_3_mul(a: &[u64], b: &[u64], out: &mut [u64], tmp: &mut [u64], cut: usize) -> u64 {
+fn toom_3_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     let (l, s) = (a.len(), b.len());
-    if !is_toom_3_at(l, s, cut) {
-        return karatsuba_mul(a, b, out, tmp);
+    if !is_toom_3(l, s) {
+        return karatsuba_mul(a, b, out, scratch);
     }
     if s <= l / 2 {
-        let (keep, rest) = tmp.split_at_mut(s);
+        let (keep, rest) = scratch.split_at_mut(s);
         return split_mul(a, b, l / 2, out, keep, rest, |x, y, o, t| {
-            toom_3_mul(x, y, o, t, cut)
+            toom_3_mul(x, y, o, t)
         });
     }
     let k = l.div_ceil(3);
     if s > 2 * k {
-        toom_33(a, b, k, out, tmp, cut)
+        toom_33(a, b, k, out, scratch)
     } else {
-        toom_32(a, b, k, out, tmp, cut)
+        toom_32(a, b, k, out, scratch)
     }
 }
 
-// The scratch toom_3_mul needs for l x s, either order, at the GUESS cut.
+// The scratch toom_3_mul needs for l x s, either order: a level's slots and the most its products
+// ask, over every shape an evaluated one takes (k or k + 1 a side: a smaller one can ask more near
+// Karatsuba).
 pub fn find_toom_3_scratch(l: usize, s: usize) -> usize {
-    find_toom_3_scratch_at(l, s, TOOM_3_GUESS)
-}
-
-// find_toom_3_scratch at an explicit cut: a level's slots and the most its products ask, over
-// every shape an evaluated one takes (k or k + 1 a side: a smaller one can ask more near Karatsuba).
-pub fn find_toom_3_scratch_at(l: usize, s: usize, cut: usize) -> usize {
     let (l, s) = (l.max(s), l.min(s));
-    if !is_toom_3_at(l, s, cut) {
+    if !is_toom_3(l, s) {
         return find_karatsuba_scratch(l, s);
     }
-    let f = |x, y| find_toom_3_scratch_at(x, y, cut);
+    let f = find_toom_3_scratch;
     if s <= l / 2 {
         let half = l / 2;
         let lo = f(half, s);
@@ -1604,32 +1813,16 @@ pub fn find_toom_3_scratch_at(l: usize, s: usize, cut: usize) -> usize {
 
 #[cfg(feature = "std")]
 pub fn toom_3_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    toom_3_entry_dyn_at(long, short, out, TOOM_3_GUESS)
-}
-
-#[doc(hidden)]
-#[cfg(feature = "std")]
-pub fn toom_3_entry_dyn_at(long: &[u64], short: &[u64], out: &mut [u64], cut: usize) -> u64 {
-    let n = find_toom_3_scratch_at(long.len(), short.len(), cut);
-    toom_3_mul(long, short, out, DynScratch::acquire().get(n), cut)
+    let n = find_toom_3_scratch(long.len(), short.len());
+    toom_3_mul(long, short, out, DynScratch::acquire().get(n))
 }
 
 // toom_3_entry_dyn on stack scratch: up to 2N limbs.
 pub fn toom_3_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    toom_3_entry_static_at::<N>(long, short, out, TOOM_3_GUESS)
-}
-
-#[doc(hidden)]
-pub fn toom_3_entry_static_at<const N: usize>(
-    long: &[u64],
-    short: &[u64],
-    out: &mut [u64],
-    cut: usize,
-) -> u64 {
-    let n = find_toom_3_scratch_at(long.len(), short.len(), cut);
+    let n = find_toom_3_scratch(long.len(), short.len());
     let mut scratch = StaticScratch::<N, 2>::new();
     // SAFETY: toom_3_mul writes each scratch limb it reads, as the pooled scratch needs too.
-    toom_3_mul(long, short, out, unsafe { scratch.get(n) }, cut)
+    toom_3_mul(long, short, out, unsafe { scratch.get(n) })
 }
 
 //FFT MULTIPLICATION
@@ -3679,9 +3872,10 @@ fn sqr_elem(buf: &[u64], n: usize, acc0: &mut u64, acc1: &mut u64, acc2: &mut u6
 }
 
 // out = 2 out + bit + Σ x[k]² B^(2k) for out.len() == 2 x.len() - 1, returning the
-// limb that belongs at out[out.len()].
+// limb that belongs at out[out.len()]: Rows::diag's default (x86 without ADX, targets
+// without asm rows).
 #[inline(always)]
-fn double_add_sqr_diag(x: &[u64], out: &mut [u64], mut bit: u64) -> u64 {
+pub(crate) fn double_add_sqr_diag(x: &[u64], out: &mut [u64], mut bit: u64) -> u64 {
     debug_assert_eq!(out.len(), 2 * x.len() - 1);
     let (&last, rest) = x.split_last().unwrap();
     let mut carry = 0u64;
@@ -3727,7 +3921,7 @@ fn sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
     for i in 1..n - 1 {
         out[n + i] = unsafe { K::add(buf[i], &buf[i + 1..], &mut out[2 * i + 1..]) };
     }
-    let top = double_add_sqr_diag(buf, &mut out[..len], 0);
+    let top = unsafe { K::diag(buf, &mut out[..len], 0) };
     if out.len() > len {
         out[len] = top;
         if out.len() > len + 1 {
@@ -3741,15 +3935,12 @@ fn sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
 rows_dispatch!(pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_rows);
 
 //KARATSUBA SQUARE
-// karatsuba_core's balanced level on one operand: the split and cross buffer are
-// karatsuba_split(n, n)'s, split = n / 2, so the high half is the longer and the cross term fits
-// out[split..] of an exactly sized output from n = 4, and the last step is one add. The cutoff is
-// one number, so a level's largest sub-square (the cross square, its sum carried) stands in for
-// the others and the sizing asks what the most demanding operands take, no more.
+// karatsuba_core's balanced level on one operand, split at n / 2 (karatsuba_split(n, n)): the
+// cross term fits out[split..] of an exact output from n = 4. A level's sizing asks for its
+// largest sub-square, the cross square.
 
-// x² cut at split (karatsuba_split(n, n), n >= 4), into out (>= 2n - 1 limbs); cross is
-// karatsuba_split's length. pub(crate) so the tuner can time one level (a forced entry,
-// docs/tuning_system.md).
+// x² cut at split into out (>= 2n - 1 limbs), cross of karatsuba_split's length (n >= 4).
+// pub(crate): the tuner times one level.
 pub(crate) fn karatsuba_sqr_core(
     buf: &[u64],
     split: usize,
@@ -3758,15 +3949,14 @@ pub(crate) fn karatsuba_sqr_core(
     scratch: &mut [u64],
 ) -> u64 {
     let (x0, x1) = buf.split_at(split);
-    // z0 + (cx - z0 - z2) B^split + z2 B^(2 split) for z0 = x0², z2 = x1², cx = (x1 + x0)². z0 and
-    // z2 tile out, each written whole, so nothing is zeroed first.
+    // z0 + ((x0 + x1)² - z0 - z2) B^split + z2 B^(2 split); z0 = x0² and z2 = x1² tile out.
     karatsuba_sqr_mul(sum_into(&mut out[..=x1.len()], x1, x0), cross, scratch);
     let (z0, z2) = out.split_at_mut(2 * split);
     karatsuba_sqr_mul(x0, z0, scratch);
     let of = karatsuba_sqr_mul(x1, z2, scratch);
     sub_buf(cross, z0);
     sub_buf(cross, &z2[..buf_len(z2)]);
-    // z2's top limb, at z2.len() and not at its trimmed length.
+    // z2's top limb, past z2 (nonzero only where out is exact).
     if of > 0 {
         sub_prim(&mut cross[z2.len()..], of);
     }
@@ -3783,7 +3973,7 @@ fn karatsuba_sqr_mul(buf: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     karatsuba_sqr_core(buf, split, out, cross, rest)
 }
 
-// The scratch karatsuba_sqr_mul needs for n limbs: none where it takes no Karatsuba level.
+// The scratch karatsuba_sqr_mul needs for n limbs.
 pub fn find_karatsuba_sqr_scratch_sz(n: usize) -> usize {
     if n <= k::mul::karatsuba_sqr() {
         return 0;
@@ -3791,14 +3981,13 @@ pub fn find_karatsuba_sqr_scratch_sz(n: usize) -> usize {
     karatsuba_sqr_level_scratch(n)
 }
 
-// One karatsuba_sqr_core level's scratch at n (n >= 4), whatever `mul.karatsuba_sqr` says of it:
-// its cross buffer and what its largest sub-square asks (the cross square with its sum carried).
+// One level's scratch at n >= 4, whatever the cutoff: its cross buffer and its cross square's,
+// the sum carried.
 pub fn karatsuba_sqr_level_scratch(n: usize) -> usize {
     karatsuba_split(n, n).1 + find_karatsuba_sqr_scratch_sz(n - n / 2 + 1)
 }
 
-// One Karatsuba level at the top, as karatsuba_sqr_entry_static takes, at any buf.len() from 4
-// (at 3 the cross term is a limb wider than out[split..]).
+// One Karatsuba level at the top, at any buf.len() from 4.
 #[cfg(feature = "std")]
 pub fn karatsuba_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     let n = buf.len();
@@ -3809,8 +3998,8 @@ pub fn karatsuba_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     karatsuba_sqr_core(buf, split, out, cross, rest)
 }
 
-// karatsuba_sqr_entry_dyn on stack scratch. A square that fits N limbs asks for N plus about three
-// limbs a level; one that asks for more than the guard holds (out of contract) is schoolbook.
+// karatsuba_sqr_entry_dyn on stack scratch: N and about three limbs a level; schoolbook past the
+// guard (out of contract).
 pub fn karatsuba_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
     type Scratch<const N: usize> = StaticScratch<N, 1, 192>;
     let n = buf.len();
@@ -3823,6 +4012,99 @@ pub fn karatsuba_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) 
     // SAFETY: karatsuba_sqr_core writes each scratch limb it reads, as the pooled scratch needs.
     let (cross, rest) = unsafe { scratch.get(scratch_sz) }.split_at_mut(cross_len);
     karatsuba_sqr_core(buf, split, out, cross, rest)
+}
+
+//TOOM-3 SQUARE
+// x = a0 + a1 X + a2 X², X = B^k, k = ⌈n/3⌉ (a2 of k - 2 to k limbs), squared at 0, 1, -1, 2 and
+// ∞ and put together by toom_33's interpolation with vm1 >= 0; karatsuba_sqr_mul under the cut.
+// Reached by its entries only. O(n^1.465); scratch 4k + 2 a level.
+
+// Toom-3's cut for a square. GUESS: not timed.
+pub const TOOM_3_SQR_GUESS: usize = 200;
+
+#[inline(always)]
+pub fn is_toom_3_sqr(n: usize) -> bool {
+    n >= TOOM_3_SQR_GUESS
+}
+
+// x² at k (n >= 5) into out (>= 2n - 1 limbs). Scratch: vm1 and v2. Out: v0, v1 (its top limb
+// under vinf's first) and vinf; a(1) and a(2) wait in out[..k + 1] and out[2k..3k + 1] until
+// squared. Never inlined, as toom_33 is not.
+#[inline(never)]
+fn toom_3_sqr_core(x: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64]) -> u64 {
+    let (kk, w) = (k + 1, 2 * k + 1);
+    let ([a0, a1], a2) = split_buf(x, [k, k]);
+    let ([wm, w2], rest) = split_buf_mut(scratch, [w, w]);
+    let (v0, w1) = out.split_at_mut(2 * k);
+    // a(1), |a(-1)| and a(2) = a(1) + a1 + 3 a2: k + 1 limbs, tops at most 2, 1 and 6. Each square
+    // fits its 2k + 1 limbs, so returns 0.
+    toom_3_eval([a0, a1, a2], wm, &mut v0[..kk], &mut w2[..kk]);
+    w1[k] = v0[k] + add_into(&mut w1[..k], &v0[..k], a1) as u64;
+    add_mul(&mut w1[..kk], a2, 3);
+    toom_3_sqr(trim_top(&w2[..kk]), wm, rest);
+    toom_3_sqr(trim_top(&w1[..kk]), w2, rest);
+    let w1 = &mut w1[..w];
+    toom_3_sqr(trim_top(&v0[..kk]), w1, rest);
+    toom_3_sqr(a0, v0, rest);
+    // In brackets, a value's coefficients of (c4..c0).
+    addsub_divexact_by3(w2, wm, false); // (v2 - vm1) / 3 [5 3 1 1 0]
+    rsub_rsh1(wm, w1); // (v1 - vm1) / 2 [0 1 0 1 0]
+    sub_buf(w1, v0); // [1 1 1 1 0]
+    sub_rsh1(w2, w1); // [2 1 0 0 0]
+    sub_buf(w1, wm); // [1 0 1 0 0]
+    // vinf = a2² into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
+    let top1 = out[4 * k];
+    let lv = (2 * a2.len()).min(out.len() - 4 * k);
+    let mut of = toom_3_sqr(a2, &mut out[4 * k..], rest);
+    let (lo, hi) = out.split_at_mut(4 * k);
+    let vinf = &hi[..lv];
+    // c3 = t2 - 2 vinf.
+    sub_mul(w2, vinf, 2);
+    sub_prim(&mut w2[lv..], of << 1);
+    sub_prim(&mut w2[lv + 1..], of >> 63);
+    // c2 = t1 - vinf: out[2k..4k], and top1 less what borrows past it (of is 0 where lv = 2k).
+    let c2 = &mut lo[2 * k..];
+    let borrow = sub_buf(c2, vinf) as u64 + sub_prim(&mut c2[lv..], of) as u64;
+    sub_buf(wm, w2); // c1 = tm1 - c3
+    of += add_prim(&mut out[4 * k..], top1 - borrow) as u64;
+    of += add_at(out, k, wm);
+    of + add_at(out, 3 * k, w2)
+}
+
+// x² into out (>= 2n - 1 limbs).
+fn toom_3_sqr(x: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
+    if !is_toom_3_sqr(x.len()) {
+        return karatsuba_sqr_mul(x, out, scratch);
+    }
+    toom_3_sqr_core(x, x.len().div_ceil(3), out, scratch)
+}
+
+// toom_3_sqr's scratch at n: a level's 4k + 2 and the most its squares ask (k + 1, k and r limbs).
+pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
+    if !is_toom_3_sqr(n) {
+        return find_karatsuba_sqr_scratch_sz(n);
+    }
+    let k = n.div_ceil(3);
+    let r = n - 2 * k;
+    let mut sub = find_toom_3_sqr_scratch(k + 1).max(find_toom_3_sqr_scratch(k));
+    if r != k {
+        sub = sub.max(find_toom_3_sqr_scratch(r));
+    }
+    4 * k + 2 + sub
+}
+
+#[cfg(feature = "std")]
+pub fn toom_3_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
+    let n = find_toom_3_sqr_scratch(buf.len());
+    toom_3_sqr(buf, out, DynScratch::acquire().get(n))
+}
+
+// toom_3_sqr_entry_dyn on stack scratch: up to 2N limbs.
+pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
+    let n = find_toom_3_sqr_scratch(buf.len());
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: toom_3_sqr writes each scratch limb it reads, as the pooled scratch needs too.
+    toom_3_sqr(buf, out, unsafe { scratch.get(n) })
 }
 
 //FFT SQUARE
@@ -4621,7 +4903,7 @@ fn hi_sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
         bit = out[0] >> 63;
         out[0] <<= 1;
     }
-    let top = double_add_sqr_diag(&buf[i0..], &mut out[q0..], bit);
+    let top = unsafe { K::diag(&buf[i0..], &mut out[q0..], bit) };
     add_guard_carry(out, top, acc0, acc1)
 }
 
