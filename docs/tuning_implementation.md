@@ -2077,9 +2077,118 @@ interleaved rounds; the desktop in use and one thermal zone at 81 °C, so round 
   `toomsqr/600x600` and from 8.48% to 5.10% of `2400x2400`, 1.74–1.85× faster where it stands.
   The row loop's skid samples fell too, from 1.83% to 1.19%.
 - **Unchanged:** the digest (0x05e586d1521efae4) and the approximate entries' no_std digest.
-- **AArch64 was compiled and its asm read, but neither run nor timed.** It needs
-  `cargo test --lib` on the M1 (`test_rows_diag_carries_tails_and_guards` exercises its asm)
-  before it is trusted.
+- **AArch64 was compiled and its asm read, but neither run nor timed** here. (Run and timed on
+  the M1 the same day: the next section.)
+
+### Toom-3's square on the M1: checked, the diagonal timed, `sub_twice`, the cuts (2026-12-07)
+
+On the user's word ("make sure it functions and is optimized for aarch64"). On the M1, mains
+power, charged; `mediaanalysisd` held about 73% of one core for the first half, so every timing
+below alternates its variants A B, then B A, over 6 rounds (10 at 300 limbs) and reads the paired
+ratio of each round's minimum, with function and block alignment of 64 (scratch worktrees,
+removed).
+
+**Checked.** `cargo test --lib`: 691 of 691, `test_rows_diag_carries_tails_and_guards` (the
+AArch64 `diag` asm's first run) among them; `scripts/no_std.sh` passes (the approximate digest
+0x6ee510850c699823 both ways); `toom3_profile check` every case, its digest **0x05e586d1521efae4,
+the i7's**: the M1's asm gives the ADX build's limbs.
+
+**The diagonal pass in asm, timed** (the Rust loop, the trait's default, against the asm):
+
+| cases | time ratio, Rust loop / asm |
+|---|---|
+| `toomsqr/*` | 1.032 to 1.054 |
+| `karasqr/*` | 1.040 to 1.045 |
+| `sqr_buf` at 8 to 71 limbs | 1.038 to 1.088 (most at the shortest) |
+| `toom/600x600`, which takes no diagonal pass | 1.000 |
+
+**Where the square's time goes** (samply, 80,000 samples a shape): `sqr_buf` 82% of
+`toomsqr/600x600` and 75% of `2400x2400` (with `karatsuba_sqr_core` 4.8% there); a Toom level's
+own passes 18 to 20%: `toom_3_sqr_core`'s own 11.6 to 12.6% (its inlined add, sub and row loops),
+the rsh1s 2.5 to 2.7%, the ÷3 2.3 to 2.4%, `toom_3_eval` 1.5 to 1.8%. More than the i7's 10 to
+16%. Inside `toom_3_sqr_core`, by instruction: **`sub_mul(w2, vinf, 2)` 29%**, its four
+`sub_buf`s 31%, its adds 24%, `add_mul(·, ·, 3)` 6%. The kernels at 401 to 6,401 limbs, in cycles
+a limb at 3.2 GHz: the rsh1s 1.10, the ÷3 2.07, `add_mul` by 3 1.29, **`sub_mul` by 2 3.3**.
+`Base::sub` is one limb a pass, its chain `adds`, `adc`, `cinc` (the product's carry and the
+borrow share C), so three cycles a limb.
+
+**Built: `sub_twice`** (GMP's `sublsh1_n`), x − 2y with `sub_mul(x, y, 2)`'s contract to the
+limb, so each call site is a word's change (`toom_3_sqr_core` and `toom_33`). On AArch64 2y is
+`extr`'s (y's limb and the top bit of the one below), which leaves C to one `sbcs` chain, 4 limbs
+a block as `aors_aarch`: 1.1 cycles a limb. `test_sub_twice` holds it to a reference and to
+`sub_mul`; three faults planted in its asm (y's top bit left out of the owed limb, the odd limb's
+p left shifted, a block carrying the wrong limb's top bit) were each caught by it and by
+`test_toom_3_sqr_sweep_near_cut`.
+
+It was first AArch64 asm and `sub_mul`'s row on x86. **Then, on the user's word (no asm kernel
+for one architecture alone), an x86-64 kernel** (`sub_twice_x86`): `shld` makes 2y top down within
+a block of 4 but writes CF, so the borrow waits in a register (0 or all ones) while a block is
+shifted and `add cb, cb` puts it back for the `sbb` chain, as in `rsh1_x86`; a limb at a time
+first, as `by3_x86`; baseline x86-64 (no BMI2 or ADX). Under Rosetta it passes the kernel's and
+Toom-3's tests, and three faults planted in it (the borrow left out of the owed limb, a block
+shifted bottom up, the one-limb loop's p left stale) were each caught by both. **Not timed on the
+i7**: there x86's c3 pass moved from the ADX sub row (`adx_sub_row`) to this kernel; its chain
+allows about 1.5 cycles a limb (an `add`, four `sbb` and an `sbb` a block of 4).
+
+**Then moved** (the user, the same day: a helper only `mul.rs` uses lives there, beside its first
+user). From `utils.rs` to `mul.rs`, verbatim: `add_into`, `sub_into` and `addsub_into` before
+Karatsuba's `sum_into`; and a new `//TOOM-3 LIMB KERNELS` block before Toom-3 with `split_buf`,
+`split_buf_mut`, `addsub_divexact_by3`, the three rsh1s and `sub_twice`, with their kernels and
+macros. `add_asm` and `sub_asm` became `pub(crate)` (`add_into`'s and `sub_into`'s kernels).
+Left in `utils.rs`, though `mul.rs` is their only caller outside it: `sub_prim` (`utils.rs`'s
+`sub_mul` calls it, and `series.rs` calls that) and `canon_mod_bnm1` (`fold_mod_bnm1` calls it,
+and `sqrt.rs` calls that); moving either would make `utils.rs` import from `mul.rs`.
+`safe_split_buf` has no caller but its test and stays.
+
+**Then the rows the other way** (the user, the same day: `mul.rs` depends on `utils.rs`, never the
+other way). The two depended on each other: `utils.rs`'s `add_mul`/`sub_mul` ran the row kernels
+behind `Rows`, which were in `mul.rs`, and `mod.rs`'s `Rows::diag` default named
+`mul::double_add_sqr_diag`. Moved verbatim from `mul.rs` to `utils.rs`, before `add_mul`: `impl
+Rows for Adx` and its four asm rows (`adx_add_row`, `adx_sqr_diag`, `adx_sub_row`, `adx_set_row`),
+the three `impl Rows for Base` (AArch64, x86-64, other targets), `plain_set_row` and
+`double_add_sqr_diag`. `adx_set_row` became `pub(crate)` (`mul.rs`'s `mul_add_prim_adx` calls
+it); `utils.rs` imports `Adx` under `cfg(target_arch = "x86_64")`, where alone it exists.
+`mul_buf_rows`, `sqr_buf_rows` and the rest of schoolbook stay in `mul.rs`. Now neither
+`utils.rs` nor `mod.rs` names anything of `mul.rs` (`mod.rs` declares it). The release profile
+is one codegen unit with fat LTO, so where a kernel sits changes no inlining.
+
+| cases | time ratio, with / without |
+|---|---|
+| `toomsqr/*` | 0.973 to 0.984; at 300 0.987 by minimum (that size reads 0.85 to 1.17 a round, `karasqr/300x300`, unchanged, as much) |
+| `staticsqr/*` | 0.973 to 0.974 |
+| `toom/*` balanced and `900x600`, `2400x1600`, `3000x400` | 0.979 to 0.993; at 300 0.988 by minimum |
+| `toom/300x200`, `800x250` (Toom-(3,2) and the half-cut: no c3 pass) | 1.000, 1.001 |
+| `karasqr/*` | 0.999 to 1.001 |
+
+**The cuts, measured and not changed** (both GUESSes, shared with x86, for the multiplication
+stack's change; the cut read at run time in a scratch build only). One Toom level over Karatsuba
+against Karatsuba alone, in one process:
+
+| n | 60 | 70 | 80 | 90 | 100 | 110 | 120 | 140 | 160 | 200 | 260 | 300 | 400 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| square | 1.057 | 1.014 | 1.036 | 0.989 | 0.981 | 0.938 | 0.913 | 0.869 | 0.967 | 0.953 | 0.862 | 0.908 | 0.957 |
+| balanced product | 0.995 | | 0.902 | | 0.985 | | 0.973 | 0.971 | 0.890 | 0.946 | 0.928 | 0.885 | 0.919 |
+
+The square's bumps at 150 to 210 are its parts falling to schoolbook (to 71 limbs,
+`mul.karatsuba_sqr`) against Karatsuba's halves. Whole squares by cut, against 200:
+
+| n | 90 | 100 | 120 | 150 |
+|---|---|---|---|---|
+| 300 | 0.981 | 0.982 | 1.004 | 1.004 |
+| 600 | 1.000 | 0.999 | 0.999 | 1.001 |
+| 1200 | 0.900 | 0.900 | 0.900 | 0.999 |
+| 2400 | 1.005 | 0.998 | 1.002 | 0.999 |
+| 4800 | 0.967 | 0.967 | 0.970 | 0.968 |
+
+A cut moves a square only where some part of it lies between the two (1200's parts of 134 limbs,
+4800's of 178). On the M1 a square's cut of about 100 loses nowhere and gains to 10%; the
+product's crossover is lower still. Not timed on the i7.
+
+**Not built, where the rest of the time is:** `sqr_buf`'s rows, three quarters of the square,
+run at about 1.3 cycles a product (`sqr_buf` at 71 limbs: 3,330 cycles for 2,485 products), near
+the `add` row's own 1.29. Its chain allows 1.25; the M1's two multiply ports allow 1.0 for a row
+that takes two multipliers at once (GMP's `addmul_2`), shared with `mul_buf` and every caller of
+the rows.
 
 ## Lessons
 

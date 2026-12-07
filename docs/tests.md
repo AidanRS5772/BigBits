@@ -51,7 +51,9 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 
 ## Files
 
-**`test_utils.rs`** — every buffer helper (`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, `split_buf`,
+**`test_utils.rs`** — every buffer helper, `utils.rs`'s and the ones only `mul.rs` uses that live
+there (`add_into`, `sub_into`, the split helpers and Toom-3's limb kernels, since 2026-12-07)
+(`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, `split_buf`,
 `split_buf_mut` and `safe_split_buf` against slicing by their sizes; `add_buf` and `sub_buf` against
 a limb loop at every length to 40, so each head of the asm's 4-limb blocks (both architectures)
 under up to nine blocks, lhs up to two limbs longer, with carries and borrows that run the whole
@@ -59,7 +61,8 @@ length (`test_add_buf_sub_buf_every_length`); `add_into` and `sub_into` against 
 `add_buf` / `sub_buf`, with y shorter and carries past its end; `add_rsh1`, `sub_rsh1` and
 `rsub_rsh1` against `add_buf` / `sub_buf` then `shr_buf` at every length to 40, so
 each remainder of the asm kernels' blocks (8 limbs on x86-64, 4 on AArch64) with up to four blocks;
-`inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
+`sub_twice` against a limb loop and `sub_mul(x, y, 2)` at every length to 40 (each remainder of
+both architectures' 4-limb blocks), x up to three limbs longer, with guards (`test_sub_twice`); `inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
 the residues mod B^m − 1 against division by the all-ones divisor. `test_plog2_and_octave`: a
 network's two input functions (`utils/net.rs`) at known values, never falling, and within 0.0861
 of log2. `test_net_logits_and_pick`: the run-time network against b2 + W2 relu(b1 + W1 x)
@@ -418,7 +421,9 @@ boundary finders for algorithm transitions.
   spilled past an exact output, vinf's top limb or a level's slots are wrong (each checked by
   breaking it, at the forced cuts). `test_addsub_divexact_by3` (`test_utils.rs`: the sum and the
   division by 3 of v2 ∓ vm1, either sign, random and structured quotients at every length to
-  40), and in `test_static_scratch.rs` the 2N guard over every product and every square that
+  40), `test_sub_twice` (`test_utils.rs`: x − 2y against a limb-by-limb reference and against
+  `sub_mul(x, y, 2)`, at every length of y to 40, x as long and up to three limbs longer with
+  its tail zero or all ones, the owed limb 2 reached, guard limbs on both sides), and in `test_static_scratch.rs` the 2N guard over every product and every square that
   fits N, and both static entries among those that ignore their scratch's fill.
 - *Toom-3's square* (`test_toom_3_sqr_*`), against schoolbook through both entries as the
   product's are: every length from the cut to 40 past it and around three times it, random,

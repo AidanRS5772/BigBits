@@ -8,12 +8,11 @@
 //!   toom3_profile loop CASE SECONDS      one case over and over, for a sampling profiler
 //!   toom3_profile list                   the cases
 use big_bits::utils::mul::{
-    find_toom_3_scratch, find_toom_3_sqr_scratch, karatsuba_entry_dyn, karatsuba_sqr_entry_dyn,
-    mul_buf, toom_3_entry_dyn, toom_3_entry_static, toom_3_sqr_entry_dyn, toom_3_sqr_entry_static,
+    add_rsh1, addsub_divexact_by3, find_toom_3_scratch, find_toom_3_sqr_scratch,
+    karatsuba_entry_dyn, karatsuba_sqr_entry_dyn, mul_buf, rsub_rsh1, sub_rsh1, sub_twice,
+    toom_3_entry_dyn, toom_3_entry_static, toom_3_sqr_entry_dyn, toom_3_sqr_entry_static,
 };
-use big_bits::utils::utils::{
-    add_rsh1, addsub_divexact_by3, dec_buf, inc_buf, rsub_rsh1, sub_rsh1,
-};
+use big_bits::utils::utils::{dec_buf, inc_buf};
 use std::{env, hint::black_box, time::Instant};
 
 #[derive(Clone, Copy)]
@@ -42,6 +41,7 @@ enum Kern {
     SubBy3,
     IncDec1,
     IncDecAll,
+    SubTwice,
 }
 
 struct Case {
@@ -112,6 +112,7 @@ fn cases() -> Vec<Case> {
         ("rsub_rsh1", Kern::RsubRsh1),
         ("add_by3", Kern::AddBy3),
         ("sub_by3", Kern::SubBy3),
+        ("sub_twice", Kern::SubTwice),
     ] {
         // 2k + 1 for k = 200, 400, 800, 1600, 3200, and short ones.
         for n in [9, 33, 401, 801, 1601, 3201, 6401] {
@@ -178,6 +179,7 @@ fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
                 Kern::RsubRsh1 => rsub_rsh1(x, y),
                 Kern::AddBy3 => addsub_divexact_by3(x, y, true),
                 Kern::SubBy3 => addsub_divexact_by3(x, y, false),
+                Kern::SubTwice => return sub_twice(x, y),
                 Kern::IncDec1 | Kern::IncDecAll => {
                     let mut c = 0;
                     for _ in 0..256 {

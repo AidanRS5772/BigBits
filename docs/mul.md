@@ -122,7 +122,9 @@ Karatsuba square entries take one level at any length from 4: at 3 `karatsuba_sq
 term doesn't fit `out[split..]` (Karatsuba, below).
 
 `sqr_buf` (and `hi_sqr_buf`'s rows) adds the off-diagonal half by rows, then doubles it and adds
-the squares x[k]² in one pass, `Rows::diag`:
+the squares x[k]² in one pass, `Rows::diag`. Every row kernel (`Rows` for `Base` and `Adx`, the
+diagonal among them) is in `utils.rs`, since Knuth's division and `add_mul`/`sub_mul` run them
+too (moved from `mul.rs` 2026-12-07: `mul.rs` depends on `utils.rs`, never the other way):
 - **x86-64 with ADX** (`adx_sqr_diag`): asm with two carry chains, the doubling on OF (`adox o, o`
   takes the bit below) and the squares on CF (`adcx`, starting at the bit in).
 - **AArch64:** asm with one `adcs` chain, the doubling by `extr` and `orr`, which leave C alone.
@@ -232,7 +234,8 @@ chooses among its algorithms. The cut is a constant the recursion reads, not an 
 levels; Toom-3's tests run at the GUESS.
 
 `toom_3_mul` is the dispatcher at every node: a short side under the cut (`is_toom_3`:
-`TOOM_3_GUESS`, 200 limbs, a GUESS nothing timed; a compile-time assert keeps it at least 5, so
+`TOOM_3_GUESS`, 200 limbs, a GUESS nothing tuned, well above the M1's crossover (below, "The
+cuts on the M1"); a compile-time assert keeps it at least 5, so
 l ≥ 5 and a's last piece is nonempty) goes to `karatsuba_mul`; for s ≤ ⌊l/2⌋ it cuts the long side in two (`split_mul`,
 shared with `karatsuba_core`), and past half it takes `toom_33` or `toom_32` at k = ⌈l/3⌉:
 a = a0 + a1 X + a2 X², X = B^k, a2 of la2 = l − 2k limbs (k − 2 to k). By shape:
@@ -254,9 +257,14 @@ a = a0 + a1 X + a2 X², X = B^k, a2 of la2 = l − 2k limbs (k − 2 to k). By s
   (`sub_rsh1`), t1 − tm1 [1 0 1 0 0]; then vinf = a2 b2 goes to `out[4k..]` over v1's top limb,
   which is kept aside, and c3 = t2 − 2 vinf, c2 = t1 − vinf, c1 = tm1 − c3. vinf is
   `out[4k..4k + lv]` and the limb the product returned. The three rsh1 kernels and
-  `addsub_divexact_by3` are asm on both architectures (`utils.rs`), each one pass with its carry
+  `addsub_divexact_by3` are asm on both architectures (`mul.rs`, "TOOM-3 LIMB KERNELS", with
+  `split_buf` and `split_buf_mut`; in `utils.rs` until 2026-12-07), each one pass with its carry
   chain in CF (C on AArch64), kept in a register across what clobbers it: x86-64's `shrd` and the
-  step's `sub`/`sbb`; AArch64's `extr` leaves C alone.
+  step's `sub`/`sbb`; AArch64's `extr` leaves C alone. t2 − 2 vinf is `sub_twice` (GMP's
+  `sublsh1_n`, `sub_mul(x, y, 2)` to the limb), one borrow chain with 2 vinf made by shifts: on
+  AArch64 by `extr`, about 1.1 cycles a limb where `Base::sub`'s row (its product carry and its
+  borrow sharing C, one limb a pass) takes about 3.3; on x86-64 by `shld`, which writes CF, so the
+  borrow waits in a register across a block's shifts as in the rsh1s (not timed on the i7).
 - **⌊l/2⌋ < s ≤ 2k: Toom-(3,2)**, at 0, 1, −1 and ∞ (b = b0 + b1 X, b1 of t = s − k limbs; since
   l ≥ 5, s > ⌊l/2⌋ implies s > k so b1 is at least about l/6 limbs): as1 and
   bs1 in `out[..2k + 2]`; v1 (asm1 and bsm1 before it) and vm1 (g before it) in scratch, 4k + 2
@@ -312,8 +320,14 @@ here, which grows as k^1.58, while the passes it saves are about 11 to 15 cycles
 check | loop CASE SECONDS | list`): the entries and Karatsuba's at the same shapes, each
 variant at the top level, the square's entries against the Karatsuba square's
 (`toomsqr/*`, `staticsqr/*`, `karasqr/*`; the filter `sqr` takes them all), both sizings alone,
-and the limb kernels the interpolation calls (`kern/*`: the rsh1s and the ÷3 at 2k + 1 limbs,
-inc and dec); `loop` is for samply.
+and the limb kernels the interpolation calls (`kern/*`: the rsh1s, the ÷3 and `sub_twice` at
+2k + 1 limbs, inc and dec); `loop` is for samply.
+
+**The cuts on the M1** (measured 2026-12-07, not acted on: both are still GUESSes, shared with
+x86): one Toom level over Karatsuba against Karatsuba alone ties at about 90 limbs for the square
+and wins from about 110 (0.87 at 140), and for a balanced product wins from 60 to 80 limbs. Whole
+squares at a cut of 100 to 120 read 0.90 to 1.00 of their time at 200, never worse
+(`tuning_implementation.md`, "Toom-3's square on the M1").
 
 ## The 16-bit FFT
 

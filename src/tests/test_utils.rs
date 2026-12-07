@@ -1,5 +1,9 @@
 use super::{rand_vec, structured_vec, to_u128};
 use crate::utils::utils::*;
+use crate::utils::mul::{
+    add_into, add_rsh1, addsub_divexact_by3, rsub_rsh1, split_buf, split_buf_mut, sub_into, sub_rsh1,
+    sub_twice,
+};
 use crate::utils::DynScratch;
 use std::cmp::Ordering::*;
 
@@ -402,6 +406,77 @@ fn test_addsub_rsh1() {
             assert_eq!(got_rsub, want_sub, "rsub_rsh1 n={n}");
         }
     }
+}
+
+// ─── sub_twice ──────────────────────────────────────────────────────────────
+
+// x - 2y against a limb-by-limb reference and against sub_mul(x, y, 2), the row it stands in for,
+// at every length of y to 40 (each remainder of both architectures' 4-limb blocks, up to ten),
+// x as long as y and longer (the borrow through x's tail), with y's top bit set and x under 2y (the
+// owed limb 2), and guard limbs on both sides of x left alone.
+#[test]
+fn test_sub_twice() {
+    use rand::{rngs::StdRng, SeedableRng};
+    // x - 2y over x.len() limbs, returning what the limb above x owes.
+    fn reference(x: &mut [u64], y: &[u64]) -> u64 {
+        let m = y.len();
+        let mut d: Vec<u64> = (0..m).map(|i| y[i] << 1 | if i > 0 { y[i - 1] >> 63 } else { 0 }).collect();
+        d.push(if m > 0 { y[m - 1] >> 63 } else { 0 });
+        let mut borrow = 0u64;
+        for (i, o) in x.iter_mut().enumerate() {
+            let (t, b1) = o.overflowing_sub(d.get(i).copied().unwrap_or(0));
+            let (t, b2) = t.overflowing_sub(borrow);
+            *o = t;
+            borrow = (b1 | b2) as u64;
+        }
+        borrow + d.iter().skip(x.len()).sum::<u64>()
+    }
+    const GUARD: u64 = 0x5eed_9a4d_5eed_9a4d;
+    let mut e = Vec::<u64>::new();
+    assert_eq!(sub_twice(&mut e, &[]), 0);
+    let mut one = vec![7u64];
+    assert_eq!(sub_twice(&mut one, &[]), 0);
+    assert_eq!(one, [7]);
+
+    let mut rng = StdRng::seed_from_u64(0x5ab7_7a1c);
+    let mut owed_two = 0;
+    for m in 1..=40 {
+        let mut cases: Vec<(Vec<u64>, Vec<u64>)> = vec![
+            (vec![0; m], vec![0; m]),
+            (vec![0; m], vec![u64::MAX; m]),
+            (vec![u64::MAX; m], vec![u64::MAX; m]),
+            (vec![u64::MAX; m], vec![1 << 63; m]),
+            (vec![0; m], vec![1 << 63; m]),
+            (vec![1; m], vec![u64::MAX >> 1; m]),
+        ];
+        for seed in 0..6u64 {
+            cases.push((rand_vec(m, seed * 101 + m as u64), rand_vec(m, seed * 103 + m as u64 + 1)));
+            cases.push((structured_vec(m, &mut rng), structured_vec(m, &mut rng)));
+        }
+        for (x0, y) in cases {
+            for tail in [0usize, 1, 3] {
+                for fill in [0u64, u64::MAX] {
+                    let mut x = x0.clone();
+                    x.resize(m + tail, fill);
+                    let mut want = x.clone();
+                    let want_owed = reference(&mut want, &y);
+                    owed_two += (want_owed == 2) as usize;
+
+                    let mut buf = vec![GUARD; m + tail + 2];
+                    buf[1..=m + tail].copy_from_slice(&x);
+                    let owed = sub_twice(&mut buf[1..=m + tail], &y);
+                    let label = format!("m={m} tail={tail} fill={fill:#x} y={y:x?}");
+                    assert_eq!((&buf[1..=m + tail], owed), (&want[..], want_owed), "{label}");
+                    assert_eq!((buf[0], buf[m + tail + 1]), (GUARD, GUARD), "guards {label}");
+
+                    let mut row = x.clone();
+                    let row_owed = sub_mul(&mut row, &y, 2);
+                    assert_eq!((&row, row_owed), (&want, want_owed), "sub_mul {label}");
+                }
+            }
+        }
+    }
+    assert!(owed_two > 0, "no case owed 2");
 }
 
 // ─── eq_buf ─────────────────────────────────────────────────────────────────

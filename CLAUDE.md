@@ -129,14 +129,24 @@ harnesses still run in a worktree at `faa9971`.
 - Avoid `u128` arithmetic in `const fn`: it lengthens compile times badly.
 - **Exactness comes before speed.** A dispatcher that silently returns wrong limbs is worse than a
   slower tier.
+- **No asm kernel belongs to one architecture alone** (the user, 2026-12-07): a kernel in x86-64
+  asm has an AArch64 one, and the other way round. Open: `mul_prim2_adx` is x86's alone (AArch64's
+  `mul_prim2` is Rust over `mul_asm`).
+- **A helper only one module uses lives in that module**, beside its first user (the user,
+  2026-12-07); `utils.rs` holds what several share. **`mul.rs` depends on `utils.rs`, never the
+  other way** (the user, 2026-12-07): nothing in `utils.rs` or `mod.rs` (but its `mod` line) names
+  `mul.rs`.
 
 ## The utils layer
 
-- **`mul.rs`** — schoolbook (asm rows) → Karatsuba → FFT (`rustfft`, 16-bit balanced digits,
+- **`mul.rs`** — schoolbook (the asm rows, in `utils.rs`) → Karatsuba → FFT (`rustfft`, 16-bit balanced digits,
   dynamic only) → NTT (the `bigbits-ntt` crate's plans). Toom-3 (2026-12-05) is built and
   reached by its entries alone (`toom_3_entry_*`), not dispatched until the multiplication
   stack's change; its cut is a GUESS constant the recursion reads (no `_at` entries since
-  2026-12-07). Its square (2026-12-07: five squares, `toom_3_sqr_entry_*`, its own GUESS cut)
+  2026-12-07). Helpers only `mul.rs` uses live in it, beside their first user (the user,
+  2026-12-07): `add_into`/`sub_into` before Karatsuba's `sum_into`, and `//TOOM-3 LIMB KERNELS`
+  (`split_buf`, `split_buf_mut`, the exact ÷3, the three rsh1s, x − 2y as `sub_twice`) before
+  Toom-3. Its square (2026-12-07: five squares, `toom_3_sqr_entry_*`, its own GUESS cut)
   likewise. Also squares, high products (`hi_*`, within an ulp or
   a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
   checked (fold check, residues in debug) and redone on the NTT when a check fails. The NTT is
@@ -192,9 +202,14 @@ harnesses still run in a worktree at `faa9971`.
   for theta's powers. The static entries sum their chunks in turn, run theta's serial plan and
   take the AGM by the one-thread rule (`ln_agm_serial`).
 - **`consts/`** — ln 2 and π: compile-time tables to 1024 limbs, a growable cache past them.
-- **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1;
-  its limb loops are asm, Toom-3's rsh1s and exact ÷3 among them, inc and dec one loop (`carry_asm`),
-  add and sub one template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a block).
+- **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1:
+  the helpers more than one module uses. Its limb loops are asm: inc and dec one loop
+  (`carry_asm`), add and sub one template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a
+  block; `add_asm`/`sub_asm` are `pub(crate)` for `mul.rs`'s `add_into`/`sub_into`), and the
+  row kernels behind `Rows` (`mod.rs`): `Base` (AArch64 asm; x86 asm add and sub) and `Adx`
+  (x86's mulx/adcx/adox rows), multiply by a limb and add, set or subtract, and a square's
+  diagonal pass (`diag`; `double_add_sqr_diag` its Rust default). Schoolbook, the high products,
+  Knuth's division, `add_mul`/`sub_mul` and the tuner run them (in `mul.rs` until 2026-12-07).
 - **`fmath.rs`** — the float functions `core` lacks (`ln`, `log2`, `powf`, `sqrt`, `floor`,
   `ceil`, `round`), on `core` alone, each held to `std`'s by `test_fmath.rs`. `sqrt` and the
   rounding give `std`'s bits. `log2`, `ln` and `powf` are **quick, good to 16 bits, and use

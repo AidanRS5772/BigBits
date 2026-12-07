@@ -37,7 +37,7 @@ impl core::error::Error for CapacityError {}
 // 2 out + bit + Σ x[k]² B^(2k) for x of n >= 1 limbs and bit 0 or 1, returning the limb that
 // belongs at out[2n - 1]; plain Rust by default. Base runs on every CPU of the architecture
 // (AArch64 asm, plain Rust elsewhere); Adx's mulx/adcx/adox rows (x86) assemble only inside
-// bmi2/adx functions, which can't inline into others. The impls live in mul.rs with the asm.
+// bmi2/adx functions, which can't inline into others. The impls live in utils.rs with the asm.
 pub(crate) trait Rows {
     unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64;
     unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64;
@@ -45,7 +45,7 @@ pub(crate) trait Rows {
 
     #[inline(always)]
     unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
-        mul::double_add_sqr_diag(x, out, bit)
+        utils::double_add_sqr_diag(x, out, bit)
     }
 }
 

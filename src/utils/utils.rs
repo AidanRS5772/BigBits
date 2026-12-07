@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 use crate::tuning::k;
-use crate::utils::{rows_dispatch, Rows};
+#[cfg(target_arch = "x86_64")]
+use crate::utils::Adx;
+use crate::utils::{rows_dispatch, Base, Rows};
 use core::arch::asm;
 
 #[cfg(feature = "std")]
@@ -65,31 +67,6 @@ pub fn safe_split_buf<const N: usize>(
                 None
             }
         }
-    });
-    (pieces, rest)
-}
-
-#[inline(always)]
-pub fn split_buf<const N: usize>(buf: &[u64], sizes: [usize; N]) -> ([&[u64]; N], &[u64]) {
-    let mut rest = buf;
-    let pieces = core::array::from_fn(|i| {
-        let (piece, tail) = rest.split_at(sizes[i]);
-        rest = tail;
-        piece
-    });
-    (pieces, rest)
-}
-
-#[inline(always)]
-pub fn split_buf_mut<const N: usize>(
-    buf: &mut [u64],
-    sizes: [usize; N],
-) -> ([&mut [u64]; N], &mut [u64]) {
-    let mut rest = buf;
-    let pieces = core::array::from_fn(|i| {
-        let (piece, tail) = core::mem::take(&mut rest).split_at_mut(sizes[i]);
-        rest = tail;
-        piece
     });
     (pieces, rest)
 }
@@ -368,7 +345,7 @@ unsafe fn carry_asm_aarch(buf: *mut u64, len: usize, step: u64, wrap: u64) -> bo
 // SAFETY: dst, lhs, rhs must be valid for len limbs; dst may equal lhs or rhs (each kernel loads
 // every limb before its store) but must not otherwise overlap them.
 #[inline(always)]
-unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
+pub(crate) unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         add_asm_aarch(dst, lhs, rhs, len)
@@ -382,7 +359,7 @@ unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -
 
 // dst[..len] = lhs[..len] - rhs[..len], and the borrow out. SAFETY: add_asm's contract.
 #[inline(always)]
-unsafe fn sub_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
+pub(crate) unsafe fn sub_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         sub_asm_aarch(dst, lhs, rhs, len)
@@ -448,53 +425,6 @@ pub fn sub_buf(lhs: &mut [u64], rhs: &[u64]) -> bool {
     carry
 }
 
-// x + y into d (as long as x; y no longer), and the carry out: add_buf without a copy first.
-#[inline]
-pub fn add_into(d: &mut [u64], x: &[u64], y: &[u64]) -> bool {
-    addsub_into::<true>(d, x, y)
-}
-
-// x - y into d (as long as x; y no longer), and the borrow out.
-#[inline]
-pub fn sub_into(d: &mut [u64], x: &[u64], y: &[u64]) -> bool {
-    addsub_into::<false>(d, x, y)
-}
-
-#[inline(always)]
-fn addsub_into<const ADD: bool>(d: &mut [u64], x: &[u64], y: &[u64]) -> bool {
-    assert!(d.len() == x.len() && x.len() >= y.len());
-    let n = y.len();
-    if n == 0 {
-        if !d.is_empty() {
-            d.copy_from_slice(x);
-        }
-        return false;
-    }
-    let mut c = unsafe {
-        if ADD {
-            add_asm(d.as_mut_ptr(), x.as_ptr(), y.as_ptr(), n)
-        } else {
-            sub_asm(d.as_mut_ptr(), x.as_ptr(), y.as_ptr(), n)
-        }
-    };
-    if n < x.len() {
-        let (xh, dh) = (&x[n..], &mut d[n..]);
-        let mut i = 0;
-        while c && i < xh.len() {
-            (dh[i], c) = if ADD {
-                xh[i].overflowing_add(1)
-            } else {
-                xh[i].overflowing_sub(1)
-            };
-            i += 1;
-        }
-        if i < xh.len() {
-            dh[i..].copy_from_slice(&xh[i..]);
-        }
-    }
-    c
-}
-
 #[inline]
 pub fn inc_buf(buf: &mut [u64]) -> bool {
     let buf_len = buf.len();
@@ -553,6 +483,794 @@ pub fn sub_prim(buf: &mut [u64], prim: u64) -> bool {
     } else {
         c
     };
+}
+
+// The row kernels behind Rows (mod.rs), shared by mul_buf, sqr_buf and the high products
+// (mul.rs), Knuth's division (div.rs), add_mul and sub_mul below, and the tuner.
+
+// Rows (mod.rs) for mul_buf and its kin; callers check out.len() >= l.len() once per
+// product. mulx/adcx/adox rows, run inside rows_dispatch!'s bmi2/adx copies. Two carry
+// chains run side by side, adcx (CF) between products and adox (OF) into out, so the
+// loops count with lea and jrcxz, which leave both flags alone.
+#[cfg(target_arch = "x86_64")]
+impl Rows for Adx {
+    #[inline(always)]
+    unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        adx_add_row(s, l.as_ptr(), out.as_mut_ptr(), l.len(), 0)
+    }
+
+    #[inline(always)]
+    unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        adx_set_row(s, l.as_ptr(), out.as_mut_ptr(), l.len(), 0)
+    }
+
+    #[inline(always)]
+    unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        adx_sub_row(s, l.as_ptr(), out.as_mut_ptr(), l.len())
+    }
+
+    #[inline(always)]
+    unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        debug_assert!(!x.is_empty() && out.len() == 2 * x.len() - 1 && bit <= 1);
+        adx_sqr_diag(x.as_ptr(), out.as_mut_ptr(), x.len(), bit)
+    }
+}
+
+// out[..len] += s * l[..len] + c, returning the top limb.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn adx_add_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) -> u64 {
+    let top: u64;
+    asm!(
+        "test {h0}, 0",                         // CF = OF = 0
+        // Four limbs per pass; the high limb alternates between h0 and h1.
+        "2:",
+        "jrcxz 3f",
+        "mulx {h1}, {lo}, [{l}]",
+        "adcx {lo}, {h0}",
+        "adox {lo}, [{o}]",
+        "mov [{o}], {lo}",
+        "mulx {h0}, {lo}, [{l} + 8]",
+        "adcx {lo}, {h1}",
+        "adox {lo}, [{o} + 8]",
+        "mov [{o} + 8], {lo}",
+        "mulx {h1}, {lo}, [{l} + 16]",
+        "adcx {lo}, {h0}",
+        "adox {lo}, [{o} + 16]",
+        "mov [{o} + 16], {lo}",
+        "mulx {h0}, {lo}, [{l} + 24]",
+        "adcx {lo}, {h1}",
+        "adox {lo}, [{o} + 24]",
+        "mov [{o} + 24], {lo}",
+        "lea {l}, [{l} + 32]",
+        "lea {o}, [{o} + 32]",
+        "lea rcx, [rcx - 1]",
+        "jmp 2b",
+        "3:",
+        // The last len % 4 limbs, leaving by jrcxz as rcx runs out.
+        "mov rcx, {rem}",
+        "jrcxz 5f",
+        "mulx {h1}, {lo}, [{l}]",
+        "adcx {lo}, {h0}",
+        "adox {lo}, [{o}]",
+        "mov [{o}], {lo}",
+        "lea rcx, [rcx - 1]",
+        "jrcxz 4f",
+        "mulx {h0}, {lo}, [{l} + 8]",
+        "adcx {lo}, {h1}",
+        "adox {lo}, [{o} + 8]",
+        "mov [{o} + 8], {lo}",
+        "lea rcx, [rcx - 1]",
+        "jrcxz 5f",
+        "mulx {h1}, {lo}, [{l} + 16]",
+        "adcx {lo}, {h0}",
+        "adox {lo}, [{o} + 16]",
+        "mov [{o} + 16], {lo}",
+        "lea rcx, [rcx - 1]",
+        "4:",
+        "mov {h0}, {h1}",
+        "5:",
+        // Fold both carries into the top limb, which can't overflow
+        // (out + c + s l < 2^(64(len + 1))). rcx is zero here.
+        "adcx {h0}, rcx",
+        "adox {h0}, rcx",
+        inout("rdx") s => _,
+        inout("rcx") len / 4 => _,
+        rem = in(reg) len % 4,
+        l = inout(reg) l => _,
+        o = inout(reg) out => _,
+        h0 = inout(reg) c => top,
+        h1 = out(reg) _,
+        lo = out(reg) _,
+        options(nostack),
+    );
+    top
+}
+
+// out[..2n - 1] = 2 out + bit + Σ x[k]² B^(2k) for x of n >= 1 limbs (bit 0 or 1), returning
+// the limb that belongs at out[2n - 1]. adox (OF) doubles out, each limb plus itself and the
+// top bit of the one below, and adcx (CF), starting at bit, adds the squares limb by limb.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn adx_sqr_diag(x: *const u64, out: *mut u64, n: usize, bit: u64) -> u64 {
+    let top: u64;
+    asm!(
+        "neg {b}",                              // CF = bit, OF = 0
+        // Four limbs of x below its top one per pass; the test at the bottom, as jrcxz reaches
+        // only 127 bytes.
+        "jmp 6f",
+        "2:",
+        "mov rdx, [{x}]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o}]",
+        "mov {o1}, [{o} + 8]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o}], {o0}",
+        "mov [{o} + 8], {o1}",
+        "mov rdx, [{x} + 8]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o} + 16]",
+        "mov {o1}, [{o} + 24]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o} + 16], {o0}",
+        "mov [{o} + 24], {o1}",
+        "mov rdx, [{x} + 16]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o} + 32]",
+        "mov {o1}, [{o} + 40]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o} + 32], {o0}",
+        "mov [{o} + 40], {o1}",
+        "mov rdx, [{x} + 24]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o} + 48]",
+        "mov {o1}, [{o} + 56]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o} + 48], {o0}",
+        "mov [{o} + 56], {o1}",
+        "lea {x}, [{x} + 32]",
+        "lea {o}, [{o} + 64]",
+        "lea rcx, [rcx - 1]",
+        "6:",
+        "jrcxz 3f",
+        "jmp 2b",
+        "3:",
+        // The other (n - 1) % 4, one a pass, leaving by jrcxz as rcx runs out.
+        "mov rcx, {rem}",
+        "4:",
+        "jrcxz 5f",
+        "mov rdx, [{x}]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o}]",
+        "mov {o1}, [{o} + 8]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "adox {o1}, {o1}",
+        "adcx {o1}, {h}",
+        "mov [{o}], {o0}",
+        "mov [{o} + 8], {o1}",
+        "lea {x}, [{x} + 8]",
+        "lea {o}, [{o} + 16]",
+        "lea rcx, [rcx - 1]",
+        "jmp 4b",
+        "5:",
+        // x's top limb: its square's low limb into out's last, its high limb returned with
+        // both carries (out + bit + x² < B^(2n), so no carry out). rcx is zero here.
+        "mov rdx, [{x}]",
+        "mulx {h}, {l}, rdx",
+        "mov {o0}, [{o}]",
+        "adox {o0}, {o0}",
+        "adcx {o0}, {l}",
+        "mov [{o}], {o0}",
+        "adcx {h}, rcx",
+        "adox {h}, rcx",
+        inout("rcx") (n - 1) / 4 => _,
+        rem = in(reg) (n - 1) % 4,
+        x = inout(reg) x => _,
+        o = inout(reg) out => _,
+        b = inout(reg) bit => _,
+        h = out(reg) top,
+        l = out(reg) _,
+        o0 = out(reg) _,
+        o1 = out(reg) _,
+        out("rdx") _,
+        options(nostack),
+    );
+    top
+}
+
+// out[..len] -= s * l[..len], returning the borrow limb owed by out[len]. adcx (CF) still
+// carries between products, but OF can only add, so each product limb p is complemented
+// and added with OF starting at 1: out + !p + 1 = out - p + B^len over the row, and the
+// borrow is p's top limb plus one, less the OF that comes out.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn adx_sub_row(s: u64, l: *const u64, out: *mut u64, len: usize) -> u64 {
+    let borrow: u64;
+    asm!(
+        "xor {h0:e}, {h0:e}",
+        "mov {lo:e}, 0x7fffffff",
+        "add {lo:e}, 1",                        // CF = 0, OF = 1
+        "2:",
+        "jrcxz 3f",
+        "mulx {h1}, {lo}, [{l}]",
+        "adcx {lo}, {h0}",
+        "not {lo}",
+        "adox {lo}, [{o}]",
+        "mov [{o}], {lo}",
+        "mulx {h0}, {lo}, [{l} + 8]",
+        "adcx {lo}, {h1}",
+        "not {lo}",
+        "adox {lo}, [{o} + 8]",
+        "mov [{o} + 8], {lo}",
+        "mulx {h1}, {lo}, [{l} + 16]",
+        "adcx {lo}, {h0}",
+        "not {lo}",
+        "adox {lo}, [{o} + 16]",
+        "mov [{o} + 16], {lo}",
+        "mulx {h0}, {lo}, [{l} + 24]",
+        "adcx {lo}, {h1}",
+        "not {lo}",
+        "adox {lo}, [{o} + 24]",
+        "mov [{o} + 24], {lo}",
+        "lea {l}, [{l} + 32]",
+        "lea {o}, [{o} + 32]",
+        "lea rcx, [rcx - 1]",
+        "jmp 2b",
+        "3:",
+        // The last len % 4 limbs, as in adx_add_row.
+        "mov rcx, {rem}",
+        "jrcxz 5f",
+        "mulx {h1}, {lo}, [{l}]",
+        "adcx {lo}, {h0}",
+        "not {lo}",
+        "adox {lo}, [{o}]",
+        "mov [{o}], {lo}",
+        "lea rcx, [rcx - 1]",
+        "jrcxz 4f",
+        "mulx {h0}, {lo}, [{l} + 8]",
+        "adcx {lo}, {h1}",
+        "not {lo}",
+        "adox {lo}, [{o} + 8]",
+        "mov [{o} + 8], {lo}",
+        "lea rcx, [rcx - 1]",
+        "jrcxz 5f",
+        "mulx {h1}, {lo}, [{l} + 16]",
+        "adcx {lo}, {h0}",
+        "not {lo}",
+        "adox {lo}, [{o} + 16]",
+        "mov [{o} + 16], {lo}",
+        "lea rcx, [rcx - 1]",
+        "4:",
+        "mov {h0}, {h1}",
+        "5:",
+        // p's top limb (rcx is zero here), then the borrow.
+        "adcx {h0}, rcx",
+        "lea {lo}, [{h0} + 1]",
+        "cmovo {lo}, {h0}",
+        inout("rdx") s => _,
+        inout("rcx") len / 4 => _,
+        rem = in(reg) len % 4,
+        l = inout(reg) l => _,
+        o = inout(reg) out => _,
+        h0 = out(reg) _,
+        h1 = out(reg) _,
+        lo = out(reg) borrow,
+        options(nostack),
+    );
+    borrow
+}
+
+// out[..len] = s * l[..len] + c, returning the top limb. out may be l itself:
+// each limb is read before it is stored.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn adx_set_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) -> u64 {
+    let top: u64;
+    asm!(
+        "test {h0}, 0",                         // CF = 0
+        // Four limbs per pass, as in add.
+        "2:",
+        "jrcxz 3f",
+        "mulx {h1}, {lo}, [{l}]",
+        "adcx {lo}, {h0}",
+        "mov [{o}], {lo}",
+        "mulx {h0}, {lo}, [{l} + 8]",
+        "adcx {lo}, {h1}",
+        "mov [{o} + 8], {lo}",
+        "mulx {h1}, {lo}, [{l} + 16]",
+        "adcx {lo}, {h0}",
+        "mov [{o} + 16], {lo}",
+        "mulx {h0}, {lo}, [{l} + 24]",
+        "adcx {lo}, {h1}",
+        "mov [{o} + 24], {lo}",
+        "lea {l}, [{l} + 32]",
+        "lea {o}, [{o} + 32]",
+        "lea rcx, [rcx - 1]",
+        "jmp 2b",
+        "3:",
+        // The last len % 4 limbs, leaving by jrcxz as rcx runs out.
+        "mov rcx, {rem}",
+        "jrcxz 5f",
+        "mulx {h1}, {lo}, [{l}]",
+        "adcx {lo}, {h0}",
+        "mov [{o}], {lo}",
+        "lea rcx, [rcx - 1]",
+        "jrcxz 4f",
+        "mulx {h0}, {lo}, [{l} + 8]",
+        "adcx {lo}, {h1}",
+        "mov [{o} + 8], {lo}",
+        "lea rcx, [rcx - 1]",
+        "jrcxz 5f",
+        "mulx {h1}, {lo}, [{l} + 16]",
+        "adcx {lo}, {h0}",
+        "mov [{o} + 16], {lo}",
+        "lea rcx, [rcx - 1]",
+        "4:",
+        "mov {h0}, {h1}",
+        "5:",
+        // Fold the carry into the top limb, which can't overflow. rcx is zero here.
+        "adcx {h0}, rcx",
+        inout("rdx") s => _,
+        inout("rcx") len / 4 => _,
+        rem = in(reg) len % 4,
+        l = inout(reg) l => _,
+        o = inout(reg) out => _,
+        h0 = inout(reg) c => top,
+        h1 = out(reg) _,
+        lo = out(reg) _,
+        options(nostack),
+    );
+    top
+}
+
+// Base: the rows every CPU of the architecture runs, AArch64 asm and plain Rust elsewhere.
+
+// AArch64 has one carry flag, so each pass of four limbs adds the low limbs, then
+// the high limbs one up with the carry in.
+#[cfg(target_arch = "aarch64")]
+impl Rows for Base {
+    #[inline(always)]
+    unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        let (len, l, out) = (l.len(), l.as_ptr(), out.as_mut_ptr());
+        let top: u64;
+        asm!(
+            "mov {c}, xzr",
+
+            "cbz {n}, 3f",
+            "2:",
+            "ldp {a0}, {a1}, [{l}]",
+            "ldp {a2}, {a3}, [{l}, #16]",
+            "ldp {w0}, {w1}, [{o}]",
+            "ldp {w2}, {w3}, [{o}, #16]",
+            "umulh {h0}, {a0}, {s}",
+            "mul {a0}, {a0}, {s}",
+            "umulh {h1}, {a1}, {s}",
+            "mul {a1}, {a1}, {s}",
+            "umulh {h2}, {a2}, {s}",
+            "mul {a2}, {a2}, {s}",
+            "umulh {h3}, {a3}, {s}",
+            "mul {a3}, {a3}, {s}",
+            "adds {w0}, {w0}, {a0}",
+            "adcs {w1}, {w1}, {a1}",
+            "adcs {w2}, {w2}, {a2}",
+            "adcs {w3}, {w3}, {a3}",
+            "cset {t}, cs",
+            "adds {w0}, {w0}, {c}",
+            "adcs {w1}, {w1}, {h0}",
+            "adcs {w2}, {w2}, {h1}",
+            "adcs {w3}, {w3}, {h2}",
+            // No carry out: out + c + s * l[0..4] < 2^320.
+            "adc {c}, {h3}, {t}",
+            "stp {w0}, {w1}, [{o}]",
+            "stp {w2}, {w3}, [{o}, #16]",
+            "add {l}, {l}, #32",
+            "add {o}, {o}, #32",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 2b",
+            "3:",
+
+            "cbz {rem}, 5f",
+            "4:",
+            "ldr {a0}, [{l}], #8",
+            "ldr {w0}, [{o}]",
+            "umulh {h0}, {a0}, {s}",
+            "mul {a0}, {a0}, {s}",
+            "adds {w0}, {w0}, {a0}",
+            "adc {h0}, {h0}, xzr",                  // h0 <= 2^64 - 2, so no carry out
+            "adds {w0}, {w0}, {c}",
+            "adc {c}, {h0}, xzr",
+            "str {w0}, [{o}], #8",
+            "sub {rem}, {rem}, #1",
+            "cbnz {rem}, 4b",
+            "5:",
+            s = in(reg) s,
+            l = inout(reg) l => _,
+            o = inout(reg) out => _,
+            n = inout(reg) len / 4 => _,
+            rem = inout(reg) len % 4 => _,
+            c = out(reg) top,
+            t = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            w0 = out(reg) _,
+            w1 = out(reg) _,
+            w2 = out(reg) _,
+            w3 = out(reg) _,
+            h0 = out(reg) _,
+            h1 = out(reg) _,
+            h2 = out(reg) _,
+            h3 = out(reg) _,
+            options(nostack),
+        );
+        top
+    }
+
+    #[inline(always)]
+    unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        let (len, l, out) = (l.len(), l.as_ptr(), out.as_mut_ptr());
+        let top: u64;
+        asm!(
+            "mov {c}, xzr",
+
+            "cbz {n}, 3f",
+            "2:",
+            "ldp {a0}, {a1}, [{l}]",
+            "ldp {a2}, {a3}, [{l}, #16]",
+            "umulh {h0}, {a0}, {s}",
+            "mul {a0}, {a0}, {s}",
+            "umulh {h1}, {a1}, {s}",
+            "mul {a1}, {a1}, {s}",
+            "umulh {h2}, {a2}, {s}",
+            "mul {a2}, {a2}, {s}",
+            "umulh {h3}, {a3}, {s}",
+            "mul {a3}, {a3}, {s}",
+            "adds {a0}, {a0}, {c}",
+            "adcs {a1}, {a1}, {h0}",
+            "adcs {a2}, {a2}, {h1}",
+            "adcs {a3}, {a3}, {h2}",
+            // No carry out: c + s * l[0..4] < 2^320.
+            "adc {c}, {h3}, xzr",
+            "stp {a0}, {a1}, [{o}]",
+            "stp {a2}, {a3}, [{o}, #16]",
+            "add {l}, {l}, #32",
+            "add {o}, {o}, #32",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 2b",
+            "3:",
+
+            "cbz {rem}, 5f",
+            "4:",
+            "ldr {a0}, [{l}], #8",
+            "umulh {h0}, {a0}, {s}",
+            "mul {a0}, {a0}, {s}",
+            "adds {a0}, {a0}, {c}",
+            "adc {c}, {h0}, xzr",                   // h0 <= 2^64 - 2, so no carry out
+            "str {a0}, [{o}], #8",
+            "sub {rem}, {rem}, #1",
+            "cbnz {rem}, 4b",
+            "5:",
+            s = in(reg) s,
+            l = inout(reg) l => _,
+            o = inout(reg) out => _,
+            n = inout(reg) len / 4 => _,
+            rem = inout(reg) len % 4 => _,
+            c = out(reg) top,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            h0 = out(reg) _,
+            h1 = out(reg) _,
+            h2 = out(reg) _,
+            h3 = out(reg) _,
+            options(nostack),
+        );
+        top
+    }
+
+    // One limb a pass, as utils' sub_mul loop was: the product's carry limb and the
+    // subtraction's borrow share the one flag, so each limb adds the carry in, then
+    // subtracts and counts its borrow into the next carry.
+    #[inline(always)]
+    unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        if l.is_empty() {
+            return 0;
+        }
+        let (len, l, out) = (l.len(), l.as_ptr(), out.as_mut_ptr());
+        let borrow: u64;
+        asm!(
+            "mov {mc}, xzr",
+            "2:",
+            "ldr {w}, [{dst}]",
+            "ldr {sv}, [{src}], #8",
+            "mul   {lo}, {sv}, {d}",
+            "umulh {hi}, {sv}, {d}",
+            "adds {lo}, {lo}, {mc}",
+            "adc  {mc}, {hi}, xzr",
+            "subs {w}, {w}, {lo}",
+            "cinc {mc}, {mc}, cc",
+            "str {w}, [{dst}], #8",
+            "sub {len}, {len}, #1",
+            "cbnz {len}, 2b",
+            dst = inout(reg) out => _,
+            src = inout(reg) l => _,
+            d = in(reg) s,
+            len = inout(reg) len => _,
+            mc = out(reg) borrow,
+            w = out(reg) _,
+            sv = out(reg) _,
+            lo = out(reg) _,
+            hi = out(reg) _,
+            options(nostack),
+        );
+        borrow
+    }
+
+    // One carry chain, the squares': each limb is doubled by shifts (extr and orr take the
+    // bit below), which leave C alone, as do the loop's sub and cbnz.
+    #[inline(always)]
+    unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        debug_assert!(!x.is_empty() && out.len() == 2 * x.len() - 1 && bit <= 1);
+        let (n, x, out) = (x.len(), x.as_ptr(), out.as_mut_ptr());
+        let top: u64;
+        asm!(
+            "cmn xzr, xzr",                     // C = 0
+            // Four limbs of x below its top one per pass.
+            "cbz {n}, 3f",
+            "2:",
+            "ldp {a0}, {a1}, [{x}]",
+            "ldp {a2}, {a3}, [{x}, #16]",
+            "ldp {p}, {q}, [{o}]",
+            "mul {l}, {a0}, {a0}",
+            "umulh {h}, {a0}, {a0}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}]",
+            "ldp {p}, {q}, [{o}, #16]",
+            "mul {l}, {a1}, {a1}",
+            "umulh {h}, {a1}, {a1}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}, #16]",
+            "ldp {p}, {q}, [{o}, #32]",
+            "mul {l}, {a2}, {a2}",
+            "umulh {h}, {a2}, {a2}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}, #32]",
+            "ldp {p}, {q}, [{o}, #48]",
+            "mul {l}, {a3}, {a3}",
+            "umulh {h}, {a3}, {a3}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}, #48]",
+            "add {x}, {x}, #32",
+            "add {o}, {o}, #64",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 2b",
+            "3:",
+            // The other (n - 1) % 4, one a pass.
+            "cbz {rem}, 5f",
+            "4:",
+            "ldr {a0}, [{x}], #8",
+            "ldp {p}, {q}, [{o}]",
+            "mul {l}, {a0}, {a0}",
+            "umulh {h}, {a0}, {a0}",
+            "extr {t}, {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "lsr {c}, {q}, #63",
+            "adcs {p}, {p}, {l}",
+            "adcs {t}, {t}, {h}",
+            "stp {p}, {t}, [{o}], #16",
+            "sub {rem}, {rem}, #1",
+            "cbnz {rem}, 4b",
+            "5:",
+            // x's top limb: its square's low limb into out's last, its high limb returned
+            // with out's top bit and the carry (out + bit + x² < B^(2n), so no carry out).
+            "ldr {a0}, [{x}]",
+            "ldr {p}, [{o}]",
+            "mul {l}, {a0}, {a0}",
+            "umulh {h}, {a0}, {a0}",
+            "lsr {q}, {p}, #63",
+            "orr {p}, {c}, {p}, lsl #1",
+            "adcs {p}, {p}, {l}",
+            "str {p}, [{o}]",
+            "adc {h}, {h}, {q}",
+            x = inout(reg) x => _,
+            o = inout(reg) out => _,
+            n = inout(reg) (n - 1) / 4 => _,
+            rem = inout(reg) (n - 1) % 4 => _,
+            c = inout(reg) bit => _,
+            h = out(reg) top,
+            l = out(reg) _,
+            p = out(reg) _,
+            q = out(reg) _,
+            t = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            options(nostack),
+        );
+        top
+    }
+}
+
+// x86 without ADX: add and sub thread one carry limb through rdx a limb at a time (mul
+// clobbers the flags); set stays plain Rust. Against plain Rust rows, sub's loop is 4-14%
+// faster at every length and add's ahead to 16 limbs, even to 64 and 6% behind from 128.
+#[cfg(target_arch = "x86_64")]
+impl Rows for Base {
+    #[inline(always)]
+    unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        if l.is_empty() {
+            return 0;
+        }
+        let carry: u64;
+        asm!(
+            "mov {mc}, 0",
+            "2:",
+            "mov rax, [{src}]",
+            "mul {d}",
+            "add rax, {mc}",
+            "adc rdx, 0",
+            "add QWORD PTR [{dst}], rax",
+            "adc rdx, 0",
+            "mov {mc}, rdx",
+            "lea {dst}, [{dst} + 8]",
+            "lea {src}, [{src} + 8]",
+            "dec {len}",
+            "jnz 2b",
+            dst = inout(reg) out.as_mut_ptr() => _,
+            src = inout(reg) l.as_ptr() => _,
+            len = inout(reg) l.len() => _,
+            d = in(reg) s,
+            mc = out(reg) carry,
+            out("rax") _,
+            out("rdx") _,
+            options(nostack),
+        );
+        carry
+    }
+
+    unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        plain_set_row(s, l, out)
+    }
+
+    #[inline(always)]
+    unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        debug_assert!(out.len() >= l.len());
+        if l.is_empty() {
+            return 0;
+        }
+        let borrow: u64;
+        asm!(
+            "mov {mc}, 0",
+            "2:",
+            "mov rax, [{src}]",
+            "mul {d}",
+            "add rax, {mc}",
+            "adc rdx, 0",
+            "sub QWORD PTR [{dst}], rax",
+            "adc rdx, 0",
+            "mov {mc}, rdx",
+            "lea {dst}, [{dst} + 8]",
+            "lea {src}, [{src} + 8]",
+            "dec {len}",
+            "jnz 2b",
+            dst = inout(reg) out.as_mut_ptr() => _,
+            src = inout(reg) l.as_ptr() => _,
+            len = inout(reg) l.len() => _,
+            d = in(reg) s,
+            mc = out(reg) borrow,
+            out("rax") _,
+            out("rdx") _,
+            options(nostack),
+        );
+        borrow
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+impl Rows for Base {
+    unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        let mut carry = 0;
+        for (o, &x) in out.iter_mut().zip(l) {
+            let t = *o as u128 + s as u128 * x as u128 + carry as u128;
+            *o = t as u64;
+            carry = (t >> 64) as u64;
+        }
+        carry
+    }
+
+    unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        plain_set_row(s, l, out)
+    }
+
+    // The borrow limb stays below B: s x + borrow < B^2 - B, so its high limb plus one fits.
+    unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        let mut borrow = 0;
+        for (o, &x) in out.iter_mut().zip(l) {
+            let t = s as u128 * x as u128 + borrow as u128;
+            let (r, b) = o.overflowing_sub(t as u64);
+            *o = r;
+            borrow = (t >> 64) as u64 + b as u64;
+        }
+        borrow
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn plain_set_row(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+    let mut carry = 0;
+    for (o, &x) in out.iter_mut().zip(l) {
+        let t = s as u128 * x as u128 + carry as u128;
+        *o = t as u64;
+        carry = (t >> 64) as u64;
+    }
+    carry
+}
+
+// out = 2 out + bit + Σ x[k]² B^(2k) for out.len() == 2 x.len() - 1, returning the
+// limb that belongs at out[out.len()]: Rows::diag's default (x86 without ADX, targets
+// without asm rows).
+#[inline(always)]
+pub(crate) fn double_add_sqr_diag(x: &[u64], out: &mut [u64], mut bit: u64) -> u64 {
+    debug_assert_eq!(out.len(), 2 * x.len() - 1);
+    let (&last, rest) = x.split_last().unwrap();
+    let mut carry = 0u64;
+    for (o, &v) in out.chunks_exact_mut(2).zip(rest) {
+        let t = (o[1] as u128) << 64 | o[0] as u128;
+        let doubled = t << 1 | bit as u128;
+        bit = o[1] >> 63;
+        // At most one of these carries: doubled + v² + 1 < 2^129.
+        let (sum, c1) = doubled.overflowing_add(v as u128 * v as u128);
+        let (sum, c2) = sum.overflowing_add(carry as u128);
+        o[0] = sum as u64;
+        o[1] = (sum >> 64) as u64;
+        carry = (c1 | c2) as u64;
+    }
+    let sq = last as u128 * last as u128;
+    let o = out.last_mut().unwrap();
+    let top_bit = *o >> 63;
+    let lo = ((*o << 1) | bit) as u128 + sq as u64 as u128 + carry as u128;
+    *o = lo as u64;
+    top_bit + (sq >> 64) as u64 + (lo >> 64) as u64
 }
 
 // Adds s * d into x (equal lengths) and returns the carry limb owed to x's next limb.
@@ -627,445 +1345,6 @@ pub fn twos_comp(buf: &mut [u64]) {
         *l = !*l;
     }
     inc_buf(buf);
-}
-
-// (x - y) / 3 into x, or (x + y) / 3 with add (x and y the same length), where the sum fits and 3
-// divides it (exact division): GMP's bdiv_dbm1 on each limb of the sum, whose product by
-// (B - 1) / 3 is off the carry chain, which carries h alone; h ends at 0 where 3 divides.
-pub fn addsub_divexact_by3(x: &mut [u64], y: &[u64], add: bool) {
-    assert_eq!(x.len(), y.len(), "x and y must have the same length");
-    if x.is_empty() {
-        return;
-    }
-    let (x, y, len) = (x.as_mut_ptr(), y.as_ptr(), x.len());
-    // SAFETY: x and y are valid for len limbs, and each limb of x is read before it is written.
-    let (c, h) = unsafe {
-        if add {
-            by3_asm::<true>(x, y, len)
-        } else {
-            by3_asm::<false>(x, y, len)
-        }
-    };
-    debug_assert!(!c && h == 0, "a sum 3 does not divide");
-}
-
-// The kernel: the sums' carry or borrow out, and h. The sums are a carry chain and the step's
-// subtraction another: CF (x86) or C (aarch64) is kept in a register across each block's steps.
-// x86: q = h - lo by sub, h = q - hi - borrow by sbb; aarch64 the same by subs and sbc.
-#[cfg(target_arch = "x86_64")]
-macro_rules! by3_x86 {
-    ($op:literal, $x:expr, $y:expr, $len:expr) => {{
-        let (cb, h): (u64, u64);
-        asm!(
-            "test {r}, {r}",
-            "jz 3f",
-            "2:",
-            "add {cb}, {cb}",
-            "mov rax, [{x}]",
-            concat!($op, " rax, [{y}]"),
-            "sbb {cb}, {cb}",
-            "mul {d}",
-            "sub {h}, rax",
-            "mov [{x}], {h}",
-            "sbb {h}, rdx",
-            "lea {x}, [{x} + 8]",
-            "lea {y}, [{y} + 8]",
-            "dec {r}",
-            "jnz 2b",
-            "3:",
-            "test {n}, {n}",
-            "jz 5f",
-            "4:",
-            "add {cb}, {cb}",
-            "mov rax, [{x}]",
-            concat!($op, " rax, [{y}]"),
-            "mov {t1}, [{x} + 8]",
-            concat!($op, " {t1}, [{y} + 8]"),
-            "mov {t2}, [{x} + 16]",
-            concat!($op, " {t2}, [{y} + 16]"),
-            "mov {t3}, [{x} + 24]",
-            concat!($op, " {t3}, [{y} + 24]"),
-            "sbb {cb}, {cb}",
-            "mul {d}",
-            "sub {h}, rax",
-            "mov [{x}], {h}",
-            "sbb {h}, rdx",
-            "mov rax, {t1}",
-            "mul {d}",
-            "sub {h}, rax",
-            "mov [{x} + 8], {h}",
-            "sbb {h}, rdx",
-            "mov rax, {t2}",
-            "mul {d}",
-            "sub {h}, rax",
-            "mov [{x} + 16], {h}",
-            "sbb {h}, rdx",
-            "mov rax, {t3}",
-            "mul {d}",
-            "sub {h}, rax",
-            "mov [{x} + 24], {h}",
-            "sbb {h}, rdx",
-            "lea {x}, [{x} + 32]",
-            "lea {y}, [{y} + 32]",
-            "dec {n}",
-            "jnz 4b",
-            "5:",
-            x = inout(reg) $x => _,
-            y = inout(reg) $y => _,
-            n = inout(reg) $len >> 2 => _,
-            r = inout(reg) $len & 3 => _,
-            d = in(reg) u64::MAX / 3,
-            cb = inout(reg) 0u64 => cb,
-            h = inout(reg) 0u64 => h,
-            t1 = out(reg) _,
-            t2 = out(reg) _,
-            t3 = out(reg) _,
-            out("rax") _,
-            out("rdx") _,
-            options(nostack),
-        );
-        (cb != 0, h)
-    }};
-}
-
-// $c0 is C before the first sum: 0 for adcs (no carry), 1 for sbcs (no borrow).
-#[cfg(target_arch = "aarch64")]
-macro_rules! by3_aarch {
-    ($op:literal, $c0:expr, $x:expr, $y:expr, $len:expr) => {{
-        let (c, h): (u64, u64);
-        asm!(
-            "cbz {r}, 3f",
-            "2:",
-            "cmp {c}, #1",
-            "ldr {a0}, [{x}]",
-            "ldr {b0}, [{y}], #8",
-            concat!($op, " {a0}, {a0}, {b0}"),
-            "cset {c}, cs",
-            "mul {b0}, {a0}, {d}",
-            "umulh {m0}, {a0}, {d}",
-            "subs {a0}, {h}, {b0}",
-            "sbc {h}, {a0}, {m0}",
-            "str {a0}, [{x}], #8",
-            "sub {r}, {r}, #1",
-            "cbnz {r}, 2b",
-            "3:",
-            "cbz {n}, 5f",
-            "4:",
-            "cmp {c}, #1",
-            "ldp {a0}, {a1}, [{x}]",
-            "ldp {a2}, {a3}, [{x}, #16]",
-            "ldp {b0}, {b1}, [{y}], #16",
-            "ldp {b2}, {b3}, [{y}], #16",
-            concat!($op, " {a0}, {a0}, {b0}"),
-            concat!($op, " {a1}, {a1}, {b1}"),
-            concat!($op, " {a2}, {a2}, {b2}"),
-            concat!($op, " {a3}, {a3}, {b3}"),
-            "cset {c}, cs",
-            "mul {b0}, {a0}, {d}",
-            "umulh {m0}, {a0}, {d}",
-            "mul {b1}, {a1}, {d}",
-            "umulh {m1}, {a1}, {d}",
-            "mul {b2}, {a2}, {d}",
-            "umulh {m2}, {a2}, {d}",
-            "mul {b3}, {a3}, {d}",
-            "umulh {m3}, {a3}, {d}",
-            "subs {a0}, {h}, {b0}",
-            "sbc {h}, {a0}, {m0}",
-            "subs {a1}, {h}, {b1}",
-            "sbc {h}, {a1}, {m1}",
-            "subs {a2}, {h}, {b2}",
-            "sbc {h}, {a2}, {m2}",
-            "subs {a3}, {h}, {b3}",
-            "sbc {h}, {a3}, {m3}",
-            "stp {a0}, {a1}, [{x}], #16",
-            "stp {a2}, {a3}, [{x}], #16",
-            "sub {n}, {n}, #1",
-            "cbnz {n}, 4b",
-            "5:",
-            x = inout(reg) $x => _,
-            y = inout(reg) $y => _,
-            n = inout(reg) $len >> 2 => _,
-            r = inout(reg) $len & 3 => _,
-            d = in(reg) u64::MAX / 3,
-            c = inout(reg) $c0 => c,
-            h = inout(reg) 0u64 => h,
-            a0 = out(reg) _,
-            a1 = out(reg) _,
-            a2 = out(reg) _,
-            a3 = out(reg) _,
-            b0 = out(reg) _,
-            b1 = out(reg) _,
-            b2 = out(reg) _,
-            b3 = out(reg) _,
-            m0 = out(reg) _,
-            m1 = out(reg) _,
-            m2 = out(reg) _,
-            m3 = out(reg) _,
-            options(nostack),
-        );
-        (c != $c0, h)
-    }};
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn by3_asm_x86<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
-    if ADD {
-        by3_x86!("adc", x, y, len)
-    } else {
-        by3_x86!("sbb", x, y, len)
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn by3_asm_aarch<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
-    if ADD {
-        by3_aarch!("adcs", 0u64, x, y, len)
-    } else {
-        by3_aarch!("sbcs", 1u64, x, y, len)
-    }
-}
-
-// len >= 1.
-#[inline(always)]
-unsafe fn by3_asm<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        by3_asm_aarch::<ADD>(x, y, len)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        by3_asm_x86::<ADD>(x, y, len)
-    }
-}
-
-const RSH1_ADD: u8 = 0;
-const RSH1_SUB: u8 = 1;
-const RSH1_RSUB: u8 = 2;
-
-// (x + y) >> 1 into x (x and y the same length); the carry out of x + y shifts into x's top bit.
-pub fn add_rsh1(x: &mut [u64], y: &[u64]) {
-    addsub_rsh1::<RSH1_ADD>(x, y);
-}
-
-// (x - y) >> 1 into x (x and y the same length, x >= y).
-pub fn sub_rsh1(x: &mut [u64], y: &[u64]) {
-    addsub_rsh1::<RSH1_SUB>(x, y);
-}
-
-// (y - x) >> 1 into x (x and y the same length, y >= x).
-pub fn rsub_rsh1(x: &mut [u64], y: &[u64]) {
-    addsub_rsh1::<RSH1_RSUB>(x, y);
-}
-
-#[inline(always)]
-fn addsub_rsh1<const MODE: u8>(x: &mut [u64], y: &[u64]) {
-    assert_eq!(x.len(), y.len(), "x and y must have the same length");
-    if x.is_empty() {
-        return;
-    }
-    // SAFETY: x and y are valid for len limbs, and each limb of both is read before x's is written.
-    let c = unsafe { rsh1_asm::<MODE>(x.as_mut_ptr(), y.as_ptr(), x.len()) };
-    debug_assert!(MODE == RSH1_ADD || !c, "addsub_rsh1 underflow");
-}
-
-// The kernel: s = x ± y limb by limb, each limb of x the one below's s >> 1 with this one's low bit
-// on top, and the carry or borrow out shifted in at the top (which it returns). $ld is the operand
-// loaded and $om the op's memory operand, so (y - x) is ld y, om x; x is the one stored, a limb
-// behind. x86: 8 limbs a block, its CF kept in cb (0 or all ones) across the shrd that clobber it.
-#[cfg(target_arch = "x86_64")]
-macro_rules! rsh1_x86 {
-    ($op:literal, $ld:literal, $om:literal, $x:expr, $y:expr, $len:expr) => {{
-        let cb: u64;
-        asm!(
-            "mov {t7}, {n}",
-            "and {t7}, 7",
-            "shr {n}, 3",
-            "clc",
-            concat!("mov {p}, [{", $ld, "}]"),
-            concat!($op, " {p}, [{", $om, "}]"),
-            "sbb {cb}, {cb}",
-            "lea {x}, [{x} + 8]",
-            "lea {y}, [{y} + 8]",
-            "test {t7}, {t7}",
-            "jz 3f",
-            "2:",
-            "add {cb}, {cb}",
-            concat!("mov {t0}, [{", $ld, "}]"),
-            concat!($op, " {t0}, [{", $om, "}]"),
-            "sbb {cb}, {cb}",
-            "shrd {p}, {t0}, 1",
-            "mov [{x} - 8], {p}",
-            "mov {p}, {t0}",
-            "lea {x}, [{x} + 8]",
-            "lea {y}, [{y} + 8]",
-            "dec {t7}",
-            "jnz 2b",
-            "3:",
-            "test {n}, {n}",
-            "jz 5f",
-            "4:",
-            "add {cb}, {cb}",
-            concat!("mov {t0}, [{", $ld, "}]"),
-            concat!($op, " {t0}, [{", $om, "}]"),
-            concat!("mov {t1}, [{", $ld, "} + 8]"),
-            concat!($op, " {t1}, [{", $om, "} + 8]"),
-            concat!("mov {t2}, [{", $ld, "} + 16]"),
-            concat!($op, " {t2}, [{", $om, "} + 16]"),
-            concat!("mov {t3}, [{", $ld, "} + 24]"),
-            concat!($op, " {t3}, [{", $om, "} + 24]"),
-            concat!("mov {t4}, [{", $ld, "} + 32]"),
-            concat!($op, " {t4}, [{", $om, "} + 32]"),
-            concat!("mov {t5}, [{", $ld, "} + 40]"),
-            concat!($op, " {t5}, [{", $om, "} + 40]"),
-            concat!("mov {t6}, [{", $ld, "} + 48]"),
-            concat!($op, " {t6}, [{", $om, "} + 48]"),
-            concat!("mov {t7}, [{", $ld, "} + 56]"),
-            concat!($op, " {t7}, [{", $om, "} + 56]"),
-            "sbb {cb}, {cb}",
-            "shrd {p}, {t0}, 1",
-            "mov [{x} - 8], {p}",
-            "shrd {t0}, {t1}, 1",
-            "mov [{x}], {t0}",
-            "shrd {t1}, {t2}, 1",
-            "mov [{x} + 8], {t1}",
-            "shrd {t2}, {t3}, 1",
-            "mov [{x} + 16], {t2}",
-            "shrd {t3}, {t4}, 1",
-            "mov [{x} + 24], {t3}",
-            "shrd {t4}, {t5}, 1",
-            "mov [{x} + 32], {t4}",
-            "shrd {t5}, {t6}, 1",
-            "mov [{x} + 40], {t5}",
-            "shrd {t6}, {t7}, 1",
-            "mov [{x} + 48], {t6}",
-            "mov {p}, {t7}",
-            "lea {x}, [{x} + 64]",
-            "lea {y}, [{y} + 64]",
-            "dec {n}",
-            "jnz 4b",
-            "5:",
-            "add {cb}, {cb}",
-            "rcr {p}, 1",
-            "mov [{x} - 8], {p}",
-            x = inout(reg) $x => _,
-            y = inout(reg) $y => _,
-            n = inout(reg) $len - 1 => _,
-            p = out(reg) _,
-            cb = out(reg) cb,
-            t0 = out(reg) _,
-            t1 = out(reg) _,
-            t2 = out(reg) _,
-            t3 = out(reg) _,
-            t4 = out(reg) _,
-            t5 = out(reg) _,
-            t6 = out(reg) _,
-            t7 = out(reg) _,
-            options(nostack),
-        );
-        cb != 0
-    }};
-}
-
-// aarch64: 4 limbs a block; extr leaves the flags alone, so C runs through. w is x's write cursor.
-// $c0 is C before the first limb: 0 for adcs (no carry), 1 for sbcs (no borrow).
-#[cfg(target_arch = "aarch64")]
-macro_rules! rsh1_aarch {
-    ($op:literal, $ld:literal, $om:literal, $c0:expr, $x:expr, $y:expr, $len:expr) => {{
-        let c: u64;
-        asm!(
-            "cmp {c}, #1",
-            concat!("ldr {p}, [{", $ld, "}], #8"),
-            concat!("ldr {a0}, [{", $om, "}], #8"),
-            concat!($op, " {p}, {p}, {a0}"),
-            "cbz {r}, 3f",
-            "2:",
-            concat!("ldr {a0}, [{", $ld, "}], #8"),
-            concat!("ldr {b0}, [{", $om, "}], #8"),
-            concat!($op, " {a0}, {a0}, {b0}"),
-            "extr {p}, {a0}, {p}, #1",
-            "str {p}, [{w}], #8",
-            "mov {p}, {a0}",
-            "sub {r}, {r}, #1",
-            "cbnz {r}, 2b",
-            "3:",
-            "cbz {n}, 5f",
-            "4:",
-            concat!("ldp {a0}, {a1}, [{", $ld, "}], #16"),
-            concat!("ldp {a2}, {a3}, [{", $ld, "}], #16"),
-            concat!("ldp {b0}, {b1}, [{", $om, "}], #16"),
-            concat!("ldp {b2}, {b3}, [{", $om, "}], #16"),
-            concat!($op, " {a0}, {a0}, {b0}"),
-            concat!($op, " {a1}, {a1}, {b1}"),
-            concat!($op, " {a2}, {a2}, {b2}"),
-            concat!($op, " {a3}, {a3}, {b3}"),
-            "extr {p}, {a0}, {p}, #1",
-            "extr {a0}, {a1}, {a0}, #1",
-            "extr {a1}, {a2}, {a1}, #1",
-            "extr {a2}, {a3}, {a2}, #1",
-            "stp {p}, {a0}, [{w}], #16",
-            "stp {a1}, {a2}, [{w}], #16",
-            "mov {p}, {a3}",
-            "sub {n}, {n}, #1",
-            "cbnz {n}, 4b",
-            "5:",
-            "cset {a0}, cs",
-            "eor {c}, {a0}, {c}",
-            "extr {p}, {c}, {p}, #1",
-            "str {p}, [{w}]",
-            x = inout(reg) $x => _,
-            y = inout(reg) $y => _,
-            w = inout(reg) $x => _,
-            n = inout(reg) ($len - 1) >> 2 => _,
-            r = inout(reg) ($len - 1) & 3 => _,
-            c = inout(reg) $c0 => c,
-            p = out(reg) _,
-            a0 = out(reg) _,
-            a1 = out(reg) _,
-            a2 = out(reg) _,
-            a3 = out(reg) _,
-            b0 = out(reg) _,
-            b1 = out(reg) _,
-            b2 = out(reg) _,
-            b3 = out(reg) _,
-            options(nostack),
-        );
-        c != 0
-    }};
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn rsh1_asm_x86<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
-    match MODE {
-        RSH1_ADD => rsh1_x86!("adc", "x", "y", x, y, len),
-        RSH1_SUB => rsh1_x86!("sbb", "x", "y", x, y, len),
-        _ => rsh1_x86!("sbb", "y", "x", x, y, len),
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn rsh1_asm_aarch<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
-    match MODE {
-        RSH1_ADD => rsh1_aarch!("adcs", "x", "y", 0u64, x, y, len),
-        RSH1_SUB => rsh1_aarch!("sbcs", "x", "y", 1u64, x, y, len),
-        _ => rsh1_aarch!("sbcs", "y", "x", 1u64, x, y, len),
-    }
-}
-
-// len >= 1.
-#[inline(always)]
-unsafe fn rsh1_asm<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        rsh1_asm_aarch::<MODE>(x, y, len)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        rsh1_asm_x86::<MODE>(x, y, len)
-    }
 }
 
 // Residues mod B^m - 1, m = buf.len(), B = 2^64. Zero has two forms there, 0 and all ones; the
