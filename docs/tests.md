@@ -61,8 +61,8 @@ length (`test_add_buf_sub_buf_every_length`); `add_into` and `sub_into` against 
 `add_buf` / `sub_buf`, with y shorter and carries past its end; `add_rsh1`, `sub_rsh1` and
 `rsub_rsh1` against `add_buf` / `sub_buf` then `shr_buf` at every length to 40, so
 each remainder of the asm kernels' blocks (8 limbs on x86-64, 4 on AArch64) with up to four blocks;
-`sub_twice` against a limb loop and `sub_mul(x, y, 2)` at every length to 40 (each remainder of
-both architectures' 4-limb blocks), x up to three limbs longer, with guards (`test_sub_twice`); `inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
+`sub_twice` against a limb loop and `sub_mul(x, y, 2)` at every length to 40 (each head of the
+asm's blocks, 4 limbs on AArch64 and 8 on x86-64), x up to three limbs longer, with guards (`test_sub_twice`); `inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
 the residues mod B^m − 1 against division by the all-ones divisor. `test_plog2_and_octave`: a
 network's two input functions (`utils/net.rs`) at known values, never falling, and within 0.0861
 of log2. `test_net_logits_and_pick`: the run-time network against b2 + W2 relu(b1 + W1 x)

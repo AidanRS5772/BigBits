@@ -264,7 +264,11 @@ a = a0 + a1 X + a2 X², X = B^k, a2 of la2 = l − 2k limbs (k − 2 to k). By s
   `sublsh1_n`, `sub_mul(x, y, 2)` to the limb), one borrow chain with 2 vinf made by shifts: on
   AArch64 by `extr`, about 1.1 cycles a limb where `Base::sub`'s row (its product carry and its
   borrow sharing C, one limb a pass) takes about 3.3; on x86-64 by `shld`, which writes CF, so the
-  borrow waits in a register across a block's shifts as in the rsh1s (not timed on the i7).
+  borrow waits in a register across a block's shifts as in the rsh1s, 8 limbs a block with y read
+  at x + d and both streams prefetched 4 lines ahead (the hardware prefetchers fall behind on 8
+  limbs a block from L2 off line alignment): about 1.45 to 1.5 cycles a limb on the i7 from L1 or
+  L2, where the 4-limb kernel before it took 1.6 to 1.7 and the ADX sub row about 2.3
+  (`tuning_implementation.md`, "`sub_twice` on the i7").
 - **⌊l/2⌋ < s ≤ 2k: Toom-(3,2)**, at 0, 1, −1 and ∞ (b = b0 + b1 X, b1 of t = s − k limbs; since
   l ≥ 5, s > ⌊l/2⌋ implies s > k so b1 is at least about l/6 limbs): as1 and
   bs1 in `out[..2k + 2]`; v1 (asm1 and bsm1 before it) and vm1 (g before it) in scratch, 4k + 2

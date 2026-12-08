@@ -2190,6 +2190,52 @@ the `add` row's own 1.29. Its chain allows 1.25; the M1's two multiply ports all
 that takes two multipliers at once (GMP's `addmul_2`), shared with `mul_buf` and every caller of
 the rows.
 
+### `sub_twice` on the i7: checked, then 8 limbs a block with prefetch (2026-12-07)
+
+On the user's word ("make sure it is correct and well optimized for x86"). The i7-8750H on mains
+power, the desktop in use (load about 1.5); every timing pinned to one core, its variants
+interleaved round by round, the minimum of 25 rounds, in a scratch harness built with the JCC flag
+and every function page-aligned; cycles from a chain of dependent adds (3.93 to 4.03 GHz).
+
+**Checked as committed** (the 4-limb kernel, `2fc5d8a`): `cargo test --lib` 693 of 693,
+`scripts/no_std.sh` passes, `toom3_profile check` digest 0x05e586d1521efae4 (the M1's).
+
+**Timed.** The 4-limb kernel ran at 1.60 to 1.73 cycles a limb from 134 limbs up, where
+`sub_buf` takes 1.1 to 1.2 and `sub_mul(x, y, 2)` (the ADX sub row it replaced) 2.3. Its loop is
+26 fused uops a block of 4, so Skylake's four a cycle hold it at 1.63. A limb's floor in this form
+is 5 (load y, `shld`, load x, `sbb`, store; neither `shld` nor `sbb`'s destination takes memory),
+plus a block's 5 (the reload of p, the borrow's save and restore, the pointer and the count):
+
+| kernel | L1 (134 to 2,001 limbs) | L2 (2,401 to 6,401 limbs) |
+|---|---|---|
+| committed: 4 limbs a block | 1.60 to 1.73 | 1.61 to 1.66 |
+| 8 limbs a block, `shld`, y at x + d | 1.38 to 1.49 | 1.57 to 1.92 by alignment |
+| 2y by an `adc` chain (a second saved carry), 8 a block | 1.58 to 1.65 | 1.62 to 1.67 |
+| 4 limbs a block with the 8-limb kernel's savings | 1.54 to 1.65 | 1.59 to 1.60 |
+| **8 a block, `shld`, both streams prefetched 256 bytes ahead (kept)** | **1.44 to 1.53** | **1.44 to 1.50** |
+
+The 8-limb kernel without prefetch loses from L2 when x and y are both well off a 64-byte line
+(x 24 or 40 bytes in, y 24 to 56: 1.73 to 1.92, against 1.61 to 1.66 for the 4-limb kernel),
+neither aligned nor 4K-aliased; prefetching both streams holds it at 1.44 to 1.50 everywhere. One
+prefetch a block costs as much in L1 as two and fixes neither stream's alignment; the distance
+(128, 256, 384 or 512 bytes) changes nothing; `prefetchw` on x gains nothing (and is a NOP or
+worse before Broadwell). The two prefetches cost about 4% in L1 against the 8-limb kernel without
+them, the price of never losing from L2. At (y − x) mod 4096 near 0, 4K aliasing slows both
+kernels alike. The `adc` doubling loses here (its 16 `adc`/`sbb` a block on ports 0 and 6; Zen's
+`shld` is several µops, where it might win: not measurable here). Under about 30 limbs the two
+kernels are within 1 ns (the new one saves two more callee-saved registers); Toom-3's calls are
+130 limbs and up at its cut.
+
+**Kept and checked:** `test_sub_twice` (every head of the 8-limb blocks to five blocks) and
+Toom-3's tests pass, debug and release; three faults planted (a block's p reloaded from the wrong
+limb, the pair head's borrow dropped, the 4-limb head shifted bottom up) were each caught by
+`test_sub_twice`; `cargo test --lib` 693 of 693; `scripts/no_std.sh` passes; the digest is
+unchanged. `toom3_profile` A/B against `2fc5d8a`, both built with the same flags: `kern/sub_twice`
+0.900 to 0.915 from 401 to 6,401 limbs. End to end every `toom/*` and `toomsqr/*` case reads 0.98
+to 1.03 in a first pass and 0.993 to 1.011 in seven alternating rounds, inside this machine's
+noise: `sub_twice_x86` is 0.7% of `toom/9600x9600` (samply, 12,000 samples, 0.69% before and
+0.72% after), so the change moves a product by under 0.1%.
+
 ## Lessons
 
 Each is from something that went wrong.

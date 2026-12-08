@@ -411,7 +411,8 @@ fn test_addsub_rsh1() {
 // ─── sub_twice ──────────────────────────────────────────────────────────────
 
 // x - 2y against a limb-by-limb reference and against sub_mul(x, y, 2), the row it stands in for,
-// at every length of y to 40 (each remainder of both architectures' 4-limb blocks, up to ten),
+// at every length of y to 40 (each head of AArch64's 4-limb blocks under up to ten, and of
+// x86-64's 8-limb blocks under up to five),
 // x as long as y and longer (the borrow through x's tail), with y's top bit set and x under 2y (the
 // owed limb 2), and guard limbs on both sides of x left alone.
 #[test]
