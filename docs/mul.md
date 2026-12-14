@@ -102,11 +102,8 @@ is Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` bound
 replaces it, so **tests must find boundaries with `is_school`, never from default values**.
 `karatsuba_mul` has no fallback where its scratch is too short (since `c73c96d`, 2026-12-07; it
 took schoolbook there before): it cuts its cross buffer from the scratch unchecked, and a scratch
-short of the need panics. Within contract that is not reached on the default table or the M1's
-(the sizing covers every shape to l = 3000 on both, and a static entry's guard of 2N every
-product that fits N: below). A static entry's operands past N, or a table the sizing misjudges,
-can reach it, so a valid table is no longer correct for certain: `random_knobs` was seen failing
-on that panic in the profiling passes of 2026-12-05 and 06 (not rerun since).
+short of the need panics. Since 2026-12-08 the sizing bounds the need under every valid table
+(below), so within contract nothing reaches it; a static entry's operands past N can.
 `mul.chunking_karatsuba` and `mul.karatsuba` only scale `mul_work` now (the static series
 model's product count); `mul.karatsuba` ≥ 3 keeps 3 × 3 on schoolbook, as a Karatsuba level's cross
 product there is 3 × 3 again.
@@ -174,29 +171,33 @@ half = ⌊l/2⌋):
   recursion is what chunks an unbalanced product: there is no chunking kernel since 2026-12-04
   (`chunking_karatsuba` cut the long side into pieces of s limbs).
 
-`find_karatsuba_scratch` is 0 where `karatsuba_mul` takes no Karatsuba level and
-`karatsuba_level_scratch` elsewhere: a level's cross buffer and the most its sub-products ask. A
-Karatsuba level can make six products (z0, z2, and the cross product with each sum carried or
-not, a limb apart); the sizing reads z2 and one stand-in for the other five, the cross product
-with both sums carried, and a cut reads both of its products (one where they are equal). Every
-table is non-monotone at its boundary (on the default, 54 × 54 is Karatsuba and 55 × 54
-schoolbook), so the stand-in can be schoolbook where a product a limb smaller is Karatsuba:
-**a schoolbook stand-in still reserves its own cross buffer** (since 2026-12-05), as if it took
-one level. That covers the need at every Karatsuba shape to l = 3000 on the default table and the
-M1's, and asks past it by 42 limbs on average (55 at most) on the default and 33 (49) on the M1's.
-Before, a schoolbook stand-in reserved nothing, and the sizing fell short for some operands at
-6,454 of 4.3 million shapes on the default (55 limbs at most, at 107 × 55) and 871,671 on the
-M1's; the product that fell back was always one at the boundary (54 × 54 at most). An exact walk
-over every product, remembered, was built and dropped the same day: two to eight times this
-sizing's time, 1.0-1.5% of a call at the smallest Karatsuba shapes (`tuning_implementation.md`,
-"Karatsuba's scratch sizing"). `examples/nn_collect.rs` sizes a forced level by the same
-function. A balanced product asks about 2l and an unbalanced one about s·log2(l/s) + 2s, near
-chunking's 4s; a product that fits N needs at most about 1.32 N at the default boundary and
-1.33 N at the M1's (near l = 2s), which the sizing asks within 0.02 N, and under any table at most
-1.79 times its length (12 × 8, with Karatsuba from 4 limbs; 1.50 from 128 limbs), so the static
-guard of 2N, which caps the request, is never short within contract.
-`test_karatsuba_scratch_covers_need` holds the sizing to a walk over every product under the live
-table.
+`find_karatsuba_scratch` is 0 where `karatsuba_mul` takes no Karatsuba level (the table read once,
+at the top) and `karatsuba_level_scratch` elsewhere: **a bound on the need under every valid
+table** (2026-12-08), which reads no table. A table can only make a product schoolbook, which asks
+nothing, so the need with every product of s ≥ 4 Karatsuba (the table's least for Karatsuba)
+bounds every table's. The bound follows the levels that cut the long side alone (each keeps s
+limbs; the long sides of a depth are within a limb of each other, so it walks those two), and
+bounds a long side under 2s − 2, a Karatsuba level, by `kara_long_bound`: a level on a long side
+of L keeps at most 2⌈L/2⌉ + 1 limbs and leaves products of at most ⌈L/2⌉ + 1 limbs a side. That
+is the worst case over every table plus at most 16 limbs at every shape to l = 3000 (1 on
+average; 19 at most on shapes sampled to 2^20), and on the default table asks 54 limbs past what
+the stand-in sizing before it asked on average (124 at most). A product that fits N is asked
+under 2N (at most 1.89 times its length, at the smallest shapes), so the static guard of 2N,
+which caps the request, is never short within contract. A balanced product asks about 2l and an unbalanced one about
+s·log2(l/s) + 2s.
+
+Before, the sizing read the live table through a stand-in for a level's low and cross products
+(the cross product with both sums carried; a schoolbook stand-in reserving its own cross buffer
+from 2026-12-05). Every table is non-monotone at its boundary (on the default, 54 × 54 is
+Karatsuba and 55 × 54 schoolbook), so a stand-in could miss a Karatsuba product a limb smaller:
+it covered the default table and the M1's to l = 3000, and `random_knobs` found a table it ran
+short on, in `rcp_static` at N = 1024, a panic once the fallback had gone. An exact walk over
+every product under the live table was built and dropped on 2026-12-05 (1.0-1.5% of a call at the
+smallest Karatsuba shapes: `tuning_implementation.md`, "Karatsuba's scratch sizing").
+`examples/nn_collect.rs` sizes a forced level by `karatsuba_level_scratch`.
+`test_karatsuba_scratch_covers_every_table` holds it to the worst case over every table, at every
+shape to 700 limbs and scattered to 2^22, and `test_karatsuba_scratch_covers_need` the entry's
+sizing to a walk under the live table.
 
 The knobs and equations still say chunking for s ≤ ⌈l/2⌉ (`mul.chunk_rec_*`,
 `mul.chunking_karatsuba`, `mul.ntt_chunking_karatsuba`, `chunking_karatsuba_cost`): the form

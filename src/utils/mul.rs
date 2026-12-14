@@ -850,27 +850,40 @@ pub fn find_karatsuba_scratch(l: usize, s: usize) -> usize {
     karatsuba_level_scratch(l, s)
 }
 
-// One karatsuba_core level's scratch at l x s (l >= s, l >= 4), whatever `mul.kara` says of it: its
-// cross buffer and the most its products ask. A Karatsuba level's low and cross products go by one
-// stand-in, the cross product with both sums carried, which keeps its own cross buffer even where
-// it is schoolbook: a ragged boundary can make a product a limb smaller Karatsuba. That asks up to
-// 55 limbs past the need, and never under it on the default table or the M1's.
+// A karatsuba_core level's scratch at l x s (l >= s, l >= 4) and the most its products ask, under
+// any `mul.kara`: a table can only make a product schoolbook, which asks nothing, so this bounds
+// the need with every product of s >= 4 Karatsuba (the table's least for Karatsuba), a few limbs
+// over it and never under. It reads no table. Levels that cut the long side alone keep s limbs
+// each and leave long sides within a limb of each other (lo..=hi); a long side under 2 s - 2 takes
+// a Karatsuba level, which kara_long_bound bounds.
 pub fn karatsuba_level_scratch(l: usize, s: usize) -> usize {
-    let (split, cross) = karatsuba_split(l, s);
-    let inner = if s > split {
-        let (cl, cs) = (l - split + 1, split.max(s - split) + 1);
-        let stand_in = if is_school(cl, cs) {
-            karatsuba_split(cl, cs).1
-        } else {
-            karatsuba_level_scratch(cl, cs)
-        };
-        stand_in.max(find_karatsuba_scratch(l - split, s - split))
-    } else if l == 2 * split {
-        find_karatsuba_scratch(split, s)
-    } else {
-        find_karatsuba_scratch(split, s).max(find_karatsuba_scratch(l - split, s))
-    };
-    cross + inner
+    if s <= 3 {
+        return s;
+    }
+    let (mut lo, mut hi, mut kept, mut need) = (l, l, 0, 0);
+    loop {
+        for c in lo..=hi.min(2 * s - 3) {
+            need = need.max(kept + kara_long_bound(c));
+        }
+        if hi < 2 * s - 2 {
+            return need;
+        }
+        kept += s;
+        (lo, hi) = ((lo.max(2 * s - 2) / 2).max(s), hi.div_ceil(2).max(s));
+    }
+}
+
+// The most scratch any product of a long side of at most l limbs asks of karatsuba_mul, under any
+// table, non-decreasing in l: a level on a long side of L keeps at most 2 ⌈L/2⌉ + 1 limbs (its
+// cross buffer, or the s <= ⌊L/2⌋ + 1 a cut keeps) and leaves products of at most ⌈L/2⌉ + 1 limbs
+// a side; under 4 limbs nothing is Karatsuba.
+fn kara_long_bound(mut l: usize) -> usize {
+    let mut need = 0;
+    while l >= 4 {
+        need += 2 * l.div_ceil(2) + 1;
+        l = l.div_ceil(2) + 1;
+    }
+    need
 }
 
 #[cfg(feature = "std")]
@@ -879,9 +892,9 @@ pub fn karatsuba_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 
     karatsuba_mul(long, short, out, DynScratch::acquire().get(n))
 }
 
-// karatsuba_entry_dyn on stack scratch. A product that fits N needs under 2 N under any table
-// (about 1.3 N at most on the shipping ones, near l = 2 s); operands past N can run short, where
-// karatsuba_mul panics (out of contract: it has no scratch-short fallback).
+// karatsuba_entry_dyn on stack scratch. The sizing asks under 2 N for a product that fits N, under
+// any table; operands past N can run short, where karatsuba_mul panics (out of contract: it has no
+// scratch-short fallback).
 pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
     let n = find_karatsuba_scratch(long.len(), short.len()).min(StaticScratch::<N, 2>::LEN);
     let mut scratch = StaticScratch::<N, 2>::new();

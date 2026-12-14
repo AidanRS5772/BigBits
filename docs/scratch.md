@@ -78,7 +78,7 @@ inline asm, so reading each converted body is the control for those.
 
 | Site | Guard | Why it holds |
 |---|---|---|
-| `karatsuba_entry_static` | `<N, 2>` | A product that fits N needs under 2N under any table (about 1.3N near l = 2s on the shipping tables, at most 1.79N with Karatsuba from 4 limbs); `find_karatsuba_scratch` asks a few dozen limbs past that, capped at the guard; `karatsuba_mul` has no fallback since 2026-12-07 and panics where scratch runs short, which within contract no shipping table reaches |
+| `karatsuba_entry_static` | `<N, 2>` | `find_karatsuba_scratch` bounds the need under every valid table (since 2026-12-08) and asks under 2N for a product that fits N, capped at the guard; `karatsuba_mul` has no fallback since 2026-12-07 and panics where scratch runs short, which within contract nothing reaches |
 | `toom_3_entry_static` | `<N, 2>` | `find_toom_3_scratch`, about 1.25N for a balanced product that fits N (a level's 5k + 4 and its parts'); `test_static_toom_3_guard_holds_every_product` holds every product that fits N under 2N (at cuts 5, 13 and the GUESS while the cut was an argument; at the GUESS since 2026-12-07). No fallback: the sizing reads every shape a level's products can take |
 | `toom_3_sqr_entry_static` | `<N, 2>` | `find_toom_3_sqr_scratch`: a level's 4k + 2 and the most its five squares ask; `test_static_toom_3_guard_holds_every_product` holds every square that fits N under 2N at N of 513 to 16,600. No fallback |
 | `karatsuba_sqr_entry_static` | `<N, 1, 192>` | N plus about three limbs a level; schoolbook past it |

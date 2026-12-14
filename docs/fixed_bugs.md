@@ -103,3 +103,13 @@ its original form. Tests: `test_static_large_leaf_regressions`, `test_static_nod
 `rect_best` returning block length 0 when every prediction was infinite; `cache_par` overflowing;
 debug builds' static split stacks overflowing on one-term leaves. Each is fixed, and each narrowed a
 knob's valid range or a computation (`tuning_system.md`, "Validation").
+
+**Karatsuba's scratch short under a valid `mul.kara` (a panic).** `find_karatsuba_scratch` read the
+live table through a stand-in for a level's low and cross products; a table is non-monotone at its
+boundary, so a product a limb smaller than the stand-in could be Karatsuba where the stand-in was
+not. It covered the default table and the M1's, and once `karatsuba_mul` lost its scratch-short
+fallback (2026-12-07) a random table panicked (`mid > len`, `rcp_static` at N = 1024 through
+`hi_mul_static` and `mul_static`). Since 2026-12-08 the sizing reads no table: it bounds the need
+with every product of s ≥ 4 Karatsuba, which bounds every table's, since a schoolbook product
+asks nothing. Test: `test_karatsuba_scratch_covers_every_table`; `random_knobs` passes every
+vector again.

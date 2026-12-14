@@ -3843,8 +3843,6 @@ fn karatsuba_need(a: usize, b: usize) -> usize {
 // find_karatsuba_scratch covers what any operands take under the live `mul.kara`, at every shape
 // to 260 limbs in both orders. Until 2026-12-05 a schoolbook stand-in reserved nothing, which fell
 // 55 limbs short at 107 x 55 on the default table, where 54 x 54 is Karatsuba and 55 x 54 is not.
-// A table this fails panics where its scratch runs short: karatsuba_mul has no scratch-short
-// fallback since 2026-12-07.
 #[test]
 fn test_karatsuba_scratch_covers_need() {
     let mut kara = 0;
@@ -3857,6 +3855,51 @@ fn test_karatsuba_scratch_covers_need() {
         }
     }
     assert!(kara > 1000, "only {kara} Karatsuba shapes to 260 limbs");
+}
+
+// karatsuba_level_scratch covers what any operands take under every valid `mul.kara`: the need with
+// every product of s >= 4 Karatsuba (a table can only make one schoolbook, which asks nothing), at
+// every shape to 700 limbs and at shapes scattered to 2^22, within two limbs a level of it (a few
+// more at the smallest shapes).
+// karatsuba_mul has no scratch-short fallback, and a sizing read through the live table ran short
+// on one of random_knobs' tables (rcp_static at N = 1024, 2026-12-08).
+#[test]
+fn test_karatsuba_scratch_covers_every_table() {
+    use rand::{Rng, SeedableRng};
+    use std::collections::HashMap;
+    fn worst(a: usize, b: usize, memo: &mut HashMap<(usize, usize), usize>) -> usize {
+        let (l, s) = (a.max(b), a.min(b));
+        if s <= 3 {
+            return 0;
+        }
+        if let Some(&n) = memo.get(&(l, s)) {
+            return n;
+        }
+        let (split, cross) = karatsuba_split(l, s);
+        let kids = if s > split {
+            let (a1, b1) = (l - split, s - split);
+            let b_long = split.max(b1);
+            vec![(split, split), (a1, b1), (a1, b_long), (a1 + 1, b_long), (a1, b_long + 1), (a1 + 1, b_long + 1)]
+        } else {
+            vec![(split, s), (l - split, s)]
+        };
+        let n = cross + kids.into_iter().map(|(x, y)| worst(x, y, memo)).max().unwrap();
+        memo.insert((l, s), n);
+        n
+    }
+    let mut rng = rand::rngs::StdRng::seed_from_u64(22_500);
+    let mut shapes: Vec<(usize, usize)> = (4..=700).flat_map(|l| (4..=l).map(move |s| (l, s))).collect();
+    shapes.extend((0..3000).map(|_| {
+        let top = 1usize << rng.gen_range(3..23);
+        let l = rng.gen_range(4..top);
+        (l, rng.gen_range(4..=l))
+    }));
+    let mut memo = HashMap::new();
+    for (l, s) in shapes {
+        let (need, got) = (worst(l, s, &mut memo), karatsuba_level_scratch(l, s));
+        let slack = 2 * (usize::BITS - l.leading_zeros()) as usize + 4;
+        assert!(got >= need && got <= need + slack, "{l} x {s}: {got} limbs for a need of {need}");
+    }
 }
 
 // ─── Section 17b: Karatsuba Overflow Offset ─────────────────────────────────

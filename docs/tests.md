@@ -397,10 +397,13 @@ boundary finders for algorithm transitions.
   cut returns its top limb from an output that should hold it. The static entry's scratch exactly
   what an unbalanced shape asks is `test_karatsuba_static_unbalanced_scratch_exact` (at the
   default table only; its cases a limb or two short went with `karatsuba_mul`'s scratch-short
-  fallback, 2026-12-07). The sizing itself is `test_karatsuba_scratch_covers_need`:
-  `find_karatsuba_scratch` at every shape to 260 limbs, both orders, at least what a walk over
-  every product a level can make takes, under the live table. It fails if a schoolbook stand-in
-  reserves nothing (55 limbs short at 107 × 55 on the default table).
+  fallback, 2026-12-07). The sizing itself is `test_karatsuba_scratch_covers_every_table`:
+  `karatsuba_level_scratch` at least the need with every product of s ≥ 4 Karatsuba (the worst
+  case over every valid table, a memoised walk over every product a level can make) and within
+  two limbs a level of it, at every shape to 700 limbs and at 3,000 scattered to 2^22. It fails
+  if the sizing reads the live table (a table `random_knobs` drew ran the old stand-in short) or
+  turns loose. And `test_karatsuba_scratch_covers_need`: `find_karatsuba_scratch` at every shape
+  to 260 limbs, both orders, at least what a walk under the live table takes.
 - *Karatsuba's square* (`test_karatsuba_sqr_split_shapes`): both square entries at every length
   from 4 to 40, around the live `mul.karatsuba_sqr` and around twice it, on all-ones operands,
   zero and all-ones halves, and structured ones, into an exact output and wider ones that start

@@ -920,7 +920,8 @@ that for schoolbook, one Karatsuba level and `mul.kara`. What it found:
 - `find_karatsuba_scratch` assumes a monotone boundary, so `karatsuba_mul` fell back to schoolbook
   where scratch was short and any valid table was correct. (Since 2026-12-05 the sizing covers the
   need on the default table and the M1's: "Karatsuba's scratch sizing". The fallback went on
-  2026-12-07: "Karatsuba's scratch-short fallback removed".)
+  2026-12-07: "Karatsuba's scratch-short fallback removed"; since 2026-12-08 the sizing bounds
+  every table's need: "Karatsuba's scratch sized for every table".)
 - A model must not decide differences below its own error: a fit-error margin fixed the leaf
   boundary, where the two sides tie over a wide range, and then made the steep Karatsuba-to-FFT
   crossing worse.
@@ -1962,7 +1963,44 @@ for `mul.kara`: the profiling passes of 2026-12-05 and 06 saw `random_knobs` fai
 rerun since). `test_karatsuba_static_unbalanced_scratch_fallback` failed on its two scratch-short
 cases (127 × 64 at N = 64, 197 × 64 at N = 81); they were dropped, and its exact case kept as
 `test_karatsuba_static_unbalanced_scratch_exact`. `karatsuba_sqr_entry_static` keeps its own
-check at the entry (schoolbook where the guard is short).
+check at the entry (schoolbook where the guard is short). The tables were made safe by the
+sizing on 2026-12-08: "Karatsuba's scratch sized for every table".
+
+### Karatsuba's scratch sized for every table (2026-12-08)
+
+On the user's word to fix the panic. `random_knobs` failed in section `div`, vector `random 2`
+(seed 24301): `rcp_static::<1024>` → `hi_mul_static` → `mul_static` → `karatsuba_entry_static`,
+three levels down, `mid > len`. The stand-in sizing read the vector's `mul.kara` and fell short,
+and the vectors after it had never run.
+
+**The fix keeps the fallback removed and makes the sizing a bound under every valid table.** A
+table can only make a product schoolbook, which asks nothing, so the need with every product of
+s ≥ 4 Karatsuba (`KARA_ALGS`'s least) is at least any table's, by induction on the recursion.
+`karatsuba_level_scratch` now bounds that worst case and reads no table:
+
+- A level on a long side of L keeps at most 2⌈L/2⌉ + 1 limbs (a Karatsuba level's cross buffer, or
+  the s ≤ ⌊L/2⌋ + 1 a cut keeps) and leaves products of at most ⌈L/2⌉ + 1 limbs a side, so
+  `kara_long_bound(L)` (that sum down to 3 limbs) is non-decreasing and bounds any product of a
+  long side up to L.
+- The levels that cut the long side alone (s ≤ ⌊l/2⌋ + 1) keep s limbs each; the long sides of a
+  depth are within a limb of each other, so the walk follows both, and bounds a long side under
+  2s − 2 (a Karatsuba level) by `kara_long_bound`.
+
+Measured against the exact worst case (a memoised walk over every product a level can make, each
+sum carried or not): never under it at every shape to l = 3000 nor at 20,000 shapes sampled to
+2^20; past it by 1 limb on average and 16 at most to 3000, 19 at most sampled. On the default
+table it asks 54 limbs past the stand-in on average (124 at most), as the worst case itself does
+(55, 124). A product that fits N asks under 2N (1.89 times its length at most, at the smallest
+shapes), so the static guard is never short within contract. Two loops of integer steps, no
+table read where the stand-in read one at each step; not timed (the dispatch is to change).
+A simpler envelope (one bound for every long side under 2s − 2) was also never short but asked
+up to twice the need (1,500 limbs past it near l = 2s). `find_karatsuba_scratch` still reads the
+table once, at the top, so a schoolbook product asks nothing.
+
+`test_karatsuba_scratch_covers_every_table` holds it to the worst case at every shape to 700 limbs
+and at 3,000 scattered to 2^22, within two limbs a level (plus four: 7 × 5 asks 21 for 14).
+`random_knobs` passes every vector; the debug suite, the tune build's, `scripts/no_std.sh` (the
+exact digest unchanged) and the process tests pass.
 
 ### Karatsuba's square in line with the product (2026-12-07)
 
