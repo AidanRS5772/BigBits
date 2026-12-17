@@ -1657,3 +1657,33 @@ equations' pick, and went with binary splitting's equation on 2026-11-23 (the sa
 
 The build's side: `cargo run --release --features tune --example nn_check` (the trainer against
 the Python, on that data) and `cargo tune series --net --level quick` (the series' network).
+
+## Multiplication stack, static `no_std`, and `bz_top_pick` (2026-12-15)
+
+Alongside integrating `bigbits-fft` (`043f171`) and upgraded `bigbits-ntt` (`e9df366`), neural
+network dispatch was expanded across every multi-input / thread-dependent multiplication-stack
+dispatcher (both dynamic and static `#![no_std]`) and dynamic BZ's top block, completely purging
+`MulEq` and `DivEq`:
+
+- **Runtime engine (`src/utils/net.rs`)**: unfenced from `#[cfg(feature = "std")]` onto pure
+  `core` so static `no_std` builds evaluate identical pick networks, and accelerated `layer` with
+  x86-64 SSE2 4-wide SIMD (measuring 2.7% mean decision share for `mul_dyn` past `mul.kara`).
+- **Variable hidden width**: `tuner/net.rs` (`Mlp::train_hidden`, `net::council_hidden`,
+  `net::copy_hidden`) and `tuner/council.rs` (`Stack::HIDDEN`, defaulting to 32) now train and
+  serialize both 32-unit and 24-unit hidden layers cleanly.
+- **Eight new/upgraded NN sections** (all registered in `tuner/sections/mod.rs`, covered by
+  `check::ITEM_SECTIONS`, exposed via `cargo tune <cmd> --net`, and wired into `scripts/net_batch.sh`):
+
+| Section | Shape `(I, H, O)` | Ways | Scope | CLI command |
+|---|---|---|---|---|
+| `mul_pick` | `(11, 32, 5)` | School, Kara, Toom3, FFT, NTT | `mul_dyn` + `sqr_dyn` | `cargo tune mul --net` |
+| `mul_static_pick` | `(8, 32, 5)` | School, Kara, Toom3, FFT, NTT | `mul_static` + `sqr_static` (`no_std`) | `cargo tune mul-static --net` |
+| `mid_pick` | `(6, 24, 3)` | School, FFT, NTT | `mid_mul_dyn` | `cargo tune mid --net` |
+| `mid_static_pick` | `(4, 24, 3)` | School, FFT, NTT | `mid_mul_static` (`no_std`) | `cargo tune mid-static --net` |
+| `bnm1_pick` | `(5, 24, 3)` | SqrFold, CyclicFft, CyclicNtt | `sqr_mod_bnm1_dyn` | `cargo tune bnm1 --net` |
+| `batch_pick` (derive 3) | `(24, 32, 4)` | Terms, FftShared, NttShared, Apart | `batch_mul_dyn` | `cargo tune batch --net` |
+| `batch_static_pick` | `(16, 32, 3)` | Terms, FftShared, NttShared | `batch_mul_static` (`no_std`) | `cargo tune batch-static --net` |
+| `bz_top_pick` | `(8, 24, 2)` | Knuth, Padded | dynamic BZ top block | `cargo tune bz-top --net` |
+
+Default weights are clean baseline seeds (in `src/tuning/*_net.in`, watched by `build.rs`) ready
+for per-machine council tuning (`--features tune` or `cargo tune-gpu` for GPU builds).

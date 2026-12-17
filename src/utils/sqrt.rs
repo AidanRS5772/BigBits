@@ -269,7 +269,7 @@ impl Wrap for DynWrap {
             return None;
         }
         let m = bnm1_size(s_len + 1);
-        if m > FFT_BNM1_16BIT_CUTOFF {
+        if m > bigbits_ntt::SpectrumPlan::MAX_LEN64 {
             return None;
         }
         let mut scratch = DynScratch::acquire();

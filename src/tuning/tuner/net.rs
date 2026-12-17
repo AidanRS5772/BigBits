@@ -104,6 +104,7 @@ impl Samples {
 #[derive(Clone)]
 pub struct Mlp {
     pub f: usize,
+    pub h: usize,
     pub k: usize,
     w1: DMatrix<f32>,
     b1: Vec<f32>,
@@ -172,10 +173,15 @@ fn column_sums(m: &DMatrix<f32>) -> Vec<f32> {
 }
 
 impl Mlp {
-    /// A network trained on `s` from `seed`: Adam, `STEPS` steps, every shape a step (`BATCH` at
-    /// random past that).
+    /// A network trained on `s` from `seed` with `HIDDEN` hidden units: Adam, `STEPS` steps,
+    /// every shape a step (`BATCH` at random past that).
     pub fn train(s: &Samples, seed: u64) -> Mlp {
-        let (n, f, k, h) = (s.len(), s.f, s.k, HIDDEN);
+        Self::train_hidden(s, seed, HIDDEN)
+    }
+
+    /// A network trained on `s` from `seed` with `h` hidden units.
+    pub fn train_hidden(s: &Samples, seed: u64, h: usize) -> Mlp {
+        let (n, f, k) = (s.len(), s.f, s.k);
         assert!(n > 0, "no shape to train on");
         let mut rng = Rng::new(seed);
         let mut x = DMatrix::from_row_slice(n, f, &s.x);
@@ -260,7 +266,7 @@ impl Mlp {
             adam[2].step(w2.as_mut_slice(), gw2.as_slice(), rate, step as i32, DECAY);
             adam[3].step(&mut b2, &gb2, rate, step as i32, 0.0);
         }
-        Mlp { f, k, w1, b1, w2, b2, mu, sd, flat, loss: tail.iter().sum::<f32>() / tail.len().max(1) as f32 }
+        Mlp { f, h, k, w1, b1, w2, b2, mu, sd, flat, loss: tail.iter().sum::<f32>() / tail.len().max(1) as f32 }
     }
 
     /// Each shape's logits, a row of `k`: `x` holds rows of `f` inputs.
@@ -284,7 +290,7 @@ impl Mlp {
     /// padded with zeros to `outs` logits.
     pub fn weights(&self, outs: usize) -> Vec<f32> {
         assert!(outs >= self.k);
-        let (f, h) = (self.f, HIDDEN);
+        let (f, h) = (self.f, self.h);
         let mut out = Vec::with_capacity(f * h + h + h * outs + outs);
         let mut b1 = self.b1.clone();
         for r in 0..f {
@@ -321,7 +327,12 @@ pub fn picks(z: &[f32], can: &[bool], k: usize) -> Vec<usize> {
 
 /// A council on `s`: member i from seed `seed + i`, each on a thread of the pool.
 pub fn council(s: &Samples, seed: u64) -> Vec<Mlp> {
-    (0..COUNCIL as u64).into_par_iter().map(|i| Mlp::train(s, seed + i)).collect()
+    council_hidden(s, seed, HIDDEN)
+}
+
+/// A council on `s` with `h` hidden units per member.
+pub fn council_hidden(s: &Samples, seed: u64, h: usize) -> Vec<Mlp> {
+    (0..COUNCIL as u64).into_par_iter().map(|i| Mlp::train_hidden(s, seed + i, h)).collect()
 }
 
 /// A council's vote, a row of `k` a shape: the mean of its members' log probabilities over the
@@ -363,6 +374,11 @@ pub fn split_by(members: &[Mlp], x: &[f32], can: &[bool], near: usize) -> Vec<bo
 
 /// One network trained toward a council's vote over the shapes `x`, timed or not.
 pub fn copy(members: &[Mlp], x: &[f32], can: &[bool], seed: u64) -> Mlp {
+    copy_hidden(members, x, can, seed, members[0].h)
+}
+
+/// One network of `h` hidden units trained toward a council's vote over `x`.
+pub fn copy_hidden(members: &[Mlp], x: &[f32], can: &[bool], seed: u64, h: usize) -> Mlp {
     let (f, k) = (members[0].f, members[0].k);
     let v = vote(members, x, can);
     let mut s = Samples::new(f, k);
@@ -373,7 +389,7 @@ pub fn copy(members: &[Mlp], x: &[f32], can: &[bool], seed: u64) -> Mlp {
         let total: f32 = q.iter().sum();
         s.push_label(x, &q.iter().map(|p| p / total).collect::<Vec<_>>(), can);
     }
-    Mlp::train(&s, seed)
+    Mlp::train_hidden(&s, seed, h)
 }
 
 /// The time lost by a pick: its ns over the fastest's, less one. A pick that can't run: infinite.

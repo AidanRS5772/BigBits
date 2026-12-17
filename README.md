@@ -33,15 +33,22 @@ The shared traits live in `src/bit_nums/traits.rs`. They include `Sqr`, `DivRem`
 
 ### Multiplication
 
-The dispatcher picks among these tiers using 2D boundaries over the `(long_len, short_len)` shape of the operands, not a single size threshold:
+Multi-input and thread-dependent dispatchers pick among algorithms using small neural networks (pure `core`, running identically in both `std` and `no_std`):
 
 1. **Single- and two-limb products** use 64×64→128-bit assembly primitives.
 2. **Schoolbook** multiplication uses an assembly inner loop.
-3. **Karatsuba** is recursive, and it halves the long side of unbalanced operands until they balance.
-4. **FFT** is a real-valued FFT via `rustfft` (dynamic path only).
-5. **NTT** is a crate of its own, [`bigbits-ntt`](https://github.com/AidanRS5772/bigbits-ntt): transforms modulo five or six primes under 2^30 in SIMD lanes, and three primes under 2^60 past their reach, recombined with CRT. On the dynamic path large transforms run in parallel with Rayon.
+3. **Karatsuba** is recursive, halving the long side of unbalanced operands until they balance.
+4. **Toom-3** bridges Karatsuba and transforms for both products and squares.
+5. **FFT** uses [`bigbits-fft`](https://github.com/AidanRS5772/bigbits-fft) in both dynamic (`std`) and static (`no_std`) paths, with compile-time verification policy (`Verification::Exact` by default, or opt-in `fft-verify-{40,80,120,160,200}`) and transparent NTT fallback on verification failure.
+6. **NTT** uses [`bigbits-ntt`](https://github.com/AidanRS5772/bigbits-ntt): transforms modulo five or six primes under 2^30 in SIMD lanes, and three primes under 2^60 past their reach, recombined with CRT. On the dynamic path large transforms run in parallel with Rayon, and opt-in GPU acceleration (`--features gpu`) accelerates large `Product`, `SpectrumPlan`, and cyclic `Convolution` calls via WebGPU with silent CPU fallback.
 
-Squaring, high products and middle products are also available. The middle products drive Newton–Raphson refinement.
+Squaring, high products, middle products (driving Newton–Raphson refinement), cyclic squares mod B^m − 1, and batched quadratic forms are all supported.
+
+### Build-time feature flags
+
+- `std` *(default)* — dynamic entries (`*_dyn`), `UBitInt`/`BitInt`, Rayon parallelism, and cached transform plans. Disable with `default-features = false` for `#![no_std]`.
+- `gpu` *(off by default; implies `std`)* — enables WebGPU (`wgpu`) acceleration in `bigbits-ntt` for large products, middle products, cyclic squares, and batches, silently falling back to CPU when no adapter is available.
+- `fft-verify-40`, `fft-verify-80`, `fft-verify-120`, `fft-verify-160`, `fft-verify-200` *(all off by default = `Exact`; works in both `std` and `no_std`)* — extends `bigbits-fft` product reach past its formal proof ceiling using probabilistic prime verification at the chosen security level (under Cargo feature unification, the strongest enabled tier wins).
 
 ### Division
 
@@ -79,7 +86,7 @@ The call also makes the calling thread one of the pool's, so a parallel section 
 big_bits = { git = "https://github.com/AidanRS5772/BigBits", default-features = false }
 ```
 
-With `default-features = false` the crate is `#![no_std]`. It is the static path alone: every `*_static` routine in `utils`, `UBitIntStatic<N>` and `BitIntStatic<N>`. It uses `core` only, has no allocator and no threads, and its one dependency is `bigbits-ntt` built the same way. The dynamic path (`*_dyn`, `UBitInt`, `BitInt`, `set_threads`, the tuner) needs the default `std` feature.
+With `default-features = false` the crate is `#![no_std]`. It is the static path alone: every `*_static` routine in `utils` (including static `bigbits-fft`, static `bigbits-ntt`, and static NN dispatchers), `UBitIntStatic<N>`, and `BitIntStatic<N>`. It uses `core` only, has no allocator and no threads, and its only dependencies are `bigbits-fft` and `bigbits-ntt` built the same way. The dynamic path (`*_dyn`, `UBitInt`, `BitInt`, `set_threads`, `gpu`, the tuner) needs the `std` feature. `fft-verify-{40..200}` work in both `std` and `no_std`.
 
 - **The same results.** Static code is the same code in both builds, so a build without `std` returns the same limbs as one with it. `scripts/no_std.sh` builds the crate without `std` and runs `tests/no_std.rs` against both builds.
 - **The stack is yours to size.** A static routine's whole working memory is on the stack it is called on. Products, quotients and roots take up to about 30 N limbs of it, a series up to about 95 N, and `exp` and `ln` 80 N to 120 N, roughly a kilobyte for each limb of N (0.7 MB at N = 1100, 7 MB at N = 8192, in a release build; a debug build takes two to three times as much). [`docs/scratch.md`](docs/scratch.md) has the table.
@@ -115,25 +122,45 @@ cargo bench-utils
 
 ## Tuning this machine
 
-The crossovers between algorithms (schoolbook, Karatsuba, FFT, NTT; Knuth, Burnikel-Ziegler,
-Newton-Raphson; and so on) depend on the CPU. A build uses, in order: defaults, the preset
-checked in for its target if there is one (`presets/<arch>-<os>.toml`, else `presets/<arch>.toml`), and this machine's own
-measurements if it has taken them. To take them:
+The crossovers between algorithms (schoolbook, Karatsuba, Toom-3, FFT, NTT; Knuth, Burnikel-Ziegler,
+Newton-Raphson; and so on) depend on the CPU (and GPU, if enabled). A build uses, in order: schema
+defaults, the preset checked in for its target if there is one (`presets/<arch>-<os>.toml`, else
+`presets/<arch>.toml`), and this machine's own measurements if it has taken them.
+
+### From a dependent project (`cargo bigbits`)
+
+Install the `cargo-bigbits` driver once per machine (uses only `std` and requires no extra
+dependencies), then run it from your project directory:
 
 ```bash
-cargo tune tune                    # about 6 minutes on an M1 at the default level; --level thorough takes about 35
+cargo install --git https://github.com/AidanRS5772/BigBits --bin cargo-bigbits
+cargo bigbits tune                 # measures your machine using your project's big_bits, features, and [profile.release]
+cargo bigbits init                 # writes BIGBITS_TUNING = { value = "bigbits-tuning.toml", relative = true } to .cargo/config.toml
+cargo build --release              # big_bits rebuilds with your machine's tuned values
+cargo bigbits status               # shows resolved layers, active features, and which file supplies each section
+```
+
+`cargo bigbits` automatically detects your project's `big_bits` dependency, forwards its enabled
+`gpu` and `fft-verify-*` features (overridable with `--gpu`, `--no-gpu`, `--fft-verify <tier>`),
+refuses cross-target tuning unless `--allow-cross` is passed, and builds a temporary harness in
+`target/bigbits-tune/`. Consider adding `bigbits-tuning.toml` to `.gitignore`: machines that have
+not tuned yet build cleanly against the target preset or defaults with no warning.
+
+### Inside a checkout of this repository (`cargo tune`)
+
+```bash
+cargo tune tune                    # tune all sections (use --level quick|normal|thorough)
+cargo tune-gpu tune                # tune with GPU NTT enabled (`tune,gpu`)
 cargo build --release              # now built with this machine's values
 cargo tune status                  # which file supplies each section
 ```
 
-The tuner writes `presets/local.toml`, which git ignores and the build picks up by itself;
-delete it to go back to the preset. Run it on mains power with nothing else busy: it ends with
-a "samples" line that says when its timings could not be trusted. Every section finishes with
-an end-to-end check against the values the build had before, and a section whose workloads
-come out slower on average (by more than 2% at the default level, 1% at thorough) is dropped,
-so a tune can't leave the library noticeably slower than it found it.
-`cargo tune check` repeats that comparison at any time. The tuner needs a checkout of this
-repository; `docs/tuning_system.md` describes the design.
+In a checkout, `cargo tune` writes `presets/local.toml`, which git ignores and `.cargo/config.toml`
+picks up automatically; delete it to return to the preset. Run on mains power with nothing else
+busy: every section finishes with an end-to-end check against the values the build had before, and
+a section whose workloads come out slower on average (by more than 3% quick / 2% normal / 1%
+thorough) is dropped. `cargo tune check` / `cargo bigbits check` repeats that comparison at any
+time. See [`docs/tuning_system.md`](docs/tuning_system.md) for the full design.
 
 ## Trying it out
 

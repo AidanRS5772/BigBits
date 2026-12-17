@@ -16,7 +16,7 @@ use crate::tuning::tuner::sections::series::{decide_probe, framed};
 use crate::tuning::tuner::synth::{x_static, Den, Fact, Geo, Odd, Synth};
 use crate::tuning::tuner::tables;
 use crate::utils::div::{div_dyn, div_rem_dyn, division_preflight, dyn_div_has_choice, dyn_div_pick_at, dyn_div_small, DivKnobs};
-use crate::utils::mul::{dyn_dispatch_at, mul_dyn, school_at, MulEq};
+use crate::utils::mul::{dyn_dispatch_at, mul_dyn, school_at, MulPickKnobs};
 use crate::utils::series::{series_eval_dyn, Bbp, Engel, Hyper, Series, SeriesNode};
 use std::hint::black_box;
 use std::rc::Rc;
@@ -62,8 +62,8 @@ fn series_index<C: Series + 'static>(name: String, ctx: C, w: usize, rows: &mut 
 
 // The indices tried, over each dispatcher's small sizes, kept where the live dispatch decides past its table.
 fn indices(pass: usize, rows: &mut Vec<Index>, probes: &mut Vec<Probe<'static>>) {
-    let (mul, div, kara, leaf) = (MulEq::read(), DivKnobs::read(), k::mul::kara(), k::div::bz());
-    // Products past the schoolbook table: Karatsuba's equation against the FFT's.
+    let (mul, div, kara, leaf) = (MulPickKnobs::read(), DivKnobs::read(), k::mul::kara(), k::div::bz());
+    // Products past the schoolbook table: mul_pick.net.
     for s in [8usize, 12, 16, 24, 32, 40, 46, 52, 60, 70, 82, 96, 120, 160, 240, 400] {
         for m in [1.0f64, 1.5, 2.5, 4.0] {
             let l = (s as f64 * m) as usize;
@@ -75,7 +75,7 @@ fn indices(pass: usize, rows: &mut Vec<Index>, probes: &mut Vec<Probe<'static>>)
                 black_box(mul_dyn(black_box(&a), black_box(&b), &mut o));
             }));
             probes.push(Probe::new("decide", move || {
-                black_box(dyn_dispatch_at(black_box(l), black_box(s), kara, &mul));
+                black_box(dyn_dispatch_at(black_box(l), black_box(s), &mul));
             }));
             rows.push(Index { who: who("mul_dyn"), name: format!("{l} x {s}"), harness: false });
         }

@@ -11,16 +11,14 @@ use crate::tuning::tuner::council::once;
 use crate::tuning::tuner::design::{scatter, scatter3};
 use crate::tuning::tuner::measure::{pad, rest, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{cutoff_sweep, cutoff_sweep_whole, floor_sweep_whole, ints, keep, key_of, with_knob};
+use crate::tuning::tuner::sweep::{cutoff_sweep, floor_sweep_whole, keep, key_of};
 use crate::utils::mul::*;
 use crate::utils::series::{bbp_forms, hyper_forms, rect_forms};
 use crate::utils::trans::{AGM_FIRST, PAIR};
 
 // The family's form sets. They differ in what a batch's ways count: inputs transformed,
 // outputs, terms, terms shifted by whole limbs, and passes with bits.
-const FAMILIES: usize = 6;
-
-fn family(which: usize) -> [Form<4>; 3] {
+pub(super) fn family(which: usize) -> [Form<4>; 3] {
     let (one, neg) = (Coef::ONE, Coef::NEG_ONE);
     let c = |sh: u64, neg: bool| Coef { sh, neg };
     let z = Form::<4>::zero;
@@ -106,10 +104,6 @@ pub(super) trait Case {
     // The longest input of the batch as it is run (its own in full, the cut inputs' under
     // windows): what `batch.terms_to` and `batch.sparse_to` are compared with.
     fn cut_longest(&self) -> usize;
-    // What the FFT batch's pool gate reads of it (its points and counts), and whether the FFT
-    // batch is sound.
-    fn fft_counts(&self) -> (usize, BatchCounts);
-    fn fft_sound(&self) -> bool;
     // An engine alone, as a pick would run it: on the batch in full, and under windows on the
     // cut inputs' batch, in the buffers the dispatcher has its outputs made in (term by term
     // from each output's floor). What the dispatcher does around the engine for a window is the
@@ -194,14 +188,6 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
         self.with_cut(|_, _, lens| lens.iter().copied().max().unwrap_or(0))
     }
 
-    fn fft_counts(&self) -> (usize, BatchCounts) {
-        self.with_cut(|ins, forms, lens| batch_fft_counts(&fft_batch_shape(ins, forms), forms, lens))
-    }
-
-    fn fft_sound(&self) -> bool {
-        self.with_cut(|ins, forms, _| fft_batch_sound(ins, forms))
-    }
-
     fn probe(&self, engine: Engine, pass: usize) -> Probe<'static> {
         let (forms, lens, outs) = self.with_cut(|ins, forms, lens| (*forms, *lens, batch_out_lens(ins, forms).map(|l| l.max(1))));
         let floor = self.windows().floor;
@@ -217,12 +203,9 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
                 black_box(ntt_batch_mul_dyn(ins, &forms, outs));
             }),
             // Never under a window: the dispatcher doesn't offer it there.
-            Engine::Apart => {
-                let fft_par = crate::tuning::k::batch::fft_par();
-                buffers_probe(name("apart"), lens, outs, pass, move |ins, outs| {
-                    black_box(fft_batch_apart_mul_at(ins, &forms, outs, fft_par));
-                })
-            }
+            Engine::Apart => buffers_probe(name("apart"), lens, outs, pass, move |ins, outs| {
+                black_box(fft_batch_apart_mul_at(ins, &forms, outs, None));
+            }),
         }
     }
 
@@ -251,7 +234,7 @@ fn buffers_probe<const I: usize, const O: usize>(name: String, lens: [usize; I],
 }
 
 // A family's inputs from a scatter's point: two of l limbs, and two of r times as many.
-fn lens_of(l: f64, r: f64) -> [usize; 4] {
+pub(super) fn lens_of(l: f64, r: f64) -> [usize; 4] {
     let (l, s) = (l.round() as usize, ((l * r).round() as usize).max(1));
     [l, s, l, s]
 }
@@ -335,44 +318,12 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         }
     };
 
-    rested("the FFT batch's pool gate");
-    // The FFT batch's pool gate: whether it hands its transforms to the pool.
-    // `batch.fft_par`'s two ends: no batch handed to the pool, and every one.
-    let ends = ints(&[1 << 40, 0]);
-    // Batches of every count of tasks, in order of the points each would hand to the pool (a
-    // batch with windows by its cut batch, which is what the engine is handed), each on one
-    // thread and side by side. One cut for all of them, the family's and the callers'.
-    let handed = |s: &Shape| { let (m, c) = s.fft_counts(); c.handed() * m };
-    let sets: Vec<usize> = (0..FAMILIES).chain(CALLERS).collect();
-    let gated: Vec<(usize, Shape)> = scatter(1000, 6 * n, (150.0, 6000.0), (0.5, 1.0))
-        .into_iter()
-        .enumerate()
-        .map(|(i, (l, r))| case(sets[i % sets.len()], l, r, FULL))
-        .filter(|s| s.fft_sound())
-        .map(|s| (handed(&s), s))
-        .filter(|g| (2000..=60_000).contains(&g.0))
-        .collect();
-    // As many batches as a level's fit takes shapes, evenly through them.
-    let gated = spread(gated, 2 * n);
-    let cuts: Vec<usize> = gated.iter().map(|g| g.0).collect();
-    let gate = cutoff_sweep_whole(level, "batch.fft_par", &cuts, 0, &|h, pass| {
-        let s = &gated[cuts.binary_search(&h).expect("one of the sweep's own sizes")].1;
-        [0, 1].map(|side| with_knob("batch.fft_par", &ends[side], s.probe(Engine::Fft("fft_par"), pass)))
-    });
-    keep("batch", &mut out, gate);
     rested("the floors");
     // The floors under which a sparse batch goes term by term unasked: the dispatcher with a
-    // floor past every size against the dispatcher with none, which prices the batch with the
-    // equations just fitted, by the longest input. One cut for every form set a floor is for, and
-    // the largest under which term by term never loses (the user's say): a floor decides without
-    // looking. `at` gives the dispatcher's knobs with the floor swept at a value and the other
-    // floor out of the way. `each` batches in full a form set and half as many with windows: a
-    // floor is the first loss among the batches taken, so fewer a set would read it later.
+    // floor past every size against the dispatcher with none, by the longest input.
     let kn = BatchKnobs::read();
     let mut sweep_floor = |path: &'static str, sets: &[usize], each: usize, to: f64, at: &dyn Fn(usize) -> BatchKnobs<'static>| {
         let whole = each * sets.len();
-        // (By the longest input of the batch as it is run, which is what a floor reads: `spread`
-        // takes them evenly through its sizes. A caller's set has its own windows either way.)
         let sized = |s: Shape| (s.cut_longest(), s);
         let in_full = scatter(3000, 3 * whole, (24.0, to), (0.5, 1.0))
             .into_iter()
@@ -380,15 +331,12 @@ pub fn tune(level: Level) -> Vec<Tuned> {
             .map(|(i, (l, r))| sized(case(sets[i % sets.len()], l, r, FULL)))
             .filter(|f| (24..=to as usize).contains(&f.0))
             .collect();
-        // Half as many again with windows: inputs up to three times the sweep's sizes, as a
-        // window cuts them.
         let cut = scatter3(3000, 3 * whole, (24.0, 3.0 * to), (0.5, 1.0), TOPS)
             .into_iter()
             .enumerate()
             .map(|(i, (l, r, top))| sized(case(sets[i % sets.len()], l, r, top.round() as usize)))
             .filter(|f| (24..=to as usize).contains(&f.0))
             .collect();
-        // (Where the two meet at a size, the batch in full is the one kept: it comes first.)
         let mut floored = spread(in_full, whole);
         floored.extend(spread(cut, whole / 2));
         let floored = spread(floored, usize::MAX);
@@ -400,27 +348,31 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         keep("batch", &mut out, floor);
     };
     sweep_floor("batch.terms_to", &FLOOR_SETS, 2 * n / 7, 320.0, &|terms_to| BatchKnobs { terms_to, sparse_to: 0, ..kn });
-    // The sparse floor, on its own form sets and to sizes where a transform has won on each.
     sweep_floor("batch.sparse_to", &SPARSE_SETS, 2 * n / 3, 1200.0, &|sparse_to| BatchKnobs { terms_to: 0, sparse_to, ..kn });
 
-    rested("the static cutoff");
-    // The static side's cutoff: a^2, a b, b^2 at N = 8192, term by term against the NTT batch,
-    // over the span 2 n - 1.
-    const N: usize = 8192;
-    let spans: Vec<usize> = (3..=12).flat_map(|e| [1usize << e, 3 << (e - 1)]).map(|s| s | 1).chain([N - 1]).collect();
-    let static_cutoff = |level: Level| cutoff_sweep(level, "batch.static_ntt", &spans, None, 1, &|span, pass| {
-        let forms = [Form::<2>::zero().with::<0, 0>(Coef::ONE), Form::zero().with::<0, 1>(Coef::ONE), Form::zero().with::<1, 1>(Coef::ONE)];
-        [usize::MAX, 0].map(|static_ntt| {
-            let l = (span + 1) / 2;
+    rested("the static floor");
+    // Static pre-NN floor (`batch.static_terms_to`): a^2, a b, b^2 at N = 4096, term by term
+    // against static FFT batch, over operand length l.
+    const N: usize = 4096;
+    let lens: Vec<usize> = (3..=9).flat_map(|e| [1usize << e, 3 << (e - 1)]).filter(|&l| l >= 16 && l <= 512).collect();
+    let static_floor = cutoff_sweep(level, "batch.static_terms_to", &lens, None, 0, &|l, pass| {
+        let forms = [
+            Form::<2>::zero().with::<0, 0>(Coef::ONE),
+            Form::zero().with::<0, 1>(Coef::ONE),
+            Form::zero().with::<1, 1>(Coef::ONE),
+        ];
+        let skn = BatchStaticKnobs::read();
+        [usize::MAX, 0].map(|terms_to| {
             let (a, b) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
             let mut outs: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
-            Probe::new(format!("static {span}"), move || {
+            let kn = BatchStaticKnobs { terms_to, ..skn };
+            Probe::new(format!("static_batch {l}"), move || {
                 let [x, y, z] = &mut outs;
-                black_box(batch_mul_static_at::<N, 2, 3>(black_box([&a, &b]), &forms, [x, y, z], static_ntt)).unwrap();
+                black_box(batch_mul_static_at::<N, 2, 3>(black_box([&a, &b]), &forms, [x, y, z], &kn)).unwrap();
             })
         })
     });
-    out.push(static_cutoff(level));
+    out.push(static_floor);
 
     out
 }

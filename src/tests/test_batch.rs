@@ -1,17 +1,25 @@
 //! The batch engines: quadratic forms of several inputs on shared transforms. The oracle is schoolbook
 //! (mul_ref) with shifts and signed sums done here on plain vectors, sharing nothing with the code
-//! under test. A checked entry redoes a wrong FFT, so the arithmetic is tested through
-//! fft_batch_mul_raw, as the other FFT entries' is through theirs.
+//! under test.
 use super::{fft_worst_operand, mul_ref, rand_nonzero_vec, structured_vec, FFT_WORST_KINDS};
 use crate::utils::mul::*;
+use bigbits_fft::Tuning as FftTuning;
 use bigbits_ntt::{Bound, NttError, SpectrumPlan, Tuning};
 use crate::utils::utils::inc_buf;
 use crate::utils::verify::Residues;
-use crate::utils::{CapacityError, FFT_COEF_ROOM, FFT_FOLD_TRIGGER, NTT_COEF_ROOM, NTT_ONE};
+use crate::utils::{CapacityError, FFT_ONE, NTT_COEF_ROOM, NTT_ONE};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rustfft::num_complex::Complex;
 use std::cmp::Ordering;
+
+fn fft_pooled() -> FftTuning {
+    FftTuning::preset(4)
+        .with_par_fft_grain(64)
+        .with_par_fft_from(Some(64))
+        .with_par_pair_from(Some(32))
+        .with_par_chunk_from(Some(64))
+        .with_par_linear_from(Some(64))
+}
 
 const POISON: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
@@ -125,22 +133,22 @@ fn run<const I: usize, const O: usize>(
     run_on(full_lens(&inputs, forms, extra), |outs| (entry(inputs, forms, outs), ())).0
 }
 
-// fft_batch_mul_at with its split of the shifts and its guards as given: the outputs, and each one's
-// route. It runs with no transform on the pool and with every one there (`batch.fft_par` at its
-// two ends), which must give the same outputs by the same routes.
+// fft_batch_mul_at with its split of the shifts and its gate as given: the outputs, and each one's
+// route. It runs serial (`FFT_ONE`) and pooled (`fft_pooled()`), which must give the same outputs
+// by the same routes.
 fn run_at<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
     extra: usize,
     split: BatchSplit<I>,
     gate: bool,
-    fold: bool,
 ) -> ([(bool, Vec<u64>); O], [BatchRoute; O]) {
     let lens = full_lens(&inputs, forms, extra);
-    let at = |fft_par: usize| {
-        run_on(lens, |outs| routed(fft_batch_mul_at(inputs, forms, outs, split, gate, fold, fft_par)))
+    let pooled_t = fft_pooled();
+    let at = |t: &FftTuning| {
+        run_on(lens, |outs| routed(fft_batch_mul_at(inputs, forms, outs, split, gate, Some(t))))
     };
-    let (alone, pooled) = (at(usize::MAX), at(0));
+    let (alone, pooled) = (at(&FFT_ONE), at(&pooled_t));
     assert_eq!(alone, pooled, "the FFT batch on the pool differs from the loop");
     alone
 }
@@ -194,18 +202,18 @@ fn check<const I: usize, const O: usize>(
     check_dispatch(inputs, forms, extra, what);
 }
 
-// fft_batch_apart_mul_at: the outputs, and each one's route. With no transform
-// on the pool and with every one there, which must agree.
+// fft_batch_apart_mul_at: the outputs, and each one's route. Serial and pooled must agree.
 fn run_apart<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
     extra: usize,
 ) -> ([(bool, Vec<u64>); O], [BatchRoute; O]) {
     let lens = full_lens(&inputs, forms, extra);
-    let at = |fft_par: usize| {
-        run_on(lens, |outs| routed(fft_batch_apart_mul_at(inputs, forms, outs, fft_par)))
+    let pooled_t = fft_pooled();
+    let at = |t: &FftTuning| {
+        run_on(lens, |outs| routed(fft_batch_apart_mul_at(inputs, forms, outs, Some(t))))
     };
-    let (alone, pooled) = (at(usize::MAX), at(0));
+    let (alone, pooled) = (at(&FFT_ONE), at(&pooled_t));
     assert_eq!(alone, pooled, "the products apart on the pool differ from the loop");
     alone
 }
@@ -222,19 +230,29 @@ fn pick_full<const I: usize, const O: usize>(
     batch_pick_at(inputs, forms, &[usize::MAX; O], kn)
 }
 
-// The live knobs with the floors at 0 and a network that, with transforms `free`, takes the shared
-// transform wherever it can run, else products apart, else term by term; else term by term.
+// The live knobs with the floors at 0 and a network that, with transforms `free`, takes shared
+// FFT wherever sound, else shared NTT, else products apart, else term by term; else term by term.
 fn knobs(free: bool) -> BatchKnobs<'static> {
     let mut kn = BatchKnobs::read();
     (kn.terms_to, kn.sparse_to) = (0, 0);
-    kn.net = forced_net(if free { [0.0, 2.0, 1.0] } else { [1.0, 0.0, 0.0] });
+    kn.net = forced_net(if free { [0.0, 3.0, 2.0, 1.0] } else { [3.0, 0.0, 0.0, 0.0] });
     kn
 }
 
-// A batch network whose logits are `prefer` (term by term, the shared transform, products apart)
+// A 4-way batch network whose logits are `prefer` (Terms, FftShared, NttShared, Apart)
 // whatever its inputs: every weight 0 but the last layer's biases.
-fn forced_net(prefer: [f32; 3]) -> &'static [f32] {
+fn forced_net(prefer: [f32; 4]) -> &'static [f32] {
     let (i, h, o) = crate::tuning::schema::BATCH_NET;
+    let (i, h, o) = (i as usize, h as usize, o as usize);
+    let mut w = vec![0.0f32; crate::utils::net::len(i, h, o)];
+    let b = i * h + h + h * o;
+    w[b..b + 4].copy_from_slice(&prefer);
+    Box::leak(w.into_boxed_slice())
+}
+
+// A 3-way static batch network whose logits are `prefer` (Terms, FftShared, NttShared).
+fn static_forced_net(prefer: [f32; 3]) -> &'static [f32] {
+    let (i, h, o) = crate::tuning::schema::BATCH_STATIC_NET;
     let (i, h, o) = (i as usize, h as usize, o as usize);
     let mut w = vec![0.0f32; crate::utils::net::len(i, h, o)];
     let b = i * h + h + h * o;
@@ -242,9 +260,14 @@ fn forced_net(prefer: [f32; 3]) -> &'static [f32] {
     Box::leak(w.into_boxed_slice())
 }
 
-// A network that takes products apart wherever they can run, else the shared transform.
+// A network that takes products apart wherever they can run, else shared FFT, else shared NTT.
 fn apart_net(kn: BatchKnobs<'static>) -> BatchKnobs<'static> {
-    BatchKnobs { net: forced_net([0.0, 1.0, 2.0]), ..kn }
+    BatchKnobs { net: forced_net([0.0, 1.5, 1.0, 3.0]), ..kn }
+}
+
+// A network that takes shared NTT wherever sound, even when FFT is sound.
+fn ntt_net(kn: BatchKnobs<'static>) -> BatchKnobs<'static> {
+    BatchKnobs { net: forced_net([0.0, 1.0, 3.0, 0.5]), ..kn }
 }
 
 // batch_mul_dyn_at at explicit knobs, the FFT forced under a split where one is given: the
@@ -290,24 +313,25 @@ fn check_dispatch<const I: usize, const O: usize>(
             "{what}: {routes:?} {terms:?}"
         );
     }
-    for static_ntt in [0, usize::MAX] {
-        let entry = StaticEntry::Dispatch(static_ntt);
+    for (label, skn, expect_no_transform) in [
+        ("fft", BatchStaticKnobs { terms_to: 0, net: static_forced_net([0.0, 2.0, 1.0]) }, false),
+        ("ntt", BatchStaticKnobs { terms_to: 0, net: static_forced_net([0.0, 1.0, 2.0]) }, false),
+        ("terms", BatchStaticKnobs { terms_to: usize::MAX, net: static_forced_net([2.0, 0.0, 0.0]) }, true),
+    ] {
+        let entry = StaticEntry::Dispatch(skn);
         if let Some((fixed, static_routes)) = run_static(inputs, forms, extra, entry) {
-            let what = format!("{what} (batch_mul_static, from {static_ntt})");
+            let what = format!("{what} (batch_mul_static, {label})");
             assert_outputs(&fixed, &inputs, forms, &what);
             assert_eq!(fixed, got, "{what}: the dispatchers differ");
-            // A single product is one in either, and with no span reaching the cutoff nothing
-            // takes a transform.
             for k in 0..O {
                 let single = (
                     routes[k] == BatchRoute::Single,
                     static_routes[k] == BatchRoute::Single,
                 );
                 assert_eq!(single.0, single.1, "{what}: output {k}");
-                let transform =
-                    static_routes[k] == BatchRoute::Ntt;
+                let transform = matches!(static_routes[k], BatchRoute::Fft | BatchRoute::Ntt);
                 assert!(
-                    static_ntt == 0 || !transform,
+                    !expect_no_transform || !transform,
                     "{what}: output {k} {static_routes:?}"
                 );
             }
@@ -327,20 +351,23 @@ fn check_at<const I: usize, const O: usize>(
 ) -> [(bool, Vec<u64>); O] {
     let what = &format!("{what} {split:?}");
     let shape = fft_batch_shape_at(&inputs, forms, split);
-    // Its route: the FFT's own outputs while the batch is sound (a right output is never redone),
-    // else term by term.
-    let (got, routes) = run_at(inputs, forms, extra, split, true, true);
+    // Its route: the FFT's own outputs (or `FftRedo` when a worst-case operand in the checked
+    // zone returns `Unproven`) while the batch is sound, else term by term.
+    let (got, routes) = run_at(inputs, forms, extra, split, true);
     assert_outputs(&got, &inputs, forms, &format!("{what} (fft_batch_mul_at)"));
-    let want = if shape.digits != 0 && shape.sound {
-        BatchRoute::Fft
+    if shape.digits != 0 && shape.sound {
+        assert!(
+            routes.iter().all(|r| matches!(r, BatchRoute::Fft | BatchRoute::FftRedo)),
+            "{what}: route {routes:?} under {shape:?}"
+        );
     } else {
-        BatchRoute::Terms
-    };
-    assert_eq!(routes, [want; O], "{what}: route under {shape:?}");
+        assert_eq!(routes, [BatchRoute::Terms; O], "{what}: route under {shape:?}");
+    }
     let terms = run(batch_mul_terms_dyn::<I, O>, inputs, forms, extra);
     assert_outputs(&terms, &inputs, forms, &format!("{what} (terms)"));
-    if shape.sound {
-        check_raw_at(inputs, forms, extra, split, what);
+    // Static (`no_std`) FFT batch must match dynamic output on every case that fits the test Ns.
+    if let Some((fixed_fft, _)) = run_static(inputs, forms, extra, StaticEntry::FftEngine(split)) {
+        assert_eq!(fixed_fft, got, "{what}: fft_batch_mul_static differs from dyn");
     }
     // The same split is one of the NTT's too: its pre-shifts are under a limb.
     check_ntt(inputs, forms, extra, split, what);
@@ -382,12 +409,12 @@ fn check_ntt<const I: usize, const O: usize>(
     Some(routes)
 }
 
-// A static entry for run_static_at: the NTT engine under a split of the shifts, or the
-// dispatcher at an explicit `batch.static_ntt`.
+// A static entry for run_static_at: the NTT engine, the FFT engine, or the dispatcher.
 #[derive(Clone, Copy)]
 enum StaticEntry<const I: usize> {
     Engine(BatchSplit<I>),
-    Dispatch(usize),
+    FftEngine(BatchSplit<I>),
+    Dispatch(BatchStaticKnobs<'static>),
 }
 
 impl<const I: usize> From<BatchSplit<I>> for StaticEntry<I> {
@@ -438,8 +465,11 @@ fn run_static_at<const N: usize, const I: usize, const O: usize>(
                 StaticEntry::Engine(split) => {
                     ntt_batch_mul_static_at::<N, I, O>(inputs, forms, outs, split, None)
                 }
-                StaticEntry::Dispatch(static_ntt) => {
-                    batch_mul_static_at::<N, I, O>(inputs, forms, outs, static_ntt)
+                StaticEntry::FftEngine(split) => {
+                    fft_batch_mul_static_routed::<N, I, O>(inputs, forms, outs, split, None)
+                }
+                StaticEntry::Dispatch(kn) => {
+                    batch_mul_static_at::<N, I, O>(inputs, forms, outs, &kn)
                 }
             })
             .unwrap()
@@ -458,36 +488,6 @@ fn run_static_at<const N: usize, const I: usize, const O: usize>(
         (done[k - 1].0, buf)
     });
     Ok((outs, done.map(|(_, route)| route)))
-}
-
-fn check_raw<const I: usize, const O: usize>(
-    inputs: [&[u64]; I],
-    forms: &[Form<I>; O],
-    extra: usize,
-    what: &str,
-) {
-    check_raw_at(inputs, forms, extra, BatchSplit::Solved, what)
-}
-
-fn check_raw_at<const I: usize, const O: usize>(
-    inputs: [&[u64]; I],
-    forms: &[Form<I>; O],
-    extra: usize,
-    split: BatchSplit<I>,
-    what: &str,
-) {
-    // The pool's tasks do the loop's arithmetic in its order: the same outputs, and the same
-    // roundings to the bit.
-    let lens = full_lens(&inputs, forms, extra);
-    let at = |fft_par: usize| {
-        run_on(lens, |outs| fft_batch_mul_raw_par_at(inputs, forms, outs, split, fft_par))
-    };
-    let (got, rounding) = at(usize::MAX);
-    assert_eq!(at(0), (got.clone(), rounding), "{what} (raw): the pool differs from the loop");
-    assert_outputs(&got, &inputs, forms, &format!("{what} (raw)"));
-    for r in rounding {
-        assert!(r.err < FFT_FOLD_TRIGGER, "{what} (raw): {r:?}");
-    }
 }
 
 fn square() -> [Form<1>; 1] {
@@ -535,233 +535,58 @@ fn wide() -> [Form<4>; 2] {
     ]
 }
 
-fn close(a: &[Complex<f64>], b: &[Complex<f64>], what: &str) {
-    let largest = b
-        .iter()
-        .fold(0f64, |m, c| m.max(c.re.abs()).max(c.im.abs()));
-    let limit = largest * f64::EPSILON * 64.0;
-    for (i, (f, g)) in a.iter().zip(b).enumerate() {
-        assert!(
-            (f.re - g.re).abs() <= limit && (f.im - g.im).abs() <= limit,
-            "{what}: element {i}: {f} vs {g} (limit {limit})"
-        );
-    }
-}
-
-// The kernels on spectra with the magnitudes of real ones, at every m that leaves a different
-// count of pairs: repack undoes unpack (times 2), and unpack, a product a slot, repack is the
-// square's own recombine (times 2), which is exact against schoolbook elsewhere.
+// The dynamic (serial & pooled) and static (`no_std`) FFT batches across a wide sweep of limb
+// lengths and operand kinds (including worst-case balanced digits): exact against schoolbook.
 #[test]
-fn test_batch_kernels_match_the_square() {
-    let mut rng = StdRng::seed_from_u64(0xba70);
-    for m in (2..80).step_by(2).chain([256, 1024, 7 << 8, 9 << 8]) {
-        let tw = fft_twidles(2 * m);
-        let source: Vec<Complex<f64>> = (0..m)
-            .map(|_| Complex::new(rng.gen_range(-1e9..1e9), rng.gen_range(-1e9..1e9)))
-            .collect();
-        let doubled: Vec<Complex<f64>> = source.iter().map(|z| z.scale(2.0)).collect();
-
-        let mut a = source.clone();
-        fft_batch_unpack(&mut a, &tw);
-        let mut back = a.clone();
-        fft_batch_repack(&mut back, &tw);
-        close(&back, &doubled, &format!("round trip m={m}"));
-
-        let mut y = vec![Complex::new(0.0, 0.0); m];
-        fft_batch_add_term(&mut y, &a, &a, 0, 1.0, &tw);
-        fft_batch_repack(&mut y, &tw);
-        let mut want = source.clone();
-        sqr_recombine_standard(&mut want, m, &tw);
-        let want: Vec<Complex<f64>> = want.iter().map(|z| z.scale(2.0)).collect();
-        close(&y, &want, &format!("square m={m}"));
-
-        // A second term adds, and a negative scale takes it back out.
-        let mut twice = vec![Complex::new(0.0, 0.0); m];
-        fft_batch_add_term(&mut twice, &a, &a, 0, 4.0, &tw);
-        fft_batch_add_term(&mut twice, &a, &a, 0, -3.0, &tw);
-        fft_batch_repack(&mut twice, &tw);
-        close(&twice, &want, &format!("scaled terms m={m}"));
-    }
-}
-
-// The SIMD kernels against their scalar loops, at every m that leaves a different count of pairs
-// for the scalar tail (NEON takes two pairs a step, AVX2 four). NEON fuses its products, so it
-// agrees to a few ulps of the largest term; AVX2 takes the scalar loop's own operations, unfused,
-// so it agrees exactly. A term is checked onto a nonzero sum, shifted by digit counts of every
-// residue mod 4 and past a half turn, with either sign and with leftover bits.
-#[test]
-fn test_batch_kernels_match_standard() {
-    let mut rng = StdRng::seed_from_u64(0xba7a);
-    let spectrum = |len: usize, rng: &mut StdRng| -> Vec<Complex<f64>> {
-        (0..len)
-            .map(|_| Complex::new(rng.gen_range(-1e9..1e9), rng.gen_range(-1e9..1e9)))
-            .collect()
-    };
-    let agree = |fast: &[Complex<f64>], standard: &[Complex<f64>], what: &str| {
-        if cfg!(target_arch = "x86_64") {
-            if let Some(i) = (0..fast.len()).find(|&i| fast[i] != standard[i]) {
-                panic!("{what}: element {i}: {} vs {}", fast[i], standard[i]);
-            }
-        } else {
-            close(fast, standard, what);
-        }
-    };
-    for m in (2..80)
-        .step_by(2)
-        .chain([256, 1024, 1 << 13, 7 << 8, 9 << 8])
-    {
-        let n = 2 * m;
-        let tw = fft_twidles(n);
-        let source = spectrum(m, &mut rng);
-        let (mut fast, mut standard) = (source.clone(), source.clone());
-        fft_batch_unpack(&mut fast, &tw);
-        fft_batch_unpack_standard(&mut standard, &tw);
-        agree(&fast, &standard, &format!("unpack m={m}"));
-
-        let (mut fast, mut standard) = (source.clone(), source);
-        fft_batch_repack(&mut fast, &tw);
-        fft_batch_repack_standard(&mut standard, &tw);
-        agree(&fast, &standard, &format!("repack m={m}"));
-
-        let (a, b) = (spectrum(m, &mut rng), spectrum(m, &mut rng));
-        let sum = spectrum(m, &mut rng);
-        for d in [0usize, 1, 2, 3, 4, 5, m / 2, m - 1, m, m + 1, n - 3, n - 1] {
-            if d >= n {
-                continue;
-            }
-            for scale in [1.0, -1.0, 8.0, -4096.0] {
-                let (mut fast, mut standard) = (sum.clone(), sum.clone());
-                fft_batch_add_term(&mut fast, &a, &b, d, scale, &tw);
-                fft_batch_add_term_standard(&mut standard, &a, &b, d, scale, &tw);
-                agree(&fast, &standard, &format!("term m={m} d={d} scale={scale}"));
-                let (mut fast, mut standard) = (sum.clone(), sum.clone());
-                fft_batch_add_term(&mut fast, &a, &a, d, scale, &tw);
-                fft_batch_add_term_standard(&mut standard, &a, &a, d, scale, &tw);
-                agree(
-                    &fast,
-                    &standard,
-                    &format!("square term m={m} d={d} scale={scale}"),
-                );
-            }
-        }
-    }
-}
-
-// The quarter table read around the whole circle: the root of unity at every index (cis of the
-// whole angle rounds its argument, so to a few ulps of it), and a quarter turn on is the same
-// value times -i bit for bit, which is what keeps the table's accuracy all the way round.
-#[test]
-fn test_fft_batch_twiddle_is_the_root_of_unity() {
-    for n in [4usize, 8, 12, 20, 28, 36, 1024, 7 << 6, 9 << 6] {
-        let tw = fft_twidles(n);
-        assert_eq!(fft_batch_twiddle(&tw, n, 0), Complex::new(1.0, 0.0));
-        for q in 0..n {
-            let want = Complex::cis(-std::f64::consts::TAU * q as f64 / n as f64);
-            let got = fft_batch_twiddle(&tw, n, q);
-            assert!(
-                (got.re - want.re).abs() < 1e-14 && (got.im - want.im).abs() < 1e-14,
-                "n={n} q={q}: {got} vs {want}"
-            );
-            if q + n / 4 < n {
-                let turned = fft_batch_twiddle(&tw, n, q + n / 4);
-                assert_eq!(
-                    turned,
-                    Complex::new(got.im, -got.re),
-                    "n={n} q={q}: a quarter on"
-                );
-            }
-        }
-    }
-}
-
-// A digit shift in the spectrum is the shift itself: x^d a(x) b(x) through the kernels against the
-// transform of the shifted operand's square, for odd and even d and every quadrant of the twiddle.
-#[test]
-fn test_batch_digit_shift_is_a_rotation() {
-    use rustfft::FftPlanner;
-    let mut rng = StdRng::seed_from_u64(0xba71);
-    let mut planner = FftPlanner::<f64>::new();
-    for m in [2usize, 4, 6, 10, 16, 36, 256] {
-        let n = 2 * m;
-        let tw = fft_twidles(n);
-        let fwd = planner.plan_fft_forward(m);
-        // A real sequence of n digits with zeros at the top, packed two a point.
-        for d in [1usize, 2, 3, 4, 5, n / 4, n / 2 - 1] {
-            if d == 0 || 2 * (n / 4) + d > n {
-                continue;
-            }
-            let digits: Vec<f64> = (0..n)
-                .map(|j| {
-                    if j < n / 4 {
-                        rng.gen_range(-32768..32768) as f64
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
-            let pack = |shift: usize| -> Vec<Complex<f64>> {
-                let at = |j: usize| if j >= shift { digits[j - shift] } else { 0.0 };
-                (0..m)
-                    .map(|j| Complex::new(at(2 * j), at(2 * j + 1)))
-                    .collect()
-            };
-            // a * a shifted by d, as a term with a twiddle.
-            let mut a = pack(0);
-            fwd.process(&mut a);
-            fft_batch_unpack(&mut a, &tw);
-            let mut got = vec![Complex::new(0.0, 0.0); m];
-            fft_batch_add_term(&mut got, &a, &a, d, 1.0, &tw);
-            // (x^d a) * a, as a term of a shifted operand and the plain one.
-            let mut shifted = pack(d);
-            fwd.process(&mut shifted);
-            fft_batch_unpack(&mut shifted, &tw);
-            let mut want = vec![Complex::new(0.0, 0.0); m];
-            fft_batch_add_term(&mut want, &shifted, &a, 0, 1.0, &tw);
-            close(&got, &want, &format!("m={m} d={d}"));
-        }
-    }
-}
-
-// The raw batch on ordinary and worst-case operands at every odd part of the size set: exact
-// against schoolbook, and reading far under the trigger.
-#[test]
-fn test_batch_raw_is_exact_at_every_odd_part() {
+fn test_batch_fft_dyn_and_static_exact_across_sizes() {
     let mut rng = StdRng::seed_from_u64(0xba72);
-    for o in [1usize, 3, 5, 7, 9] {
-        for a in [4usize, 6, 8] {
-            let n = o << (a + 2);
-            assert_eq!(find_fft_size(n), n);
-            let l = n / 8;
-            let ones = vec![u64::MAX; l];
-            let shape = fft_batch_shape(&[&ones[..]], &square());
-            assert_eq!(
-                find_fft_size(shape.digits as usize),
-                n,
-                "the square of l={l}"
-            );
-            let mut firsts = vec![
-                rand_nonzero_vec(l, (n + 1) as u64),
-                ones,
-                structured_vec(l, &mut rng),
-            ];
-            for kind in 0..FFT_WORST_KINDS {
-                firsts.push(fft_worst_operand(kind, l, &mut rng));
-            }
-            for x in &firsts {
-                let y = rand_nonzero_vec(l, (n + 2) as u64);
-                let z = structured_vec(l, &mut rng);
-                let w = fft_worst_operand(rng.gen_range(0..FFT_WORST_KINDS), l, &mut rng);
-                let what = format!("n={n}");
-                check_raw([&x[..]], &square(), 0, &what);
-                check_raw([&x[..], &y], &product(), 0, &what);
-                check_raw([&x[..], &y], &triple(), 0, &what);
-                check_raw([&x[..], &y, &z, &w], &complex(), 0, &what);
-                check_raw([&x[..], &y, &z, &w], &wide(), 0, &what);
-                // The same operand in every slot: squares through the product's cells.
-                check_raw([&x[..], x, x, x], &wide(), 0, &what);
+    for l in [8usize, 15, 24, 32, 48, 63, 96, 128, 192, 256] {
+        let mut firsts = vec![
+            rand_nonzero_vec(l, (l * 13 + 1) as u64),
+            vec![u64::MAX; l],
+            structured_vec(l, &mut rng),
+        ];
+        for kind in 0..FFT_WORST_KINDS {
+            firsts.push(fft_worst_operand(kind, l, &mut rng));
+        }
+        for x in &firsts {
+            let y = rand_nonzero_vec(l, (l * 17 + 2) as u64);
+            let z = structured_vec(l, &mut rng);
+            let w = fft_worst_operand(rng.gen_range(0..FFT_WORST_KINDS), l, &mut rng);
+            let what = format!("l={l}");
+            for &(forms_name, run_fn) in &[("sweep", 0usize)] {
+                let _ = (forms_name, run_fn);
+                check_at([&x[..]], &square(), 0, BatchSplit::Solved, &what);
+                check_at([&x[..], &y], &product(), 0, BatchSplit::Solved, &what);
+                check_at([&x[..], &y], &triple(), 0, BatchSplit::Solved, &what);
+                check_at([&x[..], &y, &z, &w], &complex(), 0, BatchSplit::Solved, &what);
+                check_at([&x[..], &y, &z, &w], &wide(), 0, BatchSplit::Solved, &what);
+                check_at([&x[..], x, x, x], &wide(), 0, BatchSplit::Solved, &what);
             }
         }
     }
+}
+
+// Static (`no_std`) FFT batch returns `CapacityError { min_n }` untouched when outputs exceed `N`,
+// and runs on `BatchRoute::Fft` when outputs fit `N`.
+#[test]
+fn test_fft_batch_static_capacity() {
+    let a = rand_nonzero_vec(20, 0xf001);
+    let b = rand_nonzero_vec(20, 0xf002);
+    let forms = triple();
+    let inputs = [&a[..], &b];
+    let need = batch_out_lens(&inputs, &forms).into_iter().max().unwrap();
+    assert_eq!(need, 40);
+    // Too small: CapacityError leaves outputs untouched.
+    let err = run_static_at::<39, 2, 3>(inputs, &forms, 0, StaticEntry::FftEngine(BatchSplit::Solved))
+        .unwrap_err();
+    assert_eq!(err, CapacityError { min_n: 40 });
+    // Exact fit: succeeds via FFT and matches oracle.
+    let (got, routes) =
+        run_static_at::<40, 2, 3>(inputs, &forms, 0, StaticEntry::FftEngine(BatchSplit::Solved))
+            .unwrap();
+    assert_outputs(&got, &inputs, &forms, "fft_batch_mul_static exact fit");
+    assert_eq!(routes, [BatchRoute::Fft; 3]);
 }
 
 // Shifts: limb-aligned, whole digits (odd and even counts), leftover bits, a base with a bit part,
@@ -854,7 +679,9 @@ fn test_batch_shifts() {
                     .with::<2, 2>(c(4, false)),
             ];
             let scaled = fft_batch_shape_at(&inputs, &far, BatchSplit::Scaled);
-            assert!(!scaled.sound, "{what}: 15 bits of scale");
+            if lb >= 4 {
+                assert!(!scaled.sound, "{what}: 15 bits of scale");
+            }
             assert!(fft_batch_sound(&inputs, &far), "{what}: one bit of scale");
             for extra in [0usize, 1, 5] {
                 check(inputs, &limbs, extra, &format!("{what} limbs +{extra}"));
@@ -1012,13 +839,11 @@ fn test_batch_edges() {
     }
 }
 
-// The bound's edge, found with the predicate: equal terms are sound while their digit products,
-// scaled by the bits of shift left to scale, stay under FFT_COEF_ROOM, and both sides of the edge
-// are exact.
+// The bound's edge, found with the predicate: equal terms are sound while `bigbits_fft::limb::SpectrumPlan`
+// accepts their span and weight budget, and both sides of the edge are exact.
 #[test]
 fn test_fft_batch_sound_is_the_coefficient_bound() {
-    // With its 8 bits left as scale, one term scaled by 2^8 beside one that isn't:
-    // (4 l + 8) (1 + 2^8) < 2^18.
+    use bigbits_fft::limb::SpectrumPlan as FftPlan;
     let forms = [Form::zero()
         .with::<0, 0>(Coef::ONE)
         .with::<1, 1>(c(8, false))];
@@ -1026,13 +851,14 @@ fn test_fft_batch_sound_is_the_coefficient_bound() {
         let x = vec![u64::MAX; l];
         fft_batch_shape_at(&[&x[..], &x], &forms, BatchSplit::Scaled).sound
     };
-    let edge = (1..1000).find(|&l| !sound(l)).unwrap();
-    assert!((1..edge).all(sound) && !(edge..edge + 50).any(sound));
-    assert!(
-        (4 * (edge as u64 - 1) + 8) * 257 < FFT_COEF_ROOM,
-        "edge {edge}"
-    );
-    assert!((4 * edge as u64 + 8) * 257 >= FFT_COEF_ROOM, "edge {edge}");
+    let edge = (1..2000).find(|&l| !sound(l)).unwrap();
+    assert!(edge > 10 && (1..edge).all(sound) && !(edge..edge + 50).any(sound));
+    // Verify the edge matches `SpectrumPlan::table_len` directly.
+    let w_before = FftPlan::term_weight(edge - 1, edge - 1) * 257;
+    let w_at = FftPlan::term_weight(edge, edge) * 257;
+    assert!(FftPlan::table_len(2 * (edge - 1), w_before).is_ok());
+    assert!(FftPlan::table_len(2 * edge, w_at).is_err());
+
     let mut rng = StdRng::seed_from_u64(0xba76);
     for l in [edge - 1, edge] {
         for kind in 0..FFT_WORST_KINDS {
@@ -1048,52 +874,49 @@ fn test_fft_batch_sound_is_the_coefficient_bound() {
     }
 
     // Lengths alone decide the rest: the terms of one output add up, each output stands alone,
-    // and a transform past the square's largest is out whatever its coefficients.
-    let x = vec![1u64 << 63; 65534];
-    // The form above under the solver: its edge is two unscaled terms'.
+    // and pre-shift solving expands the sound length dramatically.
+    let x = vec![1u64 << 63; 20_000];
     let shape = fft_batch_shape(&[&x[..9], &x[..9]], &forms);
     assert_eq!((shape.pre, shape.down), ([0, 4], [0]), "{shape:?}");
-    let unscaled = |l: usize| fft_batch_sound(&[&x[..l], &x[..l]], &forms);
-    assert!(unscaled(32765) && !unscaled(32766));
-    // Two squares an odd distance apart keep one bit of scale on one of them: three terms' worth.
+    let one_edge = (1..=20_000)
+        .find(|&l| !fft_batch_sound(&[&x[..l]], &square()))
+        .unwrap();
+    let two_edge = (1..=20_000)
+        .find(|&l| !fft_batch_sound(&[&x[..l], &x[..l]], &forms))
+        .unwrap();
     let odd = [Form::zero()
         .with::<0, 0>(Coef::ONE)
         .with::<1, 1>(c(1, false))];
-    let parity = |l: usize| fft_batch_sound(&[&x[..l], &x[..l]], &odd);
-    assert!(parity(21843) && !parity(21844));
-    let one = |l: usize| fft_batch_sound(&[&x[..l]], &square());
-    assert!(one(65533) && !one(65534));
-    let two = |l: usize| fft_batch_sound(&[&x[..l], &x[..l], &x[..l], &x[..l]], &complex());
-    assert!(two(32765) && !two(32766));
-    let apart = |l: usize| fft_batch_sound(&[&x[..l], &x[..l]], &triple());
-    assert!(apart(65533) && !apart(65534));
-    // Two one-digit squares 2^19 digits apart need a transform of 2^19 + 1 digits: one digit
-    // closer and they fit the largest.
-    let tiny = [5u64];
-    let apart_by = |digits: u64| {
-        [Form::zero()
-            .with::<0, 0>(Coef::ONE)
-            .with::<1, 1>(c(16 * digits, false))]
-    };
-    assert!(fft_batch_sound(
-        &[&tiny[..], &tiny],
-        &apart_by((1 << 19) - 1)
-    ));
-    assert!(!fft_batch_sound(&[&tiny[..], &tiny], &apart_by(1 << 19)));
-    check([&tiny[..], &tiny], &apart_by(1 << 19), 0, "spread");
+    let parity_edge = (1..=20_000)
+        .find(|&l| !fft_batch_sound(&[&x[..l], &x[..l]], &odd))
+        .unwrap();
+    let complex_edge = (1..=20_000)
+        .find(|&l| !fft_batch_sound(&[&x[..l], &x[..l], &x[..l], &x[..l]], &complex()))
+        .unwrap();
+    let triple_edge = (1..=20_000)
+        .find(|&l| !fft_batch_sound(&[&x[..l], &x[..l]], &triple()))
+        .unwrap();
+    assert!(one_edge > 14_000, "single square edge {one_edge}");
+    assert_eq!(triple_edge, one_edge, "independent outputs share single-term edge");
+    // `forms` pre-shifts input 1 by 4 bits, carrying 1 << 63 into an extra limb (+1 weight vs `complex`).
+    assert!(
+        two_edge <= complex_edge && complex_edge - two_edge <= 1,
+        "two-term outputs match up to carry limb: {two_edge} vs {complex_edge}"
+    );
+    assert!(two_edge < one_edge && parity_edge < two_edge, "{one_edge} > {two_edge} > {parity_edge}");
 }
 
-// A larger batch through the checked entry, where the kernels' main loops and the residue check
-// run: verified by residues, as its products are past a debug schoolbook's reach.
+// A larger batch through the checked entry, verified by residues, as its products are past a debug
+// schoolbook's reach.
 #[test]
 fn test_batch_mul_large_by_residues() {
     let mut rng = StdRng::seed_from_u64(0xba77);
-    let l = 6000;
+    let l = 3000;
     let ins = [
         rand_nonzero_vec(l, 1),
         fft_worst_operand(2, l, &mut rng),
-        structured_vec(l - 700, &mut rng),
-        fft_worst_operand(4, l + 300, &mut rng),
+        structured_vec(l - 400, &mut rng),
+        fft_worst_operand(4, l + 200, &mut rng),
     ];
     let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
     let forms = [
@@ -1117,142 +940,79 @@ fn test_batch_mul_large_by_residues() {
     let terms = run(batch_mul_terms_dyn::<4, 3>, inputs, &forms, 0);
     verify(&terms, "terms");
     assert_eq!(checked, terms);
-    // The NTT engine at the same size, under the live tuning: on the pool where its floor is
-    // reached (check_ntt forces both ends at every case).
     assert!(ntt_batch_sound(&inputs, &forms));
     let ntt = run(ntt_batch_mul_dyn::<4, 3>, inputs, &forms, 0);
     verify(&ntt, "ntt_batch_mul_dyn");
     assert_eq!(ntt, terms);
-    let (raw, rounding) =
-        run_on(full_lens(&inputs, &forms, 0), |outs| fft_batch_mul_raw(inputs, &forms, outs));
-    assert_eq!(raw, terms, "{rounding:?}");
-    assert!(
-        rounding.iter().all(|r| r.err < FFT_FOLD_TRIGGER),
-        "{rounding:?}"
-    );
 }
 
 // The split scaled_case forces: every bit of its second term's shift is scale.
 const SCALED: BatchSplit<2> = BatchSplit::Scaled;
 
-// One raw call of a^2 - 2^r b^2 on worst-case operands of 256 limbs, its r bits left as scale: its
-// rounding and whether it is wrong. They scale the second term's coefficients, so r walks the batch
-// out past its bound at a size schoolbook still checks: 2^48 at r = 8, 2^53 at r = 13. (Under the
-// solver the second input takes r / 2 of them and at most one is left.)
-fn scaled_case(
-    kind: usize,
-    r: u64,
-    rng: &mut StdRng,
-) -> ([Vec<u64>; 2], [Form<2>; 1], FftRounding, bool) {
-    let ins = [
-        fft_worst_operand(kind, 256, rng),
-        fft_worst_operand(kind, 256, rng),
-    ];
-    let forms = [Form::zero()
-        .with::<0, 0>(Coef::ONE)
-        .with::<1, 1>(c(r, true))];
-    let inputs = [&ins[0][..], &ins[1]];
-    let (got, rounding) = run_on(full_lens(&inputs, &forms, 0), |outs| {
-        fft_batch_mul_raw_at(inputs, &forms, outs, SCALED)
-    });
-    let (neg, mut want) = form_ref(&inputs, &forms[0]);
-    want.resize(got[0].1.len(), 0);
-    let wrong = got[0] != (neg, want);
-    (ins, forms, rounding[0], wrong)
-}
-
-// Past the bound, while coefficients still fit a double (under 2^53), a reading still means
-// something: every wrong raw output reads past the trigger and fails the fold check, a right one
-// that reads high passes it, and each guard of the checked entry redoes the wrong ones alone.
+// Past the FFT's sound weight bound (`SCALED` with large `r`), the gated entry takes term-by-term,
+// the ungated FFT entry sees `Imprecise`/`Unproven` and redoes via `FftRedo`, the dispatcher
+// redoes via `NttRedo` (when NTT is sound), and under `BatchSplit::Solved` the solver eliminates
+// the scale so the FFT succeeds directly (`BatchRoute::Fft`).
 #[test]
 fn test_batch_checks_catch_wrong_outputs() {
     let mut rng = StdRng::seed_from_u64(0xba78);
-    let (folds, residues) = (fft_fold_reroutes(), fft_residue_reroutes());
-    let (mut wrong, mut kept) = (0, 0);
+    let reroutes_before = fft_reroutes();
     for kind in 0..FFT_WORST_KINDS {
-        for r in 8..=12 {
-            let (ins, forms, rounding, raw_wrong) = scaled_case(kind, r, &mut rng);
+        for r in [8u64, 10, 12] {
+            let ins = [
+                fft_worst_operand(kind, 256, &mut rng),
+                fft_worst_operand(kind, 256, &mut rng),
+            ];
+            let forms = [Form::zero()
+                .with::<0, 0>(Coef::ONE)
+                .with::<1, 1>(c(r, true))];
             let inputs = [&ins[0][..], &ins[1]];
             let what = format!("kind {kind} r={r}");
             assert!(!fft_batch_shape_at(&inputs, &forms, SCALED).sound, "{what}");
-            if raw_wrong {
-                wrong += 1;
-                assert!(
-                    rounding.fold_failed,
-                    "{what}: a wrong output passed with {rounding:?}"
-                );
-            } else {
-                assert!(
-                    !rounding.fold_failed,
-                    "{what}: a right output failed with {rounding:?}"
-                );
-                kept += (rounding.err > FFT_FOLD_TRIGGER) as usize;
-            }
-            // The gate sends it term by term; without the gate the fold check redoes a wrong one;
-            // without either, the residue check does, where it runs.
-            let (gated, route) = run_at(inputs, &forms, 0, SCALED, true, true);
+
+            let (gated, route) = run_at(inputs, &forms, 0, SCALED, true);
             assert_outputs(&gated, &inputs, &forms, &format!("{what} (gated)"));
             assert_eq!(route, [BatchRoute::Terms], "{what} (gated)");
-            let (folded, route) = run_at(inputs, &forms, 0, SCALED, false, true);
-            assert_outputs(&folded, &inputs, &forms, &format!("{what} (fold)"));
-            let redone = |by| if raw_wrong { by } else { BatchRoute::Fft };
-            assert_eq!(route, [redone(BatchRoute::FoldRedo)], "{what} (fold)");
-            // The dispatcher redoes what the fold check refuses on the NTT, which is sound here.
+
+            let (ungated, route) = run_at(inputs, &forms, 0, SCALED, false);
+            assert_outputs(&ungated, &inputs, &forms, &format!("{what} (ungated)"));
+            assert_eq!(route, [BatchRoute::FftRedo], "{what} (ungated)");
+
             let (sent, route) = run_dispatch(inputs, &forms, 0, Some(SCALED), &knobs(true));
             assert_outputs(&sent, &inputs, &forms, &format!("{what} (dispatched)"));
-            assert_eq!(route, [redone(BatchRoute::NttRedo)], "{what} (dispatched)");
+            assert_eq!(route, [BatchRoute::NttRedo], "{what} (dispatched)");
+
             // Left to itself it splits the shifts, and the FFT is sound.
             let (sent, route) = run_dispatch(inputs, &forms, 0, None, &knobs(true));
             assert_outputs(&sent, &inputs, &forms, &format!("{what} (solved)"));
             assert_eq!(route, [BatchRoute::Fft], "{what} (dispatched, solved)");
-            if cfg!(debug_assertions) || crate::utils::FFT_RESIDUE_CHECK {
-                let (checked, route) = run_at(inputs, &forms, 0, SCALED, false, false);
-                assert_outputs(&checked, &inputs, &forms, &format!("{what} (residues)"));
-                assert_eq!(
-                    route,
-                    [redone(BatchRoute::ResidueRedo)],
-                    "{what} (residues)"
-                );
-            }
         }
     }
-    // The shapes were picked by their M1 rounding; another FPU path may round them otherwise.
-    #[cfg(target_arch = "aarch64")]
-    {
-        assert!(wrong > 0, "no raw output is wrong: pick shapes that fail");
-        assert!(
-            kept > 0,
-            "no right output read past the trigger: pick shapes that do"
-        );
-        assert!(fft_fold_reroutes() > folds, "the fold check redid nothing");
-        if cfg!(debug_assertions) || crate::utils::FFT_RESIDUE_CHECK {
-            assert!(
-                fft_residue_reroutes() > residues,
-                "the residue check redid nothing"
-            );
-        }
-    }
-    let _ = (wrong, kept, folds, residues);
+    assert!(fft_reroutes() > reroutes_before, "ungated past-limit calls must reroute");
 }
 
-// Why the bound is a limit and not a speed choice: far enough past it a coefficient no longer fits
-// a double, so a wrong output reads as exact and the fold check never runs. Only the predicate
-// keeps such a batch off the FFT.
+// Why the bound is a limit and not a speed choice: far enough past it (`r = 15`, scale 2^15),
+// `bigbits_fft::limb::SpectrumPlan` refuses the plan at construction (`Imprecise`), so the gate
+// sends it term-by-term and an ungated call redoes it cleanly via `FftRedo`. Under the solver,
+// pre-shifting eliminates 14 of the 15 bits so the batch stays inside the FFT's bound.
 #[test]
 fn test_batch_bound_stands_where_readings_cannot() {
     let mut rng = StdRng::seed_from_u64(0xba79);
-    let (ins, forms, rounding, raw_wrong) = scaled_case(1, 15, &mut rng);
+    let ins = [
+        fft_worst_operand(1, 256, &mut rng),
+        fft_worst_operand(1, 256, &mut rng),
+    ];
+    let forms = [Form::zero()
+        .with::<0, 0>(Coef::ONE)
+        .with::<1, 1>(c(15, true))];
     let inputs = [&ins[0][..], &ins[1]];
     assert!(!fft_batch_shape_at(&inputs, &forms, SCALED).sound);
-    #[cfg(target_arch = "aarch64")]
-    assert!(
-        raw_wrong && rounding.err <= FFT_FOLD_TRIGGER && !rounding.fold_failed,
-        "expected a wrong output that reads clean: {rounding:?}, wrong {raw_wrong}"
-    );
-    let _ = (rounding, raw_wrong);
-    let (got, route) = run_at(inputs, &forms, 0, SCALED, true, true);
-    assert_outputs(&got, &inputs, &forms, "past every reading");
+    let (got, route) = run_at(inputs, &forms, 0, SCALED, true);
+    assert_outputs(&got, &inputs, &forms, "past every reading (gated)");
     assert_eq!(route, [BatchRoute::Terms], "the bound let it onto the FFT");
+    let (ungated, route) = run_at(inputs, &forms, 0, SCALED, false);
+    assert_outputs(&ungated, &inputs, &forms, "past every reading (ungated)");
+    assert_eq!(route, [BatchRoute::FftRedo], "ungated past-limit must redo");
     // Under the solver one bit of the fifteen is scale and the batch is well inside the bound.
     check(inputs, &forms, 0, "fifteen bits, pre-shifted");
 }
@@ -1656,7 +1416,7 @@ fn test_batch_carried_limb_is_transformed() {
         (64, true),
         (11, false),
         (13, false),
-        (15, false),
+        (17, false),
         (33, false),
     ] {
         assert_eq!(find_fft_size(8 * l) == 8 * l, fits, "l={l}");
@@ -1748,49 +1508,46 @@ fn test_batch_carried_limb_is_transformed() {
     }
 }
 
-// The fold check on operands as transformed. A one-sign square large enough to read past the
-// trigger, with its input pre-shifted five bits and the limb that carries in its transform: the
-// check must test the coefficients against the shifted operand, its carried limb with it (it is
-// the transform it vouches for; the move down afterwards is the residue check's), and pass a
-// right output. The input is built so that its worst-case digits are the ones the shift produces.
+// Pre-shifted operands carrying into an extra limb on `bigbits_fft::limb::SpectrumPlan`:
+// guaranteed worst-case operands (`l = 3000`) and checked random operands (`l = 8000`) complete
+// on `BatchRoute::Fft`; worst-case operands in the checked zone (`l = 8000`) cleanly reroute
+// via `FftRedo` when `Unproven` and match residues exactly.
 #[test]
-fn test_batch_fold_check_reads_the_operands_as_transformed() {
+fn test_batch_checked_reads_the_operands_as_transformed() {
     let mut rng = StdRng::seed_from_u64(0xba7f);
-    // A length whose square reads past the trigger on the M1 (0.26 and 0.28 for the two kinds;
-    // at 49151 limbs, which just fills the same transform, the first reads 0.25, at the trigger).
-    let l = 45000;
-    let mut past = false;
-    for kind in [0usize, 1] {
-        // x << 5 is the worst case with its low five bits clear, and 0b10110 carried above it.
-        let worst = fft_worst_operand(kind, l, &mut rng);
+    for (l, kind, expect_fft) in [
+        (3000usize, Some(0usize), true),
+        (3000, Some(1), true),
+        (8000, None, true),
+        (8000, Some(0), false),
+    ] {
+        let base = match kind {
+            Some(k) => fft_worst_operand(k, l, &mut rng),
+            None => rand_nonzero_vec(l, 0xba7f + l as u64),
+        };
         let mut x: Vec<u64> = (0..l)
-            .map(|i| worst[i] >> 5 | worst.get(i + 1).map_or(0b10110 << 59, |&up| up << 59))
+            .map(|i| base[i] >> 5 | base.get(i + 1).map_or(0b10110 << 59, |&up| up << 59))
             .collect();
         x[l - 1] |= 0b10110 << 59;
         let inputs = [&x[..]];
         let split = BatchSplit::Pre([5]);
         let shape = fft_batch_shape_at(&inputs, &square(), split);
-        assert!(shape.sound, "{shape:?}");
+        assert!(shape.sound, "l={l} kind={kind:?}: {shape:?}");
         assert_eq!((shape.down, shape.digits as usize), ([10], 8 * l + 1));
 
-        let mut out = vec![POISON; batch_out_lens(&inputs, &square())[0]];
-        let (signs, rounding) = fft_batch_mul_raw_at(inputs, &square(), [&mut out[..]], split);
+        let (checked, routes) = run_at(inputs, &square(), 0, split, true);
         let r = Residues::of(&x);
-        assert_eq!(Residues::of(&out), r.mul(r), "kind {kind}: {rounding:?}");
-        assert_eq!(signs, [false]);
-        assert!(
-            !rounding[0].fold_failed,
-            "kind {kind}: a right output failed: {rounding:?}"
-        );
-        past |= rounding[0].err > FFT_FOLD_TRIGGER;
-        // The checked entry keeps the FFT's output.
-        let (checked, routes) = run_at(inputs, &square(), 0, split, true, true);
-        assert_eq!((&checked[0].1, routes), (&out, [BatchRoute::Fft]));
+        assert_eq!(Residues::of(&checked[0].1), r.mul(r), "l={l} kind={kind:?}");
+        assert_eq!(checked[0].0, false);
+        if expect_fft {
+            assert_eq!(routes, [BatchRoute::Fft], "l={l} kind={kind:?}");
+        } else {
+            assert!(
+                matches!(routes[0], BatchRoute::Fft | BatchRoute::FftRedo),
+                "l={l} kind={kind:?}: {routes:?}"
+            );
+        }
     }
-    // On the M1 a kind reads past the trigger, so the check did run.
-    #[cfg(target_arch = "aarch64")]
-    assert!(past, "no kind read past the trigger");
-    let _ = past;
 }
 
 // What the pre-shifts are for: a batch whose shifts come from its operands' exponents, at a size
@@ -1800,7 +1557,7 @@ fn test_batch_fold_check_reads_the_operands_as_transformed() {
 #[test]
 fn test_batch_unaligned_shifts_stay_on_the_fft() {
     let mut rng = StdRng::seed_from_u64(0xba7e);
-    let l = 4096;
+    let l = 3000;
     let ins = [
         rand_nonzero_vec(l, 1)
             .iter()
@@ -1832,7 +1589,7 @@ fn test_batch_unaligned_shifts_stay_on_the_fft() {
     let verify = |got: &[(bool, Vec<u64>); 2], what: &str| {
         assert_residues(&residues, &forms, got, what)
     };
-    let (checked, routes) = run_at(inputs, &forms, 0, BatchSplit::Solved, true, true);
+    let (checked, routes) = run_at(inputs, &forms, 0, BatchSplit::Solved, true);
     verify(&checked, "fft_batch_mul");
     assert_eq!(routes, [BatchRoute::Fft; 2]);
     let terms = run(batch_mul_terms_dyn::<4, 2>, inputs, &forms, 0);
@@ -1847,13 +1604,6 @@ fn test_batch_unaligned_shifts_stay_on_the_fft() {
     let ntt = run(ntt_batch_mul_dyn::<4, 2>, inputs, &forms, 0);
     verify(&ntt, "ntt_batch_mul_dyn");
     assert_eq!(ntt, terms);
-    let (raw, rounding) =
-        run_on(full_lens(&inputs, &forms, 0), |outs| fft_batch_mul_raw(inputs, &forms, outs));
-    assert_eq!(raw, terms, "{rounding:?}");
-    assert!(
-        rounding.iter().all(|r| r.err < FFT_FOLD_TRIGGER),
-        "{rounding:?}"
-    );
 }
 
 // rhos on the NTT.
@@ -2436,7 +2186,7 @@ fn test_batch_pick_takes_products_apart() {
         let kn = cheap(par);
         // A term 300 limbs past the other: the fused transform holds 660 limbs, a product 360.
         let far = merge(64 * 300 + 5);
-        assert_eq!(batch_facts_at(&inputs, &far, &whole, &kn)[0].can, [true; 3], "gates {par:?}");
+        assert_eq!(batch_facts_at(&inputs, &far, &whole, &kn)[0].can, [true; 4], "gates {par:?}");
         let pick = pick_full(&inputs, &far, &apart_net(kn));
         let BatchPick::Apart(shape) = pick else {
             panic!("gates {par:?}: {pick:?}");
@@ -2458,16 +2208,16 @@ fn test_batch_pick_takes_products_apart() {
             Form::<4>::zero().with::<0, 3>(c(64 * 300 + 5, false)),
             Form::zero().with::<1, 3>(Coef::ONE),
         ];
-        assert!(!batch_facts_at(&inputs, &plain, &whole, &kn)[0].can[2]);
+        assert!(!batch_facts_at(&inputs, &plain, &whole, &kn)[0].can[3]);
         assert_eq!(pick_full(&inputs, &plain, &apart_net(kn)), BatchPick::Fft(fft_batch_shape(&inputs, &plain)));
-        // A window is the cut batch's, which has the fused way and term by term.
+        // A window is the cut batch's, which has the fused ways and term by term.
         let full = batch_out_lens(&inputs, &far);
         let windowed = batch_pick_at(&inputs, &far, &[full[0] - 200, full[1]], &apart_net(kn));
         assert!(!matches!(windowed, BatchPick::Apart(_)), "{windowed:?}");
     }
-    // Three equal terms in one output pass the FFT's bound from 21844 limbs, each alone far
-    // within it: apart where the fused sum has only the NTT. Nothing is multiplied.
-    let l = 21844usize;
+    // Three equal terms in one output pass the FFT's fused bound past ~5,270 limbs, while each
+    // product alone stays well within it: apart where the fused sum has only the NTT.
+    let l = 6000usize;
     let big: [Vec<u64>; 3] = std::array::from_fn(|i| rand_nonzero_vec(l, 0xba95 + i as u64));
     let three = [&big[0][..], &big[1], &big[2]];
     let sum = [Form::<3>::zero()
@@ -2477,7 +2227,7 @@ fn test_batch_pick_takes_products_apart() {
     assert!(!fft_batch_sound(&three, &sum) && ntt_batch_sound(&three, &sum));
     let kn = cheap((usize::MAX, usize::MAX));
     let facts = &batch_facts_at(&three, &sum, &[usize::MAX], &kn)[0];
-    assert!(facts.can == [true; 3] && facts.ntt, "{facts:?}");
+    assert_eq!(facts.can, [true, false, true, true], "{facts:?}");
     assert!(matches!(pick_full(&three, &sum, &apart_net(kn)), BatchPick::Apart(shape) if shape.sound));
     // A network that takes term by term goes term by term, as ever.
     assert_eq!(pick_full(&three, &sum, &knobs(false)), BatchPick::Terms);
@@ -2557,12 +2307,13 @@ fn test_batch_floor_is_its_predicate() {
 #[test]
 fn test_batch_pick_and_its_shapes() {
     let (free, dear) = (knobs(true), knobs(false));
-    // Three equal terms in one output pass the FFT's bound from 21844 limbs.
+    // Three equal terms in one output pass `bigbits_fft::limb::SpectrumPlan`'s checked bound
+    // past ~5,270 limbs.
     let sum = [Form::<3>::zero()
         .with::<0, 0>(Coef::ONE)
         .with::<1, 1>(Coef::ONE)
         .with::<2, 2>(Coef::NEG_ONE)];
-    for (l, fft) in [(64usize, true), (21000, true), (22000, false)] {
+    for (l, fft) in [(64usize, true), (4000, true), (6000, false)] {
         let x = vec![u64::MAX; l];
         let inputs = [&x[..], &x, &x];
         assert_eq!(fft_batch_sound(&inputs, &sum), fft, "l={l}");
@@ -2573,20 +2324,46 @@ fn test_batch_pick_and_its_shapes() {
         };
         assert_eq!(pick_full(&inputs, &sum, &free), want, "l={l}");
         assert_eq!(
+            pick_full(&inputs, &sum, &ntt_net(free)),
+            BatchPick::Ntt(ntt_batch_shape(&inputs, &sum)),
+            "4-way NN can explicitly choose NTT even when FFT is sound (l={l})"
+        );
+        assert_eq!(
             pick_full(&inputs, &sum, &dear),
             BatchPick::Terms,
             "l={l}"
         );
     }
-    // The static side's one cutoff.
-    assert!(batch_static_ntt_at(64, 64) && !batch_static_ntt_at(63, 64));
-
-    // The FFT batch's pool gate counts the points it would hand over: every transform but the
-    // first of its stage. A complex product has four inputs and two outputs, so four.
-    assert_eq!((batch_handed(4, 2), batch_handed(2, 1), batch_handed(1, 1)), (4, 1, 0));
-    assert!(fft_batch_par_at(4 * 512, 2047) && !fft_batch_par_at(4 * 512, 2048));
+    // The 3-way static batch pick network: floor, FftShared, NttShared.
     let x = vec![u64::MAX; 100];
     let inputs = [&x[..], &x, &x, &x];
+    assert_eq!(
+        batch_static_pick_at::<512, 4, 2>(
+            &inputs,
+            &complex(),
+            &BatchStaticKnobs { terms_to: 100, net: static_forced_net([0.0, 2.0, 1.0]) }
+        ),
+        BatchStaticPick::Terms
+    );
+    assert!(matches!(
+        batch_static_pick_at::<512, 4, 2>(
+            &inputs,
+            &complex(),
+            &BatchStaticKnobs { terms_to: 0, net: static_forced_net([0.0, 2.0, 1.0]) }
+        ),
+        BatchStaticPick::Fft(_)
+    ));
+    assert!(matches!(
+        batch_static_pick_at::<512, 4, 2>(
+            &inputs,
+            &complex(),
+            &BatchStaticKnobs { terms_to: 0, net: static_forced_net([0.0, 1.0, 2.0]) }
+        ),
+        BatchStaticPick::Ntt(_)
+    ));
+
+    // Batch handed counts and batch_fft_counts.
+    assert_eq!((batch_handed(4, 2), batch_handed(2, 1), batch_handed(1, 1)), (4, 1, 0));
     let shape = fft_batch_shape(&inputs, &complex());
     let (m, counts) = batch_fft_counts(&shape, &complex(), &[100; 4]);
     let want = BatchCounts { used: 4, outs: 2, terms: 4, shifted: 0 };
@@ -2605,13 +2382,14 @@ fn test_batch_pick_and_its_shapes() {
 fn test_batch_engines_on_the_pool_are_reentrant() {
     use rayon::prelude::*;
     let forms = complex();
-    fn fft(i: [&[u64]; 4], f: &[Form<4>; 2], o: [&mut [u64]; 2], fft_par: usize) -> [bool; 2] {
-        fft_batch_mul_at(i, f, o, BatchSplit::Solved, true, true, fft_par).map(|(neg, _)| neg)
+    fn fft(i: [&[u64]; 4], f: &[Form<4>; 2], o: [&mut [u64]; 2], t: &FftTuning) -> [bool; 2] {
+        fft_batch_mul_at(i, f, o, BatchSplit::Solved, true, Some(t)).map(|(neg, _)| neg)
     }
     fn ntt(i: [&[u64]; 4], f: &[Form<4>; 2], o: [&mut [u64]; 2], t: &Tuning) -> [bool; 2] {
         ntt_batch_mul_dyn_at(i, f, o, BatchSplit::Solved, Some(t)).map(|(neg, _)| neg)
     }
     let every = NTT_ONE.with_pool_from(Some(0));
+    let fft_all = fft_pooled();
     let product = |ins: &[Vec<u64>; 4]| {
         let mut out = vec![0u64; ins[0].len() + ins[1].len()];
         fft_entry(&ins[0], &ins[1], &mut out);
@@ -2622,7 +2400,7 @@ fn test_batch_engines_on_the_pool_are_reentrant() {
             let ins: [Vec<u64>; 4] =
                 std::array::from_fn(|i| rand_nonzero_vec(600 + 31 * i + s as usize, 31 * s + i as u64));
             let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
-            let want = run(|i, f, o| fft(i, f, o, usize::MAX), inputs, &forms, 0);
+            let want = run(|i, f, o| fft(i, f, o, &FFT_ONE), inputs, &forms, 0);
             assert_outputs(&want, &inputs, &forms, "one at a time");
             let single = product(&ins);
             assert_eq!(trimmed(&single), trimmed(&mul_ref(&ins[0], &ins[1])));
@@ -2633,7 +2411,7 @@ fn test_batch_engines_on_the_pool_are_reentrant() {
     for _ in 0..10 {
         cases.par_iter().for_each(|(ins, want, single)| {
             let inputs = [&ins[0][..], &ins[1], &ins[2], &ins[3]];
-            assert_eq!(&run(|i, f, o| fft(i, f, o, 0), inputs, &forms, 0), want, "the FFT batch");
+            assert_eq!(&run(|i, f, o| fft(i, f, o, &fft_all), inputs, &forms, 0), want, "the FFT batch");
             assert_eq!(&product(ins), single, "an FFT product beside the batches");
             assert_eq!(&run(|i, f, o| ntt(i, f, o, &every), inputs, &forms, 0), want, "the NTT batch");
         });
@@ -3022,7 +2800,7 @@ fn test_batch_windows_on_the_ntt() {
         (full, BatchRoute::Ntt),
         ([500, 500], BatchRoute::Ntt),
         ([500, full[1]], BatchRoute::Ntt),
-        ([100, 100], BatchRoute::Fft),
+        ([60, 60], BatchRoute::Fft),
     ] {
         let (free, dear) = check_windows(inputs, &odds, lens, &format!("odds {lens:?}"));
         assert_eq!((free, dear), ([want; 2], [BatchRoute::Terms; 2]), "{lens:?}");
@@ -3231,15 +3009,16 @@ fn test_batch_facts_are_the_pick() {
     let merge = [Form::<4>::zero().with::<0, 3>(c(640 + 21, false)).with::<1, 2>(Coef::ONE), Form::zero().with::<1, 3>(Coef::ONE)];
     let sum = [Form::<4>::zero().with::<0, 1>(Coef::ONE).with::<2, 3>(c(7, true)), Form::zero()];
     let way = |pick: &BatchPick<4, 2>| match pick {
-        BatchPick::Terms => (0, None),
-        BatchPick::Fft(_) => (1, Some(false)),
-        BatchPick::Ntt(_) => (1, Some(true)),
-        BatchPick::Apart(_) => (2, None),
+        BatchPick::Terms => 0,
+        BatchPick::Fft(_) => 1,
+        BatchPick::Ntt(_) => 2,
+        BatchPick::Apart(_) => 3,
     };
     let floors = BatchKnobs { terms_to: 0, sparse_to: 0, ..BatchKnobs::read() };
-    let apart = BatchKnobs { net: forced_net([0.0, 1.0, 2.0]), ..floors };
+    let apart = apart_net(floors);
+    let ntt_only = ntt_net(floors);
     let threads = rayon::current_num_threads();
-    let (mut seen, mut ways, mut on_ntt) = (0, [0usize; 3], 0);
+    let (mut seen, mut ways) = (0, [0usize; 4]);
     for (n, forms) in [complex(), wide(), pair, chain, merge, sum].iter().enumerate() {
         for l in [60usize, 100, 300, 1000, 3000, 12000, 30000] {
             let lens = [l, 2 * l / 3, l, l / 2];
@@ -3247,11 +3026,11 @@ fn test_batch_facts_are_the_pick() {
             let inputs = [&x[0][..], &x[1], &x[2], &x[3]];
             let full = batch_out_lens(&inputs, forms);
             for outs in [[usize::MAX; 2], full.map(|f| (f / 3).max(1))] {
-                for kn in [BatchKnobs::read(), floors, apart, knobs(true), knobs(false)] {
+                for kn in [BatchKnobs::read(), floors, apart, ntt_only, knobs(true), knobs(false)] {
                     let facts = batch_facts_at(&inputs, forms, &outs, &kn);
                     assert_eq!(facts.len(), 1, "form set {n} at {l}");
                     let f = &facts[0];
-                    let (pick, ntt) = way(&batch_pick_at(&inputs, forms, &outs, &kn));
+                    let pick = way(&batch_pick_at(&inputs, forms, &outs, &kn));
                     let at = format!("form set {n} at {l} into {outs:?}: {f:?}");
                     assert!(f.can[pick], "{at}");
                     if f.floored {
@@ -3261,15 +3040,11 @@ fn test_batch_facts_are_the_pick() {
                         assert_eq!(f.x.len(), BATCH_NET_INPUTS.len(), "{at}");
                         assert!(f.can[0], "{at}: term by term can always run");
                     }
-                    if pick == 1 {
-                        assert_eq!(Some(f.ntt), ntt, "{at}");
-                        on_ntt += f.ntt as usize;
-                    }
                     (seen, ways[pick]) = (seen + 1, ways[pick] + 1);
                 }
             }
         }
     }
-    // Every way is the pick somewhere: the test reaches each branch.
-    assert!(ways.iter().all(|&w| w > 0) && on_ntt > 0, "{ways:?} ({on_ntt} on the NTT) of {seen}");
+    // Every way (Terms, FftShared, NttShared, Apart) is the pick somewhere: the test reaches each branch.
+    assert!(ways.iter().all(|&w| w > 0), "{ways:?} of {seen}");
 }

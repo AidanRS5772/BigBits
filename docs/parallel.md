@@ -11,6 +11,7 @@ and never asks the pool its width, so it never starts it. Static code is what a 
 | | |
 |---|---|
 | `set_threads(n)` | public: starts the pool with `n` threads and makes the calling thread one of them |
+| `pool_width()` | crate: returns the active pool width (cached from `set_threads` when configured, else `rayon::current_num_threads()`) without starting rayon prematurely when gated by calm checks |
 | `join(a, b)` | every two-way split: rayon's join, but in turn on a pool of one thread, with both branches marked |
 | `join_at(threads, a, b)` | `join` at an explicit thread count, for tests |
 | `section(f)` | runs `f` marked as a branch of a parallel section, on whichever thread takes it |
@@ -20,14 +21,14 @@ and never asks the pool its width, so it never starts it. Static code is what a 
 
 Two rules keep these true:
 
-- **A two-way split is `utils::join`, never `rayon::join`.** The one exception is inside
-  `bigbits-ntt` (its own repository), which names nothing of BigBits' and places its own work:
-  a plan's call whose work reaches its tuning's floor (`pool_from`) runs on the pool, where it
-  is from one of the pool's threads and handed there (a `rayon::scope`) from outside, and
-  splits there with a `join` of its own (rayon's, in turn on a pool of one thread, with no
-  mark). On a pool of one thread it runs where it is. Its branches are a product's primes and
-  a transform's blocks, and nothing under them asks `in_section()` (its two readers are in
-  `series.rs`). Code there that came to call back into BigBits would need the mark.
+- **A two-way split is `utils::join`, never `rayon::join`.** The two exceptions are inside
+  `bigbits-ntt` and `bigbits-fft` (their own repositories), which name nothing of BigBits' and
+  place their own work under the `Tuning` BigBits passes (`utils::ntt_tuning` / `utils::fft_tuning`,
+  using `pool_width()`, with calm-threshold guards `NttKnobs::calm` / `FftKnobs::calm_points` so
+  small calls pass single-threaded `NTT_ONE` / `FFT_ONE` without touching rayon). Dynamic NN
+  dispatchers (`mul_pick`, `mid_pick`, `bnm1_pick`, `batch_pick`) likewise only query `pool_width()`
+  above the calm floors so small dynamic calls never start rayon's pool. Static entries always pass
+  `ntt_tuning_static()` / `fft_tuning_static()`, which disable all parallelism.
 - **A run of plan calls is entered on the pool once** (`utils::on_pool`). A product is one call
   of the crate, which hands itself over. A middle product is four (two forward transforms, a
   pointwise product, the band back) and a batch more, and from outside the pool each one past
@@ -123,11 +124,13 @@ apart"). The products' own equations still read no thread count.
 ## Without std
 
 `cargo build --no-default-features` builds the crate `#![no_std]`: the static family alone
-(every `*_static` entry, `StaticScratch`, `UBitIntStatic`, `BitIntStatic`), on `core`, one
-thread and the caller's stack, with no dependency but `bigbits-ntt` built the same way. The
-`std` feature (a default; `tune`, `_bench_internals` and `_fft_cutoffs` imply it) adds the
-dynamic family: the heap, the pool (rayon), the FFT (`rustfft`), the networks, the growable
-constants, `UBitInt` and `BitInt`, the tuning's schema and file format.
+(every `*_static` entry including static `bigbits-fft`, static `bigbits-ntt`, static NN dispatchers
+in `utils::net`, `StaticScratch`, `UBitIntStatic`, `BitIntStatic`), on `core`, one thread and the
+caller's stack, with no dependencies other than `bigbits-fft` and `bigbits-ntt` built the same way.
+The `std` feature (a default; `gpu`, `tune`, `_bench_internals` and `_fft_cutoffs` imply it) adds
+the dynamic family: the heap, the pool (rayon), the growable constants, `UBitInt` and `BitInt`,
+the tuning's schema and file format. `fft-verify-{40,80,120,160,200}` work in both `std` and
+`no_std`.
 
 **The rule** (the user's, 2026-12-03; a slower static entry is the accepted price):
 
@@ -161,8 +164,13 @@ What a static entry does where it forked:
 - **theta**: the least-work plan (`SERIAL`) under `Auto`. A forced shortest-path plan
   (`ThetaMode::Parallel`) still runs, in order, to the same bits.
 - **ln 2 and π past their tables**: the four shares, and the series and the root, in turn.
-- **The NTT**: `ntt_tuning_static()`, one thread's preset under the section's one-pass load. A
-  static `*_at` entry handed any tuning strips its pool floors (`ntt_off_pool`).
+- **The FFT and NTT**: `fft_tuning_static()` (`FFT_ONE`) and `ntt_tuning_static()` (one thread's
+  preset under `load_top_from`), with no pool floors and zero rayon calls. A static `*_at` entry
+  handed any tuning strips its pool/device floors (`fft_off_pool`, `ntt_off_pool`).
+- **Static NN dispatchers**: `utils::net` (`plog2`, `octave`, `logits`, `pick` with SSE2 on x86-64)
+  is pure `core`, so `mul_static`, `sqr_static`, `mid_mul_static`, and `batch_mul_static` evaluate
+  their pick networks (`mul_static_pick.net`, `mid_static_pick.net`, `batch_static_pick.net`)
+  identically in `std` and `no_std`.
 
 What stands in for `std`:
 
@@ -196,7 +204,8 @@ has what each entry takes; exp and ln take about 120 N limbs.
 
 1. The build without `std`, warnings denied. A name from `std` does not resolve there, and an
    item only dynamic code reads shows as dead: that is how a missing fence is found.
-2. `cargo tree --no-default-features -e normal` lists `big_bits` and `bigbits-ntt` alone.
+2. `cargo tree --no-default-features -e normal` lists `big_bits`, `bigbits-fft`, and `bigbits-ntt`
+   alone.
 3. `tests/no_std.rs` against that build and against the build with `std`: every public static
    entry through its public name, the exact ones to a pinned digest and an oracle written in
    the test, the approximate ones to bounds, with their digest printed and required equal

@@ -1,4 +1,55 @@
-# 16-bit FFT precision: balanced digits, the fold check, the residue check, the limits
+# FFT precision and verification (`bigbits-fft`)
+
+Since 2026-12-15, BigBits uses the `bigbits-fft` crate (pinned at `043f171`) across both dynamic
+(`std`) and static (`#![no_std]`) multiplication-stack entries, replacing the internal `rustfft`
+pipeline completely (`rustfft` is no longer a dependency).
+
+## Build-time verification policy (`fft-verify-*`)
+
+Full products and squares (`fft_entry_dyn`, `fft_sqr_entry_dyn`, `fft_entry_static`,
+`fft_sqr_entry_static`) run on `bigbits_fft::Product` under a compile-time `Verification` policy
+(`utils::FFT_VERIFICATION`), selected via Cargo features in both `std` and `no_std`:
+
+| Feature flag | `utils::FFT_VERIFICATION` | Reach (`utils::fft_product_allowed(la, lb)`) |
+|---|---|---|
+| *(default, none set)* | `Verification::Exact` | `Product::is_guaranteed` ∪ `Product::is_checked` |
+| `fft-verify-40` | `Verification::Bits40` | + `Product::is_verifiable` (~2^-40 failure bound) |
+| `fft-verify-80` | `Verification::Bits80` | + `Product::is_verifiable` (~2^-80) |
+| `fft-verify-120` | `Verification::Bits120` | + `Product::is_verifiable` (~2^-120) |
+| `fft-verify-160` | `Verification::Bits160` | + `Product::is_verifiable` (~2^-160) |
+| `fft-verify-200` | `Verification::Bits200` | + `Product::is_verifiable` (~2^-200) |
+
+- **Additive unification:** under Cargo feature unification, the strongest enabled `fft-verify-*`
+  feature wins (`200 > 160 > 120 > 80 > 40 > Exact`).
+- **Transparent NTT reroute:** if `Product::mul`/`sqr` returns `FftError::VerificationFailed` (or an
+  operand pair is rejected by `Product::new` / `new_in`), BigBits transparently falls back to the
+  exact NTT (`ntt_entry_*` / `ntt_sqr_entry_*`). Debug builds additionally check dynamic FFT
+  products against the independent residue verifier (`verify.rs`).
+
+## `SpectrumPlan` soundness limits (middle, cyclic, batch)
+
+Middle products (`fft_mid_mul_dyn`, `fft_mid_mul_static`), cyclic squares (`fft_sqr_mod_bnm1_dyn`),
+and batched quadratic forms (`fft_batch_mul`, `fft_batch_mul_static`) run on
+`bigbits_fft::limb::SpectrumPlan` (pure `core` lent tables in static entries, cached plans in
+dynamic entries). Their soundness bounds are proved at compile time in `bigbits-fft/src/limb.rs`
+and are never knobs:
+
+| Limit / predicate | Meaning |
+|---|---|
+| `FFT_MID_16BIT_CUTOFF` = 10,642 | Checked reach for middle-product short limbs `s` (guaranteed to 2,990) |
+| `FFT_BNM1_16BIT_CUTOFF` = 14,336 | Checked reach for cyclic square modulus limbs `m` (guaranteed to 4,096) |
+| `fft_batch_sound` | Delegates to `bigbits_fft::limb::SpectrumPlan::is_sound` on the batch's total limb-product count and shift scale; batches outside it fall back to the NTT batch or term by term |
+
+Dynamic `fft_mid_mul_dyn` and `fft_sqr_mod_bnm1_dyn` fall back to `ntt_mid_mul_dyn` /
+`ntt_sqr_mod_bnm1_dyn` past these limits; static entries fall back to `ntt_mid_mul_static` /
+`ntt_batch_mul_static` / `mid_mul_buf` / `batch_terms_static`.
+
+---
+
+# Historical note: the former 16-bit `rustfft` pipeline (pre-2026-12-15)
+
+The sections below document the retired in-tree 16-bit `rustfft` implementation and its M1
+measurements for historical reference.
 
 The dynamic layer computes products, squares, middle products, squares mod B^m − 1 and batches of
 quadratic forms on a floating-point FFT of 16-bit digits (`fft_entry`, `fft_sqr_entry`,

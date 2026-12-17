@@ -26,7 +26,7 @@ use big_bits::utils::mul::{
     dyn_dispatch, fft_entry, karatsuba_core, karatsuba_level_scratch, karatsuba_split, mul_buf,
     mul_dyn, ntt_entry_dyn, MulDynDispatch,
 };
-use big_bits::utils::FFT_16BIT_CUTOFF;
+use big_bits::utils::fft_product_allowed;
 use std::hint::black_box;
 use std::io::Write;
 use std::time::Instant;
@@ -268,7 +268,7 @@ impl MulSpace {
     }
 
     fn transform(l: usize, s: usize) -> Mul {
-        if l + s - 1 <= FFT_16BIT_CUTOFF {
+        if fft_product_allowed(l, s) {
             fft_entry
         } else {
             ntt_entry_dyn
@@ -290,7 +290,7 @@ impl Space for MulSpace {
         let (l, s) = self.shapes[i];
         let cur = match dyn_dispatch(l, s) {
             MulDynDispatch::School => 0,
-            MulDynDispatch::Karatsuba => 1,
+            MulDynDispatch::Karatsuba | MulDynDispatch::Toom3 => 1,
             MulDynDispatch::FFT | MulDynDispatch::NTT => 2,
             MulDynDispatch::Prim | MulDynDispatch::Prim2 => -1,
         };

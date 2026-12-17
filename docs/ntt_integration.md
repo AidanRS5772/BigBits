@@ -9,10 +9,30 @@ unless it says so.
 **The static half is `no_std` since the same day** (`parallel.md`, "Without std"), so each
 *After `no_std`* note below now says what is.
 
-Where the two stand: BigBits pins `ce3e1e2`, the crate's commit with a `std` feature (default;
-without it the crate is `no_std`, with no dependency, no pool and plans only on lent tables)
-and a `Product` whose `mul` and `sqr` take BigBits' own output contract. BigBits depends on it
-with `default-features = false` and turns its `std` on with its own.
+Where the two stand (updated 2026-12-15): BigBits pins `e9df366`, which resolves the major API
+gaps listed below (`min_preset_pool_from`, `MAX_SIGNED_BITS32`, `MAX_LEN64`, `spectrum_len32`,
+tighter 13-row `Product` guard lines, and `wgpu` GPU plans for `Product`, `SpectrumPlan`, and
+`Convolution`). BigBits depends on `bigbits-ntt` with `default-features = false`, turns on
+`bigbits-ntt/std` with its own `std`, and turns on `bigbits-ntt/wgpu` with its opt-in `gpu`
+feature (`gpu = ["std", "bigbits-ntt/wgpu"]`, off by default).
+
+## GPU acceleration (`--features gpu`)
+
+When built with `--features gpu`:
+- **Products and squares (`mul_dyn`, `sqr_dyn`, `ntt_entry_dyn`, `ntt_sqr_entry_dyn`)**: controlled
+  by `Tuning::device_from` (plus `device_group`, `device_wide`, `device_native64`) inside
+  `bigbits_ntt::Product`. If no GPU adapter is available or the plan returns `NttError::Device`,
+  `Product` / BigBits silently retries on CPU (`utils::NttKnobs::cpu_only`).
+- **Spectrum & cyclic plans (`ntt_mid_mul_dyn`, `ntt_batch_mul_dyn`, `ntt_sqr_mod_bnm1_dyn`)**:
+  gated by `ntt.device_spec_from` (points threshold). Above the threshold, BigBits attempts
+  `SpectrumPlan::gpu32`/`gpu64` (middle products and batches) or `Convolution::gpu32`/`gpu64`
+  (cyclic squares mod B^m − 1), silently falling back to the CPU plan on `Err(_)` (including
+  headless / no-adapter systems).
+- **Section `ntt` v2 (`utils::NttKnobs`)**: exposes 15 knobs (`threads`, `load_top_from`,
+  `pool_from`, `pool_from64`, `split_from`, `cut_light_num`, `cut_light_den`, `chunk_from`, `wide`,
+  `trip`, plus the 5 GPU knobs `device_from`, `device_group`, `device_wide`, `device_native64`,
+  `device_spec_from`). In non-GPU builds the GPU knobs stay at defaults and are never passed to
+  `Product` or `SpectrumPlan`. Tuning with GPU uses `cargo tune-gpu tune ntt`.
 
 ## Settled
 
@@ -20,8 +40,10 @@ with `default-features = false` and turns its `std` on with its own.
 |---|---|
 | `Product::mul` wanted exactly la + lb limbs, so an exactly sized BigBits output cost la + lb spare limbs, a copy, and a row of N in every static frame | The crate (`ce3e1e2`): `out` of at least a + b − 1 limbs, the top limb returned, or written with zeros after it into a longer one. The glue hands its output straight on (`ntt_product`), and `NttScratch<N>` is 16 N + 512 limbs on x86-64 where it was 17 N + 513 |
 | The crate could not build without `std`: rayon a hard dependency; the twiddle caches (`RwLock`, `BTreeMap`, `Arc`) named by the lent path's table macros, by `cache()` on both prime traits and by `Tables64::leaves`; a `thread_local!` (`LEAF_ROOTS`) in the 60-bit path; `is_x86_feature_detected!`; `String` and `std::io::Error` in `NttError` and `Spectrum`; the root | The crate (`ce3e1e2`): a `std` feature. Without it rayon is gone and `join` runs in turn, the caches and the plans on them are not there, the lanes are found by CPUID and XGETBV from `core::arch`, `NttError` has no `Device` or `Io` |
-| A static sizing call made a cache-backed plan only to read a length (`Product::new(..).scratch_len()`, `SpectrumPlan::cpu32(..).spectrum_len()`) | BigBits (2026-12-03): a guard split by the crate's `SLOPE`/`EXTRA` lines and the length read from the plan made on it; a spectrum's words taken as half its table's (`test_ntt_spectrum_words_are_the_plans`). See "no `spectrum_len32`" below |
+| A static sizing call made a cache-backed plan only to read a length (`Product::new(..).scratch_len()`, `SpectrumPlan::cpu32(..).spectrum_len()`) | BigBits (2026-12-03) and crate `e9df366` (2026-12-15): `SpectrumPlan::spectrum_len32`, `MAX_SIGNED_BITS32`, `MAX_LEN64`, `Tuning::min_preset_pool_from()`, and tighter 13-row `Product` lines (`NttScratch<N>` = 13 N + 160 on x86-64 / 13 N + 128 on AArch64) are now exported directly |
 | The pool's floor swept as the other gates are (back to back) came out too low | `sweep::roof_sweep_whole`: both readings, the pool awake and asleep, as the crate settles its own |
+| Cyclic squares mod B^m − 1 had no NTT path past the FFT limit | `ntt_sqr_mod_bnm1_dyn` now uses `bigbits_ntt::Convolution` (`Shape::Cyclic`, CPU and optional `gpu32`/`gpu64`), dispatched alongside `SqrFold` and `fft_sqr_mod_bnm1_dyn` by `bnm1_pick.net` |
+| Static/dynamic dispatchers still used old `MulEq` / cutoffs tuned on the first NTT | Replaced (2026-12-15) by NN dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`) |
 
 ## Open in the crate's API
 

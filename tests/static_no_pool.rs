@@ -12,8 +12,10 @@
 use big_bits::utils::consts::consts::{ln2_static, pi_static};
 use big_bits::utils::div::{div_rem_static, div_static, rcp_static};
 use big_bits::utils::mul::{
-    batch_mul_static, hi_mul_static, mid_mul_static, mul_static, ntt_batch_mul_static, ntt_entry_static_at,
-    ntt_mid_mul_static_at, ntt_sqr_entry_static_at, sqr_static, Coef, Form,
+    batch_mul_static, fft_batch_mul_static_at, fft_entry_static_at, fft_mid_mul_static_at,
+    fft_sqr_entry_static_at, fft_sqr_mod_bnm1_static_at, hi_mul_static, mid_mul_static, mul_static,
+    ntt_batch_mul_static, ntt_entry_static_at, ntt_mid_mul_static_at, ntt_sqr_entry_static_at,
+    sqr_static, Coef, Form,
 };
 use big_bits::utils::series::{series_eval_static, series_eval_static_at, Bbp, Hyper, SeriesAlg};
 use big_bits::utils::sqrt::sqrt_static;
@@ -68,6 +70,28 @@ fn static_entries() {
     batch_mul_static::<8192, 4, 3>([&a, &c, &b, &d], &forms, [o0, o1, o2]).unwrap();
     let [o0, o1, o2] = &mut outs;
     ntt_batch_mul_static::<8192, 4, 3>([&a, &c, &b, &d], &forms, [o0, o1, o2]).unwrap();
+
+    // The FFT: forced under an aggressively pooled tuning — static entries clamp off-pool via
+    // `fft_off_pool` and must never initialize rayon.
+    let fft_pooled = bigbits_fft::Tuning::preset(8)
+        .with_par_fft_grain(256)
+        .with_par_fft_from(Some(256))
+        .with_par_pair_from(Some(64))
+        .with_par_chunk_from(Some(256))
+        .with_par_linear_from(Some(256));
+    fft_entry_static_at::<8192>(&a, &b, &mut out, &fft_pooled);
+    fft_sqr_entry_static_at::<8192>(&a, &mut out, &fft_pooled);
+    fft_mid_mul_static_at::<2048>(&a[..1999], &b[..1000], &mut mid, &fft_pooled);
+    let mut cyclic_out = vec![0; 4096];
+    fft_sqr_mod_bnm1_static_at::<4096>(&a[..3000], &mut cyclic_out, &fft_pooled);
+    let [o0, o1, o2] = &mut outs;
+    fft_batch_mul_static_at::<8192, 4, 3>(
+        [&a, &c, &b, &d],
+        &forms,
+        [o0, o1, o2],
+        &fft_pooled,
+    )
+    .unwrap();
 
     // Division, the reciprocal and the root, on the NTT's products.
     let (n, dv) = (limbs(4096, 5), limbs(1365, 6));

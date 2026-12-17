@@ -76,108 +76,127 @@ pub(crate) fn div_alg_dispatch(r: &DivisionRequest, c: DivCutoffs) -> DivAlg {
     }
 }
 
-/// The fitted runtime equations BZ's top block reads (docs/div.md, "Dispatch"): Knuth's and BZ's
-/// ns over q, the quotient body and its structural limb, and d, the effective divisor width, each
-/// in its own structure with constants fitted to its own timings (knobs `div.knuth_ns_*`,
-/// `div.bz_ns_*`), BZ's built on mul's equations (`MulEq::mul_ns`) and on Knuth's. Dynamic BZ runs
-/// its top block padded where these predict it cheaper than Knuth (`bz_top_padded`): a choice
-/// inside the algorithm, which the division's network (`div_pick.net`) doesn't make.
+/// Dynamic Burnikel-Ziegler's top-block pick network's inputs (`bz_top_pick.net`), in groups.
 #[cfg(feature = "std")]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DivEq {
-    /// Knuth, with or without the remainder (it forms it either way): [q d, q, d, 1].
-    pub(crate) knuth: [f64; 4],
-    /// BZ: [the 2/1 blocks' recursion, a Knuth top block]. See `bz_top_padded`.
-    /// (BZ's term in q solved negative on the M1's timings and was taken out of the form on
-    /// 2026-11-11.)
-    pub(crate) bz: [f64; 2],
-    /// div.bz: at or below it a 2/1 block is Knuth, so BZ has nothing of its own to offer.
-    pub(crate) bz_leaf: usize,
+pub const BZ_TOP_NET_INPUTS: [&str; 8] = [
+    "log2_d",
+    "log2_top",
+    "fill",
+    "depth", // shape
+    "log2_bz_leaf",
+    "octave_d",
+    "fft_can",      // tiers
+    "log2_threads", // pool
+];
+#[cfg(feature = "std")]
+pub const BZ_TOP_NET_GROUPS: [(&str, usize); 3] = [("shape", 4), ("tiers", 3), ("pool", 1)];
+#[cfg(feature = "std")]
+const BZ_TOP_NET_IN: usize = BZ_TOP_NET_INPUTS.len();
+#[cfg(feature = "std")]
+const BZ_TOP_NET_HIDDEN: usize = crate::tuning::schema::BZ_TOP_NET.1 as usize;
+#[cfg(feature = "std")]
+const BZ_TOP_NET_OUT: usize = crate::tuning::schema::BZ_TOP_NET.2 as usize;
+#[cfg(feature = "std")]
+const _: () = assert!(BZ_TOP_NET_IN == crate::tuning::schema::BZ_TOP_NET.0 as usize);
+
+/// Everything dynamic BZ's top-block dispatcher reads, once per call (invariant 6).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct BzTopKnobs<'a> {
+    pub bz_leaf: usize,
+    pub fft_calm: usize,
+    pub ntt_calm: usize,
+    pub net: &'a [f32],
 }
 
 #[cfg(feature = "std")]
-impl DivEq {
-    pub(crate) fn read() -> Self {
-        DivEq {
-            knuth: [k::div::knuth_ns_qd(), k::div::knuth_ns_q(), k::div::knuth_ns_d(), k::div::knuth_ns_shift()],
-            bz: [k::div::bz_ns_block(), k::div::bz_ns_top()],
+impl BzTopKnobs<'static> {
+    pub fn read() -> Self {
+        BzTopKnobs {
             bz_leaf: k::div::bz(),
+            fft_calm: crate::utils::fft_calm_points(),
+            ntt_calm: crate::utils::ntt_calm(),
+            net: k::bz_top_pick::net(),
         }
     }
+}
 
-    pub(crate) fn knuth_ns(&self, q: usize, d: usize) -> f64 {
-        let [a, b, c, e] = self.knuth;
-        let (q, d) = (q as f64, d as f64);
-        a * q * d + b * q + c * d + e
-    }
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn bz_top_net_pool(d: usize, kn: &BzTopKnobs) -> bool {
+    4usize.saturating_mul(d) >= kn.fft_calm || d > kn.ntt_calm
+}
 
-    /// One 2/1 block of d limbs as div_2_1 runs it, as (products, leaves): each level halves the
-    /// divisor and makes two products of that half, 2^k M(d / 2^k) at level k, down to 2^L Knuth
-    /// leaves once the width is at most the leaf. BZ's fit's whole blocks (the top block reads
-    /// only `bz_padded_top_ns`).
-    #[cfg(any(test, feature = "tune"))]
-    pub(crate) fn bz_block_parts(&self, d: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> (f64, f64) {
-        let (mut n, mut count, mut products) = (d, 1.0, 0.0);
-        while n > self.bz_leaf.max(2) {
-            n = (n + 1) / 2;
-            count *= 2.0;
-            products += count * mul.mul_ns(n, n, kara);
-        }
-        (products, count * self.knuth_ns(n, n))
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn bz_top_net_inputs(
+    d: usize,
+    top: usize,
+    kn: &BzTopKnobs,
+    threads: impl FnOnce() -> usize,
+) -> [f32; BZ_TOP_NET_IN] {
+    use crate::utils::net::{octave, plog2};
+    let (mut n, mut depth) = (d, 0u32);
+    while n > kn.bz_leaf.max(2) {
+        n = n.div_ceil(2);
+        depth += 1;
     }
+    let half = (d / 2).max(1);
+    let log_t = if bz_top_net_pool(d, kn) {
+        plog2(threads() as u64)
+    } else {
+        0.0
+    };
+    [
+        plog2(d.max(1) as u64),
+        plog2(top.max(1) as u64),
+        top as f32 / d.max(1) as f32,
+        depth as f32,
+        plog2(kn.bz_leaf.max(2) as u64),
+        octave(d.max(1) as u64),
+        crate::utils::fft_product_allowed(half, half) as u8 as f32,
+        log_t,
+    ]
+}
 
-    /// The block's Knuth leaves alone: cheap (no product is predicted), and a lower bound on
-    /// what any block costs.
-    pub(crate) fn bz_leaves_ns(&self, d: usize) -> f64 {
-        let (mut n, mut count) = (d, 1.0);
-        while n > self.bz_leaf.max(2) {
-            n = (n + 1) / 2;
-            count *= 2.0;
-        }
-        count * self.knuth_ns(n, n)
+/// Whether dynamic BZ runs its top block of `top` quotient limbs over a `d`-limb divisor as a
+/// padded 2/1 block (`true`) or Knuth (`false`), at explicit knobs (invariant 6). Never pads at
+/// or below `kn.bz_leaf`.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn bz_top_pick_at(
+    d: usize,
+    top: usize,
+    kn: &BzTopKnobs,
+    threads: impl FnOnce() -> usize,
+) -> bool {
+    if d <= kn.bz_leaf || top == 0 {
+        return false;
     }
-
-    /// A top block of `top` quotient limbs run as a 2/1 block on a padded numerator. Its
-    /// quotient's upper d - top limbs are zero, and div_3_2 multiplies each quotient piece at its
-    /// significant width: at the level with pieces of n limbs, the top / n pieces under `top`
-    /// cost a whole n x n product, the one `top` falls in a product of n by top mod n, and the
-    /// pieces above it nothing. The Knuth leaves run in full whatever the quotient.
-    pub(crate) fn bz_padded_top_ns(&self, top: usize, d: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> f64 {
-        let (mut n, mut count, mut products) = (d, 1usize, 0.0);
-        while n > self.bz_leaf.max(2) {
-            n = (n + 1) / 2;
-            count *= 2;
-            let whole = (top / n).min(count);
-            let part = if whole < count { top % n } else { 0 };
-            products += whole as f64 * mul.mul_ns(n, n, kara) + if part > 0 { mul.mul_ns(n, part, kara) } else { 0.0 };
-        }
-        products + count as f64 * self.knuth_ns(n, n)
-    }
-
-    /// Whether BZ runs a top block of `top` quotient limbs padded (else Knuth): the cheaper of
-    /// the two predictions, which is also what bz_div_core_dyn does. Never at or under the leaf.
-    /// The leaves alone, a lower bound on the padded block, settle most shapes with a short top
-    /// without predicting a product.
-    pub(crate) fn bz_top_padded(&self, d: usize, top: usize, mul: &MulEq, kara: &crate::tuning::table::Table2) -> bool {
-        let knuth = self.bz[1] * self.knuth_ns(top, d);
-        if d <= self.bz_leaf || self.bz[0] * self.bz_leaves_ns(d) >= knuth {
-            return false;
-        }
-        self.bz[0] * self.bz_padded_top_ns(top, d, mul, kara) < knuth
-    }
+    let x = bz_top_net_inputs(d, top, kn, threads);
+    crate::utils::net::pick::<BZ_TOP_NET_IN, BZ_TOP_NET_HIDDEN, BZ_TOP_NET_OUT, 2>(
+        kn.net,
+        &x,
+        [true, true],
+    ) == 1
 }
 
 /// Tune builds: forces bz_div_core_dyn's top block, for the tuner to time each mode whatever the
-/// rule would choose (0: the rule, 1: padded where the divisor is past the leaf, 2: Knuth). Like
-/// a knob, never changed while a division runs.
+/// network would choose (0: the network, 1: padded where the divisor is past the leaf, 2: Knuth).
+/// Like a knob, never changed while a division runs.
 #[cfg(feature = "tune")]
 pub(crate) static BZ_TOP_FORCE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-// bz_div_core_dyn's top block of `top` quotient limbs: padded where the fitted equations predict
-// it cheaper than Knuth (the choice has two inputs, d and top).
+// bz_div_core_dyn's top block of `top` quotient limbs: padded where `bz_top_pick.net` picks it
+// over Knuth.
 #[cfg(feature = "std")]
 fn dyn_bz_top_padded(dlen: usize, top: usize) -> bool {
-    if dlen <= k::div::bz() {
+    let kn = BzTopKnobs::read();
+    if dlen <= kn.bz_leaf {
         return false;
     }
     #[cfg(feature = "tune")]
@@ -186,7 +205,7 @@ fn dyn_bz_top_padded(dlen: usize, top: usize) -> bool {
         2 => return false,
         _ => {}
     }
-    DivEq::read().bz_top_padded(dlen, top, &MulEq::read(), k::mul::kara())
+    bz_top_pick_at(dlen, top, &kn, crate::utils::pool_width)
 }
 
 // div_dyn's and div_rem_dyn's choice for a request (`rem`: with the remainder), by the logical
@@ -295,21 +314,21 @@ pub struct DivKnobs {
     pub net: &'static [f32],
     /// div.bz: BZ's leaf, at or under which a 2/1 block is Knuth.
     pub bz_leaf: usize,
-    /// mul.fft_mid and mul.dyn_partial_mul: where NR's middle and high products change tier.
-    pub fft_mid: usize,
+    /// mul.mid_floor and mul.dyn_partial_mul: where NR's middle and high products leave schoolbook.
+    pub mid_floor: usize,
     pub partial_mul: usize,
 }
 
 impl DivKnobs {
     pub fn read() -> Self {
-        DivKnobs { net: k::div_pick::net(), bz_leaf: k::div::bz(), fft_mid: k::mul::fft_mid(), partial_mul: k::mul::dyn_partial_mul() }
+        DivKnobs { net: k::div_pick::net(), bz_leaf: k::div::bz(), mid_floor: k::mul::mid_floor(), partial_mul: k::mul::dyn_partial_mul() }
     }
 }
 
 /// The network's inputs for a division of logical quotient width q by d limbs (DIV_NET_INPUTS):
 /// BZ's whole 2/1 blocks, its top block's share of the divisor and the levels from d to the leaf
 /// (`bz_div_core_dyn`'s layout); NR's reciprocal precision h + 2 (h = q / 2 + 1) against where
-/// its middle and high products leave schoolbook (`dyn_mid_dispatch_at`, `hi_alg`).
+/// its middle and high products leave schoolbook (`mid_floor`, `hi_alg`).
 #[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
@@ -332,8 +351,8 @@ pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV
         plog2(blocks as u64 + 1),
         top as f32 / d as f32,
         depth as f32,
-        p - plog2(kn.fft_mid as u64),
-        p - plog2(kn.partial_mul as u64),
+        p - plog2(kn.mid_floor.max(1) as u64),
+        p - plog2(kn.partial_mul.max(1) as u64),
         octave(q as u64),
         octave(d as u64),
     ]
@@ -1368,12 +1387,12 @@ pub fn bz_top_block_knuth_work(dlen: usize, qlen: usize) -> f64 {
 // on (its own dispatch: static code reads no dynamic equation).
 pub fn bz_2_1_cost(d: usize) -> f64 {
     let df = d as f64;
-    match static_dispatch_at(d, d, &MulKnobs::static_read()) {
+    match static_dispatch(d, d) {
         StaticDispatch::Prim | StaticDispatch::Prim2 | StaticDispatch::School => df * df,
-        StaticDispatch::Karatsuba => {
+        StaticDispatch::Karatsuba | StaticDispatch::Toom3 => {
             k::div::bz_2_1_school_to_karatsuba() * fmath::powf(df, 1.5849625007)
         }
-        StaticDispatch::NTT => {
+        StaticDispatch::FFT | StaticDispatch::NTT => {
             let log = fmath::log2(df);
             k::div::bz_2_1_karatsuba_to_fft() * df * log * log
         }

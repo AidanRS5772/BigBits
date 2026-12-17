@@ -3,12 +3,11 @@ use crate::utils::mul::*;
 use crate::utils::utils::trim_lz;
 use crate::tuning::{k, resolved};
 use crate::utils::{
-    FFT_16BIT_CUTOFF, FFT_BNM1_16BIT_CUTOFF, FFT_FOLD_TRIGGER, FFT_MID_16BIT_CUTOFF,
-    FFT_SQR_16BIT_CUTOFF, NTT_ONE,
+    fft_product_allowed, FFT_BNM1_16BIT_CUTOFF, FFT_MID_16BIT_CUTOFF, FFT_ONE, FFT_VERIFICATION,
+    NTT_ONE,
 };
+use bigbits_fft::{Product as FftProduct, Tuning as FftTuning, Verification as FftVerification};
 use bigbits_ntt::Tuning;
-use rustfft::num_complex::Complex;
-use rustfft::num_traits::Zero;
 
 // mul.karatsuba is f64; derive a usize version for size calculations
 const KARA_CUTOFF: usize = resolved::mul::KARATSUBA as usize + 1;
@@ -109,13 +108,6 @@ fn hi_sqr_ref(a: &[u64], out_len: usize) -> Vec<u64> {
     let _c = mul_buf(a, a, &mut full);
     let d = full_len.saturating_sub(out_len);
     full[d..d + out_len].to_vec()
-}
-
-fn assert_close(got: f64, expected: f64, msg: &str) {
-    assert!(
-        (got - expected).abs() <= 1e-9,
-        "{msg}: got={got}, expected={expected}"
-    );
 }
 
 /// Build a human-readable diff report showing where two buffers diverge.
@@ -287,407 +279,195 @@ fn assert_eq_mid_result(
 
 // ─── Section 0: Exposed FFT/NTT Helper Paths ────────────────────────────────
 
-// Each size's table is exact, whatever was built before it: the table the entries read is exactly
-// cis(2 pi k / n), not a product of coarser entries.
+// All `bigbits-fft` entries (product, square, middle product, cyclic square — both dynamic and
+// static `no_std`), plus `ntt_sqr_mod_bnm1_dyn`, across dense, all-ones, structured, and
+// worst-case operands, and under both serial (`FFT_ONE`) and pooled tunings.
 #[test]
-fn test_fft_twidles_exact() {
-    for n in [4usize, 8, 12, 20, 28, 36, 64, 96, 4096, 7 << 10, 9 << 10] {
-        let table = fft_twidles(n);
-        assert_eq!(table.len(), n / 4 + 1, "n={n}");
-        let th = 2.0 * std::f64::consts::PI / n as f64;
-        for (k, w) in table.iter().enumerate() {
-            let e = Complex::cis(th * k as f64);
-            assert_eq!(
-                (w.re.to_bits(), w.im.to_bits()),
-                (e.re.to_bits(), e.im.to_bits())
-            );
-        }
-        assert_close(table[0].re, 1.0, "the first twiddle's real part");
-        assert_close(table[0].im, 0.0, "the first twiddle's imaginary part");
-        assert_close(table[n / 4].re, 0.0, "the quarter turn's real part");
-        assert_close(table[n / 4].im, 1.0, "the quarter turn's imaginary part");
-    }
-}
-
-// find_fft_size is the smallest 4 o 2^a at or above n, o in {1, 3, 5, 7, 9}, against a direct search.
-#[test]
-fn test_fft_size_is_the_smallest_allowed() {
-    let allowed = |n: usize| {
-        if n < 4 || n % 4 != 0 {
-            return false;
-        }
-        let odd = n >> n.trailing_zeros();
-        [1, 3, 5, 7, 9].contains(&odd)
-    };
-    let mut last = 0;
-    for t in 1..=(1 << 16) {
-        let n = find_fft_size(t);
-        assert!(n >= t && allowed(n), "find_fft_size({t}) = {n}");
-        assert!(n >= last, "find_fft_size not monotone at {t}");
-        assert!(
-            ((t.max(4))..n).all(|m| !allowed(m)),
-            "find_fft_size({t}) = {n} skips an allowed size"
-        );
-        assert_eq!(
-            find_fft_size(n),
-            n,
-            "find_fft_size is not idempotent at {n}"
-        );
-        last = n;
-    }
-    // Sizes the old rule would have taken, and the limit's sizes.
-    for (t, n) in [
-        (2800, 3072),
-        (5040, 5120),
-        (15, 16),
-        (423360, 458752),
-        (442368, 458752),
-        (458753, 524288),
-        (518616, 524288),
-    ] {
-        assert_eq!(find_fft_size(t), n, "find_fft_size({t})");
-    }
-}
-
-// scale_and_round's SIMD paths against the scalar one: at a power of two the reciprocal must give
-// the division's exact bits, and any other length must still divide. Coefficients sit at every
-// magnitude up to 2^48 and just around halves, where rounding is touchiest. The lengths
-// leave every tail the vector loop can.
-#[test]
-fn test_scale_and_round_matches_standard() {
-    use rand::{Rng, SeedableRng};
-    let mut rng = rand::rngs::StdRng::seed_from_u64(0x5ca1e);
-    for scale in [
-        4usize,
-        8,
-        1024,
-        1 << 18,
-        1 << 30,
-        12,
-        20,
-        28,
-        36,
-        3 << 17,
-        5 << 16,
-        7 << 16,
-        9 << 15,
-    ] {
-        for len in [1usize, 2, 3, 4, 5, 7, 8, 9, 64, 257] {
-            let source: Vec<Complex<f64>> = (0..len)
-                .map(|_| {
-                    let coef = |rng: &mut rand::rngs::StdRng| {
-                        let shift = rng.gen_range(0..48);
-                        let whole = (rng.gen::<u64>() >> (16 + shift)) as f64;
-                        let frac =
-                            [0.0, 0.25, 0.4999999, 0.5, 0.5000001, 0.75][rng.gen_range(0..6)];
-                        let sign = if rng.gen_bool(0.1) { -1.0 } else { 1.0 };
-                        sign * (whole + frac) * scale as f64
-                    };
-                    Complex::new(coef(&mut rng), coef(&mut rng))
-                })
-                .collect();
-            let (mut fast, mut standard) = (source.clone(), source.clone());
-            let fast_rounding = scale_and_round(&mut fast, scale as f64);
-            let standard_rounding = scale_and_round_standard(&mut standard, scale as f64);
-            assert_eq!(
-                fast_rounding.to_bits(),
-                standard_rounding.to_bits(),
-                "scale {scale} len {len}: {fast_rounding} vs {standard_rounding}"
-            );
-            for (f, g) in fast.iter().zip(&standard) {
-                assert_eq!(f.re.to_bits(), g.re.to_bits(), "scale {scale} len {len}");
-                assert_eq!(f.im.to_bits(), g.im.to_bits(), "scale {scale} len {len}");
-            }
-        }
-    }
-}
-
-// recombine and sqr_recombine against their scalar loops, on spectra with the magnitudes of real
-// ones, at every m that leaves a different count of pairs for the scalar tail (NEON takes two pairs
-// a step, AVX2 four). NEON's fused products make the rounding differ, so there the two must agree to
-// a few ulps of the largest term, not bit for bit. AVX2 takes the scalar loop's own operations,
-// unfused, so there they must agree exactly: an x86 result can't depend on which of the two ran.
-#[test]
-fn test_recombine_matches_standard() {
-    use rand::{Rng, SeedableRng};
-    let mut rng = rand::rngs::StdRng::seed_from_u64(0x2ec0);
-    let close = |a: &[Complex<f64>], b: &[Complex<f64>], what: &str| {
-        if cfg!(target_arch = "x86_64") {
-            if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
-                panic!("{what}: element {i}: {} vs {}", a[i], b[i]);
-            }
-            return;
-        }
-        let largest = b
-            .iter()
-            .fold(0f64, |m, c| m.max(c.re.abs()).max(c.im.abs()));
-        let limit = largest * f64::EPSILON * 64.0;
-        for (i, (f, g)) in a.iter().zip(b).enumerate() {
-            assert!(
-                (f.re - g.re).abs() <= limit && (f.im - g.im).abs() <= limit,
-                "{what}: element {i}: {f} vs {g} (limit {limit})"
-            );
-        }
-    };
-    let spectrum = |len: usize, rng: &mut rand::rngs::StdRng| -> Vec<Complex<f64>> {
-        (0..len)
-            .map(|_| Complex::new(rng.gen_range(-1e9..1e9), rng.gen_range(-1e9..1e9)))
-            .collect()
-    };
-    for m in (2..80)
-        .step_by(2)
-        .chain([256, 1024, 1 << 13, 7 << 8, 9 << 8])
-    {
-        let n = 2 * m;
-        let tw = fft_twidles(n);
-        let source = spectrum(n, &mut rng);
-        let (mut fast, mut standard) = (source.clone(), source.clone());
-        recombine(&mut fast, m, n, &tw);
-        recombine_standard(&mut standard, m, n, &tw);
-        close(&fast[..m], &standard[..m], &format!("recombine m={m}"));
-        assert_eq!(
-            fast[m..],
-            source[m..],
-            "recombine m={m} wrote past its half"
-        );
-        let source = spectrum(m, &mut rng);
-        let (mut fast, mut standard) = (source.clone(), source);
-        sqr_recombine(&mut fast, m, &tw);
-        sqr_recombine_standard(&mut standard, m, &tw);
-        close(&fast, &standard, &format!("sqr_recombine m={m}"));
-    }
-}
-
-// fft_accumulate against a digit-by-digit i128 sum, with signed coefficients as large as the
-// dispatch limits allow, a top limb past out, and the zero padding past that left alone.
-#[test]
-fn test_fft_accumulate_matches_digit_sum() {
-    use rand::{Rng, SeedableRng};
-    let mut rng = rand::rngs::StdRng::seed_from_u64(0xacc);
-    for limbs in [1usize, 2, 3, 8, 257] {
-        for pad_limbs in [1usize, 2, 9] {
-            for top in [0i64, 1, 1 << 47, -1, -(1 << 47)] {
-                let digits = 4 * (limbs + pad_limbs);
-                let mut coefs = vec![0f64; digits];
-                let max_coef = 1i64 << 48;
-                for c in coefs.iter_mut().take(4 * limbs) {
-                    *c = rng.gen_range(-max_coef..max_coef) as f64;
-                }
-                coefs[4 * limbs] = top as f64;
-                let x: Vec<Complex<f64>> = coefs
-                    .chunks_exact(2)
-                    .map(|c| Complex::new(c[0], c[1]))
-                    .collect();
-                let mut out = vec![0u64; limbs];
-                let got_top = fft_accumulate_signed(&x, &mut out);
-                let mut carry = 0i128;
-                for (i, limb) in out.iter().enumerate() {
-                    let mut total = carry;
-                    for d in 0..4 {
-                        total += (coefs[4 * i + d] as i128) << (16 * d);
-                    }
-                    assert_eq!(*limb, total as u64, "limbs {limbs} limb {i}");
-                    carry = total >> 64;
-                }
-                assert_eq!(got_top, carry + top as i128, "limbs {limbs} top");
-                let mut again = vec![0u64; limbs];
-                assert_eq!(fft_accumulate(&x, &mut again), got_top as u64);
-                assert_eq!(again, out);
-            }
-        }
-    }
-}
-
-// decompose and decompose_packed write digits in [-2^15, 2^15) that sum to the operand, except an
-// unsigned top digit of at most 2^16, and nothing past that top digit, so no transform grows. Edge
-// operands: digits that carry all the way up, top limbs of every digit count, a zero top limb (the
-// middle product's), and a top digit that only fits with the carry folded back in.
-#[test]
-fn test_balanced_digits_sum_to_the_operand() {
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(0xba1);
-    let mut cases: Vec<Vec<u64>> = vec![
-        vec![u64::MAX; 5],
-        vec![0x7FFF_7FFF_7FFF_7FFF; 5],
-        vec![0x8000_8000_8000_8000; 5],
-        vec![0xFFFF_FFFF_FFFF_FFFF, 0x7FFF],
-        vec![0xFFFF_FFFF_FFFF_FFFF, 0xFFFF],
-        vec![0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF],
-        vec![0xFFFF_FFFF_FFFF_FFFF, 0x1_0000],
-        vec![0xFFFF_FFFF_FFFF_FFFF, 0],
-        vec![0x8000],
-        vec![1],
-    ];
-    for len in [1usize, 2, 3, 7, 40] {
-        cases.push(rand_nonzero_vec(len, 0xba2 + len as u64));
-        cases.push(super::structured_vec(len, &mut rng));
-        for kind in 0..super::FFT_WORST_KINDS {
-            cases.push(super::fft_worst_operand(kind, len, &mut rng));
-        }
-    }
-    let value = |digits: &[f64], limbs: usize| -> Vec<u64> {
-        let mut out = vec![0u64; limbs + 1];
-        let mut carry = 0i128;
-        for (i, slot) in out.iter_mut().enumerate() {
-            let mut total = carry;
-            for d in 0..4 {
-                total += (digits.get(4 * i + d).copied().unwrap_or(0.0) as i128) << (16 * d);
-            }
-            *slot = total as u64;
-            carry = total >> 64;
-        }
-        out
-    };
-    for a in &cases {
-        let top = a[a.len() - 1].max(1);
-        let len16 = (a.len() - 1) * 4 + top.ilog2() as usize / 16 + 1;
-        let check = |digits: &[f64], what: &str| {
-            for (k, &d) in digits.iter().enumerate() {
-                if k + 1 < len16 {
-                    assert!((-32768.0..32768.0).contains(&d), "{what} {a:x?} digit {k} = {d}");
-                } else if k + 1 == len16 {
-                    assert!((-32768.0..=65536.0).contains(&d), "{what} {a:x?} top digit = {d}");
-                } else {
-                    assert_eq!(d, 0.0, "{what} {a:x?}: digit {k} past the top");
-                }
-            }
-            let mut want = a.clone();
-            want.push(0);
-            assert_eq!(value(digits, a.len()), want, "{what} {a:x?}");
-        };
-        let n = 4 * a.len().max(1);
-        let mut x = vec![Complex::new(7.0, 7.0); n];
-        decompose(a, &[3], &mut x);
-        let re: Vec<f64> = x.iter().map(|c| c.re).collect();
-        check(&re, "decompose");
-        assert_eq!(x[0].im, 3.0);
-        assert!(x[1..].iter().all(|c| c.im == 0.0));
-        let mut y = vec![Complex::new(7.0, 7.0); n / 2];
-        decompose_packed(a, &mut y);
-        let flat: Vec<f64> = y.iter().flat_map(|c| [c.re, c.im]).collect();
-        check(&flat, "decompose_packed");
-    }
-}
-
-// The raw transforms on ordinary operands at every odd part of the size set, with nothing to redo
-// a wrong result: exact against schoolbook, and reading far under the trigger. The checked entries'
-// tests can't show this, as a wrong FFT there just gets redone on the NTT.
-#[test]
-fn test_fft_raw_entries_are_exact_at_every_odd_part() {
+fn test_fft_entries_exact_dyn_and_static() {
     use crate::utils::utils::fold_mod_bnm1;
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xfa11);
-    for o in [1usize, 3, 5, 7, 9] {
-        for a in [6usize, 8, 10] {
-            let n = o << (a + 2);
-            assert_eq!(find_fft_size(n), n);
-            let l = n / 8;
-            let mut operands = vec![
-                rand_nonzero_vec(l, (n + 1) as u64),
-                vec![u64::MAX; l],
-                super::structured_vec(l, &mut rng),
-            ];
-            for kind in 0..super::FFT_WORST_KINDS {
-                operands.push(super::fft_worst_operand(kind, l, &mut rng));
+    let pooled = FftTuning::preset(4)
+        .with_par_fft_grain(64)
+        .with_par_fft_from(Some(64))
+        .with_par_pair_from(Some(32))
+        .with_par_chunk_from(Some(64))
+        .with_par_linear_from(Some(64));
+
+    for l in [1usize, 4, 15, 32, 63, 128, 255, 512, 768] {
+        let mut operands = vec![
+            rand_nonzero_vec(l, (l * 17 + 1) as u64),
+            vec![u64::MAX; l],
+            super::structured_vec(l, &mut rng),
+        ];
+        for kind in 0..super::FFT_WORST_KINDS {
+            operands.push(super::fft_worst_operand(kind, l, &mut rng));
+        }
+        for x in &operands {
+            let mut want_sq = mul_ref(x, x);
+            want_sq.resize(2 * l, 0);
+
+            for (label, t) in [("serial", &FFT_ONE), ("pooled", &pooled)] {
+                let mut out = vec![0u64; 2 * l - 1];
+                let top = fft_sqr_entry_dyn_at(x, &mut out, t);
+                out.push(top);
+                assert_eq!(out, want_sq, "fft_sqr_entry_dyn l={l} ({label})");
+
+                let mut out_s = vec![0u64; 2 * l - 1];
+                let top_s = fft_sqr_entry_static_at::<2048>(x, &mut out_s, t);
+                out_s.push(top_s);
+                assert_eq!(out_s, want_sq, "fft_sqr_entry_static l={l} ({label})");
             }
-            for x in &operands {
+
+            let y = rand_nonzero_vec(l, (l * 19 + 2) as u64);
+            let mut want_mul = mul_ref(x, &y);
+            want_mul.resize(2 * l, 0);
+            for (label, t) in [("serial", &FFT_ONE), ("pooled", &pooled)] {
                 let mut out = vec![0u64; 2 * l - 1];
-                let (top, rounding) = fft_sqr_entry_raw(x, &mut out);
-                assert!(rounding.err < FFT_FOLD_TRIGGER, "sqr n={n} {rounding:?}");
+                let top = fft_entry_dyn_at(x, &y, &mut out, t);
                 out.push(top);
-                let mut want = mul_ref(x, x);
-                want.resize(out.len(), 0);
-                assert_eq!(out, want, "sqr n={n}");
+                assert_eq!(out, want_mul, "fft_entry_dyn l={l} ({label})");
 
-                let y = rand_nonzero_vec(l, (n + 2) as u64);
-                let mut out = vec![0u64; 2 * l - 1];
-                let (top, rounding) = fft_entry_raw(x, &y, &mut out);
-                assert!(rounding.err < FFT_FOLD_TRIGGER, "mul n={n} {rounding:?}");
-                out.push(top);
-                let mut want = mul_ref(x, &y);
-                want.resize(out.len(), 0);
-                assert_eq!(out, want, "mul n={n}");
+                let mut out_s = vec![0u64; 2 * l - 1];
+                let top_s = fft_entry_static_at::<2048>(x, &y, &mut out_s, t);
+                out_s.push(top_s);
+                assert_eq!(out_s, want_mul, "fft_entry_static l={l} ({label})");
+            }
 
-                let m = n / 4;
-                let mut cyclic_in = x.clone();
-                cyclic_in.resize(m, 7);
-                let mut full = mul_ref(&cyclic_in, &cyclic_in);
-                full.resize(2 * m, 0);
-                let mut want = vec![0u64; m];
-                fold_mod_bnm1(&full, &mut want);
-                let mut got = vec![0u64; m];
-                let rounding = fft_sqr_mod_bnm1_raw(&cyclic_in, &mut got);
-                assert!(rounding.err < FFT_FOLD_TRIGGER, "cyclic n={n} {rounding:?}");
-                assert_eq!(got, want, "cyclic n={n}");
+            let m = bnm1_size(l);
+            let mut full = mul_ref(x, x);
+            full.resize(2 * m, 0);
+            let mut want_cyc = vec![0u64; m];
+            fold_mod_bnm1(&full, &mut want_cyc);
+            let mut got_cyc = vec![0xdead_beef; m];
+            fft_sqr_mod_bnm1_dyn(x, &mut got_cyc);
+            assert_eq!(got_cyc, want_cyc, "fft_sqr_mod_bnm1_dyn l={l} m={m}");
+            let mut got_cyc_s = vec![0xdead_beef; m];
+            fft_sqr_mod_bnm1_static::<2048>(x, &mut got_cyc_s);
+            assert_eq!(got_cyc_s, want_cyc, "fft_sqr_mod_bnm1_static l={l} m={m}");
+            if bnm1_ntt_can(m) {
+                let mut got_ntt = vec![0xdead_beef; m];
+                ntt_sqr_mod_bnm1_dyn(x, &mut got_ntt);
+                assert_eq!(got_ntt, want_cyc, "ntt_sqr_mod_bnm1_dyn l={l} m={m}");
+            }
 
+            if l >= 6 {
                 let sn = l / 2;
                 let long = &x[..2 * sn - 1];
                 let short = &x[l - sn..];
-                let mut got = vec![0u64; sn];
-                let (carry, rounding) = fft_mid_mul_raw(long, short, &mut got);
-                assert!(rounding.err < FFT_FOLD_TRIGGER, "mid n={n} {rounding:?}");
-                let mut want = vec![0u64; sn];
-                let want_carry = mid_mul_buf(long, short, &mut want);
+                let mut want_mid = vec![0u64; sn];
+                let want_carry = mid_mul_buf(long, short, &mut want_mid);
+                let mut got_mid = vec![0u64; sn];
+                let carry = fft_mid_mul_dyn(long, short, &mut got_mid);
                 assert!(
-                    mid_values_agree(&got, carry, &want, want_carry),
-                    "mid short={sn} of n={n}"
+                    mid_values_agree(&got_mid, carry, &want_mid, want_carry),
+                    "fft_mid_mul_dyn short={sn}"
+                );
+                let mut got_mid_s = vec![0u64; sn];
+                let carry_s = fft_mid_mul_static::<2048>(long, short, &mut got_mid_s);
+                assert!(
+                    mid_values_agree(&got_mid_s, carry_s, &want_mid, want_carry),
+                    "fft_mid_mul_static short={sn}"
                 );
             }
         }
     }
 }
 
+// Toom-3 dynamic and static entries across small, medium, unbalanced, all-ones, and structured
+// operands, at multiple explicit leaf cutoffs.
 #[test]
-fn test_fft_size_and_standard_helpers() {
-    for &(target, expected) in &[(1, 4), (4, 4), (5, 8), (15, 16), (16, 16), (17, 20)] {
-        assert_eq!(find_fft_size(target), expected, "find_fft_size({target})");
-    }
+fn test_toom3_entries_exact_dyn_and_static() {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x7003);
+    for leaf in [5usize, 12, 32] {
+        for &(l, s) in &[(5, 5), (6, 5), (15, 15), (37, 25), (100, 100), (140, 80), (260, 200)] {
+            for kind in 0..3 {
+                let (a, b) = match kind {
+                    0 => (rand_nonzero_vec(l, (l * 31 + s) as u64), rand_nonzero_vec(s, (s * 29 + l) as u64)),
+                    1 => (vec![u64::MAX; l], vec![u64::MAX; s]),
+                    _ => (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng)),
+                };
+                let want = mul_ref_parts(&a, &b);
+                let mut out_d = vec![0u64; l + s - 1];
+                let c_d = toom_3_entry_dyn_at(&a, &b, &mut out_d, leaf);
+                assert_eq_result(&out_d, c_d, &want.0, want.1, &format!("toom3 dyn {l}x{s} leaf={leaf}"));
 
-    let mut rounded = [
-        Complex::new(5.0, 7.5),
-        Complex::new(-2.5, -3.5),
-        Complex::new(8.5, -8.5),
-    ];
-    // The largest rounding distance: 5.0 / 2 = 2.5 rounds (to even) by 0.5, the rest by 0.25.
-    assert_eq!(scale_and_round_standard(&mut rounded, 2.0), 0.5);
-    assert_eq!(rounded[0], Complex::new(2.0, 4.0));
-    assert_eq!(rounded[1], Complex::new(-1.0, -2.0));
-    assert_eq!(rounded[2], Complex::new(4.0, -4.0));
+                let mut out_s = vec![0u64; l + s - 1];
+                let c_s = toom_3_entry_static_at::<1024>(&a, &b, &mut out_s, leaf);
+                assert_eq_result(&out_s, c_s, &want.0, want.1, &format!("toom3 static {l}x{s} leaf={leaf}"));
+
+                let want_sq = sqr_ref_parts(&a);
+                let mut sq_d = vec![0u64; 2 * l - 1];
+                let cs_d = toom_3_sqr_entry_dyn_at(&a, &mut sq_d, leaf);
+                assert_eq_result(&sq_d, cs_d, &want_sq.0, want_sq.1, &format!("toom3 sqr dyn {l} leaf={leaf}"));
+
+                let mut sq_s = vec![0u64; 2 * l - 1];
+                let cs_s = toom_3_sqr_entry_static_at::<1024>(&a, &mut sq_s, leaf);
+                assert_eq_result(&sq_s, cs_s, &want_sq.0, want_sq.1, &format!("toom3 sqr static {l} leaf={leaf}"));
+            }
+        }
+    }
 }
 
+// GPU NTT entries match CPU/schoolbook oracles (silently falling back to CPU when no adapter is
+// present).
+#[cfg(feature = "gpu")]
 #[test]
-fn test_fft_decompose_standard_helpers() {
-    let long = [0x4444_3333_2222_1111, 0xCCCC_BBBB_AAAA_9999];
-    let short = [0x8888_7777_6666_5555];
-    let mut x = vec![Complex::new(-1.0, -1.0); 12];
+fn test_ntt_gpu_entries_match_cpu() {
+    use crate::utils::utils::fold_mod_bnm1;
+    let gpu = NTT_ONE
+        .with_device_from(Some(0))
+        .with_device_group(64)
+        .with_device_native64(1);
+    for l in [16usize, 128, 512] {
+        let a = rand_nonzero_vec(l, (l * 7 + 1) as u64);
+        let b = rand_nonzero_vec(l, (l * 11 + 3) as u64);
+        let want_mul = mul_ref_parts(&a, &b);
+        let mut out = vec![0u64; 2 * l - 1];
+        let c = ntt_entry_dyn_at(&a, &b, &mut out, &gpu);
+        assert_eq_result(&out, c, &want_mul.0, want_mul.1, &format!("gpu ntt mul {l}"));
 
-    // Digits from 0x8000 up go negative and carry into the next one, and each operand's carry out
-    // comes back to the caller. These helpers don't fold the top carry back in; decompose does.
-    let carries = decompose_16_standard(&long, &short, &mut x);
-    assert_eq!(carries, (1, 1));
-    let expected = [
-        Complex::new(0x1111 as f64, 0x5555 as f64),
-        Complex::new(0x2222 as f64, 0x6666 as f64),
-        Complex::new(0x3333 as f64, 0x7777 as f64),
-        Complex::new(0x4444 as f64, -0x7778 as f64),
-        Complex::new(-0x6667 as f64, 0.0),
-        Complex::new(-0x5555 as f64, 0.0),
-        Complex::new(-0x4444 as f64, 0.0),
-        Complex::new(-0x3333 as f64, 0.0),
-    ];
-    assert_eq!(&x[..expected.len()], &expected);
-    assert!(x[8..].iter().all(|c| c.is_zero()));
+        let want_sq = sqr_ref_parts(&a);
+        let mut out = vec![0u64; 2 * l - 1];
+        let c = ntt_sqr_entry_dyn_at(&a, &mut out, &gpu);
+        assert_eq_result(&out, c, &want_sq.0, want_sq.1, &format!("gpu ntt sqr {l}"));
 
-    let poison = Complex::new(-1.0, -2.0);
-    let mut sqr = vec![poison; 8];
-    decompose_packed_16_standard(&[0x4444_3333_2222_1111], &mut sqr);
-    assert_eq!(sqr[0], Complex::new(0x1111 as f64, 0x2222 as f64));
-    assert_eq!(sqr[1], Complex::new(0x3333 as f64, 0x4444 as f64));
-    assert!(
-        sqr[2..].iter().all(|c| c.is_zero()),
-        "scalar square decomposition left a poisoned coefficient tail: {:?}",
-        &sqr[2..]
-    );
+        let long = rand_nonzero_vec(2 * l - 1, (l * 13 + 5) as u64);
+        let mut want_mid = vec![0u64; l];
+        let want_mc = ntt_mid_mul_dyn_at(&long, &b, &mut want_mid, &NTT_ONE);
+        let mut got_mid = vec![0u64; l];
+        let got_mc = ntt_mid_mul_dyn_at(&long, &b, &mut got_mid, &gpu);
+        assert!(
+            mid_values_agree(&got_mid, got_mc, &want_mid, want_mc),
+            "gpu ntt mid {l}"
+        );
+
+        let m = bigbits_ntt::Convolution::cyclic_len32(l).unwrap();
+        let mut full = mul_ref(&a, &a);
+        full.resize(2 * m, 0);
+        let mut want_cyc = vec![0u64; m];
+        fold_mod_bnm1(&full, &mut want_cyc);
+        let mut got_cyc = vec![0u64; m];
+        ntt_sqr_mod_bnm1_dyn_at(&a, &mut got_cyc, &gpu);
+        assert_eq!(got_cyc, want_cyc, "gpu ntt cyclic l={l} m={m}");
+
+        let z = Form::<2>::zero;
+        let forms = [
+            z().with::<0, 0>(Coef::ONE).with::<0, 1>(Coef { sh: 17, neg: true }),
+            z().with::<1, 1>(Coef::ONE),
+        ];
+        let lens = batch_out_lens(&[&a[..], &b], &forms);
+        let mut cpu_outs = lens.map(|n| vec![0u64; n]);
+        let [c0, c1] = &mut cpu_outs;
+        let cpu_signs = ntt_batch_mul_dyn_at([&a[..], &b], &forms, [c0, c1], BatchSplit::Solved, Some(&NTT_ONE))
+            .map(|(neg, _)| neg);
+        let mut gpu_outs = lens.map(|n| vec![0u64; n]);
+        let [g0, g1] = &mut gpu_outs;
+        let gpu_signs = ntt_batch_mul_dyn_at([&a[..], &b], &forms, [g0, g1], BatchSplit::Solved, Some(&gpu))
+            .map(|(neg, _)| neg);
+        assert_eq!((gpu_outs, gpu_signs), (cpu_outs, cpu_signs), "gpu ntt batch {l}");
+    }
 }
 
 #[test]
@@ -2260,9 +2040,10 @@ fn test_sqr_dyn_school_boundary() {
 
 #[test]
 fn test_sqr_dyn_above_school_boundary() {
-    // Inside the dyn Karatsuba tier, below mul.fft_sqr.
+    // Inside the dyn Karatsuba / Toom-3 tiers.
+    let lo = k::mul::karatsuba_sqr() + 1;
     for seed in 0u64..5 {
-        let n = k::mul::karatsuba_sqr() + 1 + (seed as usize * 37) % (k::mul::fft_sqr() - k::mul::karatsuba_sqr());
+        let n = lo + (seed as usize * 37) % 240;
         let a = rand_nonzero_vec(n, seed);
         let (got_buf, got_carry) = sqr_vec(&a);
         let (exp_buf, exp_carry) = sqr_ref_parts(&a);
@@ -2271,14 +2052,14 @@ fn test_sqr_dyn_above_school_boundary() {
             got_carry,
             &exp_buf,
             exp_carry,
-            &format!("sqr karatsuba boundary n={n} seed={seed}"),
+            &format!("sqr karatsuba/toom3 boundary n={n} seed={seed}"),
         );
     }
 }
 
 #[test]
 fn test_sqr_dyn_fft_boundary() {
-    for &n in &[k::mul::fft_sqr(), k::mul::fft_sqr() + 1] {
+    for &n in &[200usize, 340, 341, 600] {
         for seed in 0u64..3 {
             let a = rand_nonzero_vec(n, seed);
             let (got_buf, got_carry) = sqr_vec(&a);
@@ -2313,9 +2094,9 @@ fn test_sqr_vec_random_sweep_small() {
 
 #[test]
 fn test_sqr_vec_random_sweep_medium() {
-    // Stays within school/karatsuba/FFT range (up to mul.fft_sqr)
+    // Stays within school/karatsuba/toom3/FFT range
     for seed in 0u64..20 {
-        let n = 25 + (seed as usize % (k::mul::fft_sqr() - 20));
+        let n = 25 + (seed as usize * 29) % 450;
         let a = rand_nonzero_vec(n, seed);
         let (got_buf, got_carry) = sqr_vec(&a);
         let (exp_buf, exp_carry) = sqr_ref_parts(&a);
@@ -2331,16 +2112,16 @@ fn test_sqr_vec_random_sweep_medium() {
 
 #[test]
 fn test_sqr_equals_mul() {
-    // Across school and karatsuba dispatch boundaries
+    // Across school, karatsuba, toom-3, and FFT dispatch boundaries
     for &n in &[
         1,
         5,
         k::mul::karatsuba_sqr() - 1,
         k::mul::karatsuba_sqr(),
         k::mul::karatsuba_sqr() + 1,
-        k::mul::fft_sqr() - 1,
-        k::mul::fft_sqr(),
-        k::mul::fft_sqr() + 1,
+        240,
+        340,
+        500,
     ] {
         if n == 0 {
             continue;
@@ -2827,8 +2608,8 @@ fn test_mid_mul_dyn_rejects_noncanonical_long() {
 
 #[test]
 fn test_mid_mul_dyn_school_path() {
-    // n < KARATSUBA_MID_CUTOFF → school path (delegates to mid_mul_buf)
-    let n = k::mul::fft_mid() - 1;
+    // Below mul.mid_floor -> school path (delegates to mid_mul_buf)
+    let n = k::mul::mid_floor().saturating_sub(1).max(3);
     for seed in 0u64..10 {
         let long = rand_nonzero_vec(2 * n - 1, seed);
         let short = rand_nonzero_vec(n, seed + 7100);
@@ -2850,7 +2631,8 @@ fn test_mid_mul_dyn_school_path() {
 
 #[test]
 fn test_mid_mul_dyn_school_to_fft() {
-    for &n in &[k::mul::fft_mid() - 1, k::mul::fft_mid()] {
+    let f = k::mul::mid_floor();
+    for &n in &[f.saturating_sub(1), f, 125, 200] {
         if n < 2 {
             continue;
         }
@@ -2876,12 +2658,12 @@ fn test_mid_mul_dyn_school_to_fft() {
 
 #[test]
 fn test_mid_mul_dyn_fft_path() {
-    // FFT path: n >= mul.fft_mid and n <= FFT_MID_16BIT_CUTOFF
+    // FFT path: mid_pick picks FFT well below FFT_MID_16BIT_CUTOFF
     for &(n, seed_base) in &[
-        (k::mul::fft_mid() + 10, 7500u64),
-        (k::mul::fft_mid() + 40, 7600),
+        (140usize, 7500u64),
+        (170, 7600),
         (177, 7700),
-        (k::mul::fft_mid() + 130, 7800),
+        (260, 7800),
     ] {
         for seed in 0u64..3 {
             let long = rand_nonzero_vec(2 * n - 1, seed);
@@ -2974,7 +2756,7 @@ fn test_mid_mul_static_matches_dyn() {
 #[test]
 fn test_ntt_mid_mul_static_direct_matches_dyn() {
     for seed in 0u64..5 {
-        let n = k::mul::fft_mid() + 5 + seed as usize * 7;
+        let n = 130 + seed as usize * 7;
         let long = rand_nonzero_vec(2 * n - 1, seed + 8000);
         let short = rand_nonzero_vec(n, seed + 8100);
 
@@ -3059,11 +2841,13 @@ fn test_ntt_mid_mul_static_zero_padded_long_matches_dyn() {
         let mut out_school = vec![0u64; n];
         let c_school = mid_mul_buf(&long, &short, &mut out_school);
         assert_approx_mid_result(&out_st, c_st, &out_school, c_school, &what);
-        // mid_mul_static routes it the same way: schoolbook below mul.ntt_mid.
-        let (want, want_c) = if n < k::mul::ntt_mid() {
-            (&out_school, c_school)
-        } else {
-            (&out_st, c_st)
+        // mid_mul_static routes via mid_static_pick_at: verify it matches whichever engine it picks.
+        let mut out_fft = vec![0u64; n];
+        let c_fft = fft_mid_mul_static::<N>(&long, &short, &mut out_fft);
+        let (want, want_c) = match static_mid_dispatch::<N>(n) {
+            MidPick::School => (&out_school, c_school),
+            MidPick::Fft => (&out_fft, c_fft),
+            MidPick::Ntt => (&out_st, c_st),
         };
         let mut out_entry = vec![0u64; n];
         assert_eq!(mid_mul_static::<N>(&long, &short, &mut out_entry), want_c);
@@ -3145,7 +2929,7 @@ fn test_ntt_mid_mul_exact_size_transform() {
 
 #[test]
 fn test_ntt_mid_mul_dyn_matches_full_product_approximately() {
-    for &n in &[k::mul::fft_mid(), k::mul::fft_mid() + 30, k::mul::ntt_mid()] {
+    for &n in &[125usize, 155, 672] {
         for seed in 0u64..3 {
             let long = rand_nonzero_vec(2 * n - 1, seed + 8350);
             let short = rand_nonzero_vec(n, seed + 8360);
@@ -3169,7 +2953,7 @@ fn test_ntt_mid_mul_dyn_matches_full_product_approximately() {
 #[test]
 fn test_mid_mul_static_cutoff_approximately_matches_ntt() {
     for seed in 0u64..5 {
-        let n = k::mul::fft_mid() + seed as usize;
+        let n = 125 + seed as usize;
         let long = rand_nonzero_vec(2 * n - 1, seed + 8400);
         let short = rand_nonzero_vec(n, seed + 8500);
 
@@ -3338,16 +3122,15 @@ fn test_sqr_arr_rejects_insufficient_capacity() {
 }
 
 #[test]
-fn test_sqr_static_ntt_dispatch() {
-    let n = k::mul::static_ntt_sqr() + 1;
-    let a = rand_nonzero_vec(n, 8050);
-    let out_sz = 2 * n - 1;
-
-    let mut out = vec![0u64; out_sz];
-    let c = sqr_static::<8192>(&a, &mut out);
-
-    let (exp_buf, exp_carry) = sqr_ref_parts(&a);
-    assert_eq_result(&out, c, &exp_buf, exp_carry, "sqr_static NTT dispatch");
+fn test_sqr_static_nn_dispatch() {
+    for &n in &[240usize, 1000, 3885] {
+        let a = rand_nonzero_vec(n, 8050 + n as u64);
+        let out_sz = 2 * n - 1;
+        let mut out = vec![0u64; out_sz];
+        let c = sqr_static::<8192>(&a, &mut out);
+        let (exp_buf, exp_carry) = sqr_ref_parts(&a);
+        assert_eq_result(&out, c, &exp_buf, exp_carry, &format!("sqr_static n={n}"));
+    }
 }
 
 // ─── Section 14: Static NTT Mul, Transforms Past N ──────────────────────────
@@ -3380,14 +3163,14 @@ fn test_mul_static_ntt_split() {
 }
 
 #[test]
-fn test_mul_static_ntt_dispatch() {
-    // The smallest balanced size the static cost model sends to the NTT.
+fn test_mul_static_transform_dispatch() {
+    // The smallest balanced size `mul_static_pick` sends to FFT (or NTT).
     let n = (2..)
-        .find(|&n| !is_karatsuba(n, n, k::mul::ntt_chunking_karatsuba(), k::mul::ntt_karatsuba()))
+        .find(|&n| matches!(static_dispatch(n, n), StaticDispatch::FFT | StaticDispatch::NTT))
         .unwrap();
     assert!(
         2 * n - 1 <= 8192,
-        "static NTT dispatch starts past this test's N"
+        "static transform dispatch starts past this test's N"
     );
 
     let a = rand_nonzero_vec(n, 8300);
@@ -3397,7 +3180,7 @@ fn test_mul_static_ntt_dispatch() {
     let c = mul_static::<8192>(&a, &b, &mut out);
 
     let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
-    assert_eq_result(&out, c, &exp_buf, exp_carry, "mul_static NTT dispatch");
+    assert_eq_result(&out, c, &exp_buf, exp_carry, "mul_static transform dispatch");
 }
 
 #[test]
@@ -4088,7 +3871,7 @@ fn check_toom_3(a: &[u64], b: &[u64], label: &str) {
 fn test_toom_3_sweep_near_cut() {
     use rand::{rngs::StdRng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(91_000);
-    let c = TOOM_3_GUESS;
+    let c = k::mul::toom3_leaf();
     let shapes = (c..=c + 24)
         .flat_map(|l| (c..=l).map(move |s| (l, s)))
         .chain((3 * c - 4..=3 * c + 4).flat_map(|l| [(l, l), (l, l - 1), (l, l - 3)]));
@@ -4133,7 +3916,7 @@ fn test_toom_3_variant_boundaries_worst_operands() {
         v
     }
     let mut shapes = 0;
-    let c = TOOM_3_GUESS;
+    let c = k::mul::toom3_leaf();
     for k in [c.div_ceil(3), c.div_ceil(2), c] {
         for l in [3 * k - 2, 3 * k - 1, 3 * k] {
             assert_eq!(l.div_ceil(3), k);
@@ -4217,7 +4000,7 @@ fn check_toom_3_sqr(a: &[u64], label: &str) {
 fn test_toom_3_sqr_sweep_near_cut() {
     use rand::{rngs::StdRng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(94_000);
-    let c = TOOM_3_SQR_GUESS;
+    let c = k::mul::toom3_sqr_leaf();
     for n in (c..=c + 40).chain(3 * c - 6..=3 * c + 6) {
         assert!(is_toom_3_sqr(n), "{n} must take a Toom level");
         check_toom_3_sqr(&rand_nonzero_vec(n, n as u64 + 95_000), &format!("random {n}"));
@@ -4241,7 +4024,7 @@ fn test_toom_3_sqr_worst_operands() {
         v[len - 1] |= 1;
         v
     }
-    let c = TOOM_3_SQR_GUESS;
+    let c = k::mul::toom3_sqr_leaf();
     let mut lengths = 0;
     for k in [c.div_ceil(3), c] {
         for n in [3 * k - 2, 3 * k - 1, 3 * k] {
@@ -4274,7 +4057,7 @@ fn test_toom_3_sqr_worst_operands() {
 // The square's entries agree with the product's on the same operand at the cut and past it.
 #[test]
 fn test_toom_3_sqr_equals_toom_3_mul() {
-    for n in [TOOM_3_SQR_GUESS, 301, 450, 640] {
+    for n in [k::mul::toom3_sqr_leaf(), 301, 450, 640] {
         let a = rand_nonzero_vec(n, n as u64 + 97_000);
         let mut sq = vec![0; 2 * n - 1];
         let c_sq = toom_3_sqr_entry_dyn(&a, &mut sq);
@@ -4404,71 +4187,118 @@ fn test_dispatch_cost_helpers() {
     let s_small = 10; // s <= half → chunking branch
     let s_large = 80; // s > half → regular branch
                       // Just ensure no panic; actual result depends on cutoffs
-    let _ = is_karatsuba(
-        l,
-        s_small,
-        k::mul::ntt_chunking_karatsuba(),
-        k::mul::ntt_karatsuba(),
-    );
-    let _ = is_karatsuba(
-        l,
-        s_large,
-        k::mul::ntt_chunking_karatsuba(),
-        k::mul::ntt_karatsuba(),
-    );
+    let _ = is_karatsuba(l, s_small, 5.9, 5.7);
+    let _ = is_karatsuba(l, s_large, 5.9, 5.7);
 }
 
-// mul_dyn's dispatch past the schoolbook table compares the fitted equations (MulEq), at explicit
-// values here: the cheaper prediction wins, the FFT's is taken at its real transform size, and
-// the NTT stands in for the FFT past its limit, where a very unbalanced product still goes to
-// chunking Karatsuba.
+// Multiplication-stack neural-network dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`,
+// `mid_static_pick`, `bnm1_pick`): verify pre-NN floors, input features, calm pool avoidance,
+// forced biases across all ways (including Toom-3, FFT, NTT, and GPU preference), and bootstrap
+// defaults.
 #[test]
-fn test_dyn_dispatch_compares_equations() {
-    use crate::utils::mul::{dyn_dispatch_at, fft_mul_size, fft_transform_work, MulEq};
-    let kara = k::mul::kara();
-    let eq = MulEq { school: [0.35, 14.0], kara: [1.5, 0.02], chunk: [1.6, 0.03], fft: 0.6 };
-    // The equations' values, by hand (to rounding: powf may be folded at compile time here).
-    let close = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-12;
-    // Karatsuba's two regimes: the theoretical work at log2 3 and schoolbook's l s, each with
-    // its own weight.
-    const E: f64 = 1.584962501;
-    assert!(close(eq.kara_ns(300, 300), 1.5 * 300f64.powf(E) + 0.02 * 90000.0));
-    assert!(close(eq.kara_ns(300, 200), 1.5 * (300f64.powf(E) - 100f64.powf(E)) + 0.02 * 60000.0));
-    assert!(close(eq.kara_ns(300, 100), 1.6 * 300.0 * 100f64.powf(E - 1.0) + 0.03 * 30000.0));
-    assert!(close(eq.fft_ns(300, 300), 0.6 * fft_transform_work(fft_mul_size(300, 300))));
-    // mul_ns is what the dispatch will run: schoolbook's equation inside the table, else the
-    // cheaper of the other two.
-    assert!(close(eq.school_ns(20, 8), 0.35 * 160.0 + 14.0));
-    assert_eq!(eq.mul_ns(8, 20, kara), eq.school_ns(20, 8));
-    assert_eq!(eq.mul_ns(3000, 3000, kara), eq.kara_ns(3000, 3000).min(eq.fft_ns(3000, 3000)));
-    assert_eq!(eq.mul_ns(0, 9, kara), 0.0);
-    // Small shapes never reach them.
-    assert_eq!(dyn_dispatch_at(500, 1, kara, &eq), MulDynDispatch::Prim);
-    assert_eq!(dyn_dispatch_at(500, 2, kara, &eq), MulDynDispatch::Prim2);
-    assert_eq!(dyn_dispatch_at(8, 8, kara, &eq), MulDynDispatch::School);
-    // Past the table the choice is the comparison, at every shape.
-    let past = (8..2000).find(|&n| !is_school(n, n)).expect("the table ends");
-    for (l, s) in [(past, past), (2 * past, past), (300, 300), (1000, 400), (3000, 3000), (9000, 1100)] {
-        if is_school(l, s) {
-            continue;
-        }
-        let want = if eq.kara_ns(l, s) < eq.fft_ns(l, s) { MulDynDispatch::Karatsuba } else { MulDynDispatch::FFT };
-        assert_eq!(dyn_dispatch_at(l, s, kara, &eq), want, "{l} x {s}");
-    }
-    // A free FFT takes everything past the table, a free Karatsuba everything.
-    let free_fft = MulEq { fft: 0.0, ..eq };
-    let free_kara = MulEq { kara: [0.0; 2], chunk: [0.0; 2], ..eq };
-    assert_eq!(dyn_dispatch_at(3000, 3000, kara, &free_fft), MulDynDispatch::FFT);
-    assert_eq!(dyn_dispatch_at(3000, 3000, kara, &free_kara), MulDynDispatch::Karatsuba);
-    assert_eq!(dyn_dispatch_at(1 << 17, 1 << 17, kara, &free_kara), MulDynDispatch::Karatsuba);
-    // Past the FFT's limit: the NTT for a balanced product, chunking Karatsuba for a long thin one.
-    assert_eq!(dyn_dispatch_at(70_000, 70_000, kara, &eq), MulDynDispatch::NTT);
-    assert_eq!(dyn_dispatch_at(FFT_16BIT_CUTOFF, 2000, kara, &eq), MulDynDispatch::NTT);
-    let thin = (3..400).find(|&s| !is_school(200_000, s)).expect("the table ends");
-    assert_eq!(dyn_dispatch_at(200_000, thin, kara, &eq), MulDynDispatch::Karatsuba);
+fn test_mul_stack_pick_networks() {
+    use crate::utils::net::{len, octave, plog2};
+    let bias_net = |i: usize, h: usize, o: usize, biases: &[f32]| -> Vec<f32> {
+        let mut w = vec![0.0f32; len(i, h, o)];
+        let b = i * h + h + h * o;
+        w[b..b + biases.len()].copy_from_slice(biases);
+        w
+    };
+
+    // 1. Dynamic mul_pick: pre-NN table, calm pool avoidance, forced 5-way logits, GPU boost, bootstrap.
+    let kn = MulPickKnobs::read();
+    assert_eq!(dyn_dispatch_at(500, 1, &kn), MulDynDispatch::Prim);
+    assert_eq!(dyn_dispatch_at(500, 2, &kn), MulDynDispatch::Prim2);
+    assert_eq!(dyn_dispatch_at(8, 8, &kn), MulDynDispatch::School);
+
+    let calm_kn = MulPickKnobs { fft_calm: 50_000, ntt_calm: 50_000, gpu_from: None, ..kn };
+    let x = mul_net_inputs(200, 150, false, &calm_kn, || {
+        panic!("small product must not wake pool")
+    });
+    assert_eq!(x[0], plog2(200));
+    assert_eq!(x[1], plog2(150));
+    assert_eq!(x[2], plog2(350));
+    assert_eq!(x[3], 150.0 / 200.0);
+    assert_eq!(x[4], 0.0);
+    assert_eq!(x[5], 1.0);
+    assert_eq!(x[7], 0.0);
+    assert_eq!(x[8], octave(200));
+    assert_eq!(x[9], octave(350));
+    assert_eq!(x[11], 0.0);
+
+    // Forced 5-way preferences (School=0, Kara=1, Toom3=2, FFT=3, NTT=4).
+    let prefer_toom = bias_net(12, 32, 8, &[0.0, 1.0, 5.0, 2.0, 1.5]);
+    let prefer_fft = bias_net(12, 32, 8, &[0.0, 1.0, 2.0, 5.0, 3.0]);
+    let prefer_ntt = bias_net(12, 32, 8, &[0.0, 1.0, 2.0, 3.0, 5.0]);
+    assert_eq!(
+        dyn_dispatch_at(240, 240, &MulPickKnobs { net: &prefer_toom, ..kn }),
+        MulDynDispatch::Toom3
+    );
+    assert_eq!(
+        dyn_dispatch_at(240, 240, &MulPickKnobs { net: &prefer_fft, ..kn }),
+        MulDynDispatch::FFT
+    );
+    assert_eq!(
+        dyn_dispatch_at(240, 240, &MulPickKnobs { net: &prefer_ntt, ..kn }),
+        MulDynDispatch::NTT
+    );
+    // Past FFT limit, FFT is masked out -> prefer_fft falls through to NTT.
+    let past_fft = if matches!(FFT_VERIFICATION, FftVerification::Exact) {
+        FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1
+    } else {
+        FftProduct::MAX_VERIFIABLE_SQUARE_LIMBS + 1
+    };
+    assert!(!fft_product_allowed(past_fft, past_fft));
+    assert_eq!(
+        dyn_dispatch_at(past_fft, past_fft, &MulPickKnobs { net: &prefer_fft, ..kn }),
+        MulDynDispatch::NTT
+    );
+    // Bootstrap defaults: Kara -> Toom3 -> FFT -> NTT, and thin lopsided stays Kara.
+    assert_eq!(dyn_dispatch(80, 80), MulDynDispatch::Karatsuba);
+    assert_eq!(dyn_dispatch(240, 240), MulDynDispatch::Toom3);
+    assert_eq!(dyn_dispatch(1000, 1000), MulDynDispatch::FFT);
+    assert_eq!(dyn_dispatch(past_fft, past_fft), MulDynDispatch::NTT);
+    assert_eq!(dyn_dispatch(300_000, 64), MulDynDispatch::Karatsuba);
+    assert_eq!(dyn_sqr_dispatch(40), MulDynDispatch::School);
+    assert_eq!(dyn_sqr_dispatch(240), MulDynDispatch::Toom3);
+    assert_eq!(dyn_sqr_dispatch(1000), MulDynDispatch::FFT);
+    // GPU boost in bootstrap net selects NTT when gpu_from triggers.
+    let gpu_kn = MulPickKnobs { gpu_from: Some(4096), ntt_threads: 4, ..kn };
+    assert_eq!(dyn_mul_pick_at(5000, 5000, false, &gpu_kn, || 4), MulDynDispatch::NTT);
+
+    // 2. Static mul_static_pick (pure core): Kara -> Toom3 -> FFT -> NTT.
+    assert_eq!(static_dispatch(80, 80), StaticDispatch::Karatsuba);
+    assert_eq!(static_dispatch(240, 240), StaticDispatch::Toom3);
+    assert_eq!(static_dispatch(1000, 1000), StaticDispatch::FFT);
+    assert_eq!(static_dispatch(past_fft, past_fft), StaticDispatch::NTT);
+    assert_eq!(static_dispatch(300_000, 64), StaticDispatch::Karatsuba);
+    assert_eq!(static_sqr_dispatch(40), StaticDispatch::School);
+    assert_eq!(static_sqr_dispatch(240), StaticDispatch::Toom3);
+    assert_eq!(static_sqr_dispatch(1000), StaticDispatch::FFT);
+
+    // 3. Dynamic & static mid_pick: floor, School, FFT, NTT.
+    assert_eq!(dyn_mid_dispatch(40), MidPick::School);
+    assert_eq!(dyn_mid_dispatch(200), MidPick::Fft);
+    assert_eq!(dyn_mid_dispatch(FFT_MID_16BIT_CUTOFF + 1), MidPick::Ntt);
+    assert_eq!(static_mid_dispatch::<2048>(40), MidPick::School);
+    assert_eq!(static_mid_dispatch::<2048>(200), MidPick::Fft);
+    let mid_pref_ntt = bias_net(6, 24, 4, &[0.0, 1.0, 5.0]);
+    assert_eq!(
+        mid_static_pick_at::<2048>(
+            200,
+            &MidStaticPickKnobs { floor: 64, net: &mid_pref_ntt }
+        ),
+        MidPick::Ntt
+    );
+
+    // 4. Dynamic bnm1_pick: floor, SqrFold, CyclicFft, CyclicNtt.
+    assert_eq!(bnm1_pick(60, bnm1_size(60)), Bnm1Pick::SqrFold);
+    assert_eq!(bnm1_pick(1000, bnm1_size(1000)), Bnm1Pick::CyclicFft);
+    let past_bnm1 = bnm1_size(FFT_BNM1_16BIT_CUTOFF + 1);
+    assert_eq!(bnm1_pick(FFT_BNM1_16BIT_CUTOFF, past_bnm1), Bnm1Pick::CyclicNtt);
 }
 
-// ─── Section 9: FFT fold check ──────────────────────────────────────────────
+// ─── Section 9: bigbits-fft soundness, verification & NTT fallback ──────────
 
 // Whether two middle products agree by value, apart from their lowest two limbs. Comparing limbs
 // would flag a tiny difference that carries across a run of ones.
@@ -4487,364 +4317,84 @@ fn mid_values_agree(a: &[u64], ac: (u64, u64), b: &[u64], bc: (u64, u64)) -> boo
     significant(&a, &b).min(significant(&b, &a)) <= 2
 }
 
-// Shapes whose unchecked FFT gives wrong limbs on worst-case operands (fft_worst_operand kinds),
-// measured on the M1 with benches/probes/fft_precision.rs: past the dispatch limits, as balanced
-// digits left none inside them on the M1. (op, l, s, kinds): l is the operand (squares), the long side
-// (products), n (middle products) or m (cyclic, with s operand limbs).
-fn fft_failing_shapes() -> [(&'static str, usize, usize, &'static [usize]); 4] {
-    [
-        ("sqr", 98304, 0, &[0, 1]),
-        ("mul", 98304, 98304, &[0, 1, 4]),
-        ("mid", 98303, 0, &[3, 4]),
-        ("cyclic", 114688, 114688, &[3, 4]),
-    ]
-}
-
-// One worst-case call of a shape through the raw (unchecked) entry and the checked one: (whether
-// the raw result is wrong, its rounding, whether the checked result is exact). Products and squares
-// are judged by the residue verifier, middle products and cyclic squares against the NTT; the
-// middle products differ by design in their lowest two limbs, so they're compared by value.
-fn fft_check_case(
-    op: &str,
-    l: usize,
-    s: usize,
-    kind: usize,
-    rng: &mut rand::rngs::StdRng,
-) -> (bool, FftRounding, bool) {
-    use super::fft_worst_operand as worst;
+// Past bigbits-fft's guaranteed / checked / verifiable reach, `fft_entry*`, `fft_sqr_entry*`,
+// `fft_mid_mul*`, and `fft_sqr_mod_bnm1*` reroute transparently to the NTT (incrementing
+// `fft_reroutes()`) and produce exact results on both random and worst-case operands.
+#[test]
+fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
     use crate::utils::utils::fold_mod_bnm1;
     use crate::utils::verify::{verify_mul, verify_sqr};
-    let full = |f: &mut dyn FnMut(&mut [u64]) -> u64, len: usize| {
-        let mut out = vec![0u64; len];
-        out[len - 1] = f(&mut out[..len - 1]);
-        out
-    };
-    let mut err = FftRounding::default();
-    match op {
-        "sqr" => {
-            let a = worst(kind, l, rng);
-            let raw = full(
-                &mut |o| {
-                    let (top, e) = fft_sqr_entry_raw(&a, o);
-                    err = e;
-                    top
-                },
-                2 * l,
-            );
-            let checked = full(&mut |o| fft_sqr_entry(&a, o), 2 * l);
-            (!verify_sqr(&a, &raw), err, verify_sqr(&a, &checked))
-        }
-        "mul" => {
-            let (a, b) = (worst(kind, l, rng), worst(kind, s, rng));
-            let raw = full(
-                &mut |o| {
-                    let (top, e) = fft_entry_raw(&a, &b, o);
-                    err = e;
-                    top
-                },
-                l + s,
-            );
-            let checked = full(&mut |o| fft_entry(&a, &b, o), l + s);
-            (!verify_mul(&a, &b, &raw), err, verify_mul(&a, &b, &checked))
-        }
-        "mid" => {
-            let (long, short) = (worst(kind, 2 * l - 1, rng), worst(kind, l, rng));
-            let mut exact = vec![0u64; l];
-            let exact_carry = ntt_mid_mul_dyn(&long, &short, &mut exact);
-            let same = |got: &[u64], carry| mid_values_agree(got, carry, &exact, exact_carry);
-            let mut raw = vec![0u64; l];
-            let (raw_carry, e) = fft_mid_mul_raw(&long, &short, &mut raw);
-            let mut checked = vec![0u64; l];
-            let checked_carry = fft_mid_mul(&long, &short, &mut checked);
-            (!same(&raw, raw_carry), e, same(&checked, checked_carry))
-        }
-        "cyclic" => {
-            let a = worst(kind, s, rng);
-            let mut exact = vec![0u64; l];
-            fold_mod_bnm1(&full(&mut |o| ntt_sqr_entry_dyn(&a, o), 2 * s), &mut exact);
-            let mut raw = vec![0u64; l];
-            let e = fft_sqr_mod_bnm1_raw(&a, &mut raw);
-            let mut checked = vec![0u64; l];
-            fft_sqr_mod_bnm1(&a, &mut checked);
-            (raw != exact, e, checked == exact)
-        }
-        _ => unreachable!(),
-    }
-}
-
-// Every wrong unchecked result reads above the trigger and fails the fold check, and the checked
-// entries reroute it to the NTT and come out exact.
-#[test]
-fn test_fft_fold_check_catches_wrong_results() {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xf1f1);
-    let reroutes = fft_reroutes();
-    for (op, l, s, kinds) in fft_failing_shapes() {
-        let mut wrong = 0;
-        for &kind in kinds {
-            let (raw_wrong, rounding, checked_exact) = fft_check_case(op, l, s, kind, &mut rng);
-            assert!(
-                checked_exact,
-                "{op} ({l}, {s}) kind {kind}: the checked result is wrong"
-            );
-            if raw_wrong {
-                wrong += 1;
-                assert!(
-                    rounding.fold_failed,
-                    "{op} ({l}, {s}) kind {kind}: a wrong raw result passed with {rounding:?}"
-                );
-            }
-        }
-        // The shapes were picked by their M1 rounding; another FPU path may round them right.
-        #[cfg(target_arch = "aarch64")]
-        assert!(
-            wrong > 0,
-            "{op} ({l}, {s}): no raw result is wrong; pick a shape that fails"
-        );
-        let _ = wrong;
-    }
-    assert!(fft_reroutes() > reroutes, "no checked entry rerouted");
-}
 
-// Past its dispatcher's largest transform a checked entry goes straight to the NTT, whatever the
-// call would read: the reading only means something where coefficients stay under 2^48.
-#[test]
-fn test_fft_checked_entries_stop_past_their_limits() {
-    let reroutes = fft_reroutes();
-    let a = rand_nonzero_vec(98304, 0xfee1);
-    let mut got = vec![0u64; 2 * a.len()];
-    let (body, top) = got.split_at_mut(2 * a.len() - 1);
+    // Worst-case operands past the checked square limit (15,809): in Exact mode `Product::new`
+    // refuses immediately and reroutes to NTT; in `fft-verify-*` mode `Product` verifies and
+    // succeeds or reroutes cleanly on `Unproven`. Either way, exact.
+    let n_past_checked = FftProduct::MAX_CHECKED_SQUARE_LIMBS + 100;
+    let before = fft_reroutes();
+    let a = super::fft_worst_operand(0, n_past_checked, &mut rng);
+    let mut got = vec![0u64; 2 * n_past_checked];
+    let (body, top) = got.split_at_mut(2 * n_past_checked - 1);
     top[0] = fft_sqr_entry(&a, body);
-    assert!(crate::utils::verify::verify_sqr(&a, &got));
-    assert!(fft_reroutes() > reroutes, "the square past its limit ran the FFT");
-}
+    assert!(verify_sqr(&a, &got), "fft_sqr_entry past checked limit");
+    if matches!(FFT_VERIFICATION, FftVerification::Exact) {
+        assert!(fft_reroutes() > before, "Exact build must reroute past checked limit");
+    }
 
-// Inside the limits, the operands that read highest run the fold check, and a right result stands
-// however high it reads: that is what the check is for. Period-12 digits read 0.34 as a product at
-// transform 458752 and 0.47 as a middle product at transform 524288.
-#[test]
-fn test_fft_fold_check_keeps_right_results_that_read_high() {
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(0xf01d);
-    let (checks, reroutes) = (fft_fold_checks(), fft_fold_reroutes());
-    let (a, b) = (
-        super::fft_worst_operand(4, 57344, &mut rng),
-        super::fft_worst_operand(4, 48495, &mut rng),
-    );
-    let len = a.len() + b.len();
-    let mut raw = vec![0u64; len];
-    let (top, rounding) = fft_entry_raw(&a, &b, &mut raw[..len - 1]);
-    raw[len - 1] = top;
-    let mut got = vec![0u64; len];
-    got[len - 1] = fft_entry(&a, &b, &mut got[..len - 1]);
-    assert!(crate::utils::verify::verify_mul(&a, &b, &got));
-    assert!(!rounding.fold_failed, "{rounding:?}");
-    assert_eq!(raw, got, "a right result was redone");
+    // Worst-case operands inside the checked zone (above guaranteed 4,096) where structured
+    // digits trigger `Unproven` or pass the formal check — both dyn and static exact.
+    let n_checked = FftProduct::MAX_SQUARE_LIMBS + 1024;
+    let a = super::fft_worst_operand(0, n_checked, &mut rng);
+    let b = super::fft_worst_operand(1, n_checked, &mut rng);
+    let mut prod_d = vec![0u64; 2 * n_checked];
+    let (body, top) = prod_d.split_at_mut(2 * n_checked - 1);
+    top[0] = fft_entry(&a, &b, body);
+    assert!(verify_mul(&a, &b, &prod_d), "fft_entry_dyn in checked zone");
 
-    let n = FFT_MID_16BIT_CUTOFF;
-    let (long, short) = (
-        super::fft_worst_operand(4, 2 * n - 1, &mut rng),
-        super::fft_worst_operand(4, n, &mut rng),
-    );
-    let (mut raw, mut got, mut exact) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
-    let (raw_carry, mid_rounding) = fft_mid_mul_raw(&long, &short, &mut raw);
+    // Static `no_std` FFT in the checked zone on a large stack thread.
+    let a_cl = a.clone();
+    let b_cl = b.clone();
+    let prod_s = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut out = vec![0u64; 2 * a_cl.len()];
+            let (body, top) = out.split_at_mut(2 * a_cl.len() - 1);
+            top[0] = fft_entry_static::<16384>(&a_cl, &b_cl, body);
+            out
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(prod_s, prod_d, "fft_entry_static matches dyn in checked zone");
+
+    // Middle product past `FFT_MID_16BIT_CUTOFF` always reroutes to NTT and agrees.
+    let before = fft_reroutes();
+    let n_mid = FFT_MID_16BIT_CUTOFF + 5;
+    let long = super::fft_worst_operand(2, 2 * n_mid - 1, &mut rng);
+    let short = super::fft_worst_operand(2, n_mid, &mut rng);
+    let (mut got, mut exact) = (vec![0u64; n_mid], vec![0u64; n_mid]);
     let carry = fft_mid_mul(&long, &short, &mut got);
     let exact_carry = ntt_mid_mul_dyn(&long, &short, &mut exact);
     assert!(mid_values_agree(&got, carry, &exact, exact_carry));
-    // The M1's rounding. Another FPU path may read lower and never run the check, or read higher:
-    // under Rosetta (SSE) this middle product is really wrong, and the check redoes it.
-    #[cfg(target_arch = "aarch64")]
-    {
-        assert!(!mid_rounding.fold_failed, "{mid_rounding:?}");
-        assert_eq!((&raw, raw_carry), (&got, carry), "a right middle product was redone");
-        assert!(rounding.err > FFT_FOLD_TRIGGER, "{rounding:?}");
-        assert!(mid_rounding.err > FFT_FOLD_TRIGGER, "{mid_rounding:?}");
-        assert!(fft_fold_checks() >= checks + 2, "the fold check didn't run");
-    }
-    let _ = (checks, reroutes, &raw, raw_carry, mid_rounding);
+    assert!(fft_reroutes() > before, "mid past checked limit must reroute");
+
+    // Cyclic square past `FFT_BNM1_16BIT_CUTOFF` always reroutes and agrees.
+    let before = fft_reroutes();
+    let m_past = bnm1_size(FFT_BNM1_16BIT_CUTOFF + 1);
+    let cyc_a = super::fft_worst_operand(2, FFT_BNM1_16BIT_CUTOFF, &mut rng);
+    let mut full = vec![0u64; 2 * cyc_a.len()];
+    let (body, top) = full.split_at_mut(2 * cyc_a.len() - 1);
+    top[0] = ntt_sqr_entry_dyn(&cyc_a, body);
+    let mut exact = vec![0u64; m_past];
+    fold_mod_bnm1(&full, &mut exact);
+    let mut got = vec![0u64; m_past];
+    fft_sqr_mod_bnm1(&cyc_a, &mut got);
+    assert_eq!(got, exact, "cyclic square past checked limit");
+    assert!(fft_reroutes() > before, "cyclic past checked limit must reroute");
 }
 
-// The fold check's primes: each divides 2^(16 N) - 1 for its transform, as its identity needs, and
-// fits the kernel's bound, and the plain prime's weights don't repeat or negate inside any transform.
-#[test]
-fn test_fft_fold_primes() {
-    let mul = |a: u64, b: u64, p: u64| (a as u128 * b as u128 % p as u128) as u64;
-    let pow = |mut a: u64, mut e: u128, p: u64| {
-        let mut r = 1 % p;
-        while e > 0 {
-            if e & 1 == 1 {
-                r = mul(r, a, p);
-            }
-            a = mul(a, a, p);
-            e >>= 1;
-        }
-        r
-    };
-    let is_prime = |p: u64| {
-        let (mut d, mut s) = (p - 1, 0);
-        while d % 2 == 0 {
-            d /= 2;
-            s += 1;
-        }
-        [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37].iter().all(|&a| {
-            let mut x = pow(a, d as u128, p);
-            if x == 1 || x == p - 1 {
-                return true;
-            }
-            for _ in 0..s - 1 {
-                x = mul(x, x, p);
-                if x == p - 1 {
-                    return true;
-                }
-            }
-            false
-        })
-    };
-    for &(n, p) in FFT_FOLD_WRAPPED {
-        assert_eq!(find_fft_size(n), n, "{n} is not a transform size");
-        assert!(is_prime(p), "{p}");
-        assert!((p as u128) * 5 < 1u128 << 64, "{p}");
-        assert_eq!(pow(2, 16 * n as u128, p), 1, "{p} doesn't divide 2^(16 {n}) - 1");
-    }
-    let p = FFT_FOLD_PLAIN;
-    assert!(is_prime(p), "{p}");
-    assert!((p as u128) * 5 < 1u128 << 64, "{p}");
-    let w = pow(2, 16, p);
-    let mut seen = std::collections::HashSet::new();
-    let mut at = 1u64;
-    for _ in 0..1 << 16 {
-        assert!(seen.insert(at) && !seen.contains(&(p - at)), "weights repeat or negate");
-        at = mul(at, w, p);
-    }
-}
-
-// fft_fold_agrees on exact coefficients, built by hand from sparse operands' balanced digits so no
-// transform is involved: they pass, and small errors fail, except the two a wrapped prime can't see,
-// which are pinned here: opposite errors a whole repeat apart and equal ones half a repeat apart.
-#[test]
-fn test_fft_fold_agrees_on_right_and_wrong_coefficients() {
-    // The cyclic convolution mod n of two operands' balanced digits, as decompose writes them.
-    let coefficients = |a: &[u64], b: &[u64], n: usize| -> Vec<f64> {
-        let digits = |x: &[u64]| -> Vec<(usize, f64)> {
-            let mut y = vec![Complex::zero(); n / 2];
-            decompose_packed(x, &mut y);
-            y.iter()
-                .flat_map(|c| [c.re, c.im])
-                .enumerate()
-                .filter(|&(_, d)| d != 0.0)
-                .collect()
-        };
-        let (da, db) = (digits(a), digits(b));
-        let mut c = vec![0f64; n];
-        for &(i, u) in &da {
-            for &(j, v) in &db {
-                c[(i + j) % n] += u * v;
-            }
-        }
-        c
-    };
-    let pack = |d: &[f64]| -> Vec<Complex<f64>> {
-        d.chunks_exact(2).map(|c| Complex::new(c[0], c[1])).collect()
-    };
-    let n = FFT_FOLD_WRAPPED[0].0;
-    let m = n / 4;
-    let mut a = vec![0u64; m];
-    for (i, v) in [(0, 0xFFFF_0123_8000_7FFF), (5, u64::MAX), (m / 3, 77), (m / 2, 1 << 40), (m - 1, 3)] {
-        a[i] = v;
-    }
-    let wrapped = coefficients(&a, &a, n);
-    assert!(fft_fold_agrees(&pack(&wrapped), &a, &a, true), "right wrapped coefficients");
-    let b = [0xFFFF_0000_0000_FFFFu64, 3, 0x8000_8000_8000_8000];
-    let c = [0x1234_5678_9ABC_DEF0u64, u64::MAX];
-    let plain = coefficients(&b, &c, 64);
-    assert!(fft_fold_agrees(&pack(&plain), &b, &c, false), "right plain coefficients");
-    // One error, anywhere, either sign.
-    for j in [0usize, 1, 2, 3, 4, 5, 17, 40, 63] {
-        for e in [1.0, -1.0, 2.0] {
-            let mut bad = plain.clone();
-            bad[j] += e;
-            assert!(!fft_fold_agrees(&pack(&bad), &b, &c, false), "plain {j} {e}");
-            let mut bad = wrapped.clone();
-            bad[j * 97] += e;
-            assert!(!fft_fold_agrees(&pack(&bad), &a, &a, true), "wrapped {j} {e}");
-        }
-    }
-    // This size's prime repeats every 4096 digits, and halfway through the weight is -1.
-    let repeat = 4096;
-    for gap in [1usize, 2, 3, 4, 8, 16, 32, 128, 256, 512, 1024, 2048, 3 * repeat / 2, repeat + 1] {
-        let mut bad = wrapped.clone();
-        bad[0] += 1.0;
-        bad[gap] -= 1.0;
-        assert!(!fft_fold_agrees(&pack(&bad), &a, &a, true), "opposite pair at {gap}");
-    }
-    let mut bad = wrapped.clone();
-    bad[0] += 1.0;
-    bad[repeat] -= 1.0;
-    assert!(fft_fold_agrees(&pack(&bad), &a, &a, true), "opposite pair one repeat apart");
-    let mut bad = wrapped.clone();
-    bad[0] += 1.0;
-    bad[repeat / 2] += 1.0;
-    assert!(fft_fold_agrees(&pack(&bad), &a, &a, true), "equal pair half a repeat apart");
-    // Copies evenly spaced around the transform, the shape a rounding wave's crests leave, down to
-    // the prime's repeat: they all carry the same weight and add up.
-    for copies in [2usize, 4, 8, 16] {
-        let mut bad = wrapped.clone();
-        for t in 0..copies {
-            bad[3 + t * n / copies] += 1.0;
-        }
-        assert!(!fft_fold_agrees(&pack(&bad), &a, &a, true), "{copies} evenly spaced copies");
-    }
-    // A plain product has no wrap: its prime sees pairs at any spacing, of either sign.
-    for gap in [1usize, 2, 4, 16, 32, 63] {
-        for e in [1.0, -1.0] {
-            let mut bad = plain.clone();
-            bad[0] += 1.0;
-            bad[gap] += e;
-            assert!(!fft_fold_agrees(&pack(&bad), &b, &c, false), "plain pair at {gap} {e}");
-        }
-    }
-    // A size with no prime can't vouch for a wrapped call.
-    assert!(!fft_fold_agrees(&pack(&[1.0; 8]), &[1], &[1], true));
-}
-
-// With the fold check off, the residue check alone catches the wrong worst-case
-// square and product past the limits and redoes them on the NTT. It runs in debug builds and with
-// FFT_RESIDUE_CHECK.
-#[test]
-fn test_fft_residue_check_catches_wrong_results() {
-    use crate::utils::verify::{verify_mul, verify_sqr};
-    if !(cfg!(debug_assertions) || crate::utils::FFT_RESIDUE_CHECK) {
-        return;
-    }
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(0xf1f3);
-    let before = fft_residue_reroutes();
-    let a = super::fft_worst_operand(0, 98304, &mut rng);
-    let mut sq = vec![0u64; 2 * a.len()];
-    let (body, top) = sq.split_at_mut(2 * a.len() - 1);
-    top[0] = fft_sqr_entry_checked(&a, body, false);
-    assert!(verify_sqr(&a, &sq), "the 98304-limb worst-case square");
-    let b = super::fft_worst_operand(0, 98304, &mut rng);
-    let mut prod = vec![0u64; 2 * b.len()];
-    let (body, top) = prod.split_at_mut(2 * b.len() - 1);
-    top[0] = fft_entry_checked(&b, &b, body, false);
-    assert!(
-        verify_mul(&b, &b, &prod),
-        "the 98304 x 98304 worst-case product"
-    );
-    // Both raw results are wrong on the M1, so both went through the residue check's reroute.
-    #[cfg(target_arch = "aarch64")]
-    assert!(
-        fft_residue_reroutes() >= before + 2,
-        "the residue check rerouted neither"
-    );
-    let _ = before;
-}
-
-// The dynamic dispatchers on a worst-case and a random operand at each FFT limit (the FFT) and one
-// past it (the NTT), and on operands that used to go wrong: exact every time. In debug builds the
-// FFT products and squares also check their residues, and mul_dyn and sqr_dyn assert their NTT
-// results.
+// The dynamic dispatchers on a worst-case and a random operand around bigbits-fft's guaranteed
+// and checked boundaries (and mid/cyclic cutoffs): exact every time.
 #[test]
 fn test_dyn_dispatch_exact_around_fft_limits() {
     use super::fft_worst_operand as worst;
@@ -4858,9 +4408,10 @@ fn test_dyn_dispatch_exact_around_fft_limits() {
     };
     let both: &[usize] = &[0, 5];
     for (n, kinds) in [
-        (FFT_SQR_16BIT_CUTOFF, both),
-        (FFT_SQR_16BIT_CUTOFF + 1, both),
-        (36864, &[0]),
+        (FftProduct::MAX_SQUARE_LIMBS, both),
+        (FftProduct::MAX_SQUARE_LIMBS + 1, both),
+        (FftProduct::MAX_CHECKED_SQUARE_LIMBS, both),
+        (FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1, both),
     ] {
         for &kind in kinds {
             let a = operand(kind, n, &mut rng);
@@ -4869,11 +4420,10 @@ fn test_dyn_dispatch_exact_around_fft_limits() {
             assert!(verify_sqr(&a, &got), "sqr_dyn n={n} kind {kind}");
         }
     }
-    let half = |out: usize| ((out + 2) / 2, out + 1 - (out + 2) / 2);
     for ((l, s), kinds) in [
-        (half(FFT_16BIT_CUTOFF), both),
-        (half(FFT_16BIT_CUTOFF + 1), both),
-        ((36864, 36864), &[0]),
+        ((FftProduct::MAX_SQUARE_LIMBS, FftProduct::MAX_SQUARE_LIMBS), both),
+        ((FftProduct::MAX_CHECKED_SQUARE_LIMBS, FftProduct::MAX_CHECKED_SQUARE_LIMBS), both),
+        ((FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1, FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1), both),
     ] {
         for &kind in kinds {
             let (a, b) = (operand(kind, l, &mut rng), operand(kind, s, &mut rng));
@@ -4897,7 +4447,7 @@ fn test_dyn_dispatch_exact_around_fft_limits() {
             );
         }
     }
-    // The cyclic square at its limit and the next modulus, with the Zimmermann stages' k < m.
+    // The cyclic square at its limit and the next modulus (NTT cyclic past FFT_BNM1_16BIT_CUTOFF).
     let m = FFT_BNM1_16BIT_CUTOFF;
     for (len, m) in [(m - 1, m), (m, bnm1_size(m + 1))] {
         for kind in [2, 5] {
@@ -4909,46 +4459,6 @@ fn test_dyn_dispatch_exact_around_fft_limits() {
             let mut got = vec![0u64; m];
             sqr_mod_bnm1_dyn(&a, &mut got);
             assert!(got == exact, "sqr_mod_bnm1_dyn len={len} m={m} kind {kind}");
-        }
-    }
-}
-
-// The soundness check at scale: many worst-case and random operands at the failing shapes and a
-// few sizes around them, in parallel, each wrong raw result tripping the check and each checked
-// result exact. Run with --features _fft_cutoffs (in release: the raw and checked transforms and
-// the NTT oracles run per operand).
-#[cfg(feature = "_fft_cutoffs")]
-mod fft_cutoff {
-    use super::*;
-    use rand::SeedableRng;
-    use rayon::prelude::*;
-
-    const TEST_CNT: u64 = 1 << 7;
-
-    #[test]
-    fn test_fft_fold_check_with_many_worst_case_operands() {
-        for (op, l, s, _) in fft_failing_shapes() {
-            for shrink in [0, 64, 1024] {
-                let (l, s) = match op {
-                    "cyclic" => (l, s - shrink),
-                    _ => (l - shrink, s.saturating_sub(shrink)),
-                };
-                let (wrong, missed, inexact) = (0..TEST_CNT)
-                    .into_par_iter()
-                    .map(|seed| {
-                        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-                        let kind = seed as usize % crate::tests::FFT_WORST_KINDS;
-                        let (raw_wrong, rounding, exact) = fft_check_case(op, l, s, kind, &mut rng);
-                        let missed = raw_wrong && !rounding.fold_failed;
-                        (raw_wrong as usize, missed as usize, !exact as usize)
-                    })
-                    .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
-                assert_eq!(
-                    (missed, inexact),
-                    (0, 0),
-                    "{op} ({l}, {s}): {wrong} wrong raw results"
-                );
-            }
         }
     }
 }
@@ -5281,16 +4791,16 @@ fn sqr_mod_bnm1_ref(a: &[u64], m: usize) -> Vec<u64> {
 }
 
 #[test]
-fn test_bnm1_size_is_an_fft_size() {
+fn test_bnm1_size_is_a_cyclic_size() {
     let mut last = 0;
-    for t in 1..=5000 {
+    for t in (1..=5000).chain(14_300..=14_400) {
         let m = bnm1_size(t);
         assert!(m >= t, "bnm1_size({t}) = {m}");
-        assert_eq!(
-            find_fft_size(4 * m),
-            4 * m,
-            "4 bnm1_size({t}) is not an FFT size"
-        );
+        if m <= FFT_BNM1_16BIT_CUTOFF {
+            assert!(bnm1_fft_can(m), "bnm1_size({t}) = {m} is not an FFT cyclic size");
+        } else {
+            assert!(bnm1_ntt_can(m), "bnm1_size({t}) = {m} is not an NTT cyclic size");
+        }
         assert_eq!(bnm1_size(m), m, "bnm1_size is not idempotent at {m}");
         assert!(m >= last, "bnm1_size not monotone at {t}");
         last = m;
@@ -5337,7 +4847,7 @@ fn test_sqr_mod_bnm1_matches_folded_square() {
 #[test]
 fn test_sqr_mod_bnm1_non_fft_modulus_and_zero() {
     let m = (1..1000)
-        .find(|&m| m > k::mul::fft_sqr() && bnm1_size(m) != m)
+        .find(|&m| m > k::mul::bnm1_floor() && bnm1_size(m) != m)
         .unwrap();
     for len in [1, m / 2, m] {
         let a = rand_nonzero_vec(len, 0xb_9000 + len as u64);
@@ -5361,8 +4871,8 @@ fn test_sqr_mod_bnm1_large_against_full_square() {
         bound,
         "the bound must be a cyclic FFT size"
     );
-    assert!(bnm1_fft(bound, bound));
-    assert!(!bnm1_fft(bound, bnm1_size(bound + 1)));
+    assert_eq!(bnm1_pick(bound, bound), Bnm1Pick::CyclicFft);
+    assert_eq!(bnm1_pick(bound, bnm1_size(bound + 1)), Bnm1Pick::CyclicNtt);
     for (len, m) in [
         (4096usize, bnm1_size(4097)),
         (bound - 1, bound),
@@ -5391,13 +4901,53 @@ fn test_sqr_mod_bnm1_large_against_full_square() {
 // the plain entries) and under the one they give a pool they were tuned at, which is the only
 // one the pool's fields are read on: a random `ntt.threads` is rarely this pool's width.
 #[cfg(feature = "tune")]
+pub(super) fn fft_random_knob_check(rng: &mut rand::rngs::StdRng) {
+    use crate::utils::{FftKnobs, FFT_NEVER};
+    use rand::Rng;
+    let live = FftKnobs::read();
+    let width = rayon::current_num_threads().max(2);
+    let tuned = FftKnobs { enabled: true, ..live }.at(width);
+    let expect_from = (live.par_fft_from < FFT_NEVER).then_some(live.par_fft_from);
+    assert_eq!(tuned.par_fft_from(), expect_from, "fft.par_fft_from matches crate tuning");
+    for (l, s) in [(1usize, 1usize), (rng.gen_range(2..=40), 3), (rng.gen_range(40..=300), rng.gen_range(1..=300))] {
+        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(s, rng.gen()));
+        let want = mul_ref_parts(&a, &b);
+        let mut out = vec![0; l + s - 1];
+        let c = fft_entry_dyn(&a, &b, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_entry_dyn {l}x{s}"));
+        let c = fft_entry_dyn_at(&a, &b, &mut out, &tuned);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_entry_dyn {l}x{s}, tuned"));
+        let c = fft_entry_static::<1024>(&a, &b, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_entry_static {l}x{s}"));
+        let want = sqr_ref_parts(&a);
+        let mut out = vec![0; 2 * l - 1];
+        let c = fft_sqr_entry_dyn(&a, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_sqr_entry_dyn {l}"));
+        let c = fft_sqr_entry_static::<1024>(&a, &mut out);
+        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_sqr_entry_static {l}"));
+    }
+    let n = rng.gen_range(4..=120);
+    let (long, short) = (rand_nonzero_vec(2 * n - 1, rng.gen()), rand_nonzero_vec(n, rng.gen()));
+    let (want, want_carry) = (mid_mul_ref(&long, &short), mid_mul_school_carry(&long, &short));
+    let mut out = vec![0; n];
+    let c = fft_mid_mul_dyn_at(&long, &short, &mut out, &tuned);
+    assert_approx_mid_result(&out, c, &want, want_carry, &format!("fft_mid_mul_dyn {n}"));
+    let m = bnm1_size(rng.gen_range(1..=200));
+    let a = rand_nonzero_vec(rng.gen_range(1..=m), rng.gen());
+    let mut out = vec![0; m];
+    fft_sqr_mod_bnm1_dyn_at(&a, &mut out, &tuned);
+    assert_eq!(out, sqr_mod_bnm1_ref(&a, m), "fft_sqr_mod_bnm1_dyn m={m}");
+}
+
+#[cfg(feature = "tune")]
 pub(super) fn ntt_random_knob_check(rng: &mut rand::rngs::StdRng) {
-    use crate::utils::NttKnobs;
+    use crate::utils::{NttKnobs, NTT_NEVER};
     use rand::Rng;
     let live = NttKnobs::read();
     let width = rayon::current_num_threads().max(2);
     let tuned = NttKnobs { threads: width, ..live }.at(width);
-    assert_eq!(tuned.pool_from(), Some(live.pool_from), "the section's floor is the crate's, unclamped");
+    let expect_from = ((live.pool_from as u64) < NTT_NEVER).then_some(live.pool_from);
+    assert_eq!(tuned.pool_from(), expect_from, "the section's floor is the crate's, unclamped");
     for (l, s) in [(1usize, 1usize), (rng.gen_range(2..=40), 3), (rng.gen_range(40..=400), rng.gen_range(1..=400)), (700, 650)] {
         let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(s, rng.gen()));
         let want = mul_ref_parts(&a, &b);

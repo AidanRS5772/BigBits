@@ -6,18 +6,17 @@
 
 use crate::tuning::resolve::Value;
 use crate::tuning::tuner::design::{Design, UNSEEN};
-use crate::tuning::tuner::fit::{fit_named, Fit};
-use crate::tuning::tuner::measure::{dump, less_harness, pad, time_fit, verbose, Level, PadBuf, Probe};
-use crate::tuning::tuner::out::{push_fit as push, Tuned};
+use crate::tuning::tuner::measure::{less_harness, pad, time_fit, Level, PadBuf, Probe};
+use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::{cutoff_sweep, geo_to, keep, lost};
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::tuning::{install, prepare};
 use crate::utils::div::{
-    div_dyn, div_prepared_dyn, div_rem_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_can, dyn_div_has_choice, dyn_div_pick_at,
-    dyn_div_small, rcp_prepared_dyn, use_bz_for_top_block, use_bz_for_top_block_at, DivAlg, DivEq, DivKnobs, RcpAlg, BZ_TOP_FORCE, DIV_SMALL_PICKS,
-    DIV_WAYS,
+    bz_top_pick_at, div_dyn, div_prepared_dyn, div_rem_dyn, div_rem_prepared_dyn,
+    division_preflight, dyn_div_can, dyn_div_has_choice, dyn_div_pick_at, dyn_div_small,
+    rcp_prepared_dyn, use_bz_for_top_block, use_bz_for_top_block_at, BzTopKnobs, DivAlg, DivKnobs,
+    RcpAlg, BZ_TOP_FORCE, DIV_SMALL_PICKS, DIV_WAYS,
 };
-use crate::utils::mul::MulEq;
 use std::hint::black_box;
 use std::sync::atomic::Ordering;
 
@@ -95,11 +94,9 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     crate::tuning::restore(&saved);
     keep("div", &mut out, t);
 
-    // Knuth's and BZ's equations, which BZ's top block reads wherever BZ runs: the tables, timed
-    // after, run BZ under them.
-    let (timings, noise) = division_timings(level, false);
-    let (tuned, _) = fit_equations(&timings, noise);
-    out.extend(tuned);
+    // Static BZ's top-block scale, swept from forced dynamic BZ top-block timings.
+    // (Dynamic BZ's top block is now chosen by `bz_top_pick.net`.)
+    let (timings, _) = division_timings(level, false);
     out.extend(top_block_scale(&timings, level.eps()));
     crate::tuning::restore(&saved);
     out
@@ -257,83 +254,6 @@ fn alg_index(a: DivAlg) -> usize {
     DIV_ALGS.iter().position(|x| *x == a).expect("one of the three")
 }
 
-// The knobs each equation's fit sets, in its constants' order.
-const KNUTH: [&str; 4] = ["knuth_ns_qd", "knuth_ns_q", "knuth_ns_d", "knuth_ns_shift"];
-const BZ: [&str; 2] = ["bz_ns_block", "bz_ns_top"];
-
-/// Knuth's and BZ's equations fitted to a set of timings, as tuned values and as the equations:
-/// Knuth on both entries' timings, BZ from its two forced top-block modes, every shape (BZ's top
-/// block reads them wherever BZ runs, a table's pick of it included).
-pub(crate) fn fit_equations(t: &[DivTiming], noise: f64) -> (Vec<Tuned>, DivEq) {
-    let (mul, kara) = (MulEq::read(), crate::tuning::k::mul::kara());
-    let mut eq = DivEq::read();
-    let mut out = Vec::new();
-    // Where a fit's largest residual is; `rows` are the timings its rows came from.
-    fn worst_at(f: &Fit, rows: &[&DivTiming]) -> String {
-        f.worst.map_or(String::new(), |(i, _)| format!("; worst at q {} d {}{}", rows[i].q, rows[i].d, if rows[i].rem { " with remainder" } else { "" }))
-    }
-    let fit = |name: &str, keys: &[&'static str], x: &[Vec<f64>], y: &[f64], rows: &[&DivTiming]| -> Fit {
-        let held: Vec<bool> = rows.iter().map(|r| r.held).collect();
-        fit_named(name, keys, x, y, &vec![0.0; y.len()], &held, Some(noise))
-    };
-
-    let rows: Vec<&DivTiming> = t.iter().filter(|x| x.ns[0].is_finite()).collect();
-    let (x, y): (Vec<Vec<f64>>, Vec<f64>) = rows.iter().map(|x| (vec![(x.q * x.d) as f64, x.q as f64, x.d as f64, 1.0], x.ns[0])).unzip();
-    let f = fit("div Knuth (forced, both entries): a q d + b q + c d + e", &KNUTH, &x, &y, &rows);
-    eq.knuth.copy_from_slice(&f.beta);
-    let at = worst_at(&f, &rows);
-    push(&mut out, &KNUTH, &f, f.evidence_with(false) + &at + " (Knuth forced, both entries, every shape: its equation prices BZ's Knuth top block and leaves; a q d + b q + c d + e)");
-
-    // BZ over Knuth's equation just fitted, with the top block forced each way so the fit doesn't
-    // depend on the rule it feeds: a (blocks (P + L) + padded top) + b Knuth(top, d). A Knuth top
-    // over no whole block is Knuth alone and is left out.
-    let unit = DivEq { bz: [1.0, 1.0], ..eq };
-    let (mut x, mut y, mut shapes) = (Vec::new(), Vec::new(), Vec::new());
-    for r in t.iter().filter(|r| r.d > eq.bz_leaf) {
-        let (blocks, top) = ((r.q - 1) / r.d, (r.q - 1) % r.d + 1);
-        let (products, leaves) = unit.bz_block_parts(r.d, &mul, kara);
-        let whole = blocks as f64 * (products + leaves);
-        if r.bz_top[0].is_finite() {
-            x.push(vec![whole + unit.bz_padded_top_ns(top, r.d, &mul, kara), 0.0]);
-            y.push(r.bz_top[0]);
-            shapes.push((r, "padded", unit.bz_leaves_ns(r.d)));
-        }
-        if r.bz_top[1].is_finite() && blocks > 0 {
-            x.push(vec![whole, unit.knuth_ns(top, r.d)]);
-            y.push(r.bz_top[1]);
-            shapes.push((r, "knuth", 0.0));
-        }
-    }
-    let of: Vec<&DivTiming> = shapes.iter().map(|s| s.0).collect();
-    let f = fit("div BZ (forced, top block padded and Knuth, both entries): a (blocks + padded top) + b Knuth top", &BZ, &x, &y, &of);
-    eq.bz.copy_from_slice(&f.beta);
-    let at = worst_at(&f, &of);
-    if verbose() {
-        // BIGBITS_TUNE_VERBOSE: every BZ row, measured and fitted. knuth / knuth_eq is how fast the
-        // machine ran when the row was timed.
-        let start = DivEq { bz: [1.0, 1.0], ..DivEq::read() };
-        let mut text = String::from("rem\tq\td\ttop\tmeasured\tfitted\tblocks_and_top\tknuth_top\ttop_leaves\tknuth\tknuth_eq\tstart_blocks\tstart_knuth_top\n");
-        for (((r, mode, leaves), row), ns) in shapes.iter().zip(&x).zip(&y) {
-            let fitted: f64 = row.iter().zip(&f.beta).map(|(a, b)| a * b).sum();
-            let (blocks, top) = ((r.q - 1) / r.d, (r.q - 1) % r.d + 1);
-            let (products, block_leaves) = start.bz_block_parts(r.d, &mul, kara);
-            let whole = blocks as f64 * (products + block_leaves);
-            let (s0, s1) = if *mode == "padded" { (whole + start.bz_padded_top_ns(top, r.d, &mul, kara), 0.0) } else { (whole, start.knuth_ns(top, r.d)) };
-            text += &format!("{}\t{}\t{}\t{mode}\t{ns:.1}\t{fitted:.1}\t{:.1}\t{:.1}\t{leaves:.1}\t{:.1}\t{:.1}\t{s0:.1}\t{s1:.1}\n", r.rem as u8, r.q, r.d, row[0], row[1], r.ns[0], start.knuth_ns(r.q, r.d));
-        }
-        dump("bz_fit.tsv", &text);
-    }
-    push(
-        &mut out,
-        &BZ,
-        &f,
-        f.evidence_with(true)
-            + &at
-            + " (BZ forced with its top block padded and Knuth, both entries, divisors past the leaf; a (blocks (P + L) + [padded] padded top by its quotient's significant pieces) + b [Knuth top] Knuth(top, d))",
-    );
-    (out, eq)
-}
-
 // A small-division table's rows: eight divisor widths at a time, over quotient widths. It ends
 // with the first eight rows that are the equations' throughout.
 struct SmallSpec {
@@ -428,9 +348,8 @@ pub fn small_table(level: Level, rem: bool) -> (Vec<u32>, String) {
 /// `cargo tune division`: every forced algorithm and the entries on shapes no tune takes, written
 /// to `out`; for each entry, on the half held out, the time lost against the best forced
 /// algorithm by the network's picks (on the shapes the tables leave it) and by the entry; and
-/// BZ's top block, padded or Knuth, by its equations and by the static cutoff rule. With `refit`
-/// Knuth's and BZ's equations are fitted now to the other half.
-pub fn division(level: Level, out: &std::path::Path, refit: bool) -> std::io::Result<()> {
+/// BZ's top block, padded or Knuth, by its network (`bz_top_pick.net`) and by the static cutoff rule.
+pub fn division(level: Level, out: &std::path::Path, _refit: bool) -> std::io::Result<()> {
     let (all, noise) = division_timings(level, true);
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
@@ -444,19 +363,8 @@ pub fn division(level: Level, out: &std::path::Path, refit: bool) -> std::io::Re
     }
     std::fs::write(out, text)?;
     println!("dynamic division ({}), {} shapes written to {}; their two passes differ {:.1}%", level.name(), all.len(), out.display(), 100.0 * noise);
-    let (mul, kara) = (MulEq::read(), crate::tuning::k::mul::kara());
     let (small, kn) = ([crate::tuning::k::div::dyn_small(), crate::tuning::k::div::dyn_rem_small()], DivKnobs::read());
-    let eq = if refit {
-        let fitted: Vec<DivTiming> = all.iter().filter(|x| !x.held).map(|x| DivTiming { held: false, ..*x }).collect();
-        let (tuned, eq) = fit_equations(&fitted, noise);
-        // Each equation's evidence once.
-        for x in tuned.iter().filter(|x| [KNUTH[0], BZ[0]].contains(&x.key)) {
-            println!("  div.{} = {}   # {}", x.key, x.value.text(), x.evidence);
-        }
-        eq
-    } else {
-        DivEq::read()
-    };
+    let bz_kn = BzTopKnobs::read();
     let t: Vec<DivTiming> = all.into_iter().filter(|x| x.held).collect();
     for rem in [false, true] {
         let rows: Vec<&DivTiming> = t.iter().filter(|x| x.rem == rem).collect();
@@ -465,8 +373,6 @@ pub fn division(level: Level, out: &std::path::Path, refit: bool) -> std::io::Re
         let auto = (v.iter().sum::<f64>() / v.len() as f64, v.iter().cloned().fold(f64::MIN, f64::max));
         let wins: Vec<usize> = (0..3).map(|i| rows.iter().filter(|x| x.ns[i] == best(x)).count()).collect();
         println!("  {} ({} shapes; fastest: Knuth {}, BZ {}, NR {}):", if rem { "div_rem_dyn" } else { "div_dyn" }, rows.len(), wins[0], wins[1], wins[2]);
-        // The network's picks where it decides (not where the entry's table does), with what each
-        // loses.
         let mut worst: Vec<(f64, &DivTiming, DivAlg)> = rows
             .iter()
             .filter(|x| dyn_div_small(small[x.rem as usize], x.q, x.d, kn.bz_leaf).is_none())
@@ -483,16 +389,18 @@ pub fn division(level: Level, out: &std::path::Path, refit: bool) -> std::io::Re
             println!("      q {} d {}: picks {:?}, {:.0}% over; ns Knuth {:.0} BZ {:.0} NR {:.0}", x.q, x.d, pick, 100.0 * loss, x.ns[0], x.ns[1], x.ns[2]);
         }
     }
-    // BZ's own top-block choice where both were timed: the equations' and static BZ's cutoff rule.
     let both: Vec<&DivTiming> = t.iter().filter(|x| x.bz_top.iter().all(|v| v.is_finite())).collect();
     let stat = |padded: &dyn Fn(&DivTiming) -> bool| {
         let v: Vec<f64> = both.iter().map(|x| x.bz_top[if padded(x) { 0 } else { 1 }] / x.bz_top[0].min(x.bz_top[1]) - 1.0).collect();
         (v.iter().sum::<f64>() / v.len().max(1) as f64, v.iter().cloned().fold(0.0, f64::max))
     };
     let top = |x: &DivTiming| (x.q - 1) % x.d + 1;
-    let (new, old) = (stat(&|x| eq.bz_top_padded(x.d, top(x), &mul, kara)), stat(&|x| use_bz_for_top_block(x.d, top(x))));
+    let (new, old) = (
+        stat(&|x| bz_top_pick_at(x.d, top(x), &bz_kn, crate::utils::pool_width)),
+        stat(&|x| use_bz_for_top_block(x.d, top(x))),
+    );
     println!("  BZ's top block, padded or Knuth ({} shapes with both timed):", both.len());
-    println!("    the fitted equations: mean {:.2}%, worst {:.1}%", 100.0 * new.0, 100.0 * new.1);
+    println!("    bz_top_pick.net:      mean {:.2}%, worst {:.1}%", 100.0 * new.0, 100.0 * new.1);
     println!("    the cutoff rule:      mean {:.2}%, worst {:.1}%", 100.0 * old.0, 100.0 * old.1);
     Ok(())
 }

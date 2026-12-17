@@ -1,6 +1,7 @@
 #!/bin/bash
 # A pick network's measurements that want the machine to itself, as unattended steps
-# (docs/nn_dispatch.md, "The end batch"). STACK is `series`, `batch`, `div` or `rect`. From the repository's
+# (docs/nn_dispatch.md, "The end batch"). STACK is `mul`, `mul-static`, `mid`, `mid-static`,
+# `bnm1`, `batch`, `batch-static`, `bz-top`, `div`, `rect` or `series`. From the repository's
 # root, on mains power with nothing else running (no other session building or benchmarking):
 #
 #   scripts/net_batch.sh STACK collect   time every shape of the thorough range, once, into
@@ -26,6 +27,55 @@ cd "$(dirname "$0")/.."
 stack=${1:-}
 step=${2:-}
 case "$stack" in
+mul)
+    cmd=mul
+    section=mul_pick
+    base=HEAD
+    own=mul
+    callers="batch div sqrt series trans"
+    ;;
+mul-static)
+    cmd=mul-static
+    section=mul_static_pick
+    base=HEAD
+    own=mul
+    callers="batch div sqrt"
+    ;;
+mid)
+    cmd=mid
+    section=mid_pick
+    base=HEAD
+    own=mul
+    callers="div sqrt"
+    ;;
+mid-static)
+    cmd=mid-static
+    section=mid_static_pick
+    base=HEAD
+    own=mul
+    callers="div"
+    ;;
+bnm1)
+    cmd=bnm1
+    section=bnm1_pick
+    base=HEAD
+    own=mul
+    callers="sqrt"
+    ;;
+batch-static)
+    cmd=batch-static
+    section=batch_static_pick
+    base=HEAD
+    own=batch
+    callers="series"
+    ;;
+bz-top)
+    cmd=bz-top
+    section=bz_top_pick
+    base=HEAD
+    own=div
+    callers="sqrt series"
+    ;;
 series)
     cmd=series
     section=series

@@ -357,6 +357,8 @@ pub fn items() -> Vec<Item> {
     batch_items(&mut v);
     // And after them, on another: the NTT's entries.
     ntt_items(&mut v);
+    // And after them, on another: the FFT's entries (plus Toom-3).
+    fft_items(&mut v);
     v
 }
 
@@ -523,6 +525,78 @@ fn ntt_items(v: &mut Vec<Item>) {
             let [x, y, z] = &mut outs;
             let signs = ntt_batch_mul_dyn([&a, &b], &forms, [x, y, z]);
             if hs { h(&[&outs[0], &outs[1], &outs[2]]) } else { black_box(signs[0] as u64) }
+        }));
+    }
+    #[cfg(feature = "gpu")]
+    {
+        for n in [16384usize, 32768] {
+            let (a, b) = (r.vec(n), r.vec(n));
+            let mut out = vec![0; 2 * n];
+            v.push(item("ntt", format!("ntt_entry_dyn {n}x{n}"), move |hs| {
+                let t = ntt_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
+                if hs { h(&[&out, &[t]]) } else { black_box(t) }
+            }));
+        }
+    }
+}
+
+// The FFT entries every caller reaches, at sizes across serial and parallel thresholds: products,
+// squares, middle products, cyclic squares, batches, and Toom-3.
+fn fft_items(v: &mut Vec<Item>) {
+    let mut r = Rng(0x736f_6d65_7073_6575);
+    for n in [300usize, 1500, 4000, 8000] {
+        let (a, b) = (r.vec(n), r.vec(n));
+        let mut out = vec![0; 2 * n];
+        v.push(item("fft", format!("fft_entry_dyn {n}x{n}"), move |hs| {
+            let t = fft_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
+            if hs { h(&[&out, &[t]]) } else { black_box(t) }
+        }));
+        let a2 = r.vec(n);
+        let mut out2 = vec![0; 2 * n];
+        v.push(item("fft", format!("fft_sqr_entry_dyn {n}"), move |hs| {
+            let t = fft_sqr_entry_dyn(&a2, &mut out2[..2 * n - 1]);
+            if hs { h(&[&out2, &[t]]) } else { black_box(t) }
+        }));
+    }
+    for n in [700usize, 3000] {
+        let (long, short) = (r.vec(2 * n - 1), r.vec(n));
+        let mut out = vec![0; n];
+        v.push(item("fft", format!("fft_mid_mul_dyn {n}"), move |hs| {
+            let (x, y) = fft_mid_mul_dyn(&long, &short, &mut out);
+            if hs { h(&[&out, &[x, y]]) } else { black_box(x ^ y) }
+        }));
+        let m = bnm1_size(n);
+        let a = r.vec(m);
+        let mut out_c = vec![0; m];
+        v.push(item("fft", format!("fft_sqr_mod_bnm1_dyn {m}"), move |hs| {
+            fft_sqr_mod_bnm1_dyn(&a, &mut out_c);
+            if hs { h(&[&out_c]) } else { black_box(out_c[0]) }
+        }));
+        let (a, b) = (r.vec(n), r.vec(n));
+        let forms = [
+            Form::<2>::zero().with::<0, 0>(Coef::ONE),
+            Form::zero().with::<0, 1>(Coef::ONE),
+            Form::zero().with::<1, 1>(Coef::ONE),
+        ];
+        let mut outs: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0; 2 * n]);
+        v.push(item("fft", format!("fft_batch_mul triple {n}"), move |hs| {
+            let [x, y, z] = &mut outs;
+            let signs = fft_batch_mul([&a, &b], &forms, [x, y, z]);
+            if hs { h(&[&outs[0], &outs[1], &outs[2]]) } else { black_box(signs[0] as u64) }
+        }));
+    }
+    for n in [120usize, 400] {
+        let (a, b) = (r.vec(n), r.vec(n));
+        let mut out = vec![0; 2 * n];
+        v.push(item("mul", format!("toom_3_entry_dyn {n}x{n}"), move |hs| {
+            let t = toom_3_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
+            if hs { h(&[&out, &[t]]) } else { black_box(t) }
+        }));
+        let a2 = r.vec(n);
+        let mut out2 = vec![0; 2 * n];
+        v.push(item("mul", format!("toom_3_sqr_entry_dyn {n}"), move |hs| {
+            let t = toom_3_sqr_entry_dyn(&a2, &mut out2[..2 * n - 1]);
+            if hs { h(&[&out2, &[t]]) } else { black_box(t) }
         }));
     }
 }

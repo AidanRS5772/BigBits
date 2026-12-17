@@ -1,0 +1,1441 @@
+//! `cargo-bigbits`: user-facing tuning driver for projects depending on `big_bits`
+//! (docs/tuning_system.md, "Phase 3").
+//!
+//! Uses `std` alone, has no `required-features`, and measures nothing itself: it discovers the
+//! project's own `big_bits` dependency via `cargo metadata`, generates a small harness crate under
+//! `<target_dir>/bigbits-tune/` with `features = ["tune", ...]` and the project's
+//! `[profile.release]` and `Cargo.lock`, and runs `big_bits::tuning::cli()` from the project's
+//! directory so the project's `rustflags` and `.cargo/config.toml` apply.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_TUNING_FILE: &str = "bigbits-tuning.toml";
+
+const USAGE: &str = "usage: cargo bigbits [DRIVER OPTIONS] <COMMAND> [COMMAND ARGS...]
+
+Tune `big_bits` performance cutoffs and neural-network dispatchers for this machine.
+
+Commands:
+  init [--file FILE]       Configure BIGBITS_TUNING in .cargo/config.toml
+                           (default: bigbits-tuning.toml, relative = true)
+  tune [SECTION ...] [...] Measure knobs for this machine and write the tuning file
+                           (defaults to BIGBITS_TUNING or bigbits-tuning.toml)
+  status [--file FILE]     Show resolved layers, active features, and section status
+  check [--file FILE] ...  Run the end-to-end check against the layers below
+  list [SECTION]           List knobs, kinds, and resolved values
+  dispatch | division | mul | mul-static | mid | mid-static | bnm1 |
+  batch | batch-static | bz-top | series | rect ...
+                           Forwarded directly to `big_bits::tuning::cli()`
+  help                     Show this help (`cargo bigbits tuner-help` shows all tuner flags)
+
+Driver options:
+  --allow-cross            Allow running even when the project target differs from the host
+  --target TRIPLE          Explicit target triple (checked against host unless --allow-cross)
+  --gpu                    Enable `big_bits/gpu` in the tuning harness
+  --no-gpu                 Disable `big_bits/gpu` even if enabled by the project
+  --fft-verify TIER        Override FFT verification tier: exact, 40, 80, 120, 160, 200
+  --features LIST          Extra comma-separated `big_bits` features for the harness
+  --manifest-path PATH     Path to the project's Cargo.toml
+  --offline                Run Cargo without accessing the network
+  --frozen                 Require Cargo.lock and cache are up to date
+  --locked                 Require Cargo.lock is up to date
+  -q, --quiet              Quiet harness compilation output
+  -v, --verbose            Print generated harness details and Cargo commands
+  -V, --version            Print version
+
+Typical workflow:
+  cargo add big_bits
+  cargo install big_bits
+  cargo bigbits tune       # or: cargo bigbits tune --level thorough
+  cargo bigbits init       # writes BIGBITS_TUNING to .cargo/config.toml
+  cargo build --release";
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    // Cargo invokes `cargo bigbits ...` as `cargo-bigbits bigbits ...`.
+    let args = match raw.first().map(String::as_str) {
+        Some("bigbits") => &raw[1..],
+        _ => &raw[..],
+    };
+    match run(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cargo bigbits: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct DriverOpts {
+    allow_cross: bool,
+    target: Option<String>,
+    gpu_override: Option<bool>,
+    fft_verify_override: Option<Option<u16>>, // Some(None) = exact, Some(Some(bits)) = fft-verify-bits
+    extra_features: Vec<String>,
+    manifest_path: Option<PathBuf>,
+    offline: bool,
+    frozen: bool,
+    locked: bool,
+    quiet: bool,
+    verbose: bool,
+    show_version: bool,
+    show_help: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<(DriverOpts, Vec<String>), String> {
+    let mut opts = DriverOpts::default();
+    let mut pass = Vec::new();
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if after_dd {
+            pass.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        match a {
+            "--allow-cross" => opts.allow_cross = true,
+            "--gpu" => opts.gpu_override = Some(true),
+            "--no-gpu" => opts.gpu_override = Some(false),
+            "--offline" => opts.offline = true,
+            "--frozen" => opts.frozen = true,
+            "--locked" => opts.locked = true,
+            "-q" | "--quiet" => opts.quiet = true,
+            "-v" | "--verbose" => opts.verbose = true,
+            "-V" | "--version" => opts.show_version = true,
+            "-h" | "--help" if pass.is_empty() => opts.show_help = true,
+            "--target" => {
+                let v = args.get(i + 1).ok_or("--target requires a target triple")?;
+                opts.target = Some(v.clone());
+                i += 1;
+            }
+            "--manifest-path" => {
+                let v = args.get(i + 1).ok_or("--manifest-path requires a path")?;
+                opts.manifest_path = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--fft-verify" => {
+                let v = args.get(i + 1).ok_or("--fft-verify requires one of: exact, 40, 80, 120, 160, 200")?;
+                opts.fft_verify_override = Some(parse_verify_tier(v)?);
+                i += 1;
+            }
+            "--features" => {
+                let v = args.get(i + 1).ok_or("--features requires a comma-separated list")?;
+                for feat in v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.extra_features.push(feat.to_string());
+                }
+                i += 1;
+            }
+            _ if a.starts_with("--target=") => opts.target = Some(a["--target=".len()..].to_string()),
+            _ if a.starts_with("--manifest-path=") => {
+                opts.manifest_path = Some(PathBuf::from(&a["--manifest-path=".len()..]));
+            }
+            _ if a.starts_with("--fft-verify=") => {
+                opts.fft_verify_override = Some(parse_verify_tier(&a["--fft-verify=".len()..])?);
+            }
+            _ if a.starts_with("--features=") => {
+                for feat in a["--features=".len()..].split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.extra_features.push(feat.to_string());
+                }
+            }
+            _ => pass.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    Ok((opts, pass))
+}
+
+fn parse_verify_tier(s: &str) -> Result<Option<u16>, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "exact" | "0" | "none" => Ok(None),
+        "40" => Ok(Some(40)),
+        "80" => Ok(Some(80)),
+        "120" => Ok(Some(120)),
+        "160" => Ok(Some(160)),
+        "200" => Ok(Some(200)),
+        _ => Err(format!("unknown --fft-verify tier `{s}` (expected exact, 40, 80, 120, 160, or 200)")),
+    }
+}
+
+fn run(args: &[String]) -> Result<ExitCode, String> {
+    let (opts, pass) = parse_args(args)?;
+    if opts.show_version {
+        println!("cargo-bigbits {VERSION}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.show_help || pass.is_empty() || pass[0] == "help" {
+        if pass.get(1).map(String::as_str) == Some("tuner") {
+            return run_harness(&opts, &["help".to_string()]);
+        }
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    match pass[0].as_str() {
+        "init" => cmd_init(&opts, &pass[1..]).map(|()| ExitCode::SUCCESS),
+        "tuner-help" => run_harness(&opts, &["help".to_string()]),
+        _ => run_harness(&opts, &pass),
+    }
+}
+
+fn cargo_bin() -> OsString {
+    env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
+}
+
+fn rustc_host_triple() -> Result<String, String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let out = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .map_err(|e| format!("failed to run `{}` -vV: {e}", Path::new(&rustc).display()))?;
+    if !out.status.success() {
+        return Err(format!("`rustc -vV` failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find_map(|l| l.strip_prefix("host:").map(|v| v.trim().to_string()))
+        .ok_or_else(|| "could not determine host target triple from `rustc -vV`".to_string())
+}
+
+fn run_metadata(opts: &DriverOpts, no_deps: bool) -> Result<json::Value, String> {
+    let mut cmd = Command::new(cargo_bin());
+    cmd.args(["metadata", "--format-version", "1"]);
+    if no_deps {
+        cmd.arg("--no-deps");
+    }
+    if let Some(m) = &opts.manifest_path {
+        cmd.arg("--manifest-path").arg(m);
+    }
+    if opts.offline {
+        cmd.arg("--offline");
+    }
+    if opts.frozen {
+        cmd.arg("--frozen");
+    }
+    if opts.locked {
+        cmd.arg("--locked");
+    }
+    let out = cmd.output().map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`cargo metadata` failed:\n{}", stderr.trim()));
+    }
+    let text = String::from_utf8(out.stdout).map_err(|e| format!("non-UTF-8 `cargo metadata` output: {e}"))?;
+    json::parse(&text).map_err(|e| format!("failed to parse `cargo metadata` JSON: {e}"))
+}
+
+// --- `cargo bigbits init` ---
+
+fn cmd_init(opts: &DriverOpts, args: &[String]) -> Result<(), String> {
+    let mut file_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: cargo bigbits init [--file FILE]\n\n\
+                     Adds `BIGBITS_TUNING = {{ value = FILE, relative = true }}` under `[env]` in\n\
+                     `.cargo/config.toml` at the workspace root (default FILE: `{DEFAULT_TUNING_FILE}`)."
+                );
+                return Ok(());
+            }
+            "--file" => {
+                let v = args.get(i + 1).ok_or("init: --file requires a path")?;
+                file_arg = Some(v.clone());
+                i += 2;
+            }
+            a if a.starts_with("--file=") => {
+                file_arg = Some(a["--file=".len()..].to_string());
+                i += 1;
+            }
+            other => return Err(format!("init: unknown argument `{other}` (expected `--file FILE`)")),
+        }
+    }
+
+    let meta = run_metadata(opts, true)?;
+    let ws_root = PathBuf::from(meta.get_str("workspace_root").ok_or("missing `workspace_root` in cargo metadata")?);
+
+    // Prefer `.cargo/config.toml`, unless legacy `.cargo/config` already exists alone.
+    let dot_cargo = ws_root.join(".cargo");
+    let config_toml = dot_cargo.join("config.toml");
+    let config_legacy = dot_cargo.join("config");
+    let config_path = if !config_toml.exists() && config_legacy.exists() {
+        config_legacy
+    } else {
+        config_toml
+    };
+
+    let desired = file_arg.as_deref().unwrap_or(DEFAULT_TUNING_FILE);
+    let explicit = file_arg.is_some();
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+
+    match upsert_env_config(&existing, desired, explicit) {
+        UpsertOutcome::AlreadySet(current) => {
+            println!("BIGBITS_TUNING is already configured in {} ({current})", config_path.display());
+            if !explicit {
+                println!("pass `--file <path>` to change it.");
+            }
+        }
+        UpsertOutcome::Updated(new_text) => {
+            fs::create_dir_all(&dot_cargo).map_err(|e| format!("failed to create {}: {e}", dot_cargo.display()))?;
+            fs::write(&config_path, new_text).map_err(|e| format!("failed to write {}: {e}", config_path.display()))?;
+            println!("configured BIGBITS_TUNING = \"{desired}\" in {}", config_path.display());
+            let tuning_path = if Path::new(desired).is_absolute() {
+                PathBuf::from(desired)
+            } else {
+                ws_root.join(desired)
+            };
+            println!("tip: tuning files are machine-specific; consider adding `{desired}` to .gitignore.");
+            if tuning_path.exists() {
+                println!("next: run `cargo build --release` to rebuild `big_bits` with your tuned values.");
+            } else {
+                println!("next: run `cargo bigbits tune` to measure this machine (builds without it use the target preset or defaults).");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UpsertOutcome {
+    AlreadySet(String),
+    Updated(String),
+}
+
+fn toml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn env_entry_line(file: &str) -> String {
+    let esc = toml_escape(file);
+    if Path::new(file).is_absolute() {
+        format!("BIGBITS_TUNING = \"{esc}\"")
+    } else {
+        format!("BIGBITS_TUNING = {{ value = \"{esc}\", relative = true }}")
+    }
+}
+
+/// Inserts or updates `BIGBITS_TUNING` under `[env]` in a `.cargo/config.toml` document while
+/// preserving existing sections, comments, and formatting.
+fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcome {
+    let entry_line = env_entry_line(file);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut cur_section = String::new();
+    let mut env_section_range: Option<(usize, usize)> = None; // (header_line, end_exclusive)
+    let mut existing_key: Option<(usize, String)> = None;
+    let mut env_subtable_range: Option<(usize, usize)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = strip_toml_comment(line).trim();
+        if let Some(hdr) = parse_table_header(trimmed) {
+            if let Some((start, end)) = env_section_range {
+                if end == lines.len() && start < idx {
+                    env_section_range = Some((start, idx));
+                }
+            }
+            if let Some((start, end)) = env_subtable_range {
+                if end == lines.len() && start < idx {
+                    env_subtable_range = Some((start, idx));
+                }
+            }
+            cur_section = hdr.to_string();
+            if hdr == "env" {
+                env_section_range = Some((idx, lines.len()));
+            } else if hdr == "env.BIGBITS_TUNING" {
+                env_subtable_range = Some((idx, lines.len()));
+            }
+            continue;
+        }
+        if let Some((key, val)) = split_kv(trimmed) {
+            let is_match = (cur_section == "env" && key == "BIGBITS_TUNING")
+                || (cur_section.is_empty() && key == "env.BIGBITS_TUNING");
+            if is_match {
+                existing_key = Some((idx, val.to_string()));
+            }
+        }
+    }
+
+    if let Some((idx, raw_val)) = existing_key {
+        if !force_update || raw_val.trim() == entry_line.split_once('=').unwrap().1.trim() {
+            return UpsertOutcome::AlreadySet(raw_val);
+        }
+        let mut out_lines: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+        out_lines[idx] = if cur_section_at(&lines, idx).is_empty() {
+            format!("env.{entry_line}")
+        } else {
+            entry_line
+        };
+        return UpsertOutcome::Updated(join_lines(&out_lines));
+    }
+
+    if let Some((start, end)) = env_subtable_range {
+        if !force_update {
+            return UpsertOutcome::AlreadySet("[env.BIGBITS_TUNING]".to_string());
+        }
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+        out_lines.extend(lines[..start].iter().map(|s| (*s).to_string()));
+        out_lines.push("[env]".to_string());
+        out_lines.push(entry_line);
+        out_lines.extend(lines[end..].iter().map(|s| (*s).to_string()));
+        return UpsertOutcome::Updated(join_lines(&out_lines));
+    }
+
+    if let Some((start, end)) = env_section_range {
+        // Insert before trailing blank lines at the end of `[env]`.
+        let mut insert_at = end;
+        while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+        out_lines.extend(lines[..insert_at].iter().map(|s| (*s).to_string()));
+        out_lines.push(entry_line);
+        out_lines.extend(lines[insert_at..].iter().map(|s| (*s).to_string()));
+        return UpsertOutcome::Updated(join_lines(&out_lines));
+    }
+
+    let mut out = text.to_string();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    out.push_str("[env]\n");
+    out.push_str(&entry_line);
+    out.push('\n');
+    UpsertOutcome::Updated(out)
+}
+
+fn cur_section_at(lines: &[&str], target_idx: usize) -> String {
+    let mut cur = String::new();
+    for line in &lines[..target_idx] {
+        if let Some(hdr) = parse_table_header(strip_toml_comment(line).trim()) {
+            cur = hdr.to_string();
+        }
+    }
+    cur
+}
+
+fn join_lines(lines: &[String]) -> String {
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut esc = false;
+    for (i, c) in line.char_indices() {
+        if in_double {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else if c == '"' {
+            in_double = true;
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn parse_table_header(trimmed: &str) -> Option<&str> {
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
+        return None;
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if !inner.is_empty() {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
+    let (k, v) = trimmed.split_once('=')?;
+    let k = k.trim();
+    let v = v.trim();
+    if k.is_empty() || k.starts_with('[') {
+        return None;
+    }
+    Some((k, v))
+}
+
+fn parse_toml_string(val: &str) -> Option<String> {
+    let v = val.trim();
+    if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+        let mut out = String::new();
+        let mut chars = v[1..v.len() - 1].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    if v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2 {
+        return Some(v[1..v.len() - 1].to_string());
+    }
+    None
+}
+
+// --- Cargo config inspection (target & BIGBITS_TUNING) ---
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct CargoConfigInfo {
+    build_target: Option<String>,
+    bigbits_tuning: Option<PathBuf>,
+}
+
+fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInfo {
+    let mut info = CargoConfigInfo::default();
+    let mut cur_section = String::new();
+    let mut subtable_val: Option<String> = None;
+    let mut subtable_rel = false;
+
+    for line in text.lines() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hdr) = parse_table_header(trimmed) {
+            if cur_section == "env.BIGBITS_TUNING" {
+                if let Some(v) = subtable_val.take() {
+                    info.bigbits_tuning = Some(resolve_config_path(&v, subtable_rel, config_base_dir));
+                }
+                subtable_rel = false;
+            }
+            cur_section = hdr.to_string();
+            continue;
+        }
+        let Some((key, val)) = split_kv(trimmed) else { continue };
+        if (cur_section == "build" && key == "target") || (cur_section.is_empty() && key == "build.target") {
+            if let Some(s) = parse_toml_string(val) {
+                info.build_target = Some(s);
+            }
+        } else if (cur_section == "env" && key == "BIGBITS_TUNING")
+            || (cur_section.is_empty() && key == "env.BIGBITS_TUNING")
+        {
+            if let Some(s) = parse_toml_string(val) {
+                info.bigbits_tuning = Some(PathBuf::from(s));
+            } else if val.starts_with('{') && val.ends_with('}') {
+                let (mut v, mut rel) = (None, false);
+                for part in split_inline_table(&val[1..val.len() - 1]) {
+                    if let Some((ik, iv)) = split_kv(part.trim()) {
+                        if ik == "value" {
+                            v = parse_toml_string(iv);
+                        } else if ik == "relative" {
+                            rel = iv.trim() == "true";
+                        }
+                    }
+                }
+                if let Some(s) = v {
+                    info.bigbits_tuning = Some(resolve_config_path(&s, rel, config_base_dir));
+                }
+            }
+        } else if cur_section == "env.BIGBITS_TUNING" {
+            if key == "value" {
+                subtable_val = parse_toml_string(val);
+            } else if key == "relative" {
+                subtable_rel = val.trim() == "true";
+            }
+        }
+    }
+    if cur_section == "env.BIGBITS_TUNING" {
+        if let Some(v) = subtable_val {
+            info.bigbits_tuning = Some(resolve_config_path(&v, subtable_rel, config_base_dir));
+        }
+    }
+    info
+}
+
+fn split_inline_table(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut esc = false;
+    for (i, c) in inner.char_indices() {
+        if in_double {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+        } else if c == '"' {
+            in_double = true;
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == ',' {
+            parts.push(&inner[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&inner[start..]);
+    parts
+}
+
+fn resolve_config_path(val: &str, relative: bool, base_dir: &Path) -> PathBuf {
+    let p = PathBuf::from(val);
+    if relative && !p.is_absolute() {
+        base_dir.join(p)
+    } else {
+        p
+    }
+}
+
+fn discover_cargo_config(start_dir: &Path) -> CargoConfigInfo {
+    let mut merged = CargoConfigInfo::default();
+    let mut dir = Some(start_dir);
+    while let Some(d) = dir {
+        for cand in [d.join(".cargo/config.toml"), d.join(".cargo/config")] {
+            if let Ok(text) = fs::read_to_string(&cand) {
+                let info = parse_cargo_config_toml(&text, d);
+                if merged.build_target.is_none() {
+                    merged.build_target = info.build_target;
+                }
+                if merged.bigbits_tuning.is_none() {
+                    merged.bigbits_tuning = info.bigbits_tuning;
+                }
+                break;
+            }
+        }
+        dir = d.parent();
+    }
+    merged
+}
+
+// --- Release profile extraction from project Cargo.toml ---
+
+/// Extracts `[profile.release]`, any `[profile.release.*]` subsections, and any custom base
+/// profile named via `inherits = "..."` from a workspace's `Cargo.toml`.
+fn extract_release_profiles(cargo_toml: &str) -> String {
+    // Parse top-level `[section]` blocks verbatim.
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_lines: Vec<&str> = Vec::new();
+
+    for line in cargo_toml.lines() {
+        let trimmed = strip_toml_comment(line).trim();
+        if let Some(hdr) = parse_table_header(trimmed) {
+            if let Some(name) = cur_name.take() {
+                sections.push((name, std::mem::take(&mut cur_lines)));
+            }
+            cur_name = Some(hdr.to_string());
+            cur_lines.push(line);
+        } else if cur_name.is_some() {
+            cur_lines.push(line);
+        }
+    }
+    if let Some(name) = cur_name {
+        sections.push((name, cur_lines));
+    }
+
+    let mut wanted: Vec<String> = vec!["release".to_string()];
+    let mut idx = 0;
+    while idx < wanted.len() {
+        let prof = wanted[idx].clone();
+        let target_hdr = format!("profile.{prof}");
+        for (hdr, lines) in &sections {
+            if hdr == &target_hdr {
+                for line in lines.iter().skip(1) {
+                    if let Some((k, v)) = split_kv(strip_toml_comment(line).trim()) {
+                        if k == "inherits" {
+                            if let Some(parent) = parse_toml_string(v) {
+                                if !matches!(parent.as_str(), "dev" | "release" | "test" | "bench")
+                                    && !wanted.contains(&parent)
+                                {
+                                    wanted.push(parent);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let mut out = String::new();
+    for (hdr, lines) in &sections {
+        let keep = wanted.iter().any(|p| {
+            let exact = format!("profile.{p}");
+            let prefix = format!("profile.{p}.");
+            hdr == &exact || hdr.starts_with(&prefix)
+        });
+        if keep {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            for l in lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+// --- Harness discovery, feature forwarding, and execution ---
+
+#[derive(Debug)]
+struct ProjectInfo {
+    workspace_root: PathBuf,
+    target_directory: PathBuf,
+    big_bits_dir: PathBuf,
+    big_bits_version: String,
+    project_features: Vec<String>,
+    local_patches: Vec<(String, String, PathBuf)>, // (git_url, crate_name, local_dir)
+}
+
+fn discover_project(opts: &DriverOpts) -> Result<ProjectInfo, String> {
+    let meta = run_metadata(opts, false)?;
+    let workspace_root = PathBuf::from(meta.get_str("workspace_root").ok_or("missing `workspace_root` in cargo metadata")?);
+    let target_directory = PathBuf::from(meta.get_str("target_directory").ok_or("missing `target_directory` in cargo metadata")?);
+    let packages = meta.get_array("packages").ok_or("missing `packages` in cargo metadata")?;
+
+    let mut bb_pkgs: Vec<&json::Value> = packages
+        .iter()
+        .filter(|p| p.get_str("name") == Some("big_bits"))
+        .collect();
+    if bb_pkgs.is_empty() {
+        return Err(
+            "this workspace does not depend on `big_bits` (run `cargo add big_bits` first, or invoke `cargo bigbits` from a project using `big_bits`)"
+                .to_string(),
+        );
+    }
+
+    let ws_members: Vec<&str> = meta
+        .get_array("workspace_members")
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let bb = if bb_pkgs.len() == 1 {
+        bb_pkgs.remove(0)
+    } else {
+        // Prefer a workspace member itself, then a direct dependency of a workspace member.
+        if let Some(pos) = bb_pkgs.iter().position(|p| p.get_str("id").is_some_and(|id| ws_members.contains(&id))) {
+            bb_pkgs.remove(pos)
+        } else {
+            let ids: Vec<String> = bb_pkgs
+                .iter()
+                .filter_map(|p| p.get_str("id").map(String::from))
+                .collect();
+            return Err(format!("multiple versions of `big_bits` found in dependency graph:\n  {}", ids.join("\n  ")));
+        }
+    };
+
+    let bb_id = bb.get_str("id").ok_or("missing `id` for `big_bits`")?;
+    let bb_version = bb.get_str("version").unwrap_or("0.0.0").to_string();
+    let bb_manifest = PathBuf::from(bb.get_str("manifest_path").ok_or("missing `manifest_path` for `big_bits`")?);
+    let big_bits_dir = bb_manifest
+        .parent()
+        .ok_or("invalid `manifest_path` for `big_bits`")?
+        .to_path_buf();
+
+    // Read resolved features enabled on `big_bits` by this project.
+    let mut project_features = Vec::new();
+    if let Some(nodes) = meta.get("resolve").and_then(|r| r.get_array("nodes")) {
+        if let Some(node) = nodes.iter().find(|n| n.get_str("id") == Some(bb_id)) {
+            if let Some(feats) = node.get_array("features") {
+                for f in feats.iter().filter_map(|v| v.as_str()) {
+                    project_features.push(f.to_string());
+                }
+            }
+        }
+    }
+
+    // Forward any local path `[patch]` on `bigbits-fft` or `bigbits-ntt` so patched checkouts work.
+    let mut local_patches = Vec::new();
+    for (dep_name, git_url) in [
+        ("bigbits-fft", "https://github.com/AidanRS5772/bigbits-fft"),
+        ("bigbits-ntt", "https://github.com/AidanRS5772/bigbits-ntt"),
+    ] {
+        if let Some(pkg) = packages
+            .iter()
+            .find(|p| p.get_str("name") == Some(dep_name) && p.get("source").is_some_and(json::Value::is_null))
+        {
+            if let Some(dir) = pkg.get_str("manifest_path").and_then(|p| Path::new(p).parent()) {
+                local_patches.push((git_url.to_string(), dep_name.to_string(), dir.to_path_buf()));
+            }
+        }
+    }
+
+    Ok(ProjectInfo {
+        workspace_root,
+        target_directory,
+        big_bits_dir,
+        big_bits_version: bb_version,
+        project_features,
+        local_patches,
+    })
+}
+
+fn resolve_harness_features(project_features: &[String], opts: &DriverOpts) -> Vec<String> {
+    let mut out: Vec<String> = vec!["tune".to_string()];
+    let mut push_unique = |f: String| {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    };
+
+    // GPU feature: follow project unless explicitly overridden.
+    let want_gpu = match opts.gpu_override {
+        Some(v) => v,
+        None => project_features.iter().any(|f| f == "gpu"),
+    };
+    if want_gpu {
+        push_unique("gpu".to_string());
+    }
+
+    // FFT verification tier: follow project unless overridden via --fft-verify.
+    match opts.fft_verify_override {
+        Some(None) => {}
+        Some(Some(bits)) => push_unique(format!("fft-verify-{bits}")),
+        None => {
+            for tier in ["fft-verify-40", "fft-verify-80", "fft-verify-120", "fft-verify-160", "fft-verify-200"] {
+                if project_features.iter().any(|f| f == tier) {
+                    push_unique(tier.to_string());
+                }
+            }
+        }
+    }
+
+    for f in &opts.extra_features {
+        if f != "_bench_internals" {
+            push_unique(f.clone());
+        }
+    }
+    out
+}
+
+fn is_timing_command(cmd: &str) -> bool {
+    !matches!(cmd, "list" | "status" | "help" | "--help" | "-h")
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name || a.starts_with(&format!("{name}=")))
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
+    let cmd_name = pass.first().map(String::as_str).unwrap_or("");
+    let info = discover_project(opts)?;
+    let cfg = discover_cargo_config(&info.workspace_root);
+
+    // Cross-compilation guard: refuse timing commands when target != host unless --allow-cross.
+    let host = rustc_host_triple()?;
+    let env_target = env::var("CARGO_BUILD_TARGET").ok().filter(|s| !s.is_empty());
+    let effective_target = opts.target.clone().or(env_target).or(cfg.build_target.clone());
+    if let Some(ref tgt) = effective_target {
+        if tgt != &host && is_timing_command(cmd_name) && !opts.allow_cross {
+            return Err(format!(
+                "refusing to run `{cmd_name}` for target `{tgt}` on host `{host}`: timings must be measured on the target machine.\n\
+                 Run `cargo bigbits {cmd_name}` on `{tgt}`, or pass `--allow-cross` to override."
+            ));
+        }
+    }
+
+    let features = resolve_harness_features(&info.project_features, opts);
+    let ws_cargo_toml = fs::read_to_string(info.workspace_root.join("Cargo.toml")).unwrap_or_default();
+    let release_profiles = extract_release_profiles(&ws_cargo_toml);
+
+    let harness_dir = info.target_directory.join("bigbits-tune");
+    let harness_manifest = harness_dir.join("Cargo.toml");
+    let harness_main = harness_dir.join("src/main.rs");
+    let harness_target = harness_dir.join("target");
+
+    let feats_toml = features
+        .iter()
+        .map(|f| format!("\"{}\"", toml_escape(f)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut manifest = format!(
+        "# Generated by `cargo bigbits` for big_bits v{}.\n\
+         # Safe to delete (`cargo clean` removes it).\n\
+         [package]\n\
+         name = \"bigbits-tune\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2021\"\n\
+         publish = false\n\n\
+         [workspace]\n\n\
+         [dependencies]\n\
+         big_bits = {{ path = \"{}\", default-features = false, features = [{feats_toml}] }}\n",
+        info.big_bits_version,
+        toml_escape(&info.big_bits_dir.display().to_string()),
+    );
+    for (git_url, dep_name, local_dir) in &info.local_patches {
+        manifest.push_str(&format!(
+            "\n[patch.\"{}\"]\n{dep_name} = {{ path = \"{}\" }}\n",
+            toml_escape(git_url),
+            toml_escape(&local_dir.display().to_string()),
+        ));
+    }
+    if !release_profiles.is_empty() {
+        manifest.push('\n');
+        manifest.push_str(&release_profiles);
+        manifest.push('\n');
+    }
+
+    let main_rs = "fn main() {\n    big_bits::tuning::cli();\n}\n";
+    let manifest_changed = write_if_changed(&harness_manifest, &manifest)?;
+    write_if_changed(&harness_main, main_rs)?;
+
+    // Seed the harness Cargo.lock from the project's Cargo.lock (when first created or when the
+    // project's lockfile changed) so dependency versions match the project verbatim.
+    let src_lock = info.workspace_root.join("Cargo.lock");
+    let dst_lock = harness_dir.join("Cargo.lock");
+    let stamp_path = harness_dir.join(".lock-stamp");
+    if let Ok(lock_bytes) = fs::read(&src_lock) {
+        let stamp = format!("{:016x}", fnv1a(&lock_bytes));
+        let prev = fs::read_to_string(&stamp_path).ok();
+        if !dst_lock.exists() || manifest_changed || prev.as_deref() != Some(stamp.as_str()) {
+            fs::write(&dst_lock, &lock_bytes).map_err(|e| format!("failed to copy Cargo.lock: {e}"))?;
+            let _ = fs::write(&stamp_path, &stamp);
+        }
+    }
+
+    // Effective BIGBITS_TUNING configured by env or `.cargo/config.toml`.
+    let env_tuning = env::var_os("BIGBITS_TUNING").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let configured_tuning = env_tuning.or(cfg.bigbits_tuning);
+
+    // Prepare forwarded CLI args. For `tune` when BIGBITS_TUNING is not configured yet and no
+    // explicit `--out` or `--write-preset` was passed, write directly to `<ws_root>/bigbits-tuning.toml`
+    // so a subsequent `cargo bigbits init` picks up the exact same file.
+    let mut forwarded = pass.to_vec();
+    let default_out = info.workspace_root.join(DEFAULT_TUNING_FILE);
+    let mut auto_out: Option<PathBuf> = None;
+    let watched_out = if cmd_name == "tune" && !has_flag(&forwarded, "--write-preset") {
+        if let Some(pos) = forwarded.iter().position(|a| a == "--out") {
+            forwarded.get(pos + 1).map(PathBuf::from)
+        } else if let Some(a) = forwarded.iter().find(|a| a.starts_with("--out=")) {
+            Some(PathBuf::from(&a["--out=".len()..]))
+        } else if let Some(ref p) = configured_tuning {
+            Some(p.clone())
+        } else {
+            forwarded.push("--out".to_string());
+            forwarded.push(default_out.display().to_string());
+            auto_out = Some(default_out.clone());
+            Some(default_out.clone())
+        }
+    } else {
+        None
+    };
+    let existed_before = watched_out.as_ref().is_some_and(|p| p.exists());
+
+    let mut cargo = Command::new(cargo_bin());
+    cargo
+        .current_dir(&info.workspace_root)
+        .env("BIGBITS_TUNE_HARNESS", "1")
+        .env("CARGO_TARGET_DIR", &harness_target)
+        .args(["run", "--release", "--manifest-path"])
+        .arg(&harness_manifest);
+    if opts.quiet {
+        cargo.arg("--quiet");
+    }
+    if opts.offline {
+        cargo.arg("--offline");
+    }
+    if opts.frozen {
+        cargo.arg("--frozen");
+    }
+    if opts.locked {
+        cargo.arg("--locked");
+    }
+    // If project sets a cross target for a non-timing command (like `list` or `status`), build the
+    // harness for the host so it can actually run unless the user explicitly passed `--target`.
+    if let Some(ref t) = opts.target {
+        cargo.arg("--target").arg(t);
+    } else if effective_target.as_deref().is_some_and(|t| t != host) && !is_timing_command(cmd_name) {
+        cargo.arg("--target").arg(&host);
+    }
+    cargo.arg("--").args(&forwarded);
+
+    if opts.verbose {
+        eprintln!("--- harness Cargo.toml ({}) ---\n{manifest}---", harness_manifest.display());
+        eprintln!("running: {cargo:?}");
+    }
+
+    let status = cargo
+        .status()
+        .map_err(|e| format!("failed to build/run tuning harness: {e}"))?;
+
+    if status.success() {
+        if let Some(out_path) = auto_out {
+            if out_path.exists() {
+                eprintln!(
+                    "note: wrote {}, but BIGBITS_TUNING is not configured yet.\n\
+                     note: run `cargo bigbits init` so `cargo build` picks it up.",
+                    out_path.display()
+                );
+            }
+        } else if cmd_name == "tune" && !existed_before {
+            if let Some(ref out_path) = watched_out {
+                if out_path.exists() && configured_tuning.is_some() {
+                    // If `big_bits` was built before the tuning file existed, its build script
+                    // had no `rerun-if-changed` on that path yet; clean `big_bits` so the next
+                    // `cargo build` re-runs `build.rs` with the newly created tuning file.
+                    let mut clean = Command::new(cargo_bin());
+                    clean
+                        .current_dir(&info.workspace_root)
+                        .args(["clean", "-p", "big_bits"]);
+                    if let Some(m) = &opts.manifest_path {
+                        clean.arg("--manifest-path").arg(m);
+                    }
+                    if opts.offline {
+                        clean.arg("--offline");
+                    }
+                    let _ = clean.output();
+                }
+            }
+        }
+        if cmd_name == "status"
+            && !has_flag(pass, "--file")
+            && configured_tuning.is_none()
+            && default_out.exists()
+        {
+            eprintln!(
+                "note: {} exists, but BIGBITS_TUNING is not configured; run `cargo bigbits init` so `cargo build` uses it.",
+                default_out.display()
+            );
+        }
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
+    }
+}
+
+// --- Minimal pure-`std` JSON parser for `cargo metadata --format-version 1` ---
+
+mod json {
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Value {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Value>),
+        Obj(BTreeMap<String, Value>),
+    }
+
+    impl Value {
+        pub fn is_null(&self) -> bool {
+            matches!(self, Value::Null)
+        }
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Value::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+        pub fn get(&self, key: &str) -> Option<&Value> {
+            match self {
+                Value::Obj(m) => m.get(key),
+                _ => None,
+            }
+        }
+        pub fn get_str(&self, key: &str) -> Option<&str> {
+            self.get(key).and_then(Value::as_str)
+        }
+        pub fn get_array(&self, key: &str) -> Option<&[Value]> {
+            match self.get(key) {
+                Some(Value::Arr(a)) => Some(a),
+                _ => None,
+            }
+        }
+    }
+
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+
+    pub fn parse(input: &str) -> Result<Value, String> {
+        let mut p = Parser { b: input.as_bytes(), i: 0 };
+        let v = p.value()?;
+        p.ws();
+        if p.i != p.b.len() {
+            return Err(format!("trailing bytes at offset {}", p.i));
+        }
+        Ok(v)
+    }
+
+    impl<'a> Parser<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn bump(&mut self) -> Result<u8, String> {
+            let c = self.peek().ok_or_else(|| format!("unexpected EOF at {}", self.i))?;
+            self.i += 1;
+            Ok(c)
+        }
+        fn expect(&mut self, lit: &[u8]) -> Result<(), String> {
+            if self.b[self.i..].starts_with(lit) {
+                self.i += lit.len();
+                Ok(())
+            } else {
+                Err(format!("expected {:?} at offset {}", String::from_utf8_lossy(lit), self.i))
+            }
+        }
+        fn value(&mut self) -> Result<Value, String> {
+            self.ws();
+            match self.peek() {
+                Some(b'n') => {
+                    self.expect(b"null")?;
+                    Ok(Value::Null)
+                }
+                Some(b't') => {
+                    self.expect(b"true")?;
+                    Ok(Value::Bool(true))
+                }
+                Some(b'f') => {
+                    self.expect(b"false")?;
+                    Ok(Value::Bool(false))
+                }
+                Some(b'"') => self.string().map(Value::Str),
+                Some(b'[') => self.array().map(Value::Arr),
+                Some(b'{') => self.object().map(Value::Obj),
+                Some(b'-' | b'0'..=b'9') => self.number().map(Value::Num),
+                Some(c) => Err(format!("unexpected byte {:?} at offset {}", c as char, self.i)),
+                None => Err("unexpected EOF".to_string()),
+            }
+        }
+        fn string(&mut self) -> Result<String, String> {
+            if self.bump()? != b'"' {
+                return Err(format!("expected '\"' at {}", self.i));
+            }
+            let mut out = String::new();
+            loop {
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
+                    self.i += 1;
+                }
+                let chunk = std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?;
+                out.push_str(chunk);
+                match self.bump()? {
+                    b'"' => return Ok(out),
+                    b'\\' => match self.bump()? {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u1 = self.hex4()?;
+                            if (0xD800..=0xDBFF).contains(&u1) {
+                                self.expect(b"\\u")?;
+                                let u2 = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return Err(format!("invalid UTF-16 surrogate pair at {}", self.i));
+                                }
+                                let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                out.push(char::from_u32(cp).ok_or("invalid Unicode scalar")?);
+                            } else {
+                                out.push(char::from_u32(u1 as u32).ok_or("invalid Unicode scalar")?);
+                            }
+                        }
+                        other => return Err(format!("invalid escape \\{} at {}", other as char, self.i)),
+                    },
+                    _ => unreachable!(),
+                }
+            }
+        }
+        fn hex4(&mut self) -> Result<u16, String> {
+            if self.i + 4 > self.b.len() {
+                return Err("truncated \\uXXXX escape".to_string());
+            }
+            let s = std::str::from_utf8(&self.b[self.i..self.i + 4]).map_err(|e| e.to_string())?;
+            self.i += 4;
+            u16::from_str_radix(s, 16).map_err(|_| format!("bad hex escape `{s}`"))
+        }
+        fn number(&mut self) -> Result<f64, String> {
+            let start = self.i;
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.i += 1;
+            }
+            if self.peek() == Some(b'.') {
+                self.i += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?;
+            s.parse::<f64>().map_err(|_| format!("invalid number `{s}`"))
+        }
+        fn array(&mut self) -> Result<Vec<Value>, String> {
+            self.bump()?; // '['
+            let mut out = Vec::new();
+            self.ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(out);
+            }
+            loop {
+                out.push(self.value()?);
+                self.ws();
+                match self.bump()? {
+                    b',' => continue,
+                    b']' => return Ok(out),
+                    c => return Err(format!("expected ',' or ']' in array, got {:?} at {}", c as char, self.i)),
+                }
+            }
+        }
+        fn object(&mut self) -> Result<BTreeMap<String, Value>, String> {
+            self.bump()?; // '{'
+            let mut map = BTreeMap::new();
+            self.ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(map);
+            }
+            loop {
+                self.ws();
+                let key = self.string()?;
+                self.ws();
+                if self.bump()? != b':' {
+                    return Err(format!("expected ':' after key `{key}` at {}", self.i));
+                }
+                let val = self.value()?;
+                map.insert(key, val);
+                self.ws();
+                match self.bump()? {
+                    b',' => continue,
+                    b'}' => return Ok(map),
+                    c => return Err(format!("expected ',' or '}}' in object, got {:?} at {}", c as char, self.i)),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_parser() {
+        let v = json::parse(r#"{"a": [1, -2.5, true, false, null, "hi\n\"\\u0041\u0042\uD83D\uDE00"], "b": {}}"#).unwrap();
+        let arr = v.get_array("a").unwrap();
+        assert_eq!(arr.len(), 6);
+        assert_eq!(arr[0], json::Value::Num(1.0));
+        assert_eq!(arr[1], json::Value::Num(-2.5));
+        assert_eq!(arr[2], json::Value::Bool(true));
+        assert_eq!(arr[3], json::Value::Bool(false));
+        assert!(arr[4].is_null());
+        assert_eq!(arr[5].as_str(), Some("hi\n\"\\u0041B\u{1F600}"));
+        assert!(v.get("b").unwrap().get("missing").is_none());
+    }
+
+    #[test]
+    fn test_upsert_env_config_cases() {
+        // Fresh empty file.
+        assert_eq!(
+            upsert_env_config("", "bigbits-tuning.toml", false),
+            UpsertOutcome::Updated("[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n".into())
+        );
+
+        // Existing other section, no [env].
+        let orig = "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n";
+        let UpsertOutcome::Updated(with_env) = upsert_env_config(orig, "bigbits-tuning.toml", false) else {
+            panic!("expected Updated");
+        };
+        assert!(with_env.contains("rustflags"));
+        assert!(with_env.contains("[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n"));
+
+        // Idempotent when already set without explicit --file.
+        assert!(matches!(upsert_env_config(&with_env, "bigbits-tuning.toml", false), UpsertOutcome::AlreadySet(_)));
+        // Protects existing custom path (like BigBits' presets/local.toml) when --file isn't forced.
+        let checkout = "[alias]\ntune = \"x\"\n\n[env]\nBIGBITS_TUNING = { value = \"presets/local.toml\", relative = true }\n";
+        assert!(matches!(upsert_env_config(checkout, "bigbits-tuning.toml", false), UpsertOutcome::AlreadySet(_)));
+        // Explicit --file updates in place.
+        let UpsertOutcome::Updated(changed) = upsert_env_config(checkout, "custom.toml", true) else {
+            panic!("expected Updated");
+        };
+        assert!(changed.contains("BIGBITS_TUNING = { value = \"custom.toml\", relative = true }"));
+        assert!(changed.contains("[alias]\ntune = \"x\""));
+
+        // Existing [env] with other variables keeps them and inserts before next section.
+        let mixed = "[env]\nFOO = \"bar\" # comment\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n";
+        let UpsertOutcome::Updated(inserted) = upsert_env_config(mixed, "bigbits-tuning.toml", false) else {
+            panic!("expected Updated");
+        };
+        let env_pos = inserted.find("[env]").unwrap();
+        let bb_pos = inserted.find("BIGBITS_TUNING").unwrap();
+        let tgt_pos = inserted.find("[target.").unwrap();
+        assert!(env_pos < bb_pos && bb_pos < tgt_pos, "{inserted}");
+    }
+
+    #[test]
+    fn test_parse_cargo_config_toml() {
+        let base = Path::new("/work/app");
+        let cfg = parse_cargo_config_toml(
+            "# comment\n[build]\ntarget = \"aarch64-unknown-none\" # embedded\n\n[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n",
+            base,
+        );
+        assert_eq!(cfg.build_target.as_deref(), Some("aarch64-unknown-none"));
+        assert_eq!(cfg.bigbits_tuning, Some(PathBuf::from("/work/app/bigbits-tuning.toml")));
+
+        let sub = parse_cargo_config_toml("[env.BIGBITS_TUNING]\nvalue = \"t/my.toml\"\nrelative = true\n", base);
+        assert_eq!(sub.bigbits_tuning, Some(PathBuf::from("/work/app/t/my.toml")));
+    }
+
+    #[test]
+    fn test_extract_release_profiles() {
+        let toml = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+
+[profile.dev]
+opt-level = 1
+
+[profile.custom-base]
+opt-level = 3
+
+[profile.release]
+inherits = \"custom-base\"
+lto = \"fat\"
+codegen-units = 1
+
+[profile.release.package.big_bits]
+opt-level = 3
+
+[dependencies]
+big_bits = \"0.1\"
+";
+        let got = extract_release_profiles(toml);
+        assert!(got.contains("[profile.custom-base]"), "{got}");
+        assert!(got.contains("[profile.release]"), "{got}");
+        assert!(got.contains("lto = \"fat\""), "{got}");
+        assert!(got.contains("[profile.release.package.big_bits]"), "{got}");
+        assert!(!got.contains("[profile.dev]"), "{got}");
+        assert!(!got.contains("[dependencies]"), "{got}");
+    }
+
+    #[test]
+    fn test_resolve_harness_features() {
+        let proj = vec!["default".into(), "std".into(), "gpu".into(), "fft-verify-120".into()];
+        let f = resolve_harness_features(&proj, &DriverOpts::default());
+        assert_eq!(f, vec!["tune", "gpu", "fft-verify-120"]);
+
+        let override_opts = DriverOpts {
+            gpu_override: Some(false),
+            fft_verify_override: Some(None),
+            extra_features: vec!["_bench_internals".into()],
+            ..Default::default()
+        };
+        assert_eq!(resolve_harness_features(&proj, &override_opts), vec!["tune"]);
+
+        let verify_opts = DriverOpts {
+            gpu_override: Some(true),
+            fft_verify_override: Some(Some(200)),
+            ..Default::default()
+        };
+        assert_eq!(resolve_harness_features(&[], &verify_opts), vec!["tune", "gpu", "fft-verify-200"]);
+    }
+
+    #[test]
+    fn test_parse_args_mixed_positions() {
+        let raw: Vec<String> = ["--offline", "tune", "fft", "--gpu", "--level", "quick", "--fft-verify=120"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (opts, pass) = parse_args(&raw).unwrap();
+        assert!(opts.offline);
+        assert_eq!(opts.gpu_override, Some(true));
+        assert_eq!(opts.fft_verify_override, Some(Some(120)));
+        assert_eq!(pass, vec!["tune", "fft", "--level", "quick"]);
+    }
+}

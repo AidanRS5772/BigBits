@@ -13,7 +13,8 @@ use crate::utils::sqrt::*;
 #[cfg(debug_assertions)]
 use crate::utils::static_scratch_poison;
 use crate::utils::trans::*;
-use crate::utils::{StaticScratch, NTT_ONE};
+use crate::utils::{StaticScratch, FFT_ONE, NTT_ONE};
+use bigbits_fft::{limb::SpectrumPlan as FftSpectrumPlan, Product as FftProduct};
 use bigbits_ntt::{Bound, Product, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -159,15 +160,16 @@ fn test_static_ntt_guards_hold_every_product() {
             let full = out_len + 1;
             for (la, lb) in [(full / 2, full - full / 2), (1, full - 1)] {
                 for t in ntt_tiers() {
-                    let tables = Product::table_len(la, lb, &t).unwrap();
-                    let aside = Product::SCRATCH_SLOPE / 2 * full + Product::SCRATCH_EXTRA;
+                    let (tables, lens_work) = Product::lens(la, lb, &t).unwrap();
+                    let aside = Product::SCRATCH_TURN_SLOPE / 2 * full + Product::SCRATCH_TURN_EXTRA;
                     let work = Product::new(la, lb, &t).unwrap().scratch_len();
+                    assert_eq!(lens_work, work, "N = {N}, {la} by {lb}: Product::lens matches scratch_len");
                     assert!(
                         work <= aside,
                         "N = {N}, {la} by {lb}: {work} limbs past {aside}"
                     );
                     assert!(
-                        tables + aside <= cap,
+                        tables + work <= cap && tables + aside <= cap,
                         "N = {N}, {la} by {lb}: {tables} + {aside} limbs against {cap}"
                     );
                 }
@@ -188,10 +190,8 @@ fn test_static_ntt_guards_hold_every_product() {
     run::<16600>();
 }
 
-// A static caller sets a spectrum aside before it has a plan, as half its tables' words
-// (ntt_spectrum_words): the crate's layout for its 30-bit primes, with no call of its own for it.
-// Against the plans themselves: every length to 4,100 and a spread past it, under the bounds a
-// middle product and a batch ask.
+// A static caller sizes its plan's tables and spectrum in one pass (`SpectrumPlan::lens32`),
+// matching `table_len32` and the built plan's `spectrum_len`.
 #[test]
 fn test_ntt_spectrum_words_are_the_plans() {
     let lens = (1..=4100).chain((1..=400).map(|i| 4100 + i * i * 7));
@@ -202,7 +202,7 @@ fn test_ntt_spectrum_words_are_the_plans() {
             Bound::Signed(128),
             NTT_BATCH_WIDEST,
         ] {
-            let Ok(tables) = SpectrumPlan::table_len32(len, bound) else {
+            let Ok((tables, words)) = SpectrumPlan::lens32(len, bound) else {
                 assert!(
                     SpectrumPlan::cpu32(len, bound, &NTT_ONE).is_err(),
                     "len = {len}, {bound:?}"
@@ -210,11 +210,8 @@ fn test_ntt_spectrum_words_are_the_plans() {
                 continue;
             };
             let plan = SpectrumPlan::cpu32(len, bound, &NTT_ONE).unwrap();
-            assert_eq!(
-                ntt_spectrum_words(tables),
-                plan.spectrum_len(),
-                "len = {len}, {bound:?}"
-            );
+            assert_eq!(tables, SpectrumPlan::table_len32(len, bound).unwrap(), "len = {len}, {bound:?}");
+            assert_eq!(words, plan.spectrum_len(), "len = {len}, {bound:?}");
         }
     }
 }
@@ -228,15 +225,14 @@ fn test_static_batch_guards_hold_every_span() {
         let (tables, spectrum) = (NttBatchTables::<N>::LEN, NttBatchSpectrum::<N>::LEN);
         for span in 1..=N {
             for bound in [Bound::Signed(128), NTT_BATCH_WIDEST] {
-                let need = SpectrumPlan::table_len32(span, bound).unwrap();
+                let (need_t, need_s) = SpectrumPlan::lens32(span, bound).unwrap();
                 assert!(
-                    need <= tables,
-                    "N = {N}, span = {span}, {bound:?}: {need} words of tables"
+                    need_t <= tables,
+                    "N = {N}, span = {span}, {bound:?}: {need_t} words of tables"
                 );
-                let need = ntt_spectrum_words(need);
                 assert!(
-                    need <= spectrum,
-                    "N = {N}, span = {span}, {bound:?}: a spectrum of {need}"
+                    need_s <= spectrum,
+                    "N = {N}, span = {span}, {bound:?}: a spectrum of {need_s}"
                 );
             }
         }
@@ -308,11 +304,82 @@ fn test_static_karatsuba_guards_hold_every_product() {
     }
 }
 
+// The static FFT's guards hold every plan in reach: products (`FftScratch`), middle products
+// (`FftMidScratch`), cyclic squares (`FftCyclicScratch`), and linear batches (`FftBatchTables`,
+// `FftBatchSpectrum`), at every N from 1 up to 16600.
+#[test]
+fn test_static_fft_guards_hold_every_plan() {
+    fn run<const N: usize>() {
+        // Products & squares: la + lb <= N + 1.
+        let cap = FftScratch::<N>::LEN;
+        for out_len in 1..=N {
+            let full = out_len + 1;
+            for (la, lb) in [(full / 2, full - full / 2), (1, full - 1)] {
+                if let Ok(plan) = FftProduct::new(la, lb, &FFT_ONE) {
+                    let tables = FftProduct::table_len(la, lb, &FFT_ONE).unwrap();
+                    let scratch = plan.scratch_len();
+                    assert!(
+                        tables + scratch <= cap,
+                        "FftScratch<{N}> {la}x{lb}: {tables} + {scratch} > {cap}"
+                    );
+                }
+            }
+        }
+
+        // Middle products: Newton's shapes s <= N / 2 + 2 fit FftMidScratch<N>.
+        for s in 3..=(N / 2 + 2).min(crate::utils::FFT_MID_16BIT_CUTOFF) {
+            let w = FftSpectrumPlan::term_weight(2 * s - 1, s);
+            if FftSpectrumPlan::table_len(2 * s, w).is_ok() {
+                assert!(
+                    static_mid_fft_lens::<N>(s).is_some(),
+                    "FftMidScratch<{N}> short={s} did not fit"
+                );
+            }
+        }
+
+        // Cyclic squares: every valid cyclic m <= N fits FftCyclicScratch<N>.
+        let cyc_cap = FftCyclicScratch::<N>::LEN;
+        for m in 1..=N.min(crate::utils::FFT_BNM1_16BIT_CUTOFF) {
+            let w = FftSpectrumPlan::term_weight(m, m);
+            if let Ok(tables) = FftSpectrumPlan::cyclic_table_len(m, w) {
+                let spec = FftSpectrumPlan::cyclic(m, w, &FFT_ONE).unwrap().spectrum_len();
+                assert!(
+                    tables + spec <= cyc_cap,
+                    "FftCyclicScratch<{N}> m={m}: {tables} + {spec} > {cyc_cap}"
+                );
+            }
+        }
+
+        // Linear batch tables and spectra for every span <= N.
+        let (bt, bs) = (FftBatchTables::<N>::LEN, FftBatchSpectrum::<N>::LEN);
+        for span in 1..=N {
+            for w in [1u64, FftSpectrumPlan::term_weight(span / 2 + 1, span / 2 + 1)] {
+                if let Ok(need_t) = FftSpectrumPlan::table_len(span, w) {
+                    let need_s = FftSpectrumPlan::new(span, w, &FFT_ONE).unwrap().spectrum_len();
+                    assert!(need_t <= bt, "FftBatchTables<{N}> span={span} w={w}: {need_t} > {bt}");
+                    assert!(need_s <= bs, "FftBatchSpectrum<{N}> span={span} w={w}: {need_s} > {bs}");
+                }
+            }
+        }
+    }
+    run::<1>();
+    run::<2>();
+    run::<3>();
+    run::<7>();
+    run::<13>();
+    run::<23>();
+    run::<64>();
+    run::<407>();
+    run::<2043>();
+    run::<4200>();
+    run::<16600>();
+}
+
 // toom_3_entry_static's guard (2 N) holds what find_toom_3_scratch asks for a product that fits N
 // limbs, and toom_3_sqr_entry_static's what find_toom_3_sqr_scratch asks for a square that does.
 #[test]
 fn test_static_toom_3_guard_holds_every_product() {
-    for n in [513usize, 1024] {
+    for n in [8usize, 24, 64, 200, 513, 1024] {
         let mut most = 0;
         for s in 1..=(n + 1) / 2 {
             for l in s..=n + 1 - s {
@@ -321,7 +388,7 @@ fn test_static_toom_3_guard_holds_every_product() {
         }
         assert!(most <= 2 * n, "N = {n}: a product asks for {most} limbs");
     }
-    for n in [513usize, 1024, 4200, 16600] {
+    for n in [8usize, 24, 64, 200, 513, 1024, 4200, 16600] {
         let most = (1..=(n + 1) / 2).map(find_toom_3_sqr_scratch).max().unwrap();
         assert!(most <= 2 * n, "N = {n}: a square asks for {most} limbs");
     }
@@ -718,12 +785,27 @@ mod poison {
                     [BatchRoute::Ntt; 3],
                     "{what}"
                 );
-                for (name, static_ntt) in [("the NTT batch", 0), ("term by term", usize::MAX)] {
+                let make_static_net = |prefer: [f32; 3]| -> Vec<f32> {
+                    let (i, h, o) = crate::tuning::schema::BATCH_STATIC_NET;
+                    let (i, h, o) = (i as usize, h as usize, o as usize);
+                    let mut w = vec![0.0f32; crate::utils::net::len(i, h, o)];
+                    let b = i * h + h + h * o;
+                    w[b..b + 3].copy_from_slice(&prefer);
+                    w
+                };
+                let net_fft = make_static_net([0.0, 2.0, 1.0]);
+                let net_ntt = make_static_net([0.0, 1.0, 2.0]);
+                let net_terms = make_static_net([2.0, 0.0, 0.0]);
+                for (name, kn) in [
+                    ("the FFT batch", BatchStaticKnobs { terms_to: 0, net: &net_fft }),
+                    ("the NTT batch", BatchStaticKnobs { terms_to: 0, net: &net_ntt }),
+                    ("term by term", BatchStaticKnobs { terms_to: usize::MAX, net: &net_terms }),
+                ] {
                     same_under_every_fill(&format!("batch_mul_static, {name}, {what}"), || {
                         let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
                         let [x, y, w] = &mut outs;
                         let done =
-                            batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], static_ntt)
+                            batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], &kn)
                                 .unwrap();
                         (outs, done)
                     });

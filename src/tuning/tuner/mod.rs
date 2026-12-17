@@ -28,13 +28,13 @@ const USAGE: &str = "usage: cargo tune <command>
       measure the sections' knobs (all registered sections when none are named), and their
       dispatchers' tables after them (mul.kara, div.dyn_small and div.dyn_rem_small,
       series.small: each index of a table timed, and a row ended where the dispatcher's decision
-      past it, its equations or its network, is within 5% of the call), and merge them into
-      FILE. mul's equations are fitted again after its table, from the same timings, on the
-      shapes they are read for (not those the table decides), and the series' network is trained
-      after its table. --tables measures only the
+      past it, its network, is within 5% of the call), and merge them into FILE. The pick
+      networks (mul_pick, mul_static_pick, mid_pick, mid_static_pick, bnm1_pick, batch_pick,
+      batch_static_pick, bz_top_pick, series_pick, div_pick) are trained by their own sections
+      after the leaf sections they depend on. --tables measures only the
       tables of the sections named (after a change to a table's layout). --share X on tune,
       or dispatch puts another number in the rule's place for the run (0.02 for 2%):
-      what the tables and the equations would be under it. The default is this machine's own file, the one BIGBITS_TUNING names
+      what the tables would be under it. The default is this machine's own file, the one BIGBITS_TUNING names
       (presets/local.toml in a checkout), which the next build layers over the target's preset;
       --write-preset writes the target's preset itself (the file a build resolves:
       presets/<arch>-<os>.toml, else presets/<arch>.toml; the first when neither exists). Each section ends with the end-to-end
@@ -50,16 +50,24 @@ const USAGE: &str = "usage: cargo tune <command>
       the rule every dispatcher is held to, checked: for mul_dyn, div_dyn, div_rem_dyn and the
       series' entry, on indices where each decides past its table under the values in force, what
       that decision costs against the call (at most 5%: an index past it belongs in a table)
-  equations [--level L]
-                       Karatsuba against the FFT for dynamic products: the measured time lost by
-                       comparing the fitted equations and by mul_dyn itself, on shapes the
-                       equations weren't fitted on
-  division [--level L] [--out FILE] [--refit]
-                       Knuth, BZ and NR forced over quotient and divisor widths no tune fits the
-                       equations to, for div_dyn and div_rem_dyn: timings to FILE, and on the half
-                       held out the measured time lost by the network's picks and by the entries
-                       themselves, and BZ's top block by its equations (--refit: Knuth's and BZ's
-                       fitted now, to the other half) and by the static cutoff rule
+  mul --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       dynamic product/square pick network (mul_pick.net, 5-way: School/Kara/Toom3/FFT/NTT)
+  mul-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       static (`no_std`) product/square pick network (mul_static_pick.net, 5-way)
+  mid --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       dynamic middle-product pick network (mid_pick.net, 3-way: School/FFT/NTT)
+  mid-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       static (`no_std`) middle-product pick network (mid_static_pick.net, 3-way)
+  bnm1 --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       dynamic cyclic-square mod B^m - 1 pick network (bnm1_pick.net, 3-way)
+  batch-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       static (`no_std`) batch pick network (batch_static_pick.net, 3-way)
+  bz-top --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+                       dynamic BZ top-block pick network (bz_top_pick.net, 2-way: Knuth/Padded)
+  division [--level L] [--out FILE]
+                       Knuth, BZ and NR forced over quotient and divisor widths, for div_dyn and
+                       div_rem_dyn: timings to FILE, and measured time lost by div_pick.net,
+                       the entries themselves, and bz_top_pick.net against the static cutoff rule
   division --net [--level L] [--analyze] [--timings FILE]
                        division's pick network (div_pick.net) for div_dyn and div_rem_dyn past
                        their tables: a council trained on forced divisions timed over the level's
@@ -137,11 +145,21 @@ fn positional(args: &[String]) -> Vec<String> {
     out
 }
 
+fn in_harness() -> bool {
+    std::env::var_os("BIGBITS_TUNE_HARNESS").is_some()
+}
+
+fn prog_name() -> &'static str {
+    if in_harness() { "cargo bigbits" } else { "cargo tune" }
+}
+
 /// The tuner's entry point, reading the process's arguments.
 pub fn cli() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = run(&args) {
-        eprintln!("cargo tune: {e}\n\n{USAGE}");
+        let prog = prog_name();
+        let usage = if in_harness() { USAGE.replace("cargo tune", prog) } else { USAGE.to_string() };
+        eprintln!("{prog}: {e}\n\n{usage}");
         std::process::exit(2);
     }
 }
@@ -178,13 +196,36 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 Err("a dispatcher's decision is past the rule's share of its call: measure its table again (`cargo tune tune SECTION --tables`)".into())
             }
         }
-        "equations" => {
+        "mul" | "mul-static" | "mid" | "mid-static" | "bnm1" | "batch-static" | "bz-top" => {
             let level = ready()?;
+            if !switch(rest, "--net") {
+                return Err(format!("{cmd}: pass `--net` (or run `tune <section>` to tune and merge into the tuning file)"));
+            }
             measure::settle_counts();
-            sections::mul::equations(level);
-            samples_line(level);
+            let collect_file = flag(rest, "--collect").map(PathBuf::from);
+            let timings_file = flag(rest, "--timings").map(PathBuf::from);
+            let analyze = switch(rest, "--analyze");
+            match (cmd.as_str(), collect_file.as_deref()) {
+                ("mul", Some(p)) => sections::mul_net::collect(level, p)?,
+                ("mul", None) => { sections::mul_net::report(level, analyze, timings_file.as_deref())?; }
+                ("mul-static", Some(p)) => sections::mul_net::collect_static(level, p)?,
+                ("mul-static", None) => { sections::mul_net::report_static(level, analyze, timings_file.as_deref())?; }
+                ("mid", Some(p)) => sections::mid_net::collect(level, p)?,
+                ("mid", None) => { sections::mid_net::report(level, analyze, timings_file.as_deref())?; }
+                ("mid-static", Some(p)) => sections::mid_net::collect_static(level, p)?,
+                ("mid-static", None) => { sections::mid_net::report_static(level, analyze, timings_file.as_deref())?; }
+                ("bnm1", Some(p)) => sections::bnm1_net::collect(level, p)?,
+                ("bnm1", None) => { sections::bnm1_net::report(level, analyze, timings_file.as_deref())?; }
+                ("batch-static", Some(p)) => sections::batch_net::collect_static(level, p)?,
+                ("batch-static", None) => { sections::batch_net::report_static(level, analyze, timings_file.as_deref())?; }
+                ("bz-top", Some(p)) => sections::bz_top_net::collect(level, p)?,
+                ("bz-top", None) => { sections::bz_top_net::report(level, analyze, timings_file.as_deref())?; }
+                _ => unreachable!(),
+            }
+            fit_line();
             Ok(())
         }
+        "equations" => Err("`equations` has been removed: mul_dyn now dispatches via mul_pick.net (`cargo tune mul --net`)".into()),
         "division" => {
             let level = ready()?;
             if switch(rest, "--net") {
@@ -251,7 +292,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             None => status_layers(),
         },
         "help" | "--help" | "-h" => {
-            println!("{USAGE}");
+            if in_harness() {
+                println!("{}", USAGE.replace("cargo tune", prog_name()));
+            } else {
+                println!("{USAGE}");
+            }
             Ok(())
         }
         other => Err(format!("unknown command `{other}`")),
@@ -268,6 +313,13 @@ fn tune(args: &[String]) -> Result<(), String> {
     }
     let local = machine_file();
     let out = if switch(args, "--write-preset") {
+        if in_harness() {
+            let cwd = std::env::current_dir().ok().and_then(|p| std::fs::canonicalize(p).ok());
+            let crate_dir = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).ok();
+            if cwd != crate_dir {
+                return Err("--write-preset is only for BigBits' own checkout, not a dependent project".into());
+            }
+        }
         if let Some(l) = local.as_ref().filter(|l| l.exists()) {
             eprintln!(
                 "warning: {} is in force over the preset in this checkout: this tune starts from its values, and builds keep using it until it is deleted",
@@ -492,7 +544,13 @@ fn check_file(path: Option<String>, named: &[String], level: Level) -> Result<()
     let path = match (path, &machine) {
         (Some(p), _) => PathBuf::from(p),
         (None, Some(m)) => m.clone(),
-        (None, None) => return Err("no --file, and BIGBITS_TUNING isn't set here (run through `cargo tune`)".into()),
+        (None, None) => {
+            return Err(if in_harness() {
+                "no --file, and BIGBITS_TUNING isn't configured yet (run `cargo bigbits init` or pass --file)".into()
+            } else {
+                "no --file, and BIGBITS_TUNING isn't set here (run through `cargo tune`)".into()
+            });
+        }
     };
     let name = path.display().to_string();
     let f = read_file(&name)?;
@@ -527,9 +585,13 @@ fn machine_file() -> Option<PathBuf> {
 // The layers below `path` when it is a build's top layer: the preset, unless `path` is the
 // preset. The machine's file is left out: `path` stands in its place.
 fn layers_below(path: &std::path::Path) -> Result<Vec<(String, file::File)>, String> {
-    let same = |a: &str, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+    let same_path = |a: &std::path::Path, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
-        _ => std::path::Path::new(a) == b,
+        _ => a == b,
+    };
+    let same = |a: &str, b: &std::path::Path| {
+        same_path(std::path::Path::new(a), b)
+            || same_path(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(a), b)
     };
     let machine = machine_file();
     let mut layers = layers_in_force()?;
@@ -537,12 +599,15 @@ fn layers_below(path: &std::path::Path) -> Result<Vec<(String, file::File)>, Str
     Ok(layers)
 }
 
-// The layers a build of this checkout resolves, as build.rs finds them: the preset, then the machine's file.
+// The layers a build resolves, as build.rs finds them: the crate's bundled preset (in
+// `CARGO_MANIFEST_DIR/presets/`), then the machine's file (`BIGBITS_TUNING`).
 fn layers_in_force() -> Result<Vec<(String, file::File)>, String> {
     let parse = |name: &str, text: &str| file::parse(text).map_err(|e| format!("{name}: {e}"));
     let mut files = Vec::new();
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     for name in HOST.preset_paths() {
-        if let Ok(text) = std::fs::read_to_string(&name) {
+        let bundled = manifest_dir.join(&name);
+        if let Ok(text) = std::fs::read_to_string(&bundled).or_else(|_| std::fs::read_to_string(&name)) {
             files.push((name.clone(), parse(&name, &text)?));
             break;
         }
@@ -552,7 +617,12 @@ fn layers_in_force() -> Result<Vec<(String, file::File)>, String> {
         if let Ok(text) = std::fs::read_to_string(&path) {
             let f = parse(&name, &text)?;
             match resolve::layer_target_ok(&f, &HOST) {
-                Ok(()) => files.push((name, f)),
+                Ok(()) => {
+                    if let Err(why) = resolve::layer_features_ok(&f, &out::current_features()) {
+                        println!("warning: {name}: {why}");
+                    }
+                    files.push((name, f));
+                }
                 Err(why) => println!("{name}: {why}; builds ignore it"),
             }
         }
@@ -562,10 +632,17 @@ fn layers_in_force() -> Result<Vec<(String, file::File)>, String> {
 
 fn status_layers() -> Result<(), String> {
     let files = layers_in_force()?;
-    println!("layers for {}, lowest first: the schema's defaults{}", HOST.name(), files.iter().map(|(n, _)| format!(", {n}")).collect::<String>());
+    let prog = prog_name();
+    println!(
+        "layers for {} ({}), lowest first: the schema's defaults{}",
+        HOST.name(),
+        out::current_features(),
+        files.iter().map(|(n, _)| format!(", {n}")).collect::<String>()
+    );
     match machine_file() {
-        Some(p) if !p.exists() => println!("no file of this machine's own yet ({}): `cargo tune tune` writes it", p.display()),
-        None => println!("BIGBITS_TUNING isn't set here (run through `cargo tune`), so no machine file is looked for"),
+        Some(p) if !p.exists() => println!("no file of this machine's own yet ({}): `{prog} tune` writes it", p.display()),
+        None if in_harness() => println!("BIGBITS_TUNING isn't configured yet: run `cargo bigbits init` so `cargo build` reads your tuning file"),
+        None => println!("BIGBITS_TUNING isn't set here (run through `{prog}`), so no machine file is looked for"),
         _ => {}
     }
     let r = resolve_host(&files)?;

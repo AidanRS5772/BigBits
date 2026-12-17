@@ -104,33 +104,17 @@ Static division has no carry.
 2026-12-02 found none but the remainder worth more than the seeds' spread alone, and four groups
 together worth 154%: pruning is the user's word): q, d and the numerator as `plog2`; log q − log d; the remainder; BZ's shape
 (whole 2/1 blocks, the top block's share of d, the levels from d to the leaf); NR's shape (its
-reciprocal's precision h + 2 against `mul.fft_mid` and `mul.dyn_partial_mul`, where its middle and
+reciprocal's precision h + 2 against `mul.mid_floor` and `mul.dyn_partial_mul`, where its middle and
 high products leave schoolbook); where q and d sit in their octaves. No thread count: a
-division's products are the FFT's up to 131,066 output limbs, and nothing under them reads the
+division's products are the FFT's up to the transform limits, and nothing under them reads the
 pool. Its tune, its range by level and its default are in `nn_dispatch.md`, "Division".
 
-**BZ's top block** keeps fitted equations: a choice inside the algorithm, which a network that
-picks the algorithm doesn't make (rect's block length in the series was one too, until it got a
-network of its own on 2026-12-01). Dynamic BZ runs a top
-block of (q − 1) % d + 1 quotient limbs padded where Knuth's and BZ's equations predict it
-cheaper than Knuth (`DivEq::bz_top_padded`, `dyn_bz_top_padded`; the tune-only `BZ_TOP_FORCE`
-overrides it for forced timings).
-
-| Equation | Form | Knobs |
-|---|---|---|
-| Knuth | `a·q·d + b·q + c·d + e` | `div.knuth_ns_*` |
-| BZ | `block`·(whole 2/1 blocks) + `top`·(top block) | `div.bz_ns_*` |
-
-- **BZ** as its recursion: each 2/1 block Σ 2^k M(d/2^k) down to Knuth leaves (`bz_block_parts`),
-  and a top block either Knuth's equation or, on a padded numerator, a block priced by its
-  quotient's significant pieces (`bz_padded_top_ns`). The fitted multiples are near 1: the
-  recurrence over mul's and Knuth's equations is nearly exact. The leaves alone, a lower bound on
-  a padded block, settle most short tops without predicting a product.
-- **Fits.** Shapes are (q, d) scattered over 4 to 4096 limbs each, every other one held out; each
-  forced probe times the division alone (a remainder probe's numerator copy is timed separately and
-  taken off). Both fits take every shape: the top block is read wherever BZ runs, a table's pick
-  of it included. Held out in the preset (fitted 2026-11-13, BZ then on the shapes the tables
-  left): Knuth 2.2%, BZ 2.6%. BZ's form counts as revised: a miss is marked NOISY, not REJECTED.
+**BZ's top block** uses its own neural network (`bz_top_pick.net`, 8-24-2: Knuth vs Padded,
+section `bz_top_pick`, replacing `DivEq` on 2026-12-15; `div` v11). Dynamic BZ runs a top block
+of `(q - 1) % d + 1` quotient limbs padded when `dyn_bz_top_padded` picks Padded (the tune-only
+`BZ_TOP_FORCE` overrides it for forced timings during `cargo tune bz-top --net`). The 8 inputs are
+`plog2(d)`, `plog2(top)`, `plog2(q)`, `top / d`, `plog2(bz_leaf)`, `bz_levels`, `octave(d)`, and
+`octave(top)`. `DivEq`, `div.knuth_ns_*`, and `div.bz_ns_*` are purged.
 - **NR's equations** (`div.nr_ns_*`, `div.nr_rem_ns_*`, 12 knobs, `DivEq::nr_parts`: NR's
   products priced by tier), the second fit after the tables and `dyn_div_best` were purged on
   2026-12-01: nothing reads them once the network picks (the series' finalize had stopped

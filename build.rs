@@ -31,8 +31,17 @@ fn main() {
         "src/tuning/hash.rs",
         "src/tuning/resolve.rs",
         "src/tuning/schema.rs",
-        "src/tuning/series_pick_net.in",
+        "src/tuning/mul_pick_net.in",
+        "src/tuning/mul_static_pick_net.in",
+        "src/tuning/mid_pick_net.in",
+        "src/tuning/mid_static_pick_net.in",
+        "src/tuning/bnm1_pick_net.in",
         "src/tuning/batch_pick_net.in",
+        "src/tuning/batch_static_pick_net.in",
+        "src/tuning/bz_top_pick_net.in",
+        "src/tuning/div_pick_net.in",
+        "src/tuning/rect_len_net.in",
+        "src/tuning/series_pick_net.in",
         "src/tuning/schema_types.rs",
         "src/tuning/table.rs",
     ] {
@@ -45,6 +54,36 @@ fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target = resolve::Target { arch: &arch, os: &os };
+    let gpu = env::var_os("CARGO_FEATURE_GPU").is_some();
+    let verify_bits: u16 = if env::var_os("CARGO_FEATURE_FFT_VERIFY_200").is_some() {
+        200
+    } else if env::var_os("CARGO_FEATURE_FFT_VERIFY_160").is_some() {
+        160
+    } else if env::var_os("CARGO_FEATURE_FFT_VERIFY_120").is_some() {
+        120
+    } else if env::var_os("CARGO_FEATURE_FFT_VERIFY_80").is_some() {
+        80
+    } else if env::var_os("CARGO_FEATURE_FFT_VERIFY_40").is_some() {
+        40
+    } else {
+        0
+    };
+    let build_features = resolve::build_features(gpu, verify_bits);
+    // Warn if `tune` is enabled outside `cargo bigbits` in a downstream project: Cargo unifies
+    // features across the graph, so an accidental `tune` dependency turns every knob into a live
+    // atomic read instead of a constant.
+    println!("cargo:rerun-if-env-changed=BIGBITS_TUNE_HARNESS");
+    println!("cargo:rerun-if-env-changed=BIGBITS_DEV_CHECKOUT");
+    if env::var_os("CARGO_FEATURE_TUNE").is_some()
+        && env::var_os("BIGBITS_TUNE_HARNESS").is_none()
+        && env::var_os("BIGBITS_DEV_CHECKOUT").is_none()
+    {
+        println!(
+            "cargo:warning=big_bits: the `tune` feature is enabled outside `cargo bigbits`; \
+             knobs will read live atomics instead of constants (remove `tune` from Cargo.toml \
+             and run `cargo bigbits tune` instead)"
+        );
+    }
     // The target's preset, if one exists (presets/<arch>-<os>.toml, else <arch>.toml).
     println!("cargo:rerun-if-changed=presets");
     let mut files = Vec::new();
@@ -67,17 +106,23 @@ fn main() {
                 println!("cargo:rerun-if-changed={name}");
                 let file = file::parse(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
                 match resolve::layer_target_ok(&file, &target) {
-                    Ok(()) => files.push((name, file)),
+                    Ok(()) => {
+                        if let Err(why) = resolve::layer_features_ok(&file, &build_features) {
+                            println!("cargo:warning={name}: {why}; re-tune with matching features for best performance");
+                        }
+                        files.push((name, file));
+                    }
                     Err(why) => println!("cargo:warning={name}: {why}; the file is ignored"),
                 }
             }
             Err(_) => {
-                // No file yet. Inside presets/ that is a machine that hasn't tuned, and the
-                // directory is watched, so writing the file reruns this script. Anywhere else
-                // cargo could only watch for a missing file by rerunning this script on every
-                // build, so the mistake is reported instead.
+                // No file yet. Inside presets/ (this checkout's local.toml) or a default project
+                // file (`bigbits-tuning.toml` written by `cargo bigbits init`), a machine that has
+                // not tuned yet falls back to the preset or defaults silently. Any other missing
+                // path is reported so typos aren't silent.
                 let in_presets = path.parent().and_then(|d| fs::canonicalize(d).ok()) == fs::canonicalize("presets").ok();
-                if !in_presets {
+                let is_default_name = path.file_name().and_then(|n| n.to_str()) == Some("bigbits-tuning.toml");
+                if !in_presets && !is_default_name {
                     println!("cargo:warning=BIGBITS_TUNING names {name}, which doesn't exist; the preset or the defaults apply");
                 }
             }
@@ -92,5 +137,8 @@ fn main() {
         println!("cargo:warning={w}");
     }
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("tuning.rs");
-    fs::write(&out, codegen::generate(schema::SCHEMA, &resolved)).expect("write tuning.rs");
+    let generated = codegen::generate(schema::SCHEMA, &resolved);
+    if fs::read_to_string(&out).ok().as_deref() != Some(generated.as_str()) {
+        fs::write(&out, generated).expect("write tuning.rs");
+    }
 }

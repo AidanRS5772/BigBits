@@ -2344,49 +2344,61 @@ fn test_div_2_1_short_quotients() {
     }
 }
 
-// Dynamic BZ's top block compares Knuth's and BZ's fitted equations (DivEq), at explicit values
-// here: each by hand, and the padded block taken where it is predicted cheaper.
+// Dynamic BZ's top block picks between Knuth and a padded 2/1 block via `bz_top_pick.net`:
+// verify its input vector, calm pool avoidance, forced biases, leaf guard, and default bootstrap.
 #[test]
-fn test_bz_top_block_equations() {
-    use crate::utils::mul::MulEq;
-    let kara = k::mul::kara();
-    let mul = MulEq { school: [0.35, 14.0], kara: [1.5, 0.02], chunk: [1.6, 0.03], fft: 0.6 };
-    let eq = DivEq { knuth: [0.4, 9.5, 0.4, 20.0], bz: [1.04, 0.98], bz_leaf: 100 };
-    let close = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-12;
-    let m = |l: usize, s: usize| mul.mul_ns(l, s, kara);
+fn test_bz_top_pick_network() {
+    use crate::utils::net::{octave, plog2};
+    const LEN: usize = crate::utils::net::len(8, 24, 4);
+    let make_net = |prefer: [f32; 2]| -> &'static [f32] {
+        let mut w = vec![0f32; LEN];
+        w[LEN - 4..LEN - 2].copy_from_slice(&prefer);
+        Box::leak(w.into_boxed_slice())
+    };
+    let kn_with = |net: &'static [f32]| BzTopKnobs {
+        bz_leaf: 100,
+        fft_calm: 10_000,
+        ntt_calm: 10_000,
+        net,
+    };
+    // Input vector by hand, with calm pool avoidance (threads closure must not be called for small d).
+    let x = bz_top_net_inputs(300, 120, &kn_with(make_net([0.0, 0.0])), || {
+        panic!("calm small d must not query pool width")
+    });
+    assert_eq!(
+        x,
+        [
+            plog2(300),
+            plog2(120),
+            120.0 / 300.0,
+            2.0,
+            plog2(100),
+            octave(300),
+            crate::utils::fft_product_allowed(150, 150) as u8 as f32,
+            0.0,
+        ]
+    );
+    // Above calm threshold, threads closure IS queried.
+    let x_big = bz_top_net_inputs(4000, 1200, &kn_with(make_net([0.0, 0.0])), || 8);
+    assert_eq!(x_big[7], plog2(8));
 
-    // The equations by hand.
-    assert!(close(eq.knuth_ns(30, 50), 0.4 * 1500.0 + 9.5 * 30.0 + 0.4 * 50.0 + 20.0));
+    // Forced padded: pads past bz_leaf, never at or below bz_leaf or when top == 0.
+    let always_pad = kn_with(make_net([0.0, 5.0]));
+    assert!(bz_top_pick_at(200, 150, &always_pad, || 1));
+    assert!(!bz_top_pick_at(100, 100, &always_pad, || 1));
+    assert!(!bz_top_pick_at(90, 90, &always_pad, || 1));
+    assert!(!bz_top_pick_at(200, 0, &always_pad, || 1));
 
-    // A 2/1 block, as (products, leaves): at or under the leaf it is Knuth alone; past it each
-    // level halves the divisor and doubles the count of products and leaves (300 -> 150 -> 75).
-    let (p, l) = eq.bz_block_parts(100, &mul, kara);
-    assert!(p == 0.0 && close(l, eq.knuth_ns(100, 100)));
-    let (p, l) = eq.bz_block_parts(300, &mul, kara);
-    assert!(close(p, 2.0 * m(150, 150) + 4.0 * m(75, 75)) && close(l, 4.0 * eq.knuth_ns(75, 75)));
-    assert!(close(eq.bz_leaves_ns(300), l));
-    // A top block on a padded numerator: its leaves in full, and each level's products by the
-    // quotient's significant pieces. A full quotient is a whole block. With 75 limbs under a
-    // 300-limb divisor: at the 150-limb level one piece of 75 limbs (150 x 75), none whole; at
-    // the 75-limb level one whole piece (75 x 75) and three zero ones. With 200 limbs: one whole
-    // 150-limb piece and a 150 x 50; then two whole 75-limb pieces and a 75 x 50.
-    assert!(close(eq.bz_padded_top_ns(300, 300, &mul, kara), p + l));
-    assert!(close(eq.bz_padded_top_ns(75, 300, &mul, kara), m(150, 75) + m(75, 75) + l));
-    assert!(close(eq.bz_padded_top_ns(200, 300, &mul, kara), m(150, 150) + m(150, 50) + 2.0 * m(75, 75) + m(75, 50) + l));
-    assert!(close(eq.bz_padded_top_ns(1, 300, &mul, kara), m(150, 1) + m(75, 1) + l));
-    // BZ pads its top block where that is predicted cheaper than Knuth, never at the leaf.
-    for (d, top) in [(300, 300), (300, 150), (300, 20), (1000, 1000), (1000, 400), (1000, 30)] {
-        assert_eq!(eq.bz_top_padded(d, top, &mul, kara), 1.04 * eq.bz_padded_top_ns(top, d, &mul, kara) < 0.98 * eq.knuth_ns(top, d), "d {d} top {top}");
-    }
-    assert!(eq.bz_top_padded(1000, 1000, &mul, kara) && !eq.bz_top_padded(1000, 30, &mul, kara));
-    assert!(!eq.bz_top_padded(100, 100, &mul, kara));
-    // Free blocks (a zero multiple, with Knuth tops at full price) pad every top block past the
-    // leaf, and never at it.
-    let free_bz = DivEq { bz: [0.0, 1.0], ..eq };
-    for (d, top) in [(200, 200), (200, 150), (3000, 9)] {
-        assert!(free_bz.bz_top_padded(d, top, &mul, kara), "d {d} top {top}");
-    }
-    assert!(!free_bz.bz_top_padded(90, 90, &mul, kara));
+    // Forced Knuth: never pads.
+    let always_knuth = kn_with(make_net([5.0, 0.0]));
+    assert!(!bz_top_pick_at(1000, 900, &always_knuth, || 1));
+
+    // Default bootstrap network: tiny top uses Knuth, substantial top uses Padded.
+    let def = BzTopKnobs::read();
+    assert!(!bz_top_pick_at(300, 20, &def, || 1));
+    assert!(bz_top_pick_at(300, 250, &def, || 1));
+    assert!(!bz_top_pick_at(2000, 50, &def, || 1));
+    assert!(bz_top_pick_at(2000, 1200, &def, || 1));
 }
 
 // A small division reads a measured table in place of the network (`div.dyn_small`,
@@ -2439,7 +2451,7 @@ fn test_dyn_div_pick_network() {
         set(&mut w);
         Box::leak(w.into_boxed_slice())
     };
-    let kn = |net: &'static [f32]| DivKnobs { net, bz_leaf: 100, fft_mid: 109, partial_mul: 312 };
+    let kn = |net: &'static [f32]| DivKnobs { net, bz_leaf: 100, mid_floor: 109, partial_mul: 312 };
     // q 700 over d 300: 2 whole 2/1 blocks and a top block of 100 limbs, two levels to the leaf
     // (300, 150, 75); NR's reciprocal to h + 2 = 353 limbs.
     let x = div_net_inputs(700, 300, true, &kn(net(&|_| {})));

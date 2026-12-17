@@ -58,7 +58,39 @@ fn layer<const I: usize, const O: usize>(w: &[[f32; O]; I], b: &[f32; O], x: &[f
     out
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn layer<const I: usize, const O: usize>(w: &[[f32; O]; I], b: &[f32; O], x: &[f32; I]) -> [f32; O] {
+    use core::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps};
+    const { assert!(O % 4 == 0) };
+    let mut out = [0f32; O];
+    let mut c = 0;
+    while c < O {
+        // SAFETY: BigBits x86-64 mandates SSE2 (src/utils/mod.rs), and c + 4 <= O.
+        unsafe {
+            let mut a = [_mm_loadu_ps(b.as_ptr().add(c)), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()];
+            let mut i = 0;
+            while i + 4 <= I {
+                a[0] = _mm_add_ps(a[0], _mm_mul_ps(_mm_loadu_ps(w[i].as_ptr().add(c)), _mm_set1_ps(x[i])));
+                a[1] = _mm_add_ps(a[1], _mm_mul_ps(_mm_loadu_ps(w[i + 1].as_ptr().add(c)), _mm_set1_ps(x[i + 1])));
+                a[2] = _mm_add_ps(a[2], _mm_mul_ps(_mm_loadu_ps(w[i + 2].as_ptr().add(c)), _mm_set1_ps(x[i + 2])));
+                a[3] = _mm_add_ps(a[3], _mm_mul_ps(_mm_loadu_ps(w[i + 3].as_ptr().add(c)), _mm_set1_ps(x[i + 3])));
+                i += 4;
+            }
+            let mut k = 0;
+            while i < I {
+                a[k] = _mm_add_ps(a[k], _mm_mul_ps(_mm_loadu_ps(w[i].as_ptr().add(c)), _mm_set1_ps(x[i])));
+                i += 1;
+                k += 1;
+            }
+            _mm_storeu_ps(out.as_mut_ptr().add(c), _mm_add_ps(_mm_add_ps(a[0], a[1]), _mm_add_ps(a[2], a[3])));
+        }
+        c += 4;
+    }
+    out
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn layer<const I: usize, const O: usize>(w: &[[f32; O]; I], b: &[f32; O], x: &[f32; I]) -> [f32; O] {
     let mut out = *b;

@@ -14,14 +14,15 @@ use std::time::Instant;
 
 /// The items' sections, in the order a report prints them, each with the schema sections whose
 /// knobs its calls read directly.
-pub const ITEM_SECTIONS: [(&str, &[&str]); 9] = [
+pub const ITEM_SECTIONS: [(&str, &[&str]); 10] = [
+    ("fft", &["fft"]),
     ("ntt", &["ntt"]),
-    ("mul", &["mul"]),
-    ("batch", &["batch"]),
-    ("div", &["div"]),
-    ("divgrid", &["div"]),
+    ("mul", &["mul", "mul_pick", "mul_static_pick", "mid_pick", "mid_static_pick", "bnm1_pick"]),
+    ("batch", &["batch", "batch_pick", "batch_static_pick"]),
+    ("div", &["div", "bz_top_pick", "div_pick"]),
+    ("divgrid", &["div", "bz_top_pick", "div_pick"]),
     ("sqrt", &["sqrt"]),
-    ("series", &["bin_split", "series"]),
+    ("series", &["bin_split", "series", "rect_len"]),
     ("consts", &["bin_split", "consts"]),
     ("trans", &["theta", "agm", "exp", "ln"]),
 ];
@@ -56,6 +57,14 @@ pub fn exact(name: &str) -> bool {
         "ntt_entry_static",
         "ntt_sqr_entry_dyn",
         "ntt_batch_mul_dyn",
+        "ntt_sqr_mod_bnm1_dyn",
+        "fft_entry_dyn",
+        "fft_entry_static",
+        "fft_sqr_entry_dyn",
+        "fft_sqr_mod_bnm1_dyn",
+        "fft_batch_mul",
+        "toom_3_entry_dyn",
+        "toom_3_sqr_entry_dyn",
     ]
         .iter()
         .any(|p| name.starts_with(p) && name[p.len()..].starts_with([' ', '<']))

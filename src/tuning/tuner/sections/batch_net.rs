@@ -5,19 +5,22 @@
 //! scattered over the thorough range, their inputs computed and nothing timed. The council's tune
 //! is `tuner/council.rs`'s; this is the batch's side of it (`BatchStack`).
 
-use super::batch::{case, Engine, Shape, CALLERS, FULL, TOPS, WINDOW_SETS};
+use super::batch::{case, family, lens_of, Engine, Shape, CALLERS, FULL, TOPS, WINDOW_SETS};
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
-use crate::tuning::tuner::measure::{dump, on_one_thread, time_fit, Level, Probe};
-use crate::tuning::tuner::net::{self, Samples};
+use crate::tuning::tuner::measure::{pad, time_fit, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::keep;
 use crate::tuning::Value;
-use crate::utils::mul::{BatchFacts, BatchKnobs, BATCH_NET_GROUPS, BATCH_NET_INPUTS};
+use crate::utils::mul::{
+    batch_mul_static_at, batch_out_lens, batch_static_facts_at, fft_batch_mul_static,
+    ntt_batch_mul_static, BatchFacts, BatchKnobs, BatchStaticFacts, BatchStaticKnobs, Form,
+    BATCH_NET_GROUPS, BATCH_NET_INPUTS, BATCH_STATIC_NET_GROUPS, BATCH_STATIC_NET_INPUTS,
+};
 use crate::utils::net::plog2;
 use std::collections::HashSet;
+use std::hint::black_box;
 use std::path::Path;
-use std::time::Instant;
 
 // The family's form sets a network decides for: every one but the one product (4).
 const FAMILY: [usize; 10] = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10];
@@ -28,8 +31,8 @@ const TOP: f64 = 32768.0;
 // decided (2026-12-01).
 const DRAWN: (usize, usize) = (16000, 4000);
 const F: usize = BATCH_NET_INPUTS.len();
-// The ways: term by term, the shared transform, products apart.
-const K: usize = 3;
+// The four ways: term by term, shared FFT, shared NTT, products apart.
+const K: usize = 4;
 
 /// A level's range: the longest input to this many limbs (the user's decision: the range and the
 /// stop follow the level, nothing else; the stop is the council's).
@@ -51,7 +54,9 @@ type Point = (usize, f64, f64, usize);
 fn build(at: Point) -> (Shape, Option<BatchFacts>) {
     let shape = case(at.0, at.1, at.2, at.3);
     let mut facts = shape.facts(&BatchKnobs::read());
-    let one = facts.len() == 1 && !facts[0].floored && (facts[0].can[1] || facts[0].can[2]);
+    let one = facts.len() == 1
+        && !facts[0].floored
+        && (facts[0].can[1] || facts[0].can[2] || facts[0].can[3]);
     (shape, if one { facts.pop() } else { None })
 }
 
@@ -72,8 +77,9 @@ fn points(start: usize, n: usize) -> Vec<Point> {
 fn way(shape: &Shape, facts: &BatchFacts, k: usize, pass: usize) -> Option<Probe<'static>> {
     match k {
         0 => Some(shape.probe(Engine::Terms, pass)),
-        1 => facts.can[1].then(|| shape.probe(if facts.ntt { Engine::Ntt } else { Engine::Fft("fft") }, pass)),
-        _ => facts.can[2].then(|| shape.probe(Engine::Apart, pass)),
+        1 => facts.can[1].then(|| shape.probe(Engine::Fft("fft"), pass)),
+        2 => facts.can[2].then(|| shape.probe(Engine::Ntt, pass)),
+        _ => facts.can[3].then(|| shape.probe(Engine::Apart, pass)),
     }
 }
 
@@ -85,8 +91,8 @@ impl Stack for BatchStack {
     const WHAT: &'static str = "the batch's pick network";
     const TAG: &'static str = "batch pick network";
     const DUMP: &'static str = "batch";
-    // Apart from the inputs' names (which have a `terms`, a `shared` and an `apart`): the dump's columns.
-    const WAYS: &'static [&'static str] = &["ns_terms", "ns_shared", "ns_apart"];
+    // Apart from the inputs' names: the dump's columns.
+    const WAYS: &'static [&'static str] = &["ns_terms", "ns_fft", "ns_ntt", "ns_apart"];
     const LIVE: &'static str = "the live network's picks";
     const SIZE: (&'static str, &'static str) = ("longest inputs", "longest input");
     const SPAN: (f64, f64) = (64.0, TOP);
@@ -145,7 +151,7 @@ impl Stack for BatchStack {
                 }
             }
             let best = least(&ns);
-            keep.push([0, 1, 2].map(|k| ns[k] <= HOPELESS * best));
+            keep.push([0, 1, 2, 3].map(|k| ns[k] <= HOPELESS * best));
             runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: f64::NAN, live: facts.net_pick(net, rayon::current_num_threads()) });
         }
         let timed = time_fit(level, |pass| {
@@ -212,4 +218,225 @@ pub fn report(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Tra
 /// `cargo tune batch --net --collect FILE`.
 pub fn collect(level: Level, path: &Path) -> Result<(), String> {
     council::collect(&BatchStack, level, path)
+}
+
+// --- Static (`no_std`) 3-way batch pick network (`batch_static_pick.net`) ---
+
+const STATIC_N: usize = 8192;
+const STATIC_TOP: f64 = 3800.0;
+const STATIC_K: usize = 3;
+
+fn static_range(level: Level) -> f64 {
+    match level {
+        Level::Quick => 1024.0,
+        Level::Normal => 2048.0,
+        Level::Thorough => STATIC_TOP,
+    }
+}
+
+type StaticPoint = (usize, [usize; 4]);
+
+fn static_label((set, lens): StaticPoint) -> String {
+    format!("s{set}:{lens:?}")
+}
+
+fn static_build(at @ (set, lens): StaticPoint, kn: &BatchStaticKnobs) -> Option<BatchStaticFacts> {
+    let forms = family(set);
+    let ins_v = lens.map(|l| vec![u64::MAX; l]);
+    let ins = [&ins_v[0][..], &ins_v[1], &ins_v[2], &ins_v[3]];
+    let out_lens = batch_out_lens(&ins, &forms);
+    if out_lens.into_iter().max().unwrap_or(0) > STATIC_N {
+        return None;
+    }
+    let mut facts = batch_static_facts_at::<STATIC_N, 4, 3>(&ins, &forms, kn);
+    let one = facts.len() == 1 && !facts[0].floored && (facts[0].can[1] || facts[0].can[2]);
+    let _ = at;
+    if one { facts.pop() } else { None }
+}
+
+fn static_way((set, lens): StaticPoint, k: usize, pass: usize) -> Probe<'static> {
+    let forms: [Form<4>; 3] = family(set);
+    let ins_v: [PadBuf; 4] =
+        std::array::from_fn(|i| pad(lens[i], 31 * (i as u64 + 1) + lens[i] as u64, pass));
+    let out_lens = batch_out_lens(
+        &[&ins_v[0][..], &ins_v[1], &ins_v[2], &ins_v[3]],
+        &forms,
+    )
+    .map(|l| l.max(1));
+    let mut outs: [PadBuf; 3] = std::array::from_fn(|j| pad(out_lens[j], 7 + j as u64, pass));
+    let terms_kn = BatchStaticKnobs { terms_to: usize::MAX, ..BatchStaticKnobs::read() };
+    Probe::new("batch_static", move || {
+        let ins = black_box([&ins_v[0][..], &ins_v[1], &ins_v[2], &ins_v[3]]);
+        let [o0, o1, o2] = &mut outs;
+        match k {
+            0 => {
+                black_box(batch_mul_static_at::<STATIC_N, 4, 3>(ins, &forms, [o0, o1, o2], &terms_kn))
+                    .unwrap();
+            }
+            1 => {
+                black_box(fft_batch_mul_static::<STATIC_N, 4, 3>(ins, &forms, [o0, o1, o2]))
+                    .unwrap();
+            }
+            _ => {
+                black_box(ntt_batch_mul_static::<STATIC_N, 4, 3>(ins, &forms, [o0, o1, o2]))
+                    .unwrap();
+            }
+        }
+    })
+}
+
+struct BatchStaticStack;
+
+impl Stack for BatchStaticStack {
+    type Id = StaticPoint;
+    const WHAT: &'static str = "the static batch pick network";
+    const TAG: &'static str = "batch_static pick network";
+    const DUMP: &'static str = "batch_static";
+    const WAYS: &'static [&'static str] = &["ns_terms", "ns_fft", "ns_ntt"];
+    const LIVE: &'static str = "the live static network's picks";
+    const SIZE: (&'static str, &'static str) = ("longest inputs", "longest input");
+    const SPAN: (f64, f64) = (64.0, STATIC_TOP);
+    const SHAPES: &'static str = "static batches";
+    const HIDDEN: usize = crate::tuning::schema::BATCH_STATIC_NET.1 as usize;
+    const OUTPUTS: usize = crate::tuning::schema::BATCH_STATIC_NET.2 as usize;
+    const THREADS: Option<usize> = None;
+
+    fn inputs() -> &'static [&'static str] {
+        &BATCH_STATIC_NET_INPUTS
+    }
+
+    fn groups() -> &'static [(&'static str, usize)] {
+        &BATCH_STATIC_NET_GROUPS
+    }
+
+    fn reach(level: Level) -> (String, f64) {
+        let top = static_range(level);
+        (format!("static longest inputs of 64 to {top} limbs"), top)
+    }
+
+    fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<StaticPoint>> {
+        let (top, kn) = (static_range(level), BatchStaticKnobs::read());
+        let gen = |start: usize, n: usize| -> Vec<StaticPoint> {
+            scatter(start, n, (64.0, STATIC_TOP), (0.25, 1.0))
+                .into_iter()
+                .enumerate()
+                .map(|(i, (l, r))| (FAMILY[i % FAMILY.len()], lens_of(l, r)))
+                .collect()
+        };
+        let mut seen: HashSet<String> = if unseen {
+            gen(0, 4000).into_iter().map(static_label).collect()
+        } else {
+            HashSet::new()
+        };
+        let (start, n) = if unseen { (UNSEEN, 1000) } else { (0, 4000) };
+        let mut out = Vec::new();
+        for at in gen(start, n) {
+            let name = static_label(at);
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(facts) = static_build(at, &kn) else {
+                continue;
+            };
+            let size = facts.longest as f64;
+            out.push(Cand {
+                id: at,
+                name,
+                x: facts.x,
+                can: facts.can.to_vec(),
+                size,
+                inside: size <= top,
+                pool: false,
+            });
+        }
+        out
+    }
+
+    fn time_here(&self, level: Level, shapes: &[(StaticPoint, Vec<bool>)], _entry: bool) -> Vec<Run> {
+        let owned: Vec<(StaticPoint, Vec<bool>)> = shapes.to_vec();
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let kn = BatchStaticKnobs::read();
+                let (mut runs, mut keep_w) =
+                    (Vec::with_capacity(owned.len()), Vec::with_capacity(owned.len()));
+                for &(at, ref can) in &owned {
+                    let mut ns = [f64::NAN; STATIC_K];
+                    let mut probes: Vec<(usize, Probe)> = (0..STATIC_K)
+                        .filter(|&k| can[k])
+                        .map(|k| (k, static_way(at, k, 0)))
+                        .collect();
+                    for (k, p) in probes.iter_mut() {
+                        ns[*k] = once(p);
+                    }
+                    let least = |ns: &[f64; STATIC_K]| {
+                        ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min)
+                    };
+                    let first = least(&ns);
+                    for (k, p) in probes.iter_mut() {
+                        if ns[*k] > HOPELESS * first {
+                            ns[*k] = ns[*k].min(once(p));
+                        }
+                    }
+                    let best = least(&ns);
+                    keep_w.push([0, 1, 2].map(|k| can[k] && ns[k] <= HOPELESS * best));
+                    let live = static_build(at, &kn)
+                        .map_or(0, |f| f.net_pick(kn.net));
+                    runs.push(Run {
+                        ns: ns.to_vec(),
+                        pass: [ns.to_vec(), ns.to_vec()],
+                        entry: 0.0,
+                        live,
+                    });
+                }
+                let timed = time_fit(level, |pass| {
+                    let mut probes = Vec::new();
+                    for (&(at, _), want) in owned.iter().zip(&keep_w) {
+                        probes.extend(
+                            (0..STATIC_K)
+                                .filter(|&k| want[k])
+                                .map(|k| static_way(at, k, pass)),
+                        );
+                    }
+                    probes
+                });
+                let mut i = 0;
+                for (run, want) in runs.iter_mut().zip(&keep_w) {
+                    for k in (0..STATIC_K).filter(|&k| want[k]) {
+                        (run.ns[k], run.pass[0][k], run.pass[1][k]) =
+                            (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
+                        i += 1;
+                    }
+                }
+                runs
+            })
+            .expect("spawn static batch tuner thread")
+            .join()
+            .expect("static batch tuner thread")
+    }
+
+    fn reference(&self) -> f64 {
+        super::batch::reference()
+    }
+
+    fn own(t: f64, _: f64) -> f64 {
+        t
+    }
+}
+
+pub fn tune_static(level: Level) -> Vec<Tuned> {
+    let mut out = Vec::new();
+    match report_static(level, false, None) {
+        Ok(t) => keep("batch_static_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Err(e) => eprintln!("batch_static_pick network: {e}"),
+    }
+    out
+}
+
+pub fn report_static(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
+    council::report(&BatchStaticStack, level, analyze, timings)
+}
+
+pub fn collect_static(level: Level, path: &Path) -> Result<(), String> {
+    council::collect(&BatchStaticStack, level, path)
 }

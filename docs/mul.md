@@ -1,7 +1,8 @@
-# Multiplication (`src/utils/mul.rs`, `verify.rs`, the `bigbits-ntt` crate)
+# Multiplication (`src/utils/mul.rs`, `verify.rs`, `bigbits-fft`, `bigbits-ntt`)
 
-Entries, contracts, dispatch and the transform machinery. The 16-bit FFT's soundness (balanced
-digits, the fold check, the limits) is in `fft_precision.md`; how the knobs are measured is in
+Entries, contracts, dispatch and the transform machinery. `bigbits-fft` soundness and compile-time
+`fft-verify-*` tiers are in `fft_precision.md`; GPU NTT integration is in `ntt_integration.md`;
+neural-network dispatchers are in `nn_dispatch.md`; how the knobs are measured is in
 `tuning_system.md`. Numbers are the M1's unless noted.
 
 ## Entries and contracts
@@ -16,9 +17,9 @@ one is what a build without it has, on `core` and one thread (`parallel.md`, "Wi
 | Product | `mul_dyn` (`mul_vec`) | `mul_static<N>` (`mul_arr<N>`) |
 | Square | `sqr_dyn` (`sqr_vec`) | `sqr_static<N>` (`sqr_arr<N>`) |
 | High product | `hi_mul_dyn`, `hi_sqr_dyn` | `hi_mul_static`, `hi_sqr_static` |
-| Middle product | `mid_mul_dyn` | `mid_mul_static` |
-| Square mod B^m − 1 | `sqr_mod_bnm1_dyn` | none |
-| Batch of quadratic forms | `batch_mul_dyn` (engines `fft_batch_mul`, `ntt_batch_mul_dyn`) | `batch_mul_static<N>` (engine `ntt_batch_mul_static<N>`) |
+| Middle product | `mid_mul_dyn` (`fft_mid_mul_dyn`, `ntt_mid_mul_dyn`) | `mid_mul_static` (`fft_mid_mul_static`, `ntt_mid_mul_static`) |
+| Square mod B^m − 1 | `sqr_mod_bnm1_dyn` (`fft_sqr_mod_bnm1_dyn`, `ntt_sqr_mod_bnm1_dyn`) | none |
+| Batch of quadratic forms | `batch_mul_dyn` (`fft_batch_mul`, `ntt_batch_mul_dyn`) | `batch_mul_static<N>` (`fft_batch_mul_static<N>`, `ntt_batch_mul_static<N>`) |
 
 - **Overflow.** A product into `out` of l + s − 1 limbs returns the top limb. A wider `out` stores
   it and zero-fills the tail, and the call returns 0. Division follows the same convention.
@@ -43,10 +44,10 @@ one is what a build without it has, on `core` and one thread (`parallel.md`, "Wi
   holds the value to about 2^34 units of its lowest limb, which can flip a run of zeros or ones:
   compare middle products by value, never limb by limb.
 - **`sqr_mod_bnm1_dyn(a, out)`** squares mod B^m − 1 (m = `out.len()`, `a.len() ≤ m`) into the
-  canonical residue in [0, B^m − 1). With m from `bnm1_size(min)` (the smallest m ≥ min whose 4m
-  digits are an FFT length), a longer than `mul.sqr_bnm1_fft` and m at most `FFT_BNM1_16BIT_CUTOFF`,
-  it is one cyclic FFT (`fft_sqr_mod_bnm1`), half the transform of a full square; otherwise
-  `sqr_dyn` and a fold.
+  canonical residue in [0, B^m − 1). Above `mul.bnm1_floor`, `bnm1_pick.net` chooses among
+  `SqrFold` (`sqr_dyn` + fold), `CyclicFft` (`fft_sqr_mod_bnm1_dyn` via `bigbits_fft::limb::SpectrumPlan`
+  up to `FFT_BNM1_16BIT_CUTOFF` = 14,336), and `CyclicNtt` (`ntt_sqr_mod_bnm1_dyn` via
+  `bigbits_ntt::Convolution` on `Shape::Cyclic`, CPU or optional `--features gpu`).
 - **A batch entry, `(inputs, forms, outputs)`,** computes O outputs from I inputs, output k the
   value of `forms[k]`: the sum of ±2^sh·x_a·x_b over its set cells (a ≤ b;
   `Form::zero().with::<A, B>(Coef)`). It returns each output's sign (true: negative) and writes its
@@ -70,53 +71,51 @@ one is what a build without it has, on `core` and one thread (`parallel.md`, "Wi
 ## Dispatch
 
 Every dispatcher has a pure predicate at explicit knobs (invariant 6 of `tuning_system.md`):
-`dyn_dispatch_at`, `static_dispatch_at` (a `MulKnobs`), `dyn_sqr_dispatch_at`,
-`static_sqr_dispatch_at`, `hi_alg`, `dyn_mid_dispatch_at`, `static_mid_ntt`, `bnm1_fft_at`.
+`dyn_dispatch_at`, `static_dispatch_at`, `dyn_sqr_dispatch_at`, `static_sqr_dispatch_at`,
+`hi_alg`, `dyn_mid_dispatch_at`, `static_mid_dispatch_at`, `bnm1_dispatch_at`, `batch_pick_at`,
+`batch_static_pick_at`. Since 2026-12-15, `MulEq` is purged and all multi-input / thread-dependent
+multiplication-stack dispatchers are small neural networks (`utils::net::pick`, pure `core`, with
+x86-64 SSE2 4-wide evaluation; `nn_dispatch.md`).
 
-**Dynamic products** (`mul_dyn`):
+**Dynamic products and squares** (`mul_dyn`, `sqr_dyn`):
+1. `mul_dyn`: s = 1 → `mul_prim`; s = 2 → `mul_prim2`; small shapes read `mul.kara` (`is_school`).
+   `sqr_dyn`: n ≤ `mul.karatsuba_sqr` → `sqr_buf`.
+2. Past the table/floor, `mul_pick.net` (11-32-5: School / Kara / Toom3 / FFT / NTT) picks among
+   the eligible algorithms (`MulAlg`: `Toom3` when `s >= mul.toom3_leaf` / `n >= mul.toom3_sqr_leaf`,
+   `Fft` when `utils::fft_product_allowed(la, lb)` holds under `FFT_VERIFICATION`, `Ntt` always
+   eligible past small floor). Inputs include `plog2(l)`, `plog2(s)`, `plog2(l + s)`, `s / l`,
+   `is_sqr`, `octave(l + s)`, `octave(l)`, `plog2(threads)` (only querying `pool_width()` past
+   calm floors), `gpu_enabled`, `fft_verify_norm`, and `log2(l / s)`.
 
-1. s = 1 → `mul_prim`; s = 2 → `mul_prim2`.
-2. `is_school` reads the measured table `mul.kara` (change points over (s, l) with a row index,
-   `tuning::table::Table2`, `school_at`): schoolbook `mul_buf` or Karatsuba.
-3. Past the table, fitted runtime equations are compared per call (`MulEq`, read once;
-   `dyn_dispatch` → `dyn_large_dispatch`): recursive Karatsuba against the FFT at the transform size
-   it really uses. Past `FFT_16BIT_CUTOFF` (131066 output limbs) the NTT takes the FFT's place in the
-   same comparison.
+**Static products and squares** (`mul_static<N>`, `sqr_static<N>`, `#![no_std]`):
+Schoolbook (`mul.kara` / `mul.karatsuba_sqr`) → `mul_static_pick.net` (8-32-5: School / Kara /
+Toom3 / FFT / NTT), masking `Toom3` by `mul.toom3_leaf` / `mul.toom3_sqr_leaf` and `StaticScratch::<N, 2>::LEN`,
+and masking `Fft` by `fft_product_allowed` and `FftScratch<N>` capacity. Identical in `std` and
+`no_std` (zero threads, zero `cfg(feature = "std")`).
 
-| Equation | Form | Knobs |
-|---|---|---|
-| Schoolbook | `scale·l·s + shift` | `mul.school_*` |
-| Karatsuba, near-square | `a(l^e − (l − s)^e) + q·l·s`, e = log2 3 | `mul.kara_rec_*` |
-| Karatsuba, chunking (s ≤ l/2) | `a·l·s^(e−1) + q·l·s` | `mul.chunk_rec_*` |
-| FFT | `a·ρ(o)·N·log2 N` at `fft_mul_size` | `mul.fft_scale` |
+**Middle products** (`mid_mul_dyn`, `mid_mul_static<N>`):
+- Dynamic: `mid_mul_buf` below `mul.mid_floor`, then `mid_pick.net` (6-24-3: School / FFT / NTT),
+  masking FFT by `s <= FFT_MID_16BIT_CUTOFF` (10,642).
+- Static: `mid_mul_buf` below `mul.mid_static_floor`, then `mid_static_pick.net` (4-24-3: School /
+  FFT / NTT), masking FFT by `FFT_MID_16BIT_CUTOFF` + `FftMidScratch<N>` and NTT by `static_mid_ntt_lens`.
 
-ρ(o) is `FFT_ODD_COST`, the per-point cost of the transform's odd part, hard-coded per architecture
-(x86's is unmeasured). Schoolbook's equation is also a price inside division's (BZ's top block),
-so its fit keeps every shape; Karatsuba's and the FFT's are fitted on the shapes the table doesn't
-give to schoolbook. `hi_mul_buf` had an equation of its own (`HiEq`, `mul.hi_rows_*` and
-`mul.hi_cols_*`: its window's limb products, a term a row or a column, and a shift), read by the
-series' equations and the batch's prices; it went with them on 2026-12-01 (`mul` version 19).
+**Cyclic squares mod B^m − 1** (`sqr_mod_bnm1_dyn`):
+`SqrFold` below `mul.bnm1_floor`, then `bnm1_pick.net` (5-24-3: SqrFold / CyclicFft / CyclicNtt),
+masking `CyclicFft` by `m <= FFT_BNM1_16BIT_CUTOFF` (14,336).
+
+**Batches** (`batch_mul_dyn`, `batch_mul_static<N>`):
+- Dynamic: under `batch.terms_to` / `batch.sparse_to`, term by term; past them, `batch_pick.net`
+  (24-32-4: Terms / FftShared / NttShared / Apart), masking `FftShared`/`Apart` by `fft_batch_sound`
+  and `NttShared` by `ntt_batch_sound`.
+- Static: under `batch.static_terms_to`, term by term; past it, `batch_static_pick.net` (16-32-3:
+  Terms / FftShared / NttShared), masking `FftShared` by `fft_batch_sound` + `FftBatchTables`/`Spectrum`
+  capacity and `NttShared` by `ntt_batch_sound` + `ntt_batch_static_runs`.
 
 `mul.kara` on the M1: Karatsuba from 44 limbs for squares and 49 at l = 4s; every row from s = 61
 is Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` boundary. A preset
 replaces it, so **tests must find boundaries with `is_school`, never from default values**.
-`karatsuba_mul` has no fallback where its scratch is too short (since `c73c96d`, 2026-12-07; it
-took schoolbook there before): it cuts its cross buffer from the scratch unchecked, and a scratch
-short of the need panics. Since 2026-12-08 the sizing bounds the need under every valid table
-(below), so within contract nothing reaches it; a static entry's operands past N can.
-`mul.chunking_karatsuba` and `mul.karatsuba` only scale `mul_work` now (the static series
-model's product count); `mul.karatsuba` ≥ 3 keeps 3 × 3 on schoolbook, as a Karatsuba level's cross
-product there is 3 × 3 again.
-
-**Static products** (`mul_static`): schoolbook → Karatsuba → NTT, no FFT. Karatsuba against the NTT
-is `is_karatsuba`'s two ratios (`mul.ntt_karatsuba`, `mul.ntt_chunking_karatsuba`), swept at one N:
-approximate, like every static decision.
-
-**Squares.** `sqr_dyn`: `sqr_buf` (≤ `mul.karatsuba_sqr`) → `karatsuba_sqr_entry_dyn`
-(≤ `mul.fft_sqr`) → FFT (≤ `FFT_SQR_16BIT_CUTOFF`, 65533 operand limbs) → NTT. `sqr_static`: school →
-Karatsuba (≤ `mul.static_ntt_sqr`) → NTT. A square has one input, so its crossovers are sweeps. Both
-Karatsuba square entries take one level at any length from 4: at 3 `karatsuba_sqr_core`'s cross
-term doesn't fit `out[split..]` (Karatsuba, below).
+`karatsuba_mul` has no fallback where its scratch is too short (since `c73c96d`, 2026-12-07).
+`mul.chunking_karatsuba` and `mul.karatsuba` scale `mul_work` (the static series model's product count).
 
 `sqr_buf` (and `hi_sqr_buf`'s rows) adds the off-diagonal half by rows, then doubles it and adds
 the squares x[k]² in one pass, `Rows::diag`. Every row kernel (`Rows` for `Base` and `Adx`, the
@@ -133,19 +132,6 @@ too (moved from `mul.rs` 2026-12-07: `mul.rs` depends on `utils.rs`, never the o
 **High products.** `hi_mul_buf` runs its columns kernel up to `mul.hi_mul_row` limbs of window and
 its rows kernel above (`mul.hi_sqr_row` for squares); the guarded product takes over above the
 partial cutoffs.
-
-**Middle products.** Dynamic: `mid_mul_buf` below `mul.fft_mid`, the FFT to `FFT_MID_16BIT_CUTOFF`
-(65533 short limbs), then the NTT. Static: `mid_mul_buf` below `mul.ntt_mid`, then the NTT (which
-falls back to `mid_mul_buf` for a short operand its guard does not hold: past about 0.73 N).
-
-**Batches.** `batch_mul_dyn` cuts its inputs to what its outputs' windows need, splits the call
-into components (outputs that share no input) and sends each on its own: a single product to
-`mul_dyn` or `sqr_dyn` (`hi_mul_dyn` or `hi_sqr_dyn` for a window), and any other term by term
-under its floors and past them to shared transforms, products apart or term by term, as its
-network picks (`batch_pick.net`; `BatchKnobs`, `batch_pick_at`). `batch_mul_static<N>` splits the same way and takes the NTT batch
-from one swept span (`batch.static_ntt`, `batch_static_ntt_at`). An engine called alone still
-takes its transform whenever its own soundness predicate holds, at any size. See
-[The dispatchers](#the-dispatchers).
 
 ## Karatsuba
 
@@ -227,12 +213,11 @@ variants covered the shapes that needed more.
 
 ## Toom-3
 
-Built 2026-12-05 and **not dispatched**: `mul_dyn` and `mul_static` never take it. It is reached
-by `toom_3_entry_dyn` and `toom_3_entry_static<N>`, and its square (below) by
-`toom_3_sqr_entry_dyn` and `toom_3_sqr_entry_static<N>`, until the multiplication stack's change
-chooses among its algorithms. The cut is a constant the recursion reads, not an argument (since
-2026-12-07: the `_at` twins that took one went with it), so a test can no longer force small Toom
-levels; Toom-3's tests run at the GUESS.
+Built 2026-12-05 and **dispatched since 2026-12-15**: `mul_pick.net` (dynamic) and
+`mul_static_pick.net` (static) choose `Toom3` alongside School, Karatsuba, FFT, and NTT, with
+swept leaf thresholds `mul.toom3_leaf` and `mul.toom3_sqr_leaf` (replacing `TOOM_3_GUESS` and
+`TOOM_3_SQR_GUESS`; `toom_3_entry_*` and `toom_3_sqr_entry_*` remain directly callable). Static
+dispatch guards `Toom3` against `StaticScratch::<N, 2>::LEN`.
 
 `toom_3_mul` is the dispatcher at every node: a short side under the cut (`is_toom_3`:
 `TOOM_3_GUESS`, 200 limbs, a GUESS nothing tuned, well above the M1's crossover (below, "The
@@ -1042,21 +1027,19 @@ it on a thread with room.
 ## The NTT
 
 The transforms are the `bigbits-ntt` crate's (its own repository,
-github.com/AidanRS5772/bigbits-ntt, which `Cargo.toml` pins to one commit: `ce3e1e2`, the
-crate's build without `std`, depended on with `default-features = false` and its `std` turned
-on by BigBits' own). Since 2026-12-03
-BigBits is on its second, stable API (from `dd3df93`): a pool of primes under 2^30 in SIMD lanes, five
-or six to a product, and three primes under 2^60 past their reach (about 9·2^21 coefficients of a
-balanced product; the 60-bit primes reach 135·2^41), with the CRT that turns their residues back
-into limbs. Every call is a **plan** made for a shape, which says at once what it cannot do
-(`NttError`) and how long each buffer is, and the caller lends every buffer. `mul.rs` uses two:
+github.com/AidanRS5772/bigbits-ntt, pinned in `Cargo.toml` at `e9df366`, depended on with
+`default-features = false`, its `std` turned on by BigBits' `std`, and its `wgpu` turned on by
+BigBits' opt-in `gpu` feature). Since 2026-12-03 BigBits uses its plan API: a pool of primes under
+2^30 in SIMD lanes, five or six to a product, and three primes under 2^60 past their reach (up to
+`SpectrumPlan::MAX_LEN64`), with optional GPU plans under `--features gpu` (`ntt_integration.md`):
 
 | BigBits entry | The crate's plan |
 |---|---|
-| `ntt_entry_dyn`, `ntt_sqr_entry_dyn` | `Product::new(la, lb, tuning)`, then `mul` or `sqr`: limbs in, the product's limbs out, carried; scratch from `DynScratch`, twiddle tables from the process's cache |
-| `ntt_entry_static<N>`, `ntt_sqr_entry_static<N>` | `Product::new_in(la, lb, tables, tuning)`: the same on tables built in the entry's stack guard for the one call |
-| `ntt_mid_mul_dyn`, `ntt_mid_mul_static<N>` | a `SpectrumPlan` of 2n + 1 coefficients under `Bound::Terms(n)`: two `forward`s, their product (`mul_assign`) and the band alone back (`invert_band`) |
-| `ntt_batch_mul_dyn`, `ntt_batch_mul_static<N>` | a `SpectrumPlan` of the span under `Bound::Signed` ([The NTT engines](#the-ntt-engines)) |
+| `ntt_entry_dyn`, `ntt_sqr_entry_dyn` | `Product::new(la, lb, tuning)` (CPU or GPU via `Tuning::device_from` with silent CPU fallback), then `mul` or `sqr`; scratch from `DynScratch` |
+| `ntt_entry_static<N>`, `ntt_sqr_entry_static<N>` | `Product::new_in(la, lb, tables, tuning)` in `NttScratch<N>` (13 N + 160 on x86-64, 13 N + 128 on AArch64) |
+| `ntt_mid_mul_dyn`, `ntt_mid_mul_static<N>` | `SpectrumPlan` of 2n + 1 coefficients under `Bound::Terms(n)` (dynamic tries `gpu32`/`gpu64` past `ntt.device_spec_from` under `--features gpu` with silent CPU fallback) |
+| `ntt_sqr_mod_bnm1_dyn` | `Convolution` on `Shape::Cyclic { n: m }` (`gpu32`/`gpu64` past `ntt.device_spec_from` under `--features gpu` with silent CPU fallback) |
+| `ntt_batch_mul_dyn`, `ntt_batch_mul_static<N>` | `SpectrumPlan` of the span under `Bound::Signed` (dynamic tries `gpu32`/`gpu64` past `ntt.device_spec_from` under `--features gpu`) |
 
 What `mul.rs` keeps is the glue: it lends a plan its buffers, passes it the NTT's tuning, and
 fits the limbs to the entries' contracts. A `Product`'s output contract is the entries' own

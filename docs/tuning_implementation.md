@@ -71,7 +71,8 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     *Unaddressed.*
 14. **Not covered by the series' tune:** coefficients past 64 bits, frames past 1024 limbs, trees
     that split across the pool (one fitted gain a thread).
-15. **Deferred by the user:** the `cargo-bigbits` driver (Phase 3), `runtime-tuning` (Phase 4).
+15. **Deferred by the user:** `runtime-tuning` (Phase 4). (`cargo-bigbits`, Phase 3, landed
+    2026-12-15.)
     Cosmetic and left: clippy's style notes in `src/tuning`, the preset's repeated evidence comments.
 16. **The batch dispatcher's section** (`mul.md`, "The dispatchers"; built 2026-11-16, the
     user's design; **since 2026-12-01 its sweeps alone**, `batch` version 10: the equations below
@@ -2670,3 +2671,39 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
 - Rect's powers (2026-11-20), shown the zero-skipping chain and the rounds timed alone, the
   rounds losing for a short x: "skip zeros and fully use the batch multiplier"; and while it
   was built, "impliment the zero limb optimization and the batch multiplier compleatly".
+- **FFT/NTT crate integration, GPU feature, and full multiplication-stack NN dispatch (2026-12-15)**:
+  - Upgraded `bigbits-ntt` to `e9df366` and integrated `bigbits-fft` (`043f171`), completely
+    removing `rustfft` and adding `no_std` static FFT (`fft_entry_static`, `fft_sqr_entry_static`,
+    `fft_mid_mul_static`, `fft_batch_mul_static`) alongside `ntt_sqr_mod_bnm1_dyn` (`Convolution`).
+  - Added Cargo features `gpu = ["std", "bigbits-ntt/wgpu"]` (off by default, covering `Product`,
+    `SpectrumPlan::gpu32`/`gpu64`, and `Convolution::gpu32`/`gpu64` with silent CPU fallback) and
+    `fft-verify-{40,80,120,160,200}` (off by default = `Verification::Exact`; strongest-enabled-wins;
+    works in `std` and `no_std`).
+  - Added `[meta] features` stamping and mismatch warning in `build.rs` / `resolve.rs` / `out.rs`,
+    and `META_KEYS` collision checking in `resolve::check_schema`.
+  - Added section `fft` (`sections/fft.rs`, `utils::FftKnobs`, knob `fft.enabled`) and upgraded
+    section `ntt` v2 (`sections/ntt.rs`, 15-knob `utils::NttKnobs` with CPU + GPU sweeps and
+    `cargo tune-gpu`).
+  - Purged `MulEq` and `DivEq` (`mul` v21, `batch` v11, `div` v11), wired Toom-3 into dispatch
+    (`mul.toom3_leaf`, `mul.toom3_sqr_leaf`), unfenced `utils::net` to pure `core` with x86-64 SSE2
+    4-wide `layer`, generalized `net.rs`/`council.rs` for `H = 24` and `H = 32`, and implemented
+    all 8 new/upgraded NN dispatchers and council tuners (`mul_pick`, `mul_static_pick`, `mid_pick`,
+    `mid_static_pick`, `bnm1_pick`, 4-way `batch_pick`, `batch_static_pick`, `bz_top_pick`).
+  - `presets/aarch64.toml` was left untouched; full per-machine thorough tuning remains for
+    subsequent passes.
+- **Phase 3: `cargo-bigbits` user-facing driver (2026-12-15)**:
+  - Added pure-`std` `[[bin]] cargo-bigbits` (`src/bin/cargo-bigbits.rs`) with zero extra
+    dependencies and no `required-features`, discovering the project's `big_bits` dependency via
+    `cargo metadata --format-version 1`, forwarding active `gpu` and `fft-verify-*` features
+    (overridable with `--gpu`, `--no-gpu`, `--fft-verify`, `--features`), copying `[profile.release]`
+    and `Cargo.lock` into `<target_dir>/bigbits-tune/`, refusing cross-target tuning unless
+    `--allow-cross`, and providing idempotent `cargo bigbits init [--file FILE]` for
+    `.cargo/config.toml`.
+  - Updated `build.rs` to warn when `big_bits/tune` is enabled in a dependent crate outside
+    `BIGBITS_TUNE_HARNESS=1`, to silently fall back when a default `bigbits-tuning.toml` has not
+    been generated yet, and to skip rewriting unchanged `$OUT_DIR/tuning.rs`.
+  - Updated `src/tuning/tuner/mod.rs` to locate bundled presets via `CARGO_MANIFEST_DIR/presets/`,
+    refuse `--write-preset` outside BigBits' own checkout, display active build features in
+    `status`, and adapt CLI hints under `BIGBITS_TUNE_HARNESS=1`.
+  - Added `Cargo.toml` `exclude` list and `[package.metadata.docs.rs]`, updated `README.md`, and
+    added unit + offline downstream end-to-end tests in `tests/cargo_bigbits.rs`.

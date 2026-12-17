@@ -10,12 +10,16 @@ is the build with `std`'s; what a build without it has is held by `tests/no_std.
 ```bash
 cargo test --lib                                   # debug; about 2 minutes
 cargo test --lib --features tune                   # adds the tuner's tests and the random-knob test
+cargo test --lib --features fft-verify-120 test_fft # probabilistic FFT verification tier (40..200)
+cargo test --lib --features gpu test_ntt_gpu       # opt-in GPU NTT paths & silent CPU fallback
 cargo test test_mul                                # one module
 cargo test test_utils::test_trim_lz_empty          # one test
 cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2
 cargo test --test threads --test one_thread        # set_threads: tests/, a process for each mode
 cargo test --test static_no_pool                   # no static entry starts the pool
+cargo test --test cargo_bigbits                    # Phase 3 `cargo-bigbits` driver end-to-end tests
+cargo test --bin cargo-bigbits --no-default-features  # pure-std driver unit tests
 scripts/no_std.sh [--release]                      # the build without std and tests/no_std.rs on both builds
 cargo no-std                                       # tests/no_std.rs against the build without std alone
 ```
@@ -109,6 +113,17 @@ engines (`batch_mul_dyn`, `fft_batch_mul`, `ntt_batch_mul_dyn`) give a², a b an
 schoolbook at 300 and 2,500 limbs, under their pool gates and past them, and a member is back
 at its top level after each (`in_section` false).
 
+**`tests/cargo_bigbits.rs`** (and unit tests in `src/bin/cargo-bigbits.rs`) — Phase 3 user-facing
+tuning driver (`docs/tuning_system.md`, "Phase 3"). Unit tests cover the pure-`std` JSON parser,
+comment-preserving `.cargo/config.toml` `[env]` upsert, `[profile.release]` extraction,
+`.cargo/config.toml` target/`BIGBITS_TUNING` discovery, and feature forwarding. Integration tests
+create temporary downstream Cargo workspaces (100% offline) to verify `init` creation/preservation/
+updating, missing-`big_bits` diagnostics, cross-target refusal unless `--allow-cross`, `build.rs`
+warning when `big_bits/tune` is enabled without `BIGBITS_TUNE_HARNESS=1` (and silence with it),
+and a full downstream cycle (`status` with `fft-verify-120` auto-forwarding + `[profile.release]`
+inheritance, `list fft`, `tune fft --level quick --no-gate`, `init`, clean `cargo check`, and
+`--write-preset` refusal outside BigBits' own checkout).
+
 **`tests/static_no_pool.rs`** (a process of its own, as above) — no static entry reaches rayon
 in a build that has it. The large static entries run at the sizes their forks and pooled
 transforms began at (products, squares, middle products and batches on the NTT, the three
@@ -126,11 +141,12 @@ both). Every body runs on a thread with a 512 MiB stack (`scratch.md`, "Stack de
 arithmetic is its own (schoolbook, add, subtract, shift, compare, a decimal reader), so no
 oracle is the library's. Operands are dense, all ones, a power of two and limbs with runs of
 zeros, each shape on all four.
-- `exact_entries_are_exact_and_the_same_in_every_build`: `mul_static`, `sqr_static` and the
-  four forced engines against schoolbook, into the least output (the top limb returned) and a
+- `exact_entries_are_exact_and_the_same_in_every_build`: `mul_static`, `sqr_static`, forced
+  Karatsuba/Toom-3/`fft_entry_static`/`fft_sqr_entry_static`/`ntt_entry_static`/`ntt_sqr_entry_static`
+  against schoolbook, into the least output (the top limb returned) and a
   limb more (stored), at N = 8192 from 1 by 1 to 4090 by 4090 limbs and at N = 407 and 23 (no
-  transform's size), with **`mul_static`'s five tiers each asserted seen** by its public
-  predicates; `batch_mul_static` and `ntt_batch_mul_static` on three forms of four inputs
+  transform's size), with `mul_static`'s tiers and `fft_mid_mul_static` / `fft_batch_mul_static` /
+  `ntt_batch_mul_static` covered; `batch_mul_static` on three forms of four inputs
   (a product, a negated one, a shifted difference) against schoolbook, signs and all, at
   N = 23, 256, 407, 600 and 8192; `div_static`, `div_rem_static`, `hi_div_static` and the two
   prepared entries under each of Knuth, BZ and NR, one quotient and remainder with q d + r = n
@@ -139,8 +155,8 @@ zeros, each shape on all four.
   binomial and Zimmermann each seen by `sqrt`'s cutoffs; `powi_static_entry`; and the number
   types' sums, differences, quotients, powers, shifts, order and digits. Every limb written
   goes into one digest, **pinned** (`EXACT`): the same in both builds, on every target and
-  under every tuning (checked on this machine under the schema's defaults and under the M1
-  preset's values).
+  under every tuning. `scripts/no_std.sh` also checks that `bigbits-fft` and `bigbits-ntt` are
+  the only dependencies and compiles with `--no-default-features --features fft-verify-120`.
 - `approximate_entries_hold_their_bounds`: the four high products within 4 units of the
   product's window, each side of the partial cutoffs and where the whole product fits;
   the two middle products from their band up, by at most what the columns under it carry

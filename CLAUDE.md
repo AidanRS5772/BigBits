@@ -11,21 +11,26 @@ cargo build
 cargo test --lib                              # debug; never judge by --release (see Testing)
 cargo test --lib --features tune              # adds the tuner's tests and the random-knob test
 cargo test test_mul                           # one module; test_mul::<name> for one test
+cargo test --manifest-path ../bigbits-fft/Cargo.toml   # the FFT crate's own tests, on its checkout
 cargo test --manifest-path ../bigbits-ntt/Cargo.toml   # the NTT crate's own tests, on its checkout
+cargo test --lib --features fft-verify-120 test_fft    # probabilistic FFT verification tier (40..200)
+cargo test --lib --features gpu test_ntt_gpu           # opt-in GPU NTT paths (with silent CPU fallback)
 cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
 cargo test --test static_no_pool              # no static entry starts rayon's pool
+cargo test --test cargo_bigbits               # Phase 3 `cargo-bigbits` driver end-to-end tests
+cargo test --bin cargo-bigbits --no-default-features   # pure-std driver unit tests
 scripts/no_std.sh [--release]                 # the build without std (warnings denied), its
                                               # dependencies, tests/no_std.rs on both builds
 cargo no-std                                  # tests/no_std.rs against the build without std alone
 
 cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
+cargo tune-gpu tune [SECTION...] [--level quick|normal|thorough]   # tuner built with `tune,gpu`
 cargo tune check | dispatch | equations | division | series --net | list | status
-cargo tune series --net --collect FILE | --timings FILE   # time the network's shapes once; replay
-cargo tune batch --net [--analyze] [--timings FILE] | --collect FILE             # the batch's network
-cargo tune division --net [--analyze] [--timings FILE] | --collect FILE          # division's network
-cargo tune rect --net [--analyze] [--timings FILE] | --collect FILE              # rect's block length network
+cargo tune mul --net | mul-static --net | mid --net | mid-static --net | bnm1 --net | bz-top --net
+cargo tune batch --net | batch-static --net | division --net | series --net | rect --net
+#   all `--net` commands take [--level L] [--analyze] [--timings FILE] | [--collect FILE]
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
 cargo bench-utils                             # Criterion (needs _bench_internals)
@@ -41,16 +46,19 @@ scripts/coverage.sh                           # needs cargo-llvm-cov
 ## Layout
 
 ```
-src/utils/       raw limb-buffer arithmetic: mul, div, sqrt, series, trans, consts, verify
+src/utils/       raw limb-buffer arithmetic: mul, div, sqrt, series, trans, consts, verify, net
+../bigbits-fft/  the FFT crate's checkout; a build here uses the commit Cargo.toml pins, not this folder
 ../bigbits-ntt/  the NTT crate's checkout; a build here uses the commit Cargo.toml pins, not this folder
 src/tuning/      performance knobs: schema, resolver, file format; tuner/ (tune builds only)
+src/bin/         `cargo-bigbits`: pure-std user-facing tuning driver for downstream projects (Phase 3)
 build.rs         generates knob accessors from the schema, the target's preset and the machine's file
 presets/         aarch64.toml (the M1's tune, for every aarch64 target); local.toml (gitignored)
 src/bit_nums/    number types over utils
 src/tests/       the suite (cfg(all(test, feature = "std")))
 tests/           one test a file where a process is the unit (set_threads fixes the pool;
-                 static_no_pool.rs: no static entry starts it); no_std.rs, the static family
-                 through public names, run against the builds with std and without
+                 static_no_pool.rs: no static entry starts it; cargo_bigbits.rs: Phase 3 driver
+                 end-to-end tests); no_std.rs, the static family through public names, run against
+                 the builds with std and without
 benches/         utils_bench (Criterion), tuning_bias, profiles, probes/
 docs/            the reference for each area
 scripts/nn_tuner the neural-network dispatch exploration (Python); its collectors are
@@ -61,26 +69,27 @@ scripts/nn_tuner the neural-network dispatch exploration (Python); its collector
                  as rect_len's collection, which the default network was replayed from
 scripts/no_std.sh   the three checks that hold static code to no_std (docs/parallel.md, "Without std")
 scripts/fmath_fit.py   fits the polynomials in fmath's log2 and exp2; prints each degree's error
-scripts/net_batch.sh   a pick network's unattended timing steps (series, batch, div or rect: collect,
-                 analyze, final): docs/nn_dispatch.md, "The end batch"
+scripts/net_batch.sh   a pick network's unattended timing steps (mul, mul-static, mid, mid-static,
+                 bnm1, batch, batch-static, div, bz-top, series, rect: collect, analyze, final):
+                 docs/nn_dispatch.md, "The end batch"
 ```
 
 | Doc | Read it for |
 |---|---|
 | `docs/mul.md` | products, squares, high/middle products, batched products, Karatsuba, FFT, NTT, the residue verifier |
-| `docs/fft_precision.md` | the 16-bit FFT's soundness: balanced digits, fold check, limits, how to remeasure |
-| `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch (tables, the network, BZ's top block's equations) |
+| `docs/fft_precision.md` | `bigbits-fft` soundness, build-time `fft-verify-{40..200}` tiers (default `Exact`), `SpectrumPlan` limits, historical rustfft notes |
+| `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch (tables, `div_pick.net`, `bz_top_pick.net`) |
 | `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
 | `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher: its table, its pick network, and rect's block length network |
 | `docs/trans.md` | exp, ln, theta, the AGM, the constant caches |
 | `docs/ln_agm.md` | the theta–AGM logarithm's mathematics |
-| `docs/tuning_system.md` | knobs, accessors, `build.rs`, the tuner, the method, invariants, validation; the NTT crate's tuning as section `ntt` |
+| `docs/tuning_system.md` | knobs, accessors, `build.rs`, `[meta] features`, the tuner, invariants, validation; `fft` and `ntt` (CPU+GPU) crate tuning sections |
 | `docs/tuning_implementation.md` | status, what is left, the x86 handoff, everything already tried |
-| `docs/scratch.md` | `DynScratch` and `StaticScratch`: contracts, guard sizes, zero-reliant code, the debug fill; the stack each static entry takes of its caller (measured 2026-12-03) |
-| `docs/parallel.md` | the pool (rayon): `set_threads`, `join` and its one-thread rule, `in_section`, why not chili; **"Without std"**: the build with no `std`, the rule for static code, the hooks that part the two families, what holds it |
+| `docs/scratch.md` | `DynScratch` and `StaticScratch`: contracts, guard sizes (`Fft*Scratch`, 13-row `NttScratch`), zero-reliant code, the debug fill, static stack depth |
+| `docs/parallel.md` | the pool (rayon): `set_threads`, `pool_width`, `join` and its one-thread rule, `in_section`, `FftKnobs`/`NttKnobs`, **"Without std"** (`core` static family, `bigbits-fft` + `bigbits-ntt`, static NNs) |
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
-| `docs/ntt_integration.md` | what is still open between BigBits and the NTT crate: API gaps worked around, the larger static frames, the middle product on the pool, what was not checked; written to revisit once the static half was `no_std`, which it is (2026-12-03) |
+| `docs/ntt_integration.md` | `bigbits-ntt` integration (`e9df366`), resolved API gaps, opt-in `gpu` feature (`Product` + `SpectrumPlan` + `Convolution` GPU paths with silent CPU fallback), `NttKnobs` v2 |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
 | `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30, then 2026-12-02 under rect's lengths); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default; timed 2026-12-02: 0.21% on the unseen, ACCEPTED, parity end to end; in the preset with its tables); rect's block length tested on the standard classifier, then built on it on the user's word (2026-12-01: 1.46% lost on the unseen against the equations' 5.7%, short of 1%; the council takes a stack's own number of ways; the series' equations purged; timed 2026-12-02: 1.57%, REJECTED at parity with its default, where its loss sits; the series retuned under it, 0.955 end to end; both in the preset, the six sections' stale-hash warnings left for the end, `nn_div` merged into master) |
 
@@ -139,48 +148,35 @@ harnesses still run in a worktree at `faa9971`.
 
 ## The utils layer
 
-- **`mul.rs`** — schoolbook (the asm rows, in `utils.rs`) → Karatsuba → FFT (`rustfft`, 16-bit balanced digits,
-  dynamic only) → NTT (the `bigbits-ntt` crate's plans). Toom-3 (2026-12-05) is built and
-  reached by its entries alone (`toom_3_entry_*`), not dispatched until the multiplication
-  stack's change; its cut is a GUESS constant the recursion reads (no `_at` entries since
-  2026-12-07). Helpers only `mul.rs` uses live in it, beside their first user (the user,
-  2026-12-07): `add_into`/`sub_into` before Karatsuba's `sum_into`, and `//TOOM-3 LIMB KERNELS`
-  (`split_buf`, `split_buf_mut`, the exact ÷3, the three rsh1s, x − 2y as `sub_twice`) before
-  Toom-3. Its square (2026-12-07: five squares, `toom_3_sqr_entry_*`, its own GUESS cut)
-  likewise. Also squares, high products (`hi_*`, within an ulp or
-  a few), middle products (`long[2n−1] × short[n] → out[n]`) and squares mod B^m − 1. FFT calls are
-  checked (fold check, residues in debug) and redone on the NTT when a check fails. The NTT is
-  the `bigbits-ntt` crate (below): `mul.rs` makes a plan a call (`Product` for products and
-  squares, `SpectrumPlan` for middle products and batches), lends it scratch (and, static, its
-  tables), passes it the NTT's tuning (`utils::ntt_tuning`; static, `ntt_tuning_static`) and
-  hands it the entry's output as it is. The four
-  `FFT_*16BIT_CUTOFF` limits in `utils/mod.rs` are soundness limits under a compile-time assert,
-  never knobs. `batch_mul_dyn` and `batch_mul_static<N>` compute several quadratic forms of
-  several inputs (signed sums of shifted products): they split a call into components that share
-  no input, send a single product to the product or square entry, and any other component to
-  shared transforms (one an input, one an output) or term by term; the dynamic one can also put
-  each product of a component on an inverse transform of its own, where a fused sum's length
-  would cost more (`BatchPick::Apart`). In `batch_mul_dyn` an output's
-  length says how much of it is wanted: `batch_out_lens` limbs or more is exact, and a shorter
-  buffer is a window, its top limbs within a unit (a high product), placed by the inputs'
-  lengths alone; the inputs are then cut once to what the windows need. The engines behind them,
-  `fft_batch_mul`, `ntt_batch_mul_dyn` and `ntt_batch_mul_static<N>` (the two dynamic ones with
-  their transforms on rayon past `batch.fft_par` and the NTT tuning's `pool_from`), each have a per-call
-  soundness predicate (`fft_batch_sound`, `ntt_batch_sound`), a limit like the four, past which
-  they go term by term.
-- **`bigbits-ntt`** (its own repository, github.com/AidanRS5772/bigbits-ntt; BigBits is on its
-  second, stable API since 2026-12-03, pinned at `ce3e1e2`, the commit with its `std` feature) — transforms modulo a pool of primes under
-  2^30 (five or six a product, in SIMD lanes) and three primes under 2^60 past their reach, with
-  the CRT. Its API is **plans**: `Product` (limbs in, the product's limbs out), `Convolution`,
-  and `SpectrumPlan`/`Spectrum` (operands kept as spectra, sums of shifted signed products
-  made there), each made for a shape, refusing what it cannot do (`NttError`) and working in
-  buffers the caller lends, its twiddle tables too for a static caller (`new_in`, `cpu32_in`,
-  sized by the crate's `SLOPE`/`EXTRA` lines). Without its `std` feature (BigBits turns it on
-  with its own) it has no pool, no cache and no dependency, and only the lent-table plans. Its performance values are a `Tuning` every
-  plan takes, with measured presets by pool width; BigBits sets it through section `ntt`
-  ("Dispatch", below). A shared BigBits helper it needs is recreated in it, never imported
-  (the user, 2026-11-20). `../bigbits-ntt` is the user's checkout: read it, don't edit it
-  (`docs/mul.md`, "The NTT").
+- **`mul.rs`** — schoolbook (the asm rows, in `utils.rs`) → Karatsuba → Toom-3 (`mul.toom3_leaf`,
+  `mul.toom3_sqr_leaf`) → FFT (`bigbits-fft`, both dynamic and static `no_std`; `rustfft` removed)
+  → NTT (`bigbits-ntt`, CPU and optional `--features gpu`). All multi-input / thread-dependent
+  dispatchers are neural networks (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`,
+  `bnm1_pick`, `batch_pick`, `batch_static_pick`; `MulEq` purged). Also squares, high products
+  (`hi_*`), middle products (`long[2n−1] × short[n] → out[n]`, FFT and NTT in both dynamic and
+  static), squares mod B^m − 1 (`sqr_mod_bnm1_dyn`: SqrFold, cyclic FFT, or cyclic NTT via
+  `bigbits_ntt::Convolution`), and batched quadratic forms (`batch_mul_dyn`, `batch_mul_static<N>`,
+  with FFT and NTT engines in both dynamic and static). FFT full products/squares run under
+  compile-time `utils::FFT_VERIFICATION` (`Verification::Exact` by default, or `fft-verify-{40..200}`)
+  and transparently reroute to the NTT if verification fails (`FftError::VerificationFailed`) or an
+  operand exceeds `fft_product_allowed`; middle/cyclic/batch FFTs use `bigbits_fft::limb::SpectrumPlan`
+  with its soundness limits (`FFT_MID_16BIT_CUTOFF = 10_642`, `FFT_BNM1_16BIT_CUTOFF = 14_336`,
+  `SpectrumPlan::is_sound`). Helpers only `mul.rs` uses live in it beside their first user
+  (`add_into`/`sub_into`, `//TOOM-3 LIMB KERNELS`).
+- **`bigbits-fft`** (github.com/AidanRS5772/bigbits-fft, pinned at `043f171`) — floating-point FFT
+  limb multiplication (`Product`, `limb::SpectrumPlan`/`Spectrum`, `Verification`, `Tuning`),
+  `default-features = false` with its `std` turned on by BigBits' `std`. Static entries use
+  `Product::new_in` and `SpectrumPlan::new_in` on stack guards (`FftScratch`, `FftMidScratch`,
+  `FftCyclicScratch`, `FftBatchTables`/`FftBatchSpectrum`) under `utils::fft_tuning_static()`
+  (`Tuning::preset(1)`). Dynamic entries use cached plans under `utils::fft_tuning(points)` (section
+  `fft` via `utils::FftKnobs`). `../bigbits-fft` is the user's checkout: read it, don't edit it.
+- **`bigbits-ntt`** (github.com/AidanRS5772/bigbits-ntt, pinned at `e9df366`) — transforms modulo
+  30-bit SIMD primes and 60-bit primes past their reach, with `Product`, `Convolution` (used by
+  `ntt_sqr_mod_bnm1_dyn`), and `SpectrumPlan`/`Spectrum` (middle products and batches), plus opt-in
+  GPU plans (`wgpu`, wired to BigBits' `gpu` feature) for `Product` (`Tuning::device_from`) and
+  `SpectrumPlan::gpu32`/`gpu64` / `Convolution::gpu32`/`gpu64` (`ntt.device_spec_from`) with silent
+  CPU fallback. Without `std` it has no pool, no cache, no dependency, and lent-table plans only.
+  BigBits tunes it through section `ntt` v2 (`utils::NttKnobs`). `../bigbits-ntt` is read-only.
 - **`verify.rs`** — linear-time product checks by residues mod three 63-bit primes of its own
   (the first NTT's; none of the crate's).
 - **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth,
@@ -224,11 +220,12 @@ harnesses still run in a worktree at `faa9971`.
   n^log2 3: cost forms a network's dispatch is to replace once the multiplication stack is
   changed, so nothing is to be invested in them; the user, 2026-12-03). `Pow` (`Own`, `Std`)
   is whose `powf` a cost form both families share is read with.
-- **`net.rs`** (with `std` only) — a dispatch network at run time: how a size is shown to one (`plog2`,
-  `octave`), and its `logits` and `pick` (one hidden layer of ReLU units; the pick is the
-  greatest logit among the algorithms allowed, so any finite weights are valid). The dynamic
-  series entry reads it (`Shape::inputs`, `Shape::decide_at`), and rect's block length
-  (`Shape::rect_len_at`, a way a rung of `RECT_LADDER`).
+- **`net.rs`** (pure `core`, available in both `std` and `no_std`) — a dispatch network at run time:
+  how a size is shown to one (`plog2`, `octave`), and its `logits` and `pick` (one hidden layer of
+  ReLU units, with x86-64 SSE2 4-wide `layer`; the pick is the greatest logit among the algorithms
+  allowed, so any finite weights are valid). Used by dynamic and static multiplication-stack
+  dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`,
+  `batch_pick`, `batch_static_pick`), `div_pick`, `bz_top_pick`, `series.pick_net`, and `rect_len`.
 
 `src/bit_nums/` compiles `UBitInt`, `BitInt` (both with `std` only), `UBitIntStatic<N>`,
 `BitIntStatic<N>` (whose `Display` writes from stack rows) and
@@ -240,41 +237,31 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
 ## Dispatch
 
 - **A decision over one number** (a cutoff, a gate, an algorithm parameter) is a swept knob.
-- **The NTT's own values are the crate's `Tuning`, set by section `ntt`** (2026-12-03, upstream
-  of `mul`; the first NTT's four `mul.ntt_par*` gates are gone). Untuned (`ntt.threads` 0, the
-  default and what every target runs now) a call gets the crate's preset for the pool's width
-  as it is. A tune records the pool's width and sweeps what it can time: `load_top_from`,
-  `pool_from`, `split_from`, `cut_light`; the pool's four hold only on a pool of that width,
-  and the crate's other fields stay its preset's (`utils::NttKnobs`). `pool_from` is a floor
-  on the worse of two readings, the pool awake and asleep (`sweep::roof_sweep_whole`), as the
-  crate settles its own. A call no floor could take to the pool never asks rayon its width
-  (`utils::ntt_calm`). `docs/tuning_system.md`, "The NTT's tuning".
-- **A dynamic dispatcher over several inputs** (`mul_dyn`, `div_dyn`, `div_rem_dyn`, the series'
-  entry) reads a small measured table at small sizes (`mul.kara`, `div.dyn_small`,
-  `div.dyn_rem_small`, `series.small`) and past it decides per call: `mul_dyn` by comparing
-  fitted runtime equations (`MulEq`), each algorithm's own equation next to its code,
-  the others by a network. **The series' entry is the first on a network** (2026-11-23): past its table `series.pick_net`
-  picks among the algorithms that can sum the range, from the shape's inputs and the thread
-  count, and rect's block length is a second network's from the same inputs (`rect_len.net`,
-  2026-12-01: a rung of a ladder √2 apart; the series' equations are purged; `docs/series.md`,
-  "Dynamic dispatch").
-  `batch_mul_dyn` is the second on a network (2026-11-30) and has no table: under a swept floor
-  (`batch.terms_to`, and `batch.sparse_to` for a batch with at most half as many terms as
-  transforms) a sparse batch goes term by term undecided; past it `batch_pick.net` (its own
-  section) picks among term by term, the shared transform and products apart. Its fitted
-  equations (`BatchEq`) and `hi_mul_buf`'s (`HiEq`) went on 2026-12-01 (the user's word: nothing
-  read them but the tuner's baseline). With a window every way runs on the cut inputs, term by
-  term through their high products. **Division is the third** (2026-12-01): past its tables
-  `div_pick.net` (its own section) picks Knuth, BZ or NR from the shape (12 inputs, no thread
-  count: nothing a division runs under the FFT's limit reads the pool); `DivEq` keeps Knuth's
-  and BZ's equations for BZ's top block alone, and NR's equations are purged (`docs/div.md`,
-  "Dispatch"). All four networks are tuned by `tuner/council.rs`, each stack with its own
-  number of ways (rect's length has twenty).
-- **Static dispatchers** keep cutoff rules and the old shared cost model, with approximate
-  values, read through `fmath` so a build without `std` picks the same. Static BZ's top block
-  classes its d by d product by `mul::static_dispatch_at`, what `mul_static` runs (it asked
-  the dynamic dispatcher until 2026-12-03). A static series' pick is `Shape::decide_model`;
-  the networks (`Shape::decide_net`) are a dynamic node's.
+- **The FFT and NTT crates' own values are set by sections `fft` and `ntt`** (upstream of `mul`).
+  - `fft` (`utils::FftKnobs`, `fft.enabled` false by default): runs `bigbits_fft::Tuning::preset(width)`
+    when untuned, or applies the five swept parallel thresholds (`par_fft_grain`, `par_fft_from`,
+    `par_pair_from`, `par_chunk_from`, `par_linear_from`) when `fft.enabled` is true. Calm calls
+    below `FftKnobs::calm_points()` use `FFT_ONE` without querying rayon; static calls always use
+    `fft_tuning_static()` (`FFT_ONE`).
+  - `ntt` v2 (`utils::NttKnobs`, `ntt.threads` 0 by default): untuned, runs `bigbits_ntt::Tuning::preset(width)`;
+    tuned, overrides CPU fields (`load_top_from`, `pool_from`, `pool_from64`, `split_from`, `cut_light`,
+    `chunk_from`, `wide`, `trip`) and, under `--features gpu`, GPU fields (`device_from`, `device_group`,
+    `device_wide`, `device_native64`, `device_spec_from`). Calm calls below `NttKnobs::calm()` never
+    query rayon; static calls always use `ntt_tuning_static()`.
+- **Multi-input and thread-dependent dispatchers use small neural networks** (`utils::net::pick`, pure
+  `core`, trained by `tuner/council.rs`; `MulEq` and `DivEq` are completely purged):
+  - **Multiplication stack (dynamic)**: `mul_pick.net` (11-32-5: School/Kara/Toom3/FFT/NTT for both
+    `mul_dyn` and `sqr_dyn` past `mul.kara` / `mul.karatsuba_sqr`), `mid_pick.net` (6-24-3: School/FFT/NTT
+    past `mul.mid_floor`), `bnm1_pick.net` (5-24-3: SqrFold/CyclicFft/CyclicNtt past `mul.bnm1_floor`),
+    `batch_pick.net` (24-32-4: Terms/FftShared/NttShared/Apart past `batch.terms_to`/`sparse_to`).
+  - **Multiplication stack (static, `#![no_std]`)**: `mul_static_pick.net` (8-32-5: School/Kara/Toom3/FFT/NTT
+    for `mul_static`/`sqr_static`), `mid_static_pick.net` (4-24-3: School/FFT/NTT past `mul.mid_static_floor`),
+    `batch_static_pick.net` (16-32-3: Terms/FftShared/NttShared past `batch.static_terms_to`).
+  - **Division**: `div_pick.net` (12-32-3: Knuth/BZ/NR past `div.dyn_small`/`dyn_rem_small`) and
+    `bz_top_pick.net` (8-24-2: Knuth/Padded for dynamic BZ's top block, replacing `DivEq`).
+  - **Series**: `series.pick_net` (15-32-3 past `series.small`) and `rect_len.net` (15-32-20).
+- **Other static dispatchers** (`div_static`, `series_eval_static`) keep cutoff rules and the `fmath`
+  cost model. Static BZ's top block classes its d × d product via `mul::static_dispatch_at`.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
   call. Knobs are read once per call and passed down.
 - Tests must find a boundary with the dispatcher's predicate (`is_school`, `dyn_div_alg`), never
@@ -358,9 +345,9 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 - **After any change to static code, to shared code a static entry reaches, or to a
   `cfg(feature = "std")` fence, run `scripts/no_std.sh`.** It builds the crate without `std`
   with warnings denied (a dynamic-only item left unfenced shows as dead code there), requires
-  the NTT crate to be its only dependency, and runs `tests/no_std.rs` against both builds:
-  the exact entries' digest is pinned in the test, the approximate entries' is printed and
-  must be equal between the two. `tests/static_no_pool.rs` holds that no static entry starts
+  `bigbits-fft` and `bigbits-ntt` to be its only dependencies, and runs `tests/no_std.rs` against
+  both builds: the exact entries' digest is pinned in the test, the approximate entries' is printed
+  and must be equal between the two. `tests/static_no_pool.rs` holds that no static entry starts
   rayon's pool in a build that has it. The unit suite itself needs `std`.
 - A static entry's depth is on its caller's stack, and a debug build takes two to three times
   a release build's (`exp_static`, `ln_static` at N = 1100: 1.8 MB of a test thread's 2 MiB).
@@ -434,26 +421,14 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   removed" and "Karatsuba's scratch sized for every table". The square
   (`karatsuba_sqr_core`) takes the product's balanced split since 2026-12-07 ("Karatsuba's
   square in line with the product").
-- **The NTT is the crate's second API since 2026-12-03, and nothing was retuned for it.**
-  Every value measured through the first NTT is stale until the retune at the end (the user's
-  word of 2026-12-02 on retunes): `mul`'s static NTT cutoffs and the FFT/NTT boundary's
-  prices, `mul.ntt_mid`, `batch.static_ntt`, division's static NTT knobs, the tables and
-  networks over shapes that reach the NTT, and the batch pick network's thread-count input
-  (read from `utils::ntt_calm` where it was from `mul.ntt_par`). The preset's `[mul]` was
-  moved to version 20 by hand, values kept, with every recorded `mul:` hash; there is no
-  `[ntt]` in it, so every target runs the crate's own preset rows. Static NTT frames are
-  larger than the first NTT's (five or six primes held at once: at N = 8192 on x86-64 a
-  product's stack 16.6 N limbs from 12.2 N, a middle product's 19.0 N from 8.2 N;
-  `docs/scratch.md`'s table, measured again 2026-12-03). A
-  batch scaled between 2^176 and 2^186 goes term by term where it ran on the NTT. The NTT
-  middle product sits up to n − 1 units of limb 1 above schoolbook's (a carry counted twice;
-  the first NTT's too, inside its callers' bound, left as it is). Three quick tunes of section
-  `ntt` ran on the i7 with the machine in use and were not kept. **The dispatchers do not
-  yet read how much faster it is** (the i7, balanced, forced entries): it passes static
-  Karatsuba under 400 limbs where `mul_static` switches at 2,495, and the FFT between 2,000
-  and 4,000 limbs on a pool (near 16,000 on one thread) where `mul_dyn` takes it only past
-  the FFT's soundness limit; for the retune and the multiplication stack's change
-  (`docs/tuning_implementation.md`, "The NTT crate's second API").
+- **Multiplication-stack integration & NN dispatchers (2026-12-15)**: `bigbits-fft` (`043f171`,
+  removing `rustfft`), upgraded `bigbits-ntt` (`e9df366`, with opt-in `gpu`), static `no_std` FFT,
+  Toom-3 dispatch, and all 8 new/upgraded NN dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`,
+  `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`, `bz_top_pick`) are live
+  with `MulEq` and `DivEq` purged (`mul` v21, `batch` v11, `div` v11). Their default weights are
+  heuristic/baseline seeds until a dedicated thorough tune runs on each target (`presets/aarch64.toml`
+  is untouched and its old `[mul]`/`[batch]`/`[div]` sections fall through by version bump until
+  retuned).
 - The preset carries the retune of 2026-11-20: `batch` (its pool and static sides too, on its
   callers' batches as well as its family; the preset's first section of that name),
   `bin_split`, `series` (replaced 2026-11-30 and 2026-12-02, below), `theta`, `exp` and `ln`, each thorough, written into
@@ -555,13 +530,23 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 ## Features and build
 
 - `std` (default) — the dynamic family: `*_dyn`, `DynScratch`, `UBitInt`, `BitInt`, the pool
-  (rayon), the FFT (`rustfft`), the networks, the tuning's file reader. Without it
-  (`--no-default-features`) the crate is `#![no_std]`: the static family alone, with the NTT
-  crate (built the same way) its one dependency. `tune`, `_bench_internals` and `_fft_cutoffs`
-  imply it; the benches, examples and process tests require it. A build without it resolves
-  the same knob values: `build.rs` runs on the host. No `cfg(feature)` may sit inside a file
-  `build.rs` includes by path (a build script is compiled with the package's features): the
-  fence is on the `mod` lines in `src/tuning/mod.rs`.
+  (rayon), the growable constants, the tuning's file reader and schema. Without it
+  (`--no-default-features`) the crate is `#![no_std]`: the static family alone (including static
+  `bigbits-fft`, static `bigbits-ntt`, and `utils::net` static NN dispatchers), with `bigbits-fft`
+  and `bigbits-ntt` (both built without `std`) its only dependencies. `gpu`, `tune`,
+  `_bench_internals` and `_fft_cutoffs` imply `std`; the benches, examples and process tests require
+  it. A build without `std` resolves the same knob values: `build.rs` runs on the host. No
+  `cfg(feature)` may sit inside a file `build.rs` includes by path: the fence is on the `mod` lines
+  in `src/tuning/mod.rs`.
+- `gpu` (off by default, implies `std` + `bigbits-ntt/wgpu`) — enables opt-in GPU acceleration in
+  `bigbits-ntt` for `Product` (`mul_dyn`/`sqr_dyn` via `Tuning::device_from`) and for `SpectrumPlan`
+  / `Convolution` (`ntt_mid_mul_dyn`, `ntt_batch_mul_dyn`, `ntt_sqr_mod_bnm1_dyn` via
+  `ntt.device_spec_from`), silently falling back to CPU when no adapter is available or a plan is
+  rejected.
+- `fft-verify-40`, `fft-verify-80`, `fft-verify-120`, `fft-verify-160`, `fft-verify-200` (all off
+  by default) — compile-time `bigbits_fft::Verification` tier for FFT products and squares in both
+  `std` and `no_std`. Default is `Verification::Exact` (guaranteed + formally checked). Under Cargo's
+  additive feature unification, the strongest enabled tier wins.
 - Static x86-64 kernels need SSE2 (a `compile_error!` names the flag on a target without it)
   and find BMI2 and ADX by CPUID once (`utils::adx_available`; at compile time when the build
   has both).
@@ -569,14 +554,13 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   the tuner and the random-knob test only. Never change a knob while a library call runs.
 - `_bench_internals` — exposes utils internals to Criterion. Not for non-bench code.
 - `_fft_cutoffs` — enables the long FFT soundness test.
-- `bigbits-ntt` is a git dependency pinned to one commit (`rev` in `Cargo.toml`), with
-  `default-features = false` (its `std` comes with BigBits' own): cargo builds
-  its own fetched copy, never the checkout at `../bigbits-ntt`, so a change to the crate reaches
-  a build here only once it is pushed and the `rev` moved. Building against the checkout while
-  working on both is a `[patch]` that is never committed (`docs/mul.md`, "The NTT"). It builds
-  under this manifest's profiles.
+- `bigbits-fft` and `bigbits-ntt` are git dependencies pinned to one commit each (`rev` in
+  `Cargo.toml`), with `default-features = false` (their `std` comes with BigBits' own): cargo builds
+  its own fetched copy, never the checkouts at `../bigbits-fft` or `../bigbits-ntt`. Building against
+  a local checkout while working on both uses an uncommitted `[patch]` (`docs/mul.md`, "The NTT").
 - `build.rs` layers the schema's defaults, then `presets/<arch>-<os>.toml` (else `<arch>.toml`),
-  then the file `BIGBITS_TUNING` names (`presets/local.toml` through `.cargo/config.toml`). Delete
+  then the file `BIGBITS_TUNING` names (`presets/local.toml` through `.cargo/config.toml`), checking
+  `[meta] target` and `[meta] features` (`gpu`/`cpu` + FFT verification tier). Delete
   `presets/local.toml` to build with the preset again.
 
 ## Working here

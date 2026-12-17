@@ -1,5 +1,6 @@
 [alias]
 tune = "run --release --features tune --example tune --"
+tune-gpu = "run --release --features tune,gpu --example tune --"
 bench-utils = "bench --features _bench_internals --bench utils_bench"
 # tests/no_std.rs against the build without std; scripts/no_std.sh is the whole check.
 no-std = "test --no-default-features --test no_std"
@@ -8,3 +9,6 @@ no-std = "test --no-default-features --test no_std"
 # This machine's own tuning file: `cargo tune tune` writes it, build.rs layers it over the target's
 # preset, and git ignores it. Delete the file to build with the preset again.
 BIGBITS_TUNING = { value = "presets/local.toml", relative = true }
+# Marks this checkout for build.rs so `cargo tune` / `cargo test --features tune` don't emit the
+# downstream "tune enabled outside cargo bigbits" warning. Excluded from published crates.
+BIGBITS_DEV_CHECKOUT = "1"

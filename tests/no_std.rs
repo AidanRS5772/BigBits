@@ -32,10 +32,13 @@ use big_bits::utils::div::{
     hi_div_static, rcp_prepared_static, rcp_static, reciprocal_preflight, DivAlg, RcpAlg,
 };
 use big_bits::utils::mul::{
-    batch_mul_static, hi_mul_guarded_static, hi_mul_static, hi_sqr_guarded_static, hi_sqr_static,
-    is_karatsuba, is_school, karatsuba_entry_static, karatsuba_sqr_entry_static, mid_mul_static,
-    mul_static, ntt_batch_mul_static, ntt_entry_static, ntt_mid_mul_static, ntt_sqr_entry_static,
-    powi_static_entry, powi_sz, sqr_static, static_mid_ntt, Coef, Form,
+    batch_mul_static, bnm1_size, fft_batch_mul_static, fft_entry_static, fft_mid_mul_static,
+    fft_sqr_entry_static, fft_sqr_mod_bnm1_static, hi_mul_guarded_static, hi_mul_static,
+    hi_sqr_guarded_static, hi_sqr_static, karatsuba_entry_static, karatsuba_sqr_entry_static,
+    mid_mul_static, mul_static, ntt_batch_mul_static, ntt_entry_static, ntt_mid_mul_static,
+    ntt_sqr_entry_static, powi_static_entry, powi_sz, sqr_static, static_dispatch,
+    static_mid_dispatch, toom_3_entry_static, toom_3_sqr_entry_static, Coef, Form, MidPick,
+    StaticDispatch,
 };
 use big_bits::utils::series::{series_eval_static, series_eval_static_at, Bbp, Engel, Hyper, SeriesAlg};
 use big_bits::utils::sqrt::{sqrt_approx_static, sqrt_only_static, sqrt_static};
@@ -51,7 +54,7 @@ const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 
 // The digest of every limb the exact entries write: the same in every build, on every target
 // and under every tuning.
-const EXACT: u64 = 0x1e88_ff84_c581_c07c;
+const EXACT: u64 = 0x337f_42bd_02dc_f3f9;
 
 // The digest of the constants' tables (ln 2 and pi to 1024 limbs each).
 const TABLES: u64 = 0xf7ae_7f74_dedd_ef51;
@@ -230,18 +233,20 @@ fn engine(what: &str, call: &dyn Fn(&mut [u64]) -> u64, want: &[u64], words: &mu
     digest(words, &[top]);
 }
 
-// mul_static's tier for l >= s, by its public predicates.
+// mul_static's tier for l >= s, by its NN dispatcher.
 fn mul_tier(l: usize, s: usize) -> usize {
-    match s {
-        1 => 0,
-        2 => 1,
-        _ if is_school(l, s) => 2,
-        _ if is_karatsuba(l, s, k::mul::ntt_chunking_karatsuba(), k::mul::ntt_karatsuba()) => 3,
-        _ => 4,
+    match static_dispatch(l, s) {
+        StaticDispatch::Prim => 0,
+        StaticDispatch::Prim2 => 1,
+        StaticDispatch::School => 2,
+        StaticDispatch::Karatsuba => 3,
+        StaticDispatch::Toom3 => 4,
+        StaticDispatch::FFT => 5,
+        StaticDispatch::NTT => 6,
     }
 }
 
-fn products<const N: usize>(shapes: &[(usize, usize)], tiers: &mut [bool; 5], words: &mut u64) {
+fn products<const N: usize>(shapes: &[(usize, usize)], tiers: &mut [bool; 6], words: &mut u64) {
     for &(l, s) in shapes {
         assert!(l >= s && l + s <= N);
         tiers[mul_tier(l, s)] = true;
@@ -254,6 +259,8 @@ fn products<const N: usize>(shapes: &[(usize, usize)], tiers: &mut [bool; 5], wo
             product(&format!("mul_static, swapped, {what}"), &|out| mul_static::<N>(b, a, out), &want, words);
             if s >= 12 {
                 engine(&format!("karatsuba_entry_static {what}"), &|out| karatsuba_entry_static::<N>(a, b, out), &want, words);
+                engine(&format!("toom_3_entry_static {what}"), &|out| toom_3_entry_static::<N>(a, b, out), &want, words);
+                engine(&format!("fft_entry_static {what}"), &|out| fft_entry_static::<N>(a, b, out), &want, words);
                 engine(&format!("ntt_entry_static {what}"), &|out| ntt_entry_static::<N>(a, b, out), &want, words);
             }
             if 2 * l > N {
@@ -263,6 +270,8 @@ fn products<const N: usize>(shapes: &[(usize, usize)], tiers: &mut [bool; 5], wo
             product(&format!("sqr_static {what}"), &|out| sqr_static::<N>(a, out), &want, words);
             if l >= 12 {
                 engine(&format!("karatsuba_sqr_entry_static {what}"), &|out| karatsuba_sqr_entry_static::<N>(a, out), &want, words);
+                engine(&format!("toom_3_sqr_entry_static {what}"), &|out| toom_3_sqr_entry_static::<N>(a, out), &want, words);
+                engine(&format!("fft_sqr_entry_static {what}"), &|out| fft_sqr_entry_static::<N>(a, out), &want, words);
                 engine(&format!("ntt_sqr_entry_static {what}"), &|out| ntt_sqr_entry_static::<N>(a, out), &want, words);
             }
         }
@@ -287,8 +296,9 @@ fn batches<const N: usize>(lens: [usize; 4], words: &mut u64) {
             (cmp(&up, &down) == Ordering::Less, padded(&gap(&up, &down), N)),
         ];
         type Batch<const N: usize> = fn([&[u64]; 4], &[Form<4>; 3], [&mut [u64]; 3]) -> Result<[bool; 3], CapacityError>;
-        let entries: [(&str, Batch<N>); 2] = [
+        let entries: [(&str, Batch<N>); 3] = [
             ("batch_mul_static", batch_mul_static::<N, 4, 3>),
+            ("fft_batch_mul_static", fft_batch_mul_static::<N, 4, 3>),
             ("ntt_batch_mul_static", ntt_batch_mul_static::<N, 4, 3>),
         ];
         for (name, batch) in entries {
@@ -514,7 +524,7 @@ fn number_types_products_sums_and_parsing() {
 fn exact_entries_are_exact_and_the_same_in_every_build() {
     on_stack(|| {
         let mut words = 0xcbf2_9ce4_8422_2325;
-        let mut tiers = [false; 5];
+        let mut tiers = [false; 6];
         products::<8192>(
             &[(1, 1), (37, 1), (50, 2), (20, 20), (64, 64), (100, 100), (300, 300), (450, 151), (350, 58)],
             &mut tiers,
@@ -522,9 +532,24 @@ fn exact_entries_are_exact_and_the_same_in_every_build() {
         );
         products::<8192>(&[(1500, 1500), (3000, 900), (4000, 4000), (4090, 4090)], &mut tiers, &mut words);
         // N that are no transform's size.
-        products::<407>(&[(204, 203), (350, 57)], &mut [false; 5], &mut words);
-        products::<23>(&[(12, 11)], &mut [false; 5], &mut words);
-        assert_eq!(tiers, [true; 5], "mul_static's tiers seen: one limb, two, schoolbook, Karatsuba, the NTT");
+        products::<407>(&[(204, 203), (350, 57)], &mut [false; 6], &mut words);
+        products::<23>(&[(12, 11)], &mut [false; 6], &mut words);
+        assert_eq!(tiers, [true; 6], "mul_static's tiers seen: Prim, Prim2, School, Karatsuba, Toom3, FFT");
+        assert_eq!(static_dispatch(20_000, 20_000), StaticDispatch::NTT, "mul_static reaches NTT past FFT reach");
+
+        // Static cyclic square mod B^m - 1 (exact against folded schoolbook square).
+        for len in [12usize, 64, 250] {
+            let m = bnm1_size(len);
+            for (kind, a) in kinds(len, 17).into_iter().enumerate() {
+                let sq = school(&a, &a);
+                let mut want = vec![0u64; m];
+                big_bits::utils::utils::fold_mod_bnm1(&sq, &mut want);
+                let mut got = vec![DIRTY; m];
+                fft_sqr_mod_bnm1_static::<512>(&a, &mut got);
+                assert!(got == want, "fft_sqr_mod_bnm1_static len={len} m={m} kind={kind}");
+                digest(&mut words, &got);
+            }
+        }
 
         batches::<600>([300, 290, 150, 140], &mut words);
         batches::<256>([100, 60, 90, 80], &mut words);
@@ -604,8 +629,11 @@ fn middles<const N: usize>(n: usize, words: &mut u64) {
             band = padded(&add(&band, &school(&long[n - 1 - j..2 * n - 1 - j], &[limb])), n + 2);
         }
         type Mid = fn(&[u64], &[u64], &mut [u64]) -> (u64, u64);
-        let entries: [(&str, Mid); 2] =
-            [("mid_mul_static", mid_mul_static::<N>), ("ntt_mid_mul_static", ntt_mid_mul_static::<N>)];
+        let entries: [(&str, Mid); 3] = [
+            ("mid_mul_static", mid_mul_static::<N>),
+            ("fft_mid_mul_static", fft_mid_mul_static::<N>),
+            ("ntt_mid_mul_static", ntt_mid_mul_static::<N>),
+        ];
         for (name, mid) in entries {
             let mut out = vec![DIRTY; n];
             let (c0, c1) = mid(long, short, &mut out);
@@ -844,8 +872,8 @@ fn approximate_entries_hold_their_bounds() {
         middles::<256>(2, &mut words);
         middles::<2048>(700, &mut words);
         middles::<2048>(1000, &mut words);
-        let on_ntt = |n| static_mid_ntt(n, k::mul::ntt_mid());
-        assert!(!on_ntt(40) && on_ntt(1000), "the middle products seen: by columns under mul.ntt_mid, the NTT from it");
+        assert_eq!(static_mid_dispatch::<2048>(40), MidPick::School);
+        assert!(matches!(static_mid_dispatch::<2048>(1000), MidPick::Fft | MidPick::Ntt), "mid_mul_static dispatches to a transform past mul.mid_static_floor");
 
         for (dl, rl) in [(100, 200), (300, 510), (512, 512), (1, 40)] {
             reciprocals::<512>(dl, rl, &mut words);

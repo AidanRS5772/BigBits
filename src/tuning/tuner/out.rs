@@ -90,6 +90,19 @@ pub fn section(section: &'static Section, tuned: &[Tuned], level: &str, values: 
     fs
 }
 
+/// The canonical `[meta] features` string for this build (`gpu`/`cpu` + FFT verification tier).
+pub fn current_features() -> String {
+    let verify_bits: u16 = match crate::utils::FFT_VERIFICATION {
+        bigbits_fft::Verification::Exact => 0,
+        bigbits_fft::Verification::Bits40 => 40,
+        bigbits_fft::Verification::Bits80 => 80,
+        bigbits_fft::Verification::Bits120 => 120,
+        bigbits_fft::Verification::Bits160 => 160,
+        bigbits_fft::Verification::Bits200 => 200,
+    };
+    resolve::build_features(crate::utils::GPU_ENABLED, verify_bits)
+}
+
 /// Merges `section` into the tuning file at `path` (created if missing), replacing the section
 /// whole, and records the machine in [meta].
 pub fn merge_into(path: &Path, section: FileSection, threads: usize) -> std::io::Result<()> {
@@ -104,6 +117,7 @@ pub fn merge_into(path: &Path, section: FileSection, threads: usize) -> std::io:
     meta.set("format", Raw::Int(1), None);
     meta.set("crate", Raw::Str(env!("CARGO_PKG_VERSION").into()), None);
     meta.set("target", Raw::Str(super::HOST.name()), None);
+    meta.set("features", Raw::Str(current_features()), None);
     meta.set("threads", Raw::Int(threads as i128), Some("the most threads checks went up to".into()));
     f.merge(&File { sections: vec![section], ..File::default() });
     // Keep [meta] first.

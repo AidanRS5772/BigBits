@@ -33,6 +33,24 @@ pub use resolve::Value;
 #[cfg(feature = "std")]
 use schema_types::{Knob, Section};
 
+#[cfg(feature = "std")]
+const _: () = {
+    use crate::utils::mul::{
+        BATCH_STATIC_NET_HIDDEN, BATCH_STATIC_NET_IN, BATCH_STATIC_NET_OUT, MID_STATIC_NET_HIDDEN,
+        MID_STATIC_NET_IN, MID_STATIC_NET_OUT, MUL_STATIC_NET_HIDDEN, MUL_STATIC_NET_IN,
+        MUL_STATIC_NET_OUT,
+    };
+    assert!(MUL_STATIC_NET_IN == schema::MUL_STATIC_NET.0 as usize);
+    assert!(MUL_STATIC_NET_HIDDEN == schema::MUL_STATIC_NET.1 as usize);
+    assert!(MUL_STATIC_NET_OUT == schema::MUL_STATIC_NET.2 as usize);
+    assert!(MID_STATIC_NET_IN == schema::MID_STATIC_NET.0 as usize);
+    assert!(MID_STATIC_NET_HIDDEN == schema::MID_STATIC_NET.1 as usize);
+    assert!(MID_STATIC_NET_OUT == schema::MID_STATIC_NET.2 as usize);
+    assert!(BATCH_STATIC_NET_IN == schema::BATCH_STATIC_NET.0 as usize);
+    assert!(BATCH_STATIC_NET_HIDDEN == schema::BATCH_STATIC_NET.1 as usize);
+    assert!(BATCH_STATIC_NET_OUT == schema::BATCH_STATIC_NET.2 as usize);
+};
+
 /// The schema every knob is declared in.
 #[cfg(feature = "std")]
 pub fn schema() -> &'static [Section] {

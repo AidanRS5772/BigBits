@@ -2,19 +2,40 @@
 name = "big_bits"
 version = "0.1.0"
 edition = "2021"
+exclude = [
+    ".DS_Store",
+    "**/.DS_Store",
+    ".cargo/",
+    ".idea/",
+    ".opencode/",
+    ".agents/",
+    ".codex/",
+    ".prof-opt/",
+    "coverage/",
+    "package-lock.json",
+    "presets/local.toml",
+    "scripts/nn_tuner/data/",
+]
+
+[package.metadata.docs.rs]
+default-features = true
 
 [dev-dependencies]
 criterion = "0.5.1"
 rand = "0.8.5"
 
 [dependencies]
-# The NTT's transform core, in its own repository, pinned to one commit: a change to the crate
-# reaches a build here once it is pushed and this rev is moved (docs/mul.md, "The NTT").
-# Without its `std` it has no pool and no dependency: this crate's `std` turns it on.
-bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "ce3e1e22cac487e746c3c26490effaa23690f89f", default-features = false }
+# The FFT and NTT transform cores, each in its own repository, pinned to one commit.
+# Without `std`, both are `#![no_std]` with zero dependencies: this crate's `std` turns theirs on.
+bigbits-fft = { git = "https://github.com/AidanRS5772/bigbits-fft", rev = "043f1716084703157fb516066c7ac63ce46b46b2", default-features = false }
+bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "e9df36603bb3c4bccc45d3705414da222a282aa4", default-features = false }
 nalgebra = { version = "0.34", optional = true }
 rayon = { version = "1.12.0", optional = true }
-rustfft = { version = "6.4.1", optional = true }
+
+# Unoptimized x86-64 #[target_feature] wrappers in bigbits-fft take ~3.3 MB stack frames, past a
+# test thread's 2 MiB default; opt-level 1 shrinks them while keeping big_bits itself at opt-level 0.
+[profile.dev.package.bigbits-fft]
+opt-level = 1
 
 [profile.release]
 opt-level = 3
@@ -36,16 +57,26 @@ codegen-units = 1
 
 [features]
 default = ["std"]
-# The dynamic family (`*_dyn`, `UBitInt`, `BitInt`): the heap, the pool (rayon), the FFT. Without
-# it the crate is `#![no_std]` and is the static family alone, on `core` and one thread, with no
-# dependency but the NTT crate built the same way (docs/parallel.md, "Without std").
-std = ["bigbits-ntt/std", "dep:rayon", "dep:rustfft"]
+# The dynamic family (`*_dyn`, `UBitInt`, `BitInt`): the heap, the pool (rayon), cached FFT/NTT.
+# Without it the crate is `#![no_std]` and is the static family alone, on `core` and one thread,
+# with no dependency but `bigbits-fft` and `bigbits-ntt` built the same way (docs/parallel.md).
+std = ["bigbits-ntt/std", "bigbits-fft/std", "bigbits-fft/rayon", "dep:rayon"]
+# Opt-in GPU acceleration for NTT products and large NTT spectra via WebGPU (Metal/Vulkan/DX12).
+# Default/preset keeps GPU disabled; falls back cleanly to CPU when no GPU adapter is present.
+gpu = ["std", "bigbits-ntt/wgpu"]
+# Opt-in probabilistic prime verification tiers for bigbits-fft Product past its formal proof
+# ceiling (15,809 -> 262,143 limbs). Default (none enabled) is Verification::Exact. Under Cargo
+# feature unification, the strongest enabled tier wins. Works in both `std` and `no_std`.
+fft-verify-40 = []
+fft-verify-80 = []
+fft-verify-120 = []
+fft-verify-160 = []
+fft-verify-200 = []
 # Live knob values for the tuner and the random-knob test (docs/tuning_system.md). For tuning
 # builds only: it makes every knob read an atomic instead of a constant, and pulls in the fitting
 # library (nalgebra, whose SVD solves every fit), which normal builds never compile.
 tune = ["std", "dep:nalgebra"]
 _bench_internals = ["std"]
-_fft_cutoffs = ["std"]
 
 [[bench]]
 name = "utils_bench"
@@ -90,6 +121,10 @@ required-features = ["std"]
 name = "static_no_pool"
 required-features = ["std"]
 
+[[test]]
+name = "cargo_bigbits"
+required-features = ["std"]
+
 # The constant generators and the network's reader name the dynamic family.
 [[example]]
 name = "gen_ln2"
@@ -102,6 +137,14 @@ required-features = ["std"]
 [[example]]
 name = "nn_infer"
 required-features = ["std"]
+
+# User-facing tuning driver (`cargo install big_bits`, then `cargo bigbits tune|init|status`).
+# Uses `std` alone, has no `required-features`, and builds a temporary harness against the
+# user's own `big_bits` dependency (docs/tuning_system.md, "Phase 3"). Cargo never builds a
+# dependency's `[[bin]]` targets, so library dependents never compile it.
+[[bin]]
+name = "cargo-bigbits"
+path = "src/bin/cargo-bigbits.rs"
 
 # The tuner: `cargo tune ...` (an alias in .cargo/config.toml). Release profile, as that is what ships.
 [[example]]

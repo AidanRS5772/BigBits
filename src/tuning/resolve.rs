@@ -336,6 +336,9 @@ pub fn check_schema(schema: &'static [Section]) -> Result<(), Vec<String>> {
         if !ident(k.name) {
             errs.push(format!("knob name `{p}` must be a lowercase identifier"));
         }
+        if META_KEYS.contains(&k.name) {
+            errs.push(format!("knob `{p}` collides with section metadata key `{}`", k.name));
+        }
         if flat[..i].iter().any(|g| g.path == *p) {
             errs.push(format!("knob `{p}` is declared twice"));
         }
@@ -417,7 +420,31 @@ impl Target<'_> {
     }
 }
 
-/// Whether a machine's own tuning file may be layered for `target`: not one whose [meta] target
+/// Canonical feature stamp recorded in `[meta] features` of tuning files, e.g. `"cpu,exact"` or
+/// `"gpu,verify-120"`. Pure function (no `cfg(feature)`), shared between `build.rs` (which reads
+/// `CARGO_FEATURE_*` env vars) and the crate.
+pub fn build_features(gpu: bool, verify_bits: u16) -> String {
+    let dev = if gpu { "gpu" } else { "cpu" };
+    match verify_bits {
+        0 => format!("{dev},exact"),
+        bits => format!("{dev},verify-{bits}"),
+    }
+}
+
+/// Whether a tuning file's `[meta] features` matches the current build's feature stamp. Files
+/// without `[meta] features` (older presets/files) are accepted silently.
+pub fn layer_features_ok(file: &File, current: &str) -> Result<(), String> {
+    let Some(Raw::Str(tuned_with)) = file.section("meta").and_then(|m| m.value("features")) else {
+        return Ok(());
+    };
+    if *tuned_with == current {
+        Ok(())
+    } else {
+        Err(format!("it was tuned with features `{tuned_with}`, and this build uses `{current}`"))
+    }
+}
+
+/// Whether a machine's own tuning file may be layered for `target`: not one whose `[meta]` target
 /// names another (another machine's, or the host's in a cross build). One that names none is taken.
 pub fn layer_target_ok(file: &File, target: &Target) -> Result<(), String> {
     let Some(Raw::Str(tuned_on)) = file.section("meta").and_then(|m| m.value("target")) else {

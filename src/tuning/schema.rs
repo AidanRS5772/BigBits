@@ -2,8 +2,9 @@
 // this file to generate the accessors, the `resolved::` constants and the live store; the crate
 // reads it at run time for `tuning::get`/`set` and the tuner. Uses only `super::schema_types`.
 // `Interim` knobs are old `mod.rs` constants under their own names. Keep sections in dependency
-// order (base, ntt, mul, batch, batch_pick, div, div_pick, sqrt, bin_split, rect_len, series,
-// consts, theta, agm, exp, ln).
+// order (base, fft, ntt, mul, mul_pick, mul_static_pick, mid_pick, mid_static_pick, bnm1_pick,
+// batch, batch_pick, batch_static_pick, div, bz_top_pick, div_pick, sqrt, bin_split, rect_len,
+// series, consts, theta, agm, exp, ln).
 
 use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads, Ty};
 
@@ -14,17 +15,57 @@ use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads
 const SERIES_SMALL_ALGS: &[Alg] =
     &[Alg { name: "horner", min: 0 }, Alg { name: "rect", min: 0 }, Alg { name: "bin_split", min: 0 }, Alg { name: "model", min: 0 }];
 
+/// The dynamic product/square pick network's widths: its inputs (`utils::mul::MUL_NET_INPUTS`),
+/// its hidden units, and its logits (School, Karatsuba, Toom-3, FFT, NTT and three unused, so
+/// the last layer is two 4-wide vectors).
+pub const MUL_NET: (u16, u16, u16) = (12, 32, 8);
+const MUL_PICK_NET: &[f32] = &include!("mul_pick_net.in");
+
+/// The static (`no_std`) product/square pick network's widths: its inputs
+/// (`utils::mul::MUL_STATIC_NET_INPUTS`), its hidden units, and its logits (School, Karatsuba,
+/// Toom-3, FFT, NTT and three unused).
+pub const MUL_STATIC_NET: (u16, u16, u16) = (10, 32, 8);
+const MUL_STATIC_PICK_NET: &[f32] = &include!("mul_static_pick_net.in");
+
+/// The dynamic middle-product pick network's widths: its inputs (`utils::mul::MID_NET_INPUTS`),
+/// its hidden units, and its logits (School, FFT, NTT and one unused).
+pub const MID_NET: (u16, u16, u16) = (8, 24, 4);
+const MID_PICK_NET: &[f32] = &include!("mid_pick_net.in");
+
+/// The static (`no_std`) middle-product pick network's widths: its inputs
+/// (`utils::mul::MID_STATIC_NET_INPUTS`), its hidden units, and its logits (School, FFT, NTT and
+/// one unused).
+pub const MID_STATIC_NET: (u16, u16, u16) = (6, 24, 4);
+const MID_STATIC_PICK_NET: &[f32] = &include!("mid_static_pick_net.in");
+
+/// The dynamic cyclic-square (mod B^m - 1) pick network's widths: its inputs
+/// (`utils::mul::BNM1_NET_INPUTS`), its hidden units, and its logits (SqrFold, CyclicFft,
+/// CyclicNtt and one unused).
+pub const BNM1_NET: (u16, u16, u16) = (8, 24, 4);
+const BNM1_PICK_NET: &[f32] = &include!("bnm1_pick_net.in");
+
 /// The series' pick network's widths: its inputs (`utils::series::Shape::INPUTS`, which asserts
 /// it), its hidden units, and its logits (Horner, rect, binary splitting and one unused, so the
 /// last layer is a whole vector).
 pub const SERIES_NET: (u16, u16, u16) = (26, 32, 4);
 const SERIES_PICK_NET: &[f32] = &include!("series_pick_net.in");
 
-/// The batch's pick network's widths: its inputs (`utils::mul::BATCH_NET_INPUTS`, which asserts
-/// it), its hidden units, and its logits (term by term, the shared transform, products apart and
-/// one unused, so the last layer is a whole vector).
-pub const BATCH_NET: (u16, u16, u16) = (21, 32, 4);
+/// The dynamic batch's pick network's widths: its inputs (`utils::mul::BATCH_NET_INPUTS`, which
+/// asserts it), its hidden units, and its logits (term by term, shared FFT, shared NTT, products
+/// apart).
+pub const BATCH_NET: (u16, u16, u16) = (24, 32, 4);
 const BATCH_PICK_NET: &[f32] = &include!("batch_pick_net.in");
+
+/// The static (`no_std`) batch's pick network's widths: its inputs
+/// (`utils::mul::BATCH_STATIC_NET_INPUTS`), its hidden units, and its logits (term by term,
+/// shared FFT, shared NTT and one unused).
+pub const BATCH_STATIC_NET: (u16, u16, u16) = (16, 32, 4);
+const BATCH_STATIC_PICK_NET: &[f32] = &include!("batch_static_pick_net.in");
+
+/// Dynamic BZ's top-block pick network's widths: its inputs (`utils::div::BZ_TOP_NET_INPUTS`),
+/// its hidden units, and its logits (Knuth, Padded, and two unused).
+pub const BZ_TOP_NET: (u16, u16, u16) = (8, 24, 4);
+const BZ_TOP_PICK_NET: &[f32] = &include!("bz_top_pick_net.in");
 
 /// The division's pick network's widths: its inputs (`utils::div::DIV_NET_INPUTS`, which asserts
 /// it), its hidden units, and its logits (Knuth, BZ, NR and one unused, so the last layer is a
@@ -82,56 +123,124 @@ pub const SCHEMA: &[Section] = &[
         ],
     },
     Section {
-        name: "ntt",
+        name: "fft",
         version: 1,
         derive: 1,
         after: &[],
-        doc: "The bigbits-ntt crate's tuning (`bigbits_ntt::Tuning`), as far as a tune here can \
-              time it: where its work goes to rayon's pool and how it is cut there, and the \
-              30-bit convolution's one-pass load. Untuned (`threads` 0) every NTT call runs on \
-              the crate's own preset for the pool's width (`utils::NttKnobs`). The crate's other \
-              fields stay its preset's: `wide`, `trip`, `pool_from64`, `turn64` and \
-              `leaf_roots64` act past what a tune can time, `line` is read by no plan, and the \
-              `device_*` fields are the GPU's.",
+        doc: "The bigbits-fft crate's tuning (`bigbits_fft::Tuning`): its five multithreading \
+              thresholds on rayon's pool. Untuned (`enabled` false), every dynamic FFT call runs on \
+              the crate's own preset for the pool's width (`utils::FftKnobs`). Static calls always \
+              run `Tuning::preset(1)` off the pool. `line` is unread by plans.",
+        knobs: &[
+            Knob::bool("enabled", "", false).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "Whether this section has been tuned for this machine; false runs the crate's own \
+                 preset for the pool's width and leaves the other fields unread.",
+            ),
+            Knob::usize("par_fft_grain", "", 8192).int_range(256, 1 << 24).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::par_fft_grain`: target minimum complex points per worker thread (256 to 2^24).",
+            ),
+            Knob::usize("par_fft_from", "", 24576).min(256).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::par_fft_from`: minimum complex points to parallelize a single FFT. Values \
+                 above 2^30 disable single-FFT splitting (`None`).",
+            ),
+            Knob::usize("par_pair_from", "", 24576).min(64).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::par_pair_from`: minimum complex points to pair two forward FFTs on the \
+                 pool. Values above 2^30 disable pairing (`None`).",
+            ),
+            Knob::usize("par_chunk_from", "", 6144).min(256).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::par_chunk_from`: minimum total complex points across chunks for \
+                 band-parallel lopsided products. Values above 2^30 disable chunk parallelism (`None`).",
+            ),
+            Knob::usize("par_linear_from", "", 32768).min(256).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::par_linear_from`: minimum normalized work units for parallel linear \
+                 passes (decompose, recombine, carry, verify, spectrum ops). Values above 2^30 \
+                 disable linear parallelism (`None`).",
+            ),
+        ],
+    },
+    Section {
+        name: "ntt",
+        // 2: added pool_from64, chunk_from, wide, trip, and GPU device_* fields for bigbits-ntt e9df366.
+        version: 2,
+        derive: 1,
+        after: &[],
+        doc: "The bigbits-ntt crate's tuning (`bigbits_ntt::Tuning`), covering CPU pool floors, \
+              cuts, tier/chunk thresholds, and optional GPU offload (`gpu` feature). Untuned \
+              (`threads` 0), CPU calls run on the crate's own preset for the pool's width and GPU \
+              remains off (`utils::NttKnobs`). `turn64`, `leaf_roots64`, `line`, and \
+              `device_memory64` stay the crate's preset.",
         knobs: &[
             Knob::usize("threads", "", 0).threads(Threads::Pool).kind(Kind::Sweep).doc(
                 "The pool's width this section was tuned at, which the tuner records; 0 is \
-                 untuned, and nothing else here is then read. The pool's fields below are the \
-                 crate's only on a pool of this width (its presets are a row a width, and at \
-                 another the crate's row stands).",
+                 untuned, and nothing else here is then read. Pool-width-specific fields apply on \
+                 a pool of this width; width-independent CPU fields apply on every width.",
             ),
             Knob::usize("pool_from", "", 49152).threads(Threads::Pool).kind(Kind::Sweep).doc(
-                "`Tuning::pool_from`: the work, in the points its transforms go over, from which \
-                 a call of the 30-bit primes runs on the pool. 0 is every call.",
+                "`Tuning::pool_from`: 30-bit work in points from which a call runs on rayon's pool. \
+                 Values >= 2^40 mean `None` (never).",
+            ),
+            Knob::u64("pool_from64", "", 25920).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::pool_from64`: 60-bit work in points from which a call runs on rayon's pool. \
+                 Values >= 2^40 mean `None` (never).",
             ),
             Knob::usize("split_from", "", 4096).threads(Threads::Pool).kind(Kind::Sweep).doc(
-                "`Tuning::split_from`: on the pool, the points from which a block of one \
-                 transform splits into pieces run side by side.",
+                "`Tuning::split_from`: on the pool, points from which one transform block splits. \
+                 Values >= 2^40 mean `None` (never).",
             ),
             Knob::usize("cut_light_least", "", 4096).min(1).threads(Threads::Pool).kind(Kind::Sweep).doc(
-                "`Tuning::cut_light`'s `least`: the fewest points of a stretch a load or a \
-                 pointwise product is cut into on the pool. At least 1, the crate's own floor.",
+                "`Tuning::cut_light.least`: fewest points of a stretch on the pool (min `Tuning::CUT_MIN` = 1).",
             ),
             Knob::usize("cut_light_count", "", 4).min(1).threads(Threads::Pool).kind(Kind::Sweep).doc(
-                "`Tuning::cut_light`'s `count`: the fewest stretches such a pass is cut into. At \
-                 least 1, the crate's own floor.",
+                "`Tuning::cut_light.count`: fewest stretches on the pool (min `Tuning::CUT_MIN` = 1).",
             ),
             Knob::usize("load_top_from", "", 512).min(2).kind(Kind::Sweep).doc(
-                "`Tuning::load_top_from`: the points from which a 30-bit convolution loads an \
-                 operand and runs its widest layer in one pass. Read on every pool width, one \
-                 thread's too. At least 2, the crate's own floor.",
+                "`Tuning::load_top_from`: points from which a 30-bit convolution fuses load and \
+                 top layer (min `Tuning::LOAD_TOP_FROM_MIN` = 2). Read on every pool width.",
+            ),
+            Knob::u64("chunk_from", "", 16384).kind(Kind::Sweep).doc(
+                "`Tuning::chunk_from`: coefficients from which unbalanced `Product` runs 1D \
+                 overlap-add chunking. Values >= 2^40 mean `None` (never).",
+            ),
+            Knob::u64("wide", "", 1 << 40).kind(Kind::Sweep).doc(
+                "`Tuning::wide`: coefficients from which `Product`/`SpectrumPlan::cpu` switches \
+                 to the 60-bit tier while the 30-bit tier still reaches. Values >= 2^40 mean `None`.",
+            ),
+            Knob::u64("trip", "", 1 << 40).min(16).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::trip`: least 60-bit core block fusing two layers per trip (min \
+                 `Tuning::TRIP_MIN` = 16). Values >= 2^40 mean `None` (never).",
+            ),
+            Knob::u64("device_from", "", 1 << 40).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::device_from`: coefficients from which `Product` offloads to GPU when \
+                 built with `gpu` feature. Values >= 2^40 mean `None` (GPU disabled).",
+            ),
+            Knob::usize("device_group", "", 128).int_range(1, 256).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::device_group`: GPU 30-bit workgroup threads (power of two in 1..=256).",
+            ),
+            Knob::u64("device_wide", "", 1 << 40).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::device_wide`: coefficients from which GPU products switch to 60-bit tier. \
+                 Values >= 2^40 mean `None`.",
+            ),
+            Knob::usize("device_native64", "", 0).int_range(0, 1).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "`Tuning::device_native64`: whether 60-bit GPU kernels use native u64 (0 or 1).",
+            ),
+            Knob::u64("device_spec_from", "", 1 << 40).threads(Threads::Pool).kind(Kind::Sweep).doc(
+                "Coefficients from which BigBits routes `ntt_mid_mul_dyn`, `ntt_batch_mul_dyn`, \
+                 and `ntt_sqr_mod_bnm1_dyn` to GPU `SpectrumPlan`/`Convolution` (with CPU fallback) \
+                 when built with `gpu`. Values >= 2^40 mean never.",
             ),
         ],
     },
     Section {
         name: "mul",
-        // 20: the first NTT's four pool gates (`ntt_par*`) went: the crate places its own work,
-        // by section `ntt`.
-        version: 20,
-        derive: 10,
-        after: &["base", "ntt"],
-        doc: "Multiplication: schoolbook, Karatsuba, FFT and NTT for products, squares, high and \
-              middle products and squares mod B^m - 1.",
+        // 21: purged MulEq equations and fixed transform cutoffs (replaced by mul_pick,
+        // mul_static_pick, mid_pick, mid_static_pick, bnm1_pick networks); added Toom-3 leaves and
+        // mid/bnm1 pre-NN floors.
+        version: 21,
+        derive: 11,
+        after: &["base", "fft", "ntt"],
+        doc: "Multiplication leaves, tables, high-product sweeps, and pre-NN floors. Past these \
+              floors and mul.kara, dispatch is by neural networks (mul_pick, mul_static_pick, \
+              mid_pick, mid_static_pick, bnm1_pick).",
         knobs: &[
             // Karatsuba's schoolbook boundary, measured an index at a time.
             Knob::new(
@@ -149,81 +258,36 @@ pub const SCHEMA: &[Section] = &[
                  kara_table). The default is the old is_school boundary (chunking_karatsuba 63, \
                  karatsuba 52.0).",
             ),
-            // Leaf kernels' cost models (Phase 2's pilot): t = scale W + shift, in ns.
-            Knob::f64("school_scale", "SERIES_NS_PRODUCT", 0.3567)
-                .kind(Kind::Model { work: "mul_buf: l s limb products" })
-                .doc("ns per limb product of mul_buf."),
-            Knob::f64("school_shift", "", 20.4)
-                .kind(Kind::Model { work: "mul_buf's fixed cost" })
-                .doc("ns of mul_buf's fixed cost."),
-            // Recursive Karatsuba's and the FFT's fitted equations, which mul_dyn compares per call
-            // (`MulEq`). Their defaults matter on a target with no preset: Karatsuba's are the M1's fit, and
-            // fft_scale puts the crossing where the old x86-tuned ratio did, near 230 limbs.
-            Knob::f64("kara_rec_scale", "", 1.838)
-                .kind(Kind::Model { work: "karatsuba_entry_dyn, s above half of l: karatsuba_cost(l, s) = l^1.585 - (l - s)^1.585" })
-                .doc("Recursive Karatsuba's fitted form (karatsuba_entry_dyn, s above half of l): ns per unit of karatsuba_cost(l, s) = l^1.585 - (l - s)^1.585."),
-            Knob::f64("kara_rec_school", "", 0.02337)
-                .kind(Kind::Model { work: "karatsuba_entry_dyn, s above half of l: l s limb products" })
-                .doc(
-                    "Its ns per limb product l s: schoolbook's share of the time, which the \
-                     recursion's leaves still do. With the scale it stands where a fitted exponent \
-                     stood until 2026-11-11 (the user's decision: every fit linear in its constants).",
-                ),
-            Knob::f64("chunk_rec_scale", "", 1.856)
-                .kind(Kind::Model { work: "karatsuba_entry_dyn, s at most half of l (chunking): chunking_karatsuba_cost(l, s) = l s^0.585" })
-                .doc("Recursive Karatsuba's fitted form (karatsuba_entry_dyn, s at most half of l (chunking)): ns per unit of chunking_karatsuba_cost(l, s) = l s^0.585."),
-            Knob::f64("chunk_rec_school", "", 0.0275)
-                .kind(Kind::Model { work: "karatsuba_entry_dyn, s at most half of l (chunking): l s limb products" })
-                .doc("Its ns per limb product l s: schoolbook's share of the time, as mul.kara_rec_school."),
-            Knob::f64("fft_scale", "", 0.49)
-                .kind(Kind::Model { work: "fft_entry: fft_transform_work(N) = rho(o) N log2 N at its transform size N" })
-                .doc("fft_entry's ns per unit of transform work."),
-            // The old boundary's two parameters, which only scale the static series model's product work,
-            // and is_karatsuba's ratios against the NTT: the static products' dispatch, swept at N = 8192.
             Knob::usize("chunking_karatsuba", "CHUNKING_KARATSUBA_CUTOFF", 63).doc(
                 "The old is_school's short length for s <= half. Dispatch reads mul.kara now; this \
-                 only scales mul_work's chunking tier (the series cost model) until mul_ns \
-                 replaces mul_work.",
+                 only scales mul_work's chunking tier (the static series cost model).",
             ),
             Knob::f64("karatsuba", "KARATSUBA_CUTOFF", 52.0).float_range(3.0, f64::MAX).doc(
                 "The old is_school's parabola parameter c (schoolbook up to ceil(1.5 l - l^2 / \
                  (2 c)) for s > half). Dispatch reads mul.kara now; this only scales mul_work's \
-                 Karatsuba tier until mul_ns replaces it. At least 3, as is_school_at with a \
-                 smaller c would recurse on 3 x 3.",
+                 Karatsuba tier (the static series cost model). At least 3.",
             ),
-            Knob::f64("ntt_chunking_karatsuba", "NTT_CHUNKING_KARATSUBA_CUTOFF", 5.9)
-                .kind(Kind::Sweep)
-                .doc(
-                    "is_karatsuba's ratio for chunking Karatsuba against ntt_entry_static \
-                     (mul_static). A sweep like mul.fft_chunking_karatsuba, on one thread as all \
-                     static code runs.",
-                ),
-            Knob::f64("ntt_karatsuba", "NTT_KARATSUBA_CUTOFF", 5.7)
-                .kind(Kind::Sweep)
-                .doc(
-                    "is_karatsuba's ratio for Karatsuba against ntt_entry_static (mul_static). \
-                     A sweep like mul.fft_karatsuba, on one thread.",
-                ),
             Knob::usize("karatsuba_sqr", "KARATSUBA_SQR_CUTOFF", 71)
                 .min(5)
                 .kind(Kind::Sweep)
                 .doc(
                     "sqr_buf up to this many limbs, a Karatsuba square level above (a one-input \
-                     table with one change point). A sweep: sqr_buf against a level over sqr_buf \
-                     leaves at every size from 40 to 140, as the two are tied over a wide range. At least 5: a Karatsuba square level needs 6 limbs.",
+                     table with one change point, and the pre-NN floor for sqr_dyn/sqr_static). \
+                     At least 5: a Karatsuba square level needs 6 limbs.",
                 ),
-            Knob::usize("fft_sqr", "FFT_SQR_CUTOFF", 340)
+            Knob::usize("toom3_leaf", "", 20)
+                .min(5)
                 .kind(Kind::Sweep)
                 .doc(
-                    "sqr_dyn squares by Karatsuba up to this many limbs and by the FFT above. \
-                     A sweep: the single cutoff with the least measured time lost (the FFT's time \
-                     steps with its transform size, so the two cross more than once).",
+                    "Short operand width below which toom_3_mul drops to karatsuba_mul (shared by \
+                     dyn and static Toom-3 products). At least 5.",
                 ),
-            Knob::usize("static_ntt_sqr", "STATIC_NTT_SQR_CUTOFF", 3884)
+            Knob::usize("toom3_sqr_leaf", "", 24)
+                .min(5)
                 .kind(Kind::Sweep)
                 .doc(
-                    "sqr_static squares by Karatsuba up to this many limbs and by the NTT above. \
-                     A sweep like mul.fft_sqr, on one thread.",
+                    "Operand width below which toom_3_sqr drops to karatsuba_sqr_mul (shared by \
+                     dyn and static Toom-3 squares). At least 5.",
                 ),
             Knob::usize("dyn_partial_mul", "DYN_PARTIAL_MUL_CUTOFF", 312)
                 .kind(Kind::Sweep)
@@ -243,36 +307,137 @@ pub const SCHEMA: &[Section] = &[
             Knob::usize("hi_sqr_row", "HI_SQR_ROW_CUTOFF", 90)
                 .kind(Kind::Sweep)
                 .doc("hi_sqr_buf uses columns for windows up to this many limbs, rows above."),
-            Knob::usize("fft_mid", "FFT_MID_CUTOFF", 125)
+            Knob::usize("mid_floor", "", 64)
+                .min(3)
                 .kind(Kind::Sweep)
-                .doc("mid_mul_dyn uses mid_mul_buf below this short length and fft_mid_mul from it."),
-            Knob::usize("ntt_mid", "NTT_MID_CUTOFF", 672).kind(Kind::Sweep).doc(
-                "mid_mul_static uses mid_mul_buf below this short length and ntt_mid_mul_static \
-                 from it.",
-            ),
-            Knob::usize("sqr_bnm1_fft", "DYN_SQR_BNM1_FFT_CUTOFF", 0).follows("mul.fft_sqr", 0).kind(Kind::Sweep).doc(
-                "sqr_mod_bnm1_dyn runs its cyclic FFT on operands above this many limbs. GUESS: a \
-                 full square's FFT crossover (it follows mul.fft_sqr); the wrapped transform is \
-                 half as long, so the true crossover is probably lower.",
-            ),
+                .doc(
+                    "Short operand width below which mid_mul_dyn goes straight to mid_mul_buf \
+                     without reading mid_pick.net.",
+                ),
+            Knob::usize("mid_static_floor", "", 64)
+                .min(3)
+                .kind(Kind::Sweep)
+                .doc(
+                    "Short operand width below which mid_mul_static goes straight to mid_mul_buf \
+                     without reading mid_static_pick.net.",
+                ),
+            Knob::usize("bnm1_floor", "", 128)
+                .min(4)
+                .kind(Kind::Sweep)
+                .doc(
+                    "Operand width below which sqr_mod_bnm1_dyn goes straight to sqr_dyn + fold \
+                     without reading bnm1_pick.net.",
+                ),
         ],
     },
     Section {
-        name: "batch",
-        // 10: the paths' equations purged (2026-12-01): past the floors the pick is batch_pick's
-        // network, and nothing read them but its tuner's baseline once rect's block length was a
-        // network's.
-        version: 10,
+        name: "mul_pick",
+        version: 1,
         derive: 1,
         after: &["mul"],
-        doc: "The batch dispatcher: its engines' pool gate, the floors under which a component \
-              goes term by term undecided, and the static side's one cutoff. Past the floors \
-              batch_pick's network picks.",
+        doc: "mul_dyn's and sqr_dyn's pick past mul.kara / mul.karatsuba_sqr: a small network \
+              among School, Karatsuba, Toom-3, FFT, and NTT, trained on measured times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: MUL_NET.0, hidden: MUL_NET.1, outputs: MUL_NET.2 },
+            DefaultValue::Net(MUL_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks mul_dyn's and sqr_dyn's engine past mul.kara / \
+             mul.karatsuba_sqr (`utils::mul::MUL_NET_INPUTS`). Five active logits (School, \
+             Karatsuba, Toom-3, FFT, NTT) masked to eligible engines, so any finite weights are \
+             valid.",
+        )],
+    },
+    Section {
+        name: "mul_static_pick",
+        version: 1,
+        derive: 1,
+        after: &["mul"],
+        doc: "mul_static's and sqr_static's (`no_std`) pick past mul.kara / mul.karatsuba_sqr: a \
+              small network among School, Karatsuba, Toom-3, FFT, and NTT, trained on measured \
+              single-thread static times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: MUL_STATIC_NET.0, hidden: MUL_STATIC_NET.1, outputs: MUL_STATIC_NET.2 },
+            DefaultValue::Net(MUL_STATIC_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks mul_static's and sqr_static's engine past mul.kara / \
+             mul.karatsuba_sqr (`utils::mul::MUL_STATIC_NET_INPUTS`). Pure core, zero threads.",
+        )],
+    },
+    Section {
+        name: "mid_pick",
+        version: 1,
+        derive: 1,
+        after: &["mul"],
+        doc: "mid_mul_dyn's pick from mul.mid_floor: a small network among School, FFT, and NTT, \
+              trained on measured times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: MID_NET.0, hidden: MID_NET.1, outputs: MID_NET.2 },
+            DefaultValue::Net(MID_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks mid_mul_dyn's engine from mul.mid_floor \
+             (`utils::mul::MID_NET_INPUTS`). Three active logits (School, FFT, NTT).",
+        )],
+    },
+    Section {
+        name: "mid_static_pick",
+        version: 1,
+        derive: 1,
+        after: &["mul"],
+        doc: "mid_mul_static's (`no_std`) pick from mul.mid_static_floor: a small network among \
+              School, FFT, and NTT, trained on measured single-thread static times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: MID_STATIC_NET.0, hidden: MID_STATIC_NET.1, outputs: MID_STATIC_NET.2 },
+            DefaultValue::Net(MID_STATIC_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks mid_mul_static's engine from mul.mid_static_floor \
+             (`utils::mul::MID_STATIC_NET_INPUTS`). Pure core, zero threads.",
+        )],
+    },
+    Section {
+        name: "bnm1_pick",
+        version: 1,
+        derive: 1,
+        after: &["mul"],
+        doc: "sqr_mod_bnm1_dyn's pick from mul.bnm1_floor: a small network among full square + \
+              fold, cyclic FFT, and cyclic NTT, trained on measured times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BNM1_NET.0, hidden: BNM1_NET.1, outputs: BNM1_NET.2 },
+            DefaultValue::Net(BNM1_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks sqr_mod_bnm1_dyn's engine from mul.bnm1_floor \
+             (`utils::mul::BNM1_NET_INPUTS`). Three active logits (SqrFold, CyclicFft, CyclicNtt).",
+        )],
+    },
+    Section {
+        name: "batch",
+        // 11: purged fft_par (owned by `fft` crate tuning) and static_ntt (replaced by
+        // batch_static_pick); added static_terms_to floor.
+        version: 11,
+        derive: 1,
+        after: &["mul", "mul_pick", "mul_static_pick"],
+        doc: "The batch dispatchers' pre-NN floors under which a component goes term by term \
+              undecided. Past the floors batch_pick and batch_static_pick pick.",
         knobs: &[
-            Knob::usize("fft_par", "", 6912).kind(Kind::Sweep).threads(Threads::Pool).doc(
-                "fft_batch_mul runs its stages side by side when the transforms it would hand to \
-                 the pool (all but the first of each stage) hold more points than this.",
-            ),
             Knob::usize("terms_to", "", 91).kind(Kind::Sweep).threads(Threads::One).doc(
                 "batch_mul_dyn sends a component that isn't one product term by term, with no \
                  shape worked out and no network read, when its longest input has at most this many \
@@ -284,24 +449,21 @@ pub const SCHEMA: &[Section] = &[
                  transforms (two products with an operand in common), where sharing spares a \
                  third of a product's transforms at most and a transform wins later.",
             ),
-            Knob::usize("static_ntt", "", 3074).kind(Kind::Sweep).doc(
-                "batch_mul_static sends a component that isn't one product to the NTT batch from \
-                 this many limbs of span, and term by term below. A static decision: one cutoff, \
-                 swept at one N.",
+            Knob::usize("static_terms_to", "", 64).kind(Kind::Sweep).threads(Threads::One).doc(
+                "batch_mul_static sends a component that isn't one product term by term without \
+                 reading batch_static_pick.net when its longest input has at most this many limbs.",
             ),
         ],
     },
     Section {
         name: "batch_pick",
         version: 1,
-        // 2: the network's inputs (utils::mul::BATCH_NET_INPUTS, 21 since 2026-12-01) and widths.
-        // A network of other inputs would be misread, so it falls through.
-        derive: 2,
-        // Apart from `batch` so that a change to the network leaves its floors and gates where
-        // they are.
-        after: &["mul", "batch"],
-        doc: "batch_mul_dyn's pick for a component past batch's floors: a small network among \
-              term by term, the shared transform and products apart, trained on measured times.",
+        // 3: 4-way logits (Terms, FftShared, NttShared, Apart) over 24 inputs.
+        derive: 3,
+        after: &["mul", "mul_pick", "batch"],
+        doc: "batch_mul_dyn's pick for a component past batch's floors: a small 4-way network \
+              among term by term, shared FFT, shared NTT, and products apart, trained on measured \
+              times.",
         knobs: &[Knob::new(
             "net",
             "",
@@ -310,26 +472,40 @@ pub const SCHEMA: &[Section] = &[
         )
         .kind(Kind::Net)
         .doc(
-            "The network that picks a component's way past batch.terms_to and batch.sparse_to. \
-             What the decision has worked out (sizes, counts, passes, the shared transform's and \
-             products apart's shapes, windows, the largest shift, the thread count where the pool \
-             can matter: utils::mul::BATCH_NET_INPUTS) goes to 32 ReLU units and those to a logit a \
-             way; the pick is the greatest logit among the ways that can run, so any finite \
-             weights are valid. Trained by the tuner on the batch section's form sets' measured \
-             times: a council of networks from fixed seeds, the timed set grown where they pick \
-             differently, and this one trained to copy their vote \
-             (tuner/sections/batch_net.rs).",
+            "The 4-way network that picks a component's way past batch.terms_to and \
+             batch.sparse_to (`utils::mul::BATCH_NET_INPUTS`). Four logits (Terms, FftShared, \
+             NttShared, Apart) masked to sound ways, so any finite weights are valid.",
+        )],
+    },
+    Section {
+        name: "batch_static_pick",
+        version: 1,
+        derive: 1,
+        after: &["mul", "mul_static_pick", "batch"],
+        doc: "batch_mul_static's (`no_std`) pick for a component past batch.static_terms_to: a \
+              small 3-way network among term by term, shared FFT, and shared NTT, trained on \
+              measured static times.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BATCH_STATIC_NET.0, hidden: BATCH_STATIC_NET.1, outputs: BATCH_STATIC_NET.2 },
+            DefaultValue::Net(BATCH_STATIC_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The 3-way network that picks a static component's way past batch.static_terms_to \
+             (`utils::mul::BATCH_STATIC_NET_INPUTS`). Pure core, zero threads.",
         )],
     },
     Section {
         name: "div",
-        // 10: NR's two equations purged (the dynamic pick is div_pick's network since 2026-12-01).
-        version: 10,
+        // 11: purged DivEq (knuth_ns_* and bz_ns_*); dynamic BZ top block is now bz_top_pick.net.
+        version: 11,
         derive: 1,
-        after: &["base", "mul"],
+        after: &["base", "mul", "mul_pick", "mid_pick"],
         doc: "Division and reciprocals: Knuth, Burnikel-Ziegler and Newton-Raphson. The dynamic \
-              pick's tables (its network is div_pick's), the static BZ-vs-NR cost models for \
-              div and div_rem, BZ's leaf and its top block's equations.",
+              pick's tables (its network is div_pick's, BZ's top block is bz_top_pick's), the \
+              static BZ-vs-NR cost models for div and div_rem, and BZ's leaf.",
         knobs: &[
             Knob::usize("knuth", "DIV_KNUTH_CUTOFF", 68).doc(
                 "Divisor width up to which every division (and every one-limb quotient) is Knuth; \
@@ -343,10 +519,9 @@ pub const SCHEMA: &[Section] = &[
             ),
             Knob::f64("bz_top_padded_cost_scale", "BZ_TOP_PADDED_COST_SCALE", 1.80).kind(Kind::Sweep).doc(
                 "Static BZ's top block runs the padded 2/1 block when this times bz_2_1_cost is at \
-                 most the Knuth top block's work (use_bz_for_top_block). Dynamic BZ compares its \
-                 fitted equations instead (DivEq::bz_top_padded) since 2026-11-11; this and \
-                 bz_2_1_cost's two scales are the static rule's, approximate: the scale is swept \
-                 on dynamic BZ's forced top-block timings, not on static divisions.",
+                 most the Knuth top block's work (use_bz_for_top_block). Dynamic BZ uses \
+                 bz_top_pick.net instead; this and bz_2_1_cost's two scales are the static rule's, \
+                 approximate: swept on dynamic BZ's forced top-block timings.",
             ),
             Knob::f64("bz_2_1_school_to_karatsuba", "BZ_2_1_SCHOOL_TO_KARATSUBA", 3.394147384)
                 .doc("bz_2_1_cost's scale on d^log2(3) where the block's products are Karatsuba."),
@@ -375,30 +550,6 @@ pub const SCHEMA: &[Section] = &[
             )
             .kind(Kind::Table)
             .doc("div_rem_dyn's counterpart of dyn_small (the default: Knuth at divisors to 64 limbs)."),
-            // Knuth's and BZ's fitted equations (`DivEq`), which dynamic BZ's top block compares
-            // (`DivEq::bz_top_padded`). Their defaults are the M1's fit.
-            Knob::f64("knuth_ns_qd", "", 0.405)
-                .kind(Kind::Model { work: "Knuth division (div_prepared_dyn forced): q d limb products" })
-                .doc("Knuth's ns per quotient limb times divisor limb."),
-            Knob::f64("knuth_ns_q", "", 9.5)
-                .kind(Kind::Model { work: "Knuth division: q quotient digits" })
-                .doc("Knuth's ns per quotient limb."),
-            Knob::f64("knuth_ns_d", "", 0.44)
-                .kind(Kind::Model { work: "Knuth division: d divisor limbs" })
-                .doc("Knuth's ns per divisor limb."),
-            Knob::f64("knuth_ns_shift", "", 22.0)
-                .kind(Kind::Model { work: "Knuth division: fixed cost" })
-                .doc("Knuth's fixed cost in ns."),
-            // BZ's constants: the recurrence over mul's and Knuth's equations is nearly exact (about 1.04
-            // and 0.98 on the M1).
-            Knob::f64("bz_ns_block", "", 1.031)
-                .kind(Kind::Model {
-                    work: "BZ: its 2/1 blocks, each the recursion's products sum 2^k M(d / 2^k) and its Knuth leaves, and a padded top block by its quotient's significant pieces",
-                })
-                .doc("BZ's multiple of its 2/1 blocks' predicted time, a padded top block included."),
-            Knob::f64("bz_ns_top", "", 0.9764)
-                .kind(Kind::Model { work: "BZ: a Knuth top block, Knuth's equation at (top, d)" })
-                .doc("BZ's multiple of a Knuth top block's predicted time."),
             Knob::usize("dyn_rcp_knuth_nr", "DYN_RCP_KNUTH_NR_CUTOFF", 36).kind(Kind::Sweep)
                 .doc("rcp_dyn is Knuth up to this precision and NR above."),
             Knob::usize("static_div_karatsuba_ntt_nr_bz", "STATIC_DIV_KARATSUBA_NTT_NR_BZ_CUTOFF", 842)
@@ -418,14 +569,31 @@ pub const SCHEMA: &[Section] = &[
         ],
     },
     Section {
+        name: "bz_top_pick",
+        version: 1,
+        derive: 1,
+        after: &["mul", "mul_pick", "div"],
+        doc: "Dynamic Burnikel-Ziegler's top-block choice past div.bz: a small 2-way network \
+              between Knuth and a padded 2/1 block, trained on forced BZ timings.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BZ_TOP_NET.0, hidden: BZ_TOP_NET.1, outputs: BZ_TOP_NET.2 },
+            DefaultValue::Net(BZ_TOP_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks whether dynamic BZ runs its top block via Knuth (0) or as a \
+             padded 2/1 block (1) (`utils::div::BZ_TOP_NET_INPUTS`).",
+        )],
+    },
+    Section {
         name: "div_pick",
         version: 1,
         // 1: the network's inputs (utils::div::DIV_NET_INPUTS) and widths. A network of other
         // inputs would be misread, so it falls through.
         derive: 1,
-        // Apart from `div` so that a change to the network leaves the tables, the sweeps and the
-        // equations BZ's top block reads where they are.
-        after: &["mul", "div"],
+        after: &["mul", "mul_pick", "mid_pick", "div", "bz_top_pick"],
         doc: "div_dyn's and div_rem_dyn's pick past their tables: a small network among Knuth, \
               Burnikel-Ziegler and Newton-Raphson, trained on measured times.",
         knobs: &[Knob::new("net", "", Ty::Net { inputs: DIV_NET.0, hidden: DIV_NET.1, outputs: DIV_NET.2 }, DefaultValue::Net(DIV_PICK_NET))

@@ -76,6 +76,8 @@ pub trait Stack: Sync {
     const SPAN: (f64, f64);
     /// What a candidate is, in the evidence: "synthetic series".
     const SHAPES: &'static str;
+    /// The network's hidden units (defaults to `net::HIDDEN` = 32).
+    const HIDDEN: usize = net::HIDDEN;
     /// The network's logits, its last layer's width.
     const OUTPUTS: usize;
     /// The thread count's place among the inputs; None for a stack whose times the pool can't
@@ -498,7 +500,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
             shots.push(Shot { cand: c, held: shots.len() % 4 == 3, runs });
         }
         let t = Instant::now();
-        let members = net::council(&Rows::of::<S>(&cands, shots.iter().filter(|s| !s.held), threads).samples(), 0);
+        let members = net::council_hidden(&Rows::of::<S>(&cands, shots.iter().filter(|s| !s.held), threads).samples(), 0, S::HIDDEN);
         trained += t.elapsed().as_secs_f64();
         let held: Vec<usize> = shots.iter().filter(|s| s.held).map(|s| s.cand).collect();
         let held_split = share(splits::<S>(&members, &cands, &held, threads).into_iter().map(|s| s.0));
@@ -548,7 +550,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
     let all: Vec<usize> = (0..cands.len()).collect();
     let (pool_x, pool_can) = inputs_of::<S>(&cands, &all, threads);
     let t = Instant::now();
-    let copy = net::copy(&members, &pool_x, &pool_can, 100);
+    let copy = net::copy_hidden(&members, &pool_x, &pool_can, 100, S::HIDDEN);
     trained += t.elapsed().as_secs_f64();
     println!(
         "{} shapes timed ({} held out) in {:.0} s, {:.0} s of it waiting for the machine (the reference read up to {:.1}% over its first); {trained:.0} s of training",
@@ -599,7 +601,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
     let near = fitted.only(|i| !outer(fitted.size[i]));
     if far.len() > 0 && near.len() > 0 {
         let t = Instant::now();
-        let peeled = net::council(&near.samples(), 0);
+        let peeled = net::council_hidden(&near.samples(), 0, S::HIDDEN);
         trained += t.elapsed().as_secs_f64();
         let of = |m: &[Mlp]| far.lost(&far.picks(&net::vote(m, &far.x, &far.can))).0;
         println!(
@@ -637,7 +639,7 @@ pub fn report<S: Stack>(stack: &S, level: Level, analyze: bool, timings: Option<
     let flat = copy.weights(S::OUTPUTS);
     let weights: Vec<String> = flat.iter().map(|w| format!("{w:e}")).collect();
     let names = (format!("{}_pick_net.txt", S::DUMP), format!("{}_net_timed.tsv", S::DUMP));
-    dump(&names.0, &format!("# {f}-{}-{}, {} weights: {}\n# {verdict}\n{}\n", net::HIDDEN, S::OUTPUTS, weights.len(), S::inputs().join(" "), weights.join("\n")));
+    dump(&names.0, &format!("# {f}-{}-{}, {} weights: {}\n# {verdict}\n{}\n", S::HIDDEN, S::OUTPUTS, weights.len(), S::inputs().join(" "), weights.join("\n")));
     // Every timed row, for a script: a tune's own timings, which no saved file has. `held` is 0
     // for a row trained on, 1 for one held out, 2 for an unseen one.
     let mut tsv = vec![format!("name\theld\tmode\t{}\t{}\tlive", S::inputs().join("\t"), S::WAYS.join("\t"))];
@@ -759,7 +761,7 @@ fn groups<S: Stack>(fitted: &Rows, held: &Rows, fresh: &Rows) {
     let lost = |out: &[usize], seed: u64| -> (f64, f64) {
         let mut s = fitted.samples();
         s.x = without(&s.x, out);
-        let m = net::council(&s, seed);
+        let m = net::council_hidden(&s, seed, S::HIDDEN);
         let of = |r: &Rows| r.lost(&r.picks(&net::vote(&m, &without(&r.x, out), &r.can))).0;
         (of(fresh), of(held))
     };

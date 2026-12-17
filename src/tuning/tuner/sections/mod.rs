@@ -7,9 +7,14 @@ pub mod base;
 pub mod batch;
 pub mod batch_net;
 pub mod bin_split;
+pub mod bnm1_net;
+pub mod bz_top_net;
 pub mod div;
 pub mod div_net;
+pub mod fft;
+pub mod mid_net;
 pub mod mul;
+pub mod mul_net;
 pub mod ntt;
 pub mod rect_len;
 pub mod series;
@@ -49,17 +54,24 @@ pub fn sections() -> Vec<&'static SectionTuner> {
 }
 
 pub const SECTIONS: &[SectionTuner] = &[
-    // The NTT crate's tuning, which every NTT call under the sections below is made with.
+    // The FFT and NTT crates' tunings, which every transform call under the sections below reads.
+    plain("fft", fft::tune),
     plain("ntt", ntt::tune),
-    // mul's second phase fits recursive Karatsuba's and the FFT's equations, under its table.
+    // mul: kara_sqr, mul.kara table, then Toom-3 leaves, high products, and pre-NN floors.
     SectionTuner { name: "mul", tune: mul::tune, tables: &[("kara", mul::kara_table)], late: Some(mul::tune_late) },
-    // The batch dispatcher's equations read mul's.
+    // Multiplication-stack pick networks (dynamic and static).
+    plain("mul_pick", mul_net::tune),
+    plain("mul_static_pick", mul_net::tune_static),
+    plain("mid_pick", mid_net::tune),
+    plain("mid_static_pick", mid_net::tune_static),
+    plain("bnm1_pick", bnm1_net::tune),
+    // Batch pre-NN floors and 4-way dyn / 3-way static batch pick networks.
     plain("batch", batch::tune),
-    // The batch's pick network, timed under batch's floors and engines.
     plain("batch_pick", batch_net::tune),
-    // div's tables are timed under its sweeps and BZ's equations.
+    plain("batch_static_pick", batch_net::tune_static),
+    // div's sweeps and tables, then BZ's top-block network and division's pick network.
     SectionTuner { name: "div", tune: div::tune, tables: &[("dyn_small", |l| div::small_table(l, false)), ("dyn_rem_small", |l| div::small_table(l, true))], late: None },
-    // Division's pick network, timed under div's tables, sweeps and BZ's equations.
+    plain("bz_top_pick", bz_top_net::tune),
     plain("div_pick", div_net::tune),
     plain("sqrt", sqrt::tune),
     plain("bin_split", bin_split::tune),

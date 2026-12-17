@@ -40,8 +40,9 @@ approximate contracts (different tunings pick different algorithms, which agree 
 - **Knob.** A value that affects only speed: a cutoff, an equation's constant, a parallel gate, an
   algorithm parameter, a dispatcher's table. Written `section.name`.
 - **Section.** Knobs tuned together that go stale together. The unit of the tuner, the file and
-  versioning: `base` (x86 only), `mul`, `batch`, `batch_pick`, `div`, `div_pick`, `sqrt`,
-  `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`, `exp`, `ln`.
+  versioning: `base` (x86 only), `fft`, `ntt`, `mul`, `mul_pick`, `mul_static_pick`, `mid_pick`,
+  `mid_static_pick`, `bnm1_pick`, `batch`, `batch_pick`, `batch_static_pick`, `div`, `div_pick`,
+  `bz_top_pick`, `sqrt`, `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`, `exp`, `ln`.
 - **Fixed constant.** A soundness limit, guard, capacity or policy: a plain `const`, never tuned.
 - **Kind.** How a knob's value is decided: `Sweep` (a one-input decision timed directly), `Model`
   (a constant of a fitted runtime equation), `Table` (a dispatcher's measured table), `Interim` (an
@@ -203,16 +204,17 @@ lines and why `canonical` and `row_index` moved into `resolve.rs`.
 ### `build.rs`
 
 1. Load and check the schema (defaults in range, `search` inside `valid`, `after` names sections,
-   no `Follows` cycles). A failure is a build error.
+   no `Follows` cycles, and no knob name colliding with `META_KEYS`). A failure is a build error.
 2. Layer: the schema's defaults; `presets/<arch>-<os>.toml`, else `presets/<arch>.toml`; then the
    file `BIGBITS_TUNING` names (`presets/local.toml` in a checkout, through `.cargo/config.toml`).
    Only the sections and keys present override the layer below.
 3. Warnings, with the part ignored: an unknown section or key; a section of another `version` (it
-   falls through whole); a table of another `derive` number; a file whose `[meta] target` isn't the
-   build's (skipped: a cross build would otherwise take the host's measurements); a set-but-missing
-   path outside `presets/`. Warning, values kept: an upstream hash that no longer matches (only the
-   top layer's record of a section is checked). **Error:** a value of the wrong type or outside its
-   valid range, since valid ranges guard correctness.
+   falls through whole); a table or network of another `derive` number; a file whose `[meta] target`
+   isn't the build's (skipped: a cross build would otherwise take the host's measurements); a
+   set-but-missing path outside `presets/`. Warning, values kept: an upstream hash that no longer
+   matches, or a `[meta] features` mismatch against the current build's `gpu`/`cpu` + FFT
+   verification tier (`resolve::build_features`). **Error:** a value of the wrong type or outside
+   its valid range, since valid ranges guard correctness.
 4. Resolve `Follows`, write `$OUT_DIR/tuning.rs`.
 5. Rerun only when `build.rs`, `build/`, the shared `src/tuning` files, `presets/` or
    `BIGBITS_TUNING` change.
@@ -267,18 +269,22 @@ in force, since the gate's "before" is whatever the build resolves.
 ```
 cargo tune tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset]
                 [--threads N] [--no-gate] [--analyze] [--tables] [--share X]
+cargo tune-gpu tune [SECTION ...] [--level quick|normal|thorough] [...]   # built with `tune,gpu`
 cargo tune check [--file FILE] [SECTION ...] [--level L]
 cargo tune dispatch [--level L] [--share X]
 cargo tune equations [--level L]
-cargo tune division [--level L] [--out FILE] [--refit]
-cargo tune series --net [--level L] [--analyze] [--timings FILE] [--set 'PATH=VALUE;...']
-cargo tune series --net --collect FILE [--level L]
-cargo tune rect --net [--level L] [--analyze] [--timings FILE]
-cargo tune rect --net --collect FILE [--level L]
-cargo tune batch --net [--level L] [--analyze] [--timings FILE]
-cargo tune batch --net --collect FILE [--level L]
-cargo tune division --net [--level L] [--analyze] [--timings FILE]
-cargo tune division --net --collect FILE [--level L]
+cargo tune division [--level L] [--out FILE]
+cargo tune mul --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune mul-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune mid --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune mid-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune bnm1 --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune batch --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune batch-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune division --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune bz-top --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune series --net [--level L] [--analyze] [--timings FILE] [--collect FILE] [--set 'PATH=VALUE;...']
+cargo tune rect --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
 cargo tune list [SECTION]
 cargo tune status [--file FILE]
 ```
@@ -625,24 +631,36 @@ A full thorough tune of the M1 takes about 36 minutes.
   step functions), the `KEPT` thread-locals between a section's two phases, `check::exact` by item
   name, a fit's REJECTED/NOISY counted from its evidence's text.
 
+**Section `fft` (`sections/fft.rs`, `utils::FftKnobs`)** tunes `bigbits_fft::Tuning`'s five
+multithreading knobs (`par_fft_grain`, `par_fft_from`, `par_pair_from`, `par_linear_from`,
+`par_chunk_from`) through BigBits' dynamic FFT entries (`fft_entry_dyn`, `fft_sqr_entry_dyn`,
+`fft_mid_mul_dyn`, `fft_sqr_mod_bnm1_dyn`, `fft_batch_mul`) with both back-to-back and pool-asleep
+(`200 us`) roof sweeps, stamping `fft.enabled = true`. Untuned (`fft.enabled = false`), BigBits
+uses `bigbits_fft::Tuning::preset(pool_width())` directly. Static entries always run `FFT_ONE`.
+
+**Section `ntt` v2 (`sections/ntt.rs`, `utils::NttKnobs`)** tunes `bigbits_ntt::Tuning`'s CPU
+knobs (`load_top_from`, `pool_from`, `pool_from64`, `split_from`, `cut_light_*`, `chunk_from`,
+`wide`, `trip`) and, when built with `--features gpu` (`cargo tune-gpu`), sweeps the 5 GPU knobs
+(`device_from`, `device_group`, `device_wide`, `device_native64`, `device_spec_from`) on
+workloads that exercise `Product`, `SpectrumPlan::gpu32`/`gpu64`, and `Convolution::gpu32`/`gpu64`.
+
 ### Section dependencies and order
 
 ```
-base, ntt ─► mul ─► div ─► sqrt ─────────────┐
-              ├─► batch ──────────────────────┼──► theta ─► ln
-              │      │                        ▼
-              │      └──► bin_split ─► series ─► consts ─► exp, ln
-                                 sqrt, div, mul ─► agm ─► ln
+base, fft, ntt ─► mul ─► mul_pick, mul_static_pick, mid_pick, mid_static_pick, bnm1_pick
+                   ├─► batch ─► batch_pick, batch_static_pick
+                   ├─► div ─► div_pick, bz_top_pick ─► sqrt ───────────┐
+                   │                                                    ▼
+                   └─► bin_split ─► rect_len ─► series ─► consts ─► exp, ln
+                                      sqrt, div, mul ─► agm ─► ln
+                                      batch, mul ──────► theta ─► ln
 ```
 
-The tuner runs base (x86 only), ntt, mul, batch, batch_pick, div, div_pick, sqrt, bin_split,
-rect_len, series, theta, agm, exp, ln. `ntt` comes before `mul`: every cutoff into the NTT and
-every fit of its price is measured under its tuning, and only `mul` lists it upstream (a recorded hash
-covers the sections a section lists, so the others see a change of `ntt` through `mul`'s
-values moving, not through a warning of their own). `batch`'s sweeps time mul's products, and binary splitting's
-dynamic merges read its dispatcher; `batch_pick` (the batch's network alone) is timed under
-`batch`'s floors and engines, `div_pick` under `div`'s tables, and `rect_len` (rect's block
-length network) under the batch's, before the series, whose table and network time rect at its
+The tuner runs all 23 registered sections in dependency order: `base` (x86 only), `fft`, `ntt`,
+`mul`, `mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch`,
+`batch_pick`, `batch_static_pick`, `div`, `div_pick`, `bz_top_pick`, `sqrt`, `bin_split`,
+`rect_len`, `series`, `theta`, `agm`, `exp`, `ln`. (`consts` has no tuner.) `fft` and `ntt` come
+before `mul` so every multiplication-stack cutoff and pick network sees the tuned transform crates.
 lengths. `consts` has no tuner (its gates stay at their defaults). A section's fits read the
 equations of the sections above it (division's on mul's), so tune upstream first and retune
 downstream after an upstream change; the upstream hash records which values a section saw.
@@ -681,11 +699,9 @@ Never knobs (invariant 3). A tuning file can't reach them.
 
 | Constant | Why it is fixed |
 |---|---|
-| `FFT_16BIT_CUTOFF`, `FFT_SQR_16BIT_CUTOFF`, `FFT_MID_16BIT_CUTOFF`, `FFT_BNM1_16BIT_CUTOFF` | Soundness: balanced coefficients stay under 2^48 (a compile-time assert). Past them dispatch takes the NTT |
-| `FFT_COEF_ROOM`, `FFT_BATCH_MAX_SIZE` (`fft_batch_sound`) | Soundness of a batch on shared FFT transforms: the same 2^48 bound, held per call because a batch's terms add up in one coefficient (`mul.md`, "Batched products") |
-| `NTT_COEF_ROOM`, `NTT_BATCH_MAX_SIZE` (`ntt_batch_sound`) | Soundness of a batch on shared NTTs: a signed coefficient stays under 2^176 either side of zero, inside the 2^177 the NTT crate's primes hold on either tier, and a span within its 60-bit primes' reach (the crate exports neither number: both are mirrored under tests that ask its plans) |
-| `FFT_FOLD_TRIGGER`, `FFT_FOLD_PLAIN`, `FFT_FOLD_WRAPPED` | Soundness of the fold check (`fft_precision.md`) |
-| `FFT_RESIDUE_CHECK` | A policy of safety against speed |
+| `FFT_VERIFICATION`, `FFT_MID_16BIT_CUTOFF` (10,642), `FFT_BNM1_16BIT_CUTOFF` (14,336) | Compile-time verification policy (`fft-verify-{40..200}`, default `Exact`) and `bigbits_fft::limb::SpectrumPlan` checked soundness limits; past them dispatch takes the NTT |
+| `fft_batch_sound` (`bigbits_fft::limb::SpectrumPlan::is_sound`) | Soundness of a batch on shared FFT transforms |
+| `NTT_COEF_ROOM`, `NTT_BATCH_MAX_SIZE` (`SpectrumPlan::MAX_SIGNED_BITS32`, `MAX_LEN64`) | Soundness of a batch on shared NTTs, directly from `bigbits-ntt`'s exported constants |
 | `THETA_STATIC_SLOTS`, `RECT_MAX_M`, `GROUP_MAX`, `THETA_MAX_TERMS`, `MAX_VALUES` | Capacities: array lengths and compile-time asserts |
 | `HI_MUL_GUARD_LIMBS`, `EXP_RED_GUARD_BITS` and the guard limbs throughout; `AGM_TAIL` | Accuracy |
 
@@ -724,10 +740,10 @@ Fixed per architecture, checked by validation runs:
 | 0 | Dependency hygiene: criterion and rand to dev-dependencies, no empty `main`, hidden constants surfaced | landed 2026-11-08 |
 | 1 | Schema, accessors, the `tune` feature, the random-knob test; every section migrated, values unchanged, bit-identical to `faa9971` | landed 2026-11-09 |
 | 2 | The tuner, fitted-equation dispatch, measured tables, presets | done on the M1; x86 to run |
-| 3 | `cargo-bigbits` driver, `init`/`status` for dependents, user documentation | when the crate ships |
+| 3 | `cargo-bigbits` driver, `init`/`status` for dependents, user documentation | landed 2026-12-15 |
 | 4 | Optional runtime loading; sections for the number types | as needed |
 
-### Phase 3: the user-facing system (planned)
+### Phase 3: the user-facing system (`src/bin/cargo-bigbits.rs`)
 
 ```
 cargo add big_bits                 # the target's preset (or the defaults) apply
@@ -737,23 +753,41 @@ cargo bigbits init                 # adds BIGBITS_TUNING to .cargo/config.toml
 cargo build --release              # big_bits rebuilds with the tuned values
 ```
 
-- **One package, two entry points.** The library, and `[[bin]] cargo-bigbits`. Cargo never builds a
-  dependency's binaries, so library users never compile the driver. The binary uses only `std` (a
-  package's dependencies are shared by its library and binaries), has no `required-features`, and
-  measures nothing.
-- **The driver builds a harness against the project's own `big_bits`**: `cargo pkgid big_bits`
-  finds its source and version; a harness crate under `<target dir>/bigbits-tune/` depends on
-  exactly that with `features = ["tune"]`, an empty `[workspace]`, the project's
-  `[profile.release]` and `Cargo.lock`, and `fn main() { big_bits::tuning::cli() }`; it runs from
-  the project's directory so the project's `rustflags` apply. The only contract between driver and
-  library is "`tuning::cli()` exists and takes argv".
-- It refuses to tune for another target unless `--allow-cross`. `build.rs` warns when `tune` is on
-  outside the harness (`BIGBITS_TUNE_HARNESS=1`), since features merge across the graph.
-- `init` writes `BIGBITS_TUNING = { value = "bigbits-tuning.toml", relative = true }` under
-  `[env]`. An environment variable is the only way a project can pass a value to a dependency's
-  build script. Builds without it get the preset or the defaults, with no warning.
-- **Publishing checklist:** `tune` not a default feature; no `[build-dependencies]`; `presets/` and
-  `src/tuning/` in the package; the driver builds with only `std`; docs.rs builds with no file.
+- **One package, two entry points.** The library, and `[[bin]] cargo-bigbits`
+  (`src/bin/cargo-bigbits.rs`). Cargo never builds a dependency's binaries, so library users never
+  compile the driver. The binary uses only `std` (a package's dependencies are shared by its
+  library and binaries), has no `required-features`, and measures nothing.
+- **The driver builds a harness against the project's own `big_bits`**: `cargo metadata
+  --format-version 1` locates the project's `workspace_root`, `target_directory`, exact `big_bits`
+  checkout (`manifest_path`), its resolved `gpu` and `fft-verify-*` features, and any local
+  `[patch]` on `bigbits-fft`/`bigbits-ntt`. A harness crate under `<target dir>/bigbits-tune/`
+  depends on that exact `big_bits` with `features = ["tune", ...]` (forwarding the project's `gpu`
+  and `fft-verify-*` features unless overridden via `--gpu`, `--no-gpu`, `--fft-verify <tier>`, or
+  `--features`), an empty `[workspace]`, the project's `[profile.release]` (including subsections
+  and custom inherited base profiles) and `Cargo.lock`, and `fn main() { big_bits::tuning::cli() }`.
+  It builds into `<target dir>/bigbits-tune/target` and runs from `<workspace_root>` so the
+  project's `rustflags` and `.cargo/config.toml` apply. The only contract between driver and
+  library is "`big_bits::tuning::cli()` exists and takes argv".
+- **Cross-compilation and accidental `tune` guards.** Timing commands refuse to run when the
+  effective target (`--target`, `CARGO_BUILD_TARGET`, or `.cargo/config.toml` `[build] target`)
+  differs from `rustc -vV`'s host triple unless `--allow-cross` is passed. `build.rs` warns when
+  `tune` is enabled on `big_bits` as a dependency without `BIGBITS_TUNE_HARNESS=1`
+  (this checkout's `.cargo/config.toml`, excluded from packages, sets `BIGBITS_DEV_CHECKOUT=1`),
+  since Cargo unifies features across the dependency graph.
+  `--write-preset` is refused outside BigBits' own checkout.
+- **`init` and missing-file handling.** `cargo bigbits init [--file FILE]` idempotently writes
+  `BIGBITS_TUNING = { value = "bigbits-tuning.toml", relative = true }` under `[env]` in
+  `.cargo/config.toml` (preserving comments and existing sections, and refusing to overwrite an
+  existing `BIGBITS_TUNING` unless `--file` is explicit). When `tune` runs before `init`, it
+  defaults `--out` to `<workspace_root>/bigbits-tuning.toml` and reminds the user to run
+  `cargo bigbits init`. In `build.rs`, a missing `bigbits-tuning.toml` (like `presets/local.toml`)
+  falls back silently to the target preset or defaults with no warning, and `cargo bigbits tune`
+  runs `cargo clean -p big_bits` if it newly created a configured tuning file so the next build
+  picks it up immediately. Bundled presets are loaded from `env!("CARGO_MANIFEST_DIR")/presets/`.
+- **Publishing checklist (verified):** `tune` not a default feature; no `[build-dependencies]`;
+  `presets/`, `src/tuning/`, `build/`, and `src/bin/cargo-bigbits.rs` included (`Cargo.toml`
+  `exclude` strips checkout clutter); `cargo-bigbits` builds with `--no-default-features` using
+  only `std`; `[package.metadata.docs.rs]` builds cleanly with no tuning file.
 
 ### Phase 4
 
