@@ -1,4 +1,4 @@
-# Multiplication (`src/utils/mul.rs`, `verify.rs`, `bigbits-fft`, `bigbits-ntt`)
+# Multiplication (`src/utils/mul.rs`, `bigbits-fft`, `bigbits-ntt`)
 
 Entries, contracts, dispatch and the transform machinery. `bigbits-fft` soundness and compile-time
 `fft-verify-*` tiers are in `fft_precision.md`; GPU NTT integration is in `ntt_integration.md`;
@@ -78,7 +78,8 @@ multiplication-stack dispatchers are small neural networks (`utils::net::pick`, 
 x86-64 SSE2 4-wide evaluation; `nn_dispatch.md`).
 
 **Dynamic products and squares** (`mul_dyn`, `sqr_dyn`):
-1. `mul_dyn`: s = 1 → `mul_prim`; s = 2 → `mul_prim2`; small shapes read `mul.kara` (`is_school`).
+1. `mul_dyn`: s = 1 → copy-free `mul_set1_buf` (`Rows::set`); s = 2 → copy-free `mul_set2_buf`
+   (`Rows::set2`); small shapes read `mul.kara` (`is_school`).
    `sqr_dyn`: n ≤ `mul.karatsuba_sqr` → `sqr_buf`.
 2. Past the table/floor, `mul_pick.net` (11-32-5: School / Kara / Toom3 / FFT / NTT) picks among
    the eligible algorithms (`MulAlg`: `Toom3` when `s >= mul.toom3_leaf` / `n >= mul.toom3_sqr_leaf`,
@@ -117,21 +118,54 @@ replaces it, so **tests must find boundaries with `is_school`, never from defaul
 `karatsuba_mul` has no fallback where its scratch is too short (since `c73c96d`, 2026-12-07).
 `mul.chunking_karatsuba` and `mul.karatsuba` scale `mul_work` (the static series model's product count).
 
-`sqr_buf` (and `hi_sqr_buf`'s rows) adds the off-diagonal half by rows, then doubles it and adds
-the squares x[k]² in one pass, `Rows::diag`. Every row kernel (`Rows` for `Base` and `Adx`, the
-diagonal among them) is in `utils.rs`, since Knuth's division and `add_mul`/`sub_mul` run them
-too (moved from `mul.rs` 2026-12-07: `mul.rs` depends on `utils.rs`, never the other way):
-- **x86-64 with ADX** (`adx_sqr_diag`): asm with two carry chains, the doubling on OF (`adox o, o`
-  takes the bit below) and the squares on CF (`adcx`, starting at the bit in).
-- **AArch64:** asm with one `adcs` chain, the doubling by `extr` and `orr`, which leave C alone.
-- **x86-64 without ADX, and other targets:** the Rust loop (`double_add_sqr_diag`, the trait's
-  default).
-- Unrolled `carrying_add` in Rust was tried first and dropped: on AArch64 LLVM branched on the
-  carry (`tuning_implementation.md`, "The square's diagonal pass in asm").
+**Schoolbook basecase and linear rows (`utils.rs`, `mul::strips`, section `base` v5).** Every scalar
+row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set2`, `sub`, `add4`, `diag`) lives in
+`utils.rs`, since Knuth's division and `add_mul`/`sub_mul` run them too (`mul.rs` depends on
+`utils.rs`, never the other way):
+- **x86-64 with ADX (`Adx`):** 8-limb `mulx`/`adcx`/`adox` loops for `add_c`, `set_c`, and `sub`
+  (with swapped CF/OF chains in `sub`), 4-limb `set2` (`adx_set2_row`, also backing `mul_prim2`),
+  four-row `add4` (`adx_add4_row`), and `diag` (`adx_sqr_diag`). Runtime detection in `utils/mod.rs`
+  uses `#![no_std]` `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and
+  AVX2+FMA).
+- **x86-64 without ADX (`Base`):** 4-limb staged `mul`/`add`/`adc` loops for `add_c`, `set_c`
+  (shared with `mul_add_prim_base`), and `sub`; Rust `double_add_sqr_diag` default for `diag`.
+- **AArch64 (`Base`):** 4-limb `mul`/`umulh` loops for `add_c`, live-`C` `set_c` (`aarch64_set_row`,
+  shared with `mul_add_prim_base`), `set2` (`aarch64_set2_row`, shared with `mul_prim2`), `sub`
+  (`subs`/`sbcs`/`cinc cc`), register-rotating four-row `add4`, and `diag` (`adcs` + `extr`/`orr`).
+  `mul_col` uses a 4-limb tree reduction.
 
-**High products.** `hi_mul_buf` runs its columns kernel up to `mul.hi_mul_row` limbs of window and
-its rows kernel above (`mul.hi_sqr_row` for squares); the guarded product takes over above the
-partial cutoffs.
+Above the scalar rows, `mul_buf`, `sqr_buf`, `mid_mul_buf`, and `hi_mul_buf` implement the
+[schoolbook optimization plan](schoolbook_optimization_plan.md) behind section `base` v5 knobs:
+- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` and `sqr_fixed_2`/`sqr_fixed_3`
+  in `sqr_buf`, bypassing the scalar row-dispatch prologue for tiny equal shapes.
+- Four-row products (`mul_buf_four_rows` via `Rows::add4`, gated by `bl >= 4 && al <= base.four_row_max`)
+  and doubled-multiplier squares (`sqr_doubled_rows`, gated by `4 <= n <= base.sqr_doubled_max`).
+- Bit-identical row-based middle product (`mid_mul_buf_by_rows`, gated by `n >= base.mid_row_min`,
+  default 16).
+- **`mul::strips` in `src/utils/mul.rs`** (pure `core`, `#[inline(never)]` ~3–4.6 KB frames, gated off by default
+  via `BASE_NEVER = 1 << 30` until tuned by `cargo tune tune base`): AArch64 NEON 28-bit strips
+  (`STRIP28_MAX_S = 112`), x86-64 AVX2 28-bit strips (`STRIP28_MAX_S = 112`), and x86-64 AVX2+FMA
+  48-bit 5-op split strips (`STRIP48_MAX_S = 96`, selected when `base.x86_fma_strips` is true; exact
+  under all four IEEE 754 rounding modes). Full products and high products gate strips by harmonic
+  mean (`2*l*s/(l+s) >= base.simd_mul_min` and `2*w*s/(w+s) >= base.simd_hi_min` after trimming
+  operands to `w + 1` limbs); squares and middle products gate by `n >= base.simd_sqr_min` /
+  `base.simd_mid_min`. Arbitrary long lengths `l` run in fixed-size panels (`112` / `96` limbs).
+
+**High products.** `hi_mul_buf` runs output strips when its harmonic-mean gate fires, otherwise
+its columns kernel up to `mul.hi_mul_row` limbs of window and its rows kernel above (`mul.hi_sqr_row`
+for squares); the guarded product takes over above the partial cutoffs.
+
+**Harness:** `benches/schoolbook_profile.rs` (`cargo bench --bench schoolbook_profile -- time
+[FILTER] | check | list`) times 319 cases across linear rows, balanced/unbalanced/thin schoolbook
+and dynamic entries, drawn-size loops (branch predictor), Knuth division, and 16 KiB page-cross
+scenarios, checking every case against an independent 32-bit oracle. On the M1 with `cargo tune
+tune base --level normal` (`presets/local.toml`: `mid_row_min = 4`, `four_row_max = 20`,
+`sqr_doubled_max = 56`, `simd_mul_min = 19`, `simd_sqr_min = 41`, `simd_mid_min = 23`,
+`simd_hi_min = 15`), `schoolbook_profile` reads 0.58× on `lin/sub`, 0.71× on `lin/prim2`, 0.78×
+on `mul_buf`, 0.87× on `sqr_buf`, 0.67× on `mid_buf`, 0.77× on `hi_buf`, and 0.48× on 16 KiB
+page-crosses; `tuning_bias --compare` reads 0.902× across `mul` (0.456× on `mid_mul_dyn 100`),
+0.934× across `div`, and 0.939× across `series` against `167224d`. See
+[schoolbook_optimization_plan.md](schoolbook_optimization_plan.md) for full numbers and x86 status.
 
 ## Karatsuba
 
@@ -1129,7 +1163,7 @@ and its own carried sum (`ntt_accumulate`). The static entries held three residu
 convolution's tables in 4 N + 8 limbs each (a size was at most 15/13 of its target), and until
 2026-11-17 emulated a transform past N in chunks. All of it is in git at `8a5180b`.
 
-## The residue verifier (`verify.rs`)
+## The residue verifier (`src/tests/verify.rs`)
 
 Linear-time checks of products mod three 63-bit primes of the verifier's own (together about
 2^188; the three the first NTT ran on, kept as literals since 2026-12-03, when the NTT crate

@@ -152,7 +152,7 @@ the tuning's schema and file format. `fft-verify-{40,80,120,160,200}` work in bo
   | the series' entry (`SeriesNode::decide`) | the node's own `decide` | `Shape::decide_model`, the cost model | `Shape::decide_net`, the table and the networks |
   | Zimmermann's root (`sqrt::Wrap`) | the wrapped remainder | `NoWrap` | `DynWrap { from }`: pooled scratch and `sqr_mod_bnm1_dyn` |
   | `exp_reduced` | `par: fn(&[u64], u64, usize) -> bool` | never | `chunks_par` |
-  | Karatsuba's cost forms (`fmath::Pow`) | whose `powf` | `Own` (`utils/fmath.rs`) | `Std`, for `MulEq`, fitted with it |
+  | Karatsuba's cost forms (`fmath::Pow`) | whose `powf` | `Own` (`utils::utils::fmath`) | `Std`, for `MulEq`, fitted with it |
   | `Series` | `type Dyn`, `dyn_ctx` | absent | the dynamic context |
 
 What a static entry does where it forked:
@@ -174,7 +174,7 @@ What a static entry does where it forked:
 
 What stands in for `std`:
 
-- **`utils/fmath.rs`**: `ln`, `log2`, `powf`, `sqrt`, `ceil`, `floor`, `round` on `core`
+- **`utils::utils::fmath`** (in `utils/utils.rs`): `ln`, `log2`, `powf`, `sqrt`, `ceil`, `floor`, `round` on `core`
   (stable `core` has none of them), with a stated error: `sqrt` and the rounding `std`'s
   bits; `log2`, `ln` and `powf` quick, good to 16 bits and with no table (the exponent off
   the bits, a polynomial in the mantissa: `log2` 3.6 ns a call on the i7 where `std`'s is

@@ -25,6 +25,7 @@ mod test_trans;
 mod test_tuning;
 mod test_utils;
 mod test_verify;
+mod verify;
 
 use crate::utils::div::div_dyn;
 use crate::utils::mul::{mul_buf, mul_vec};

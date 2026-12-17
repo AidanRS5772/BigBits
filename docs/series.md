@@ -449,7 +449,7 @@ hold.
   `tuning_implementation.md`, "What is left". Product work is `mul::mul_work`,
   schoolbook limb products along `mul_static`'s tiers, each tier scaled at the crossover that
   selects it so it never jumps. Rect's block length is `rect_best`; the first candidate stands when
-  no prediction is a number. The model's float functions are `utils/fmath.rs`'s, on `core`, so
+  no prediction is a number. The model's float functions are `utils::utils::fmath`'s (in `utils/utils.rs`), on `core`, so
   a build without `std` picks as one with it does. On held-out workloads (2026-10-30) its selections were 1.02× the best
   and 1.25× off in predicted time.
 

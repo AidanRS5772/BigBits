@@ -1,7 +1,7 @@
 use core::arch::asm;
 
 use crate::tuning::k;
-use crate::utils::{fmath, mul::*, rows_dispatch, utils::*, Rows, StaticScratch};
+use crate::utils::{mul::*, rows_dispatch, utils::*, Rows, StaticScratch};
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 

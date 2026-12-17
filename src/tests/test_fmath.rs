@@ -1,8 +1,8 @@
-// utils::fmath, the float functions static code calls in place of std's: each is held to std's
+// utils::utils::fmath, the float functions static code calls in place of std's: each is held to std's
 // value, to the bits where fmath says so and within its stated bound elsewhere (log2, ln, exp2
 // and powf to their 16 bits, and log2 to the side it errs on).
 
-use crate::utils::fmath;
+use crate::utils::utils::fmath;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 

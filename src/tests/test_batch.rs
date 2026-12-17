@@ -6,7 +6,7 @@ use crate::utils::mul::*;
 use bigbits_fft::Tuning as FftTuning;
 use bigbits_ntt::{Bound, NttError, SpectrumPlan, Tuning};
 use crate::utils::utils::inc_buf;
-use crate::utils::verify::Residues;
+use super::verify::Residues;
 use crate::utils::{CapacityError, FFT_ONE, NTT_COEF_ROOM, NTT_ONE};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};

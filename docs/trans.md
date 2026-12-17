@@ -1,6 +1,6 @@
 # exp, ln, theta, the AGM and the constant caches
 
-`src/utils/trans.rs`, `theta_plan.rs` and `consts/`. Their knobs are sections `exp`, `ln`, `agm`,
+`src/utils/trans.rs` (including inline `theta_plan`) and `consts/`. Their knobs are sections `exp`, `ln`, `agm`,
 `theta` and `consts`. The theta–AGM logarithm's mathematics is in `ln_agm.md`; the series
 evaluators under exp and ln are in `series.md`. Numbers are the M1's unless noted.
 
@@ -187,7 +187,7 @@ const generic up to `THETA_MAX_TERMS` = 16.
   or parallel `Levels` is the `PARALLEL` plan op by op, in order, where it fits the slots (to
   T = 6; asserted), whatever `threads` says.
 
-### Plans (`theta_plan.rs`)
+### Plans (`trans::theta_plan`)
 
 `ThetaPlans::<T>::SERIAL` and `PARALLEL`, built by integer-only `const fn`s (`MAX_VALUES` = 64).
 Value 0 is q; op v makes value v = a·b from two earlier values, a square when a == b; `term` marks

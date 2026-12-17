@@ -23,8 +23,8 @@ Full products and squares (`fft_entry_dyn`, `fft_sqr_entry_dyn`, `fft_entry_stat
   feature wins (`200 > 160 > 120 > 80 > 40 > Exact`).
 - **Transparent NTT reroute:** if `Product::mul`/`sqr` returns `FftError::VerificationFailed` (or an
   operand pair is rejected by `Product::new` / `new_in`), BigBits transparently falls back to the
-  exact NTT (`ntt_entry_*` / `ntt_sqr_entry_*`). Debug builds additionally check dynamic FFT
-  products against the independent residue verifier (`verify.rs`).
+  exact NTT (`ntt_entry_*` / `ntt_sqr_entry_*`). The independent residue verifier lives in tests
+  (`src/tests/verify.rs`).
 
 ## `SpectrumPlan` soundness limits (middle, cyclic, batch)
 

@@ -1,4 +1,4 @@
-use crate::utils::theta_plan::{ThetaPlan, ThetaPlans, MAX_VALUES, THETA_MAX_TERMS};
+use crate::utils::trans::theta_plan::{ThetaPlan, ThetaPlans, MAX_VALUES, THETA_MAX_TERMS};
 
 // Every value's exponent is its operands' sum, operands come earlier, and the terms are exactly
 // q^(n²) for n = 1..=2T + 1, each once.
@@ -174,7 +174,7 @@ fn test_theta_plans_t3() {
     // 18 = 9 + 9 and 36 = 18 + 18 are squares, 13 = 4 + 9 a product.
     assert_eq!(
         s.op[7],
-        crate::utils::theta_plan::ThetaOp {
+        crate::utils::trans::theta_plan::ThetaOp {
             a: 4,
             b: 4,
             term: 0

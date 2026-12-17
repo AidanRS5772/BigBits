@@ -1665,7 +1665,7 @@ network dispatch was expanded across every multi-input / thread-dependent multip
 dispatcher (both dynamic and static `#![no_std]`) and dynamic BZ's top block, completely purging
 `MulEq` and `DivEq`:
 
-- **Runtime engine (`src/utils/net.rs`)**: unfenced from `#[cfg(feature = "std")]` onto pure
+- **Runtime engine (`utils::net` in `src/utils/mod.rs`)**: unfenced from `#[cfg(feature = "std")]` onto pure
   `core` so static `no_std` builds evaluate identical pick networks, and accelerated `layer` with
   x86-64 SSE2 4-wide SIMD (measuring 2.7% mean decision share for `mul_dyn` past `mul.kara`).
 - **Variable hidden width**: `tuner/net.rs` (`Mlp::train_hidden`, `net::council_hidden`,

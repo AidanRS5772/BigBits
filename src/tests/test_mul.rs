@@ -1,7 +1,7 @@
 use super::{mul_ref, rand_nonzero_vec, to_u128};
+use crate::tuning::{k, resolved};
 use crate::utils::mul::*;
 use crate::utils::utils::trim_lz;
-use crate::tuning::{k, resolved};
 use crate::utils::{
     fft_product_allowed, FFT_BNM1_16BIT_CUTOFF, FFT_MID_16BIT_CUTOFF, FFT_ONE, FFT_VERIFICATION,
     NTT_ONE,
@@ -17,7 +17,10 @@ const KARA_CUTOFF: usize = resolved::mul::KARATSUBA as usize + 1;
 // The boundary finders read the live boundary (`mul.kara`), whatever a preset makes it.
 // The largest s that is schoolbook at l = 4s (chunking's side of the boundary), and that l.
 fn flat_branch() -> (usize, usize) {
-    let s = (3..400).rev().find(|&s| is_school(4 * s, s)).expect("no schoolbook shape at l = 4s");
+    let s = (3..400)
+        .rev()
+        .find(|&s| is_school(4 * s, s))
+        .expect("no schoolbook shape at l = 4s");
     (4 * s, s)
 }
 
@@ -381,30 +384,68 @@ fn test_toom3_entries_exact_dyn_and_static() {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x7003);
     for leaf in [5usize, 12, 32] {
-        for &(l, s) in &[(5, 5), (6, 5), (15, 15), (37, 25), (100, 100), (140, 80), (260, 200)] {
+        for &(l, s) in &[
+            (5, 5),
+            (6, 5),
+            (15, 15),
+            (37, 25),
+            (100, 100),
+            (140, 80),
+            (260, 200),
+        ] {
             for kind in 0..3 {
                 let (a, b) = match kind {
-                    0 => (rand_nonzero_vec(l, (l * 31 + s) as u64), rand_nonzero_vec(s, (s * 29 + l) as u64)),
+                    0 => (
+                        rand_nonzero_vec(l, (l * 31 + s) as u64),
+                        rand_nonzero_vec(s, (s * 29 + l) as u64),
+                    ),
                     1 => (vec![u64::MAX; l], vec![u64::MAX; s]),
-                    _ => (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng)),
+                    _ => (
+                        super::structured_vec(l, &mut rng),
+                        super::structured_vec(s, &mut rng),
+                    ),
                 };
                 let want = mul_ref_parts(&a, &b);
                 let mut out_d = vec![0u64; l + s - 1];
                 let c_d = toom_3_entry_dyn_at(&a, &b, &mut out_d, leaf);
-                assert_eq_result(&out_d, c_d, &want.0, want.1, &format!("toom3 dyn {l}x{s} leaf={leaf}"));
+                assert_eq_result(
+                    &out_d,
+                    c_d,
+                    &want.0,
+                    want.1,
+                    &format!("toom3 dyn {l}x{s} leaf={leaf}"),
+                );
 
                 let mut out_s = vec![0u64; l + s - 1];
                 let c_s = toom_3_entry_static_at::<1024>(&a, &b, &mut out_s, leaf);
-                assert_eq_result(&out_s, c_s, &want.0, want.1, &format!("toom3 static {l}x{s} leaf={leaf}"));
+                assert_eq_result(
+                    &out_s,
+                    c_s,
+                    &want.0,
+                    want.1,
+                    &format!("toom3 static {l}x{s} leaf={leaf}"),
+                );
 
                 let want_sq = sqr_ref_parts(&a);
                 let mut sq_d = vec![0u64; 2 * l - 1];
                 let cs_d = toom_3_sqr_entry_dyn_at(&a, &mut sq_d, leaf);
-                assert_eq_result(&sq_d, cs_d, &want_sq.0, want_sq.1, &format!("toom3 sqr dyn {l} leaf={leaf}"));
+                assert_eq_result(
+                    &sq_d,
+                    cs_d,
+                    &want_sq.0,
+                    want_sq.1,
+                    &format!("toom3 sqr dyn {l} leaf={leaf}"),
+                );
 
                 let mut sq_s = vec![0u64; 2 * l - 1];
                 let cs_s = toom_3_sqr_entry_static_at::<1024>(&a, &mut sq_s, leaf);
-                assert_eq_result(&sq_s, cs_s, &want_sq.0, want_sq.1, &format!("toom3 sqr static {l} leaf={leaf}"));
+                assert_eq_result(
+                    &sq_s,
+                    cs_s,
+                    &want_sq.0,
+                    want_sq.1,
+                    &format!("toom3 sqr static {l} leaf={leaf}"),
+                );
             }
         }
     }
@@ -426,7 +467,13 @@ fn test_ntt_gpu_entries_match_cpu() {
         let want_mul = mul_ref_parts(&a, &b);
         let mut out = vec![0u64; 2 * l - 1];
         let c = ntt_entry_dyn_at(&a, &b, &mut out, &gpu);
-        assert_eq_result(&out, c, &want_mul.0, want_mul.1, &format!("gpu ntt mul {l}"));
+        assert_eq_result(
+            &out,
+            c,
+            &want_mul.0,
+            want_mul.1,
+            &format!("gpu ntt mul {l}"),
+        );
 
         let want_sq = sqr_ref_parts(&a);
         let mut out = vec![0u64; 2 * l - 1];
@@ -454,19 +501,36 @@ fn test_ntt_gpu_entries_match_cpu() {
 
         let z = Form::<2>::zero;
         let forms = [
-            z().with::<0, 0>(Coef::ONE).with::<0, 1>(Coef { sh: 17, neg: true }),
+            z().with::<0, 0>(Coef::ONE)
+                .with::<0, 1>(Coef { sh: 17, neg: true }),
             z().with::<1, 1>(Coef::ONE),
         ];
         let lens = batch_out_lens(&[&a[..], &b], &forms);
         let mut cpu_outs = lens.map(|n| vec![0u64; n]);
         let [c0, c1] = &mut cpu_outs;
-        let cpu_signs = ntt_batch_mul_dyn_at([&a[..], &b], &forms, [c0, c1], BatchSplit::Solved, Some(&NTT_ONE))
-            .map(|(neg, _)| neg);
+        let cpu_signs = ntt_batch_mul_dyn_at(
+            [&a[..], &b],
+            &forms,
+            [c0, c1],
+            BatchSplit::Solved,
+            Some(&NTT_ONE),
+        )
+        .map(|(neg, _)| neg);
         let mut gpu_outs = lens.map(|n| vec![0u64; n]);
         let [g0, g1] = &mut gpu_outs;
-        let gpu_signs = ntt_batch_mul_dyn_at([&a[..], &b], &forms, [g0, g1], BatchSplit::Solved, Some(&gpu))
-            .map(|(neg, _)| neg);
-        assert_eq!((gpu_outs, gpu_signs), (cpu_outs, cpu_signs), "gpu ntt batch {l}");
+        let gpu_signs = ntt_batch_mul_dyn_at(
+            [&a[..], &b],
+            &forms,
+            [g0, g1],
+            BatchSplit::Solved,
+            Some(&gpu),
+        )
+        .map(|(neg, _)| neg);
+        assert_eq!(
+            (gpu_outs, gpu_signs),
+            (cpu_outs, cpu_signs),
+            "gpu ntt batch {l}"
+        );
     }
 }
 
@@ -1146,7 +1210,14 @@ fn test_karatsuba_split_boundary_shapes() {
     let mut rng = StdRng::seed_from_u64(90_000);
     let s0 = flat_branch().1 + 1;
     let mut trials = 0usize;
-    for base in [2 * s0, 2 * s0 + 1, 2 * s0 + 6, 2 * s0 + 7, 2 * s0 + 40, 2 * s0 + 41] {
+    for base in [
+        2 * s0,
+        2 * s0 + 1,
+        2 * s0 + 6,
+        2 * s0 + 7,
+        2 * s0 + 40,
+        2 * s0 + 41,
+    ] {
         for s in base / 2 - 2..=base / 2 + 3 {
             for (doublings, odd) in [(0usize, 0usize), (1, 0), (1, 1), (2, 3), (3, 0), (3, 5)] {
                 let l = (base << doublings) + odd;
@@ -1154,7 +1225,12 @@ fn test_karatsuba_split_boundary_shapes() {
                     continue;
                 }
                 let ones = (vec![u64::MAX; l], vec![u64::MAX; s]);
-                let structured = (0..3).map(|_| (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng)));
+                let structured = (0..3).map(|_| {
+                    (
+                        super::structured_vec(l, &mut rng),
+                        super::structured_vec(s, &mut rng),
+                    )
+                });
                 for (long, short) in std::iter::once(ones).chain(structured) {
                     let (exp_buf, exp_carry) = mul_ref_parts(&long, &short);
                     for extra in [0usize, 1, 3] {
@@ -1168,7 +1244,13 @@ fn test_karatsuba_split_boundary_shapes() {
                             want.resize(l + s - 1 + extra, 0);
                             want_carry = 0;
                         }
-                        assert_eq_result(&out, c, &want, want_carry, &format!("karatsuba boundary l={l} s={s} extra={extra}"));
+                        assert_eq_result(
+                            &out,
+                            c,
+                            &want,
+                            want_carry,
+                            &format!("karatsuba boundary l={l} s={s} extra={extra}"),
+                        );
                     }
                 }
             }
@@ -1951,9 +2033,24 @@ fn test_ntt_sqr_dyn_twiddle_cache_order() {
 #[test]
 fn test_karatsuba_sqr_entry_dyn() {
     let k = k::mul::karatsuba_sqr();
-    for (i, &n) in [4, 5, 6, 7, 8, 9, 15, 16, k - 1, k, k + 1, 2 * k + 1, 2 * k + 2, 4 * k + 3]
-        .iter()
-        .enumerate()
+    for (i, &n) in [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        15,
+        16,
+        k - 1,
+        k,
+        k + 1,
+        2 * k + 1,
+        2 * k + 2,
+        4 * k + 3,
+    ]
+    .iter()
+    .enumerate()
     {
         for seed in 0u64..3 {
             let a = rand_nonzero_vec(n, 100 * i as u64 + seed);
@@ -1984,7 +2081,11 @@ fn test_karatsuba_sqr_split_shapes() {
     use rand::{rngs::StdRng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(91_000);
     let k = k::mul::karatsuba_sqr();
-    let mut sizes: Vec<usize> = (4..=40).chain(k - 2..=k + 3).chain(2 * k - 4..=2 * k + 5).chain([4 * k + 1, 4 * k + 2]).collect();
+    let mut sizes: Vec<usize> = (4..=40)
+        .chain(k - 2..=k + 3)
+        .chain(2 * k - 4..=2 * k + 5)
+        .chain([4 * k + 1, 4 * k + 2])
+        .collect();
     sizes.sort_unstable();
     sizes.dedup();
     let mut trials = 0usize;
@@ -2007,15 +2108,30 @@ fn test_karatsuba_sqr_split_shapes() {
                 }
                 let mut out = vec![0xdead_beef_u64; 2 * n - 1 + extra];
                 let c = karatsuba_sqr_entry_dyn(a, &mut out);
-                assert_eq_result(&out, c, &want, want_carry, &format!("karatsuba_sqr_entry_dyn n={n} extra={extra}"));
+                assert_eq_result(
+                    &out,
+                    c,
+                    &want,
+                    want_carry,
+                    &format!("karatsuba_sqr_entry_dyn n={n} extra={extra}"),
+                );
                 out.fill(0xdead_beef);
                 let c = karatsuba_sqr_entry_static::<1024>(a, &mut out);
-                assert_eq_result(&out, c, &want, want_carry, &format!("karatsuba_sqr_entry_static n={n} extra={extra}"));
+                assert_eq_result(
+                    &out,
+                    c,
+                    &want,
+                    want_carry,
+                    &format!("karatsuba_sqr_entry_static n={n} extra={extra}"),
+                );
                 trials += 1;
             }
         }
     }
-    assert!(trials > 600, "sweep should exercise many shapes, got {trials}");
+    assert!(
+        trials > 600,
+        "sweep should exercise many shapes, got {trials}"
+    );
 }
 
 // Dyn sqr dispatch: School → Karatsuba → FFT → NTT.
@@ -2659,12 +2775,7 @@ fn test_mid_mul_dyn_school_to_fft() {
 #[test]
 fn test_mid_mul_dyn_fft_path() {
     // FFT path: mid_pick picks FFT well below FFT_MID_16BIT_CUTOFF
-    for &(n, seed_base) in &[
-        (140usize, 7500u64),
-        (170, 7600),
-        (177, 7700),
-        (260, 7800),
-    ] {
+    for &(n, seed_base) in &[(140usize, 7500u64), (170, 7600), (177, 7700), (260, 7800)] {
         for seed in 0u64..3 {
             let long = rand_nonzero_vec(2 * n - 1, seed);
             let short = rand_nonzero_vec(n, seed_base + seed);
@@ -3166,7 +3277,12 @@ fn test_mul_static_ntt_split() {
 fn test_mul_static_transform_dispatch() {
     // The smallest balanced size `mul_static_pick` sends to FFT (or NTT).
     let n = (2..)
-        .find(|&n| matches!(static_dispatch(n, n), StaticDispatch::FFT | StaticDispatch::NTT))
+        .find(|&n| {
+            matches!(
+                static_dispatch(n, n),
+                StaticDispatch::FFT | StaticDispatch::NTT
+            )
+        })
         .unwrap();
     assert!(
         2 * n - 1 <= 8192,
@@ -3180,7 +3296,13 @@ fn test_mul_static_transform_dispatch() {
     let c = mul_static::<8192>(&a, &b, &mut out);
 
     let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
-    assert_eq_result(&out, c, &exp_buf, exp_carry, "mul_static transform dispatch");
+    assert_eq_result(
+        &out,
+        c,
+        &exp_buf,
+        exp_carry,
+        "mul_static transform dispatch",
+    );
 }
 
 #[test]
@@ -3268,7 +3390,11 @@ fn test_ntt_radix5_coverage() {
 // a light pass cut wherever it can be. No size reaches the crate's own floors in a test's time.
 fn ntt_pooled() -> Tuning {
     let cut = bigbits_ntt::Cut { least: 1, count: 1 };
-    NTT_ONE.with_pool_from(Some(0)).with_pool_from64(Some(0)).with_split_from(Some(0)).with_cut_light(cut)
+    NTT_ONE
+        .with_pool_from(Some(0))
+        .with_pool_from64(Some(0))
+        .with_split_from(Some(0))
+        .with_cut_light(cut)
 }
 
 // The tunings the NTT entries are held to: one thread and the pool, on the 30-bit primes and with
@@ -3279,8 +3405,14 @@ fn ntt_tunings() -> [(&'static str, Tuning); 5] {
         ("one thread", NTT_ONE),
         ("the pool", ntt_pooled()),
         ("60-bit", NTT_ONE.with_wide(Some(0))),
-        ("60-bit on the pool", ntt_pooled().with_wide(Some(0)).with_turn64(None)),
-        ("60-bit in turn on the pool", ntt_pooled().with_wide(Some(0)).with_turn64(Some(0))),
+        (
+            "60-bit on the pool",
+            ntt_pooled().with_wide(Some(0)).with_turn64(None),
+        ),
+        (
+            "60-bit in turn on the pool",
+            ntt_pooled().with_wide(Some(0)).with_turn64(Some(0)),
+        ),
     ]
 }
 
@@ -3364,13 +3496,31 @@ fn test_ntt_entries_structured_operands_on_both_tiers() {
         let c = ntt_entry_static_at::<N>(a, b, &mut out, t);
         assert_eq_result(&out, c, &want.0, want.1, &format!("{what}, static N = {N}"));
         let mut wide = vec![0x5a5a; full + 2];
-        assert_eq!(ntt_entry_static_at::<N>(a, b, &mut wide, t), 0, "{what}, static N = {N}, wide");
-        assert_eq!(&wide[..full - 1], &want.0[..], "{what}, static N = {N}, wide");
-        assert_eq!(&wide[full - 1..], &[want.1, 0, 0], "{what}, static N = {N}, wide");
+        assert_eq!(
+            ntt_entry_static_at::<N>(a, b, &mut wide, t),
+            0,
+            "{what}, static N = {N}, wide"
+        );
+        assert_eq!(
+            &wide[..full - 1],
+            &want.0[..],
+            "{what}, static N = {N}, wide"
+        );
+        assert_eq!(
+            &wide[full - 1..],
+            &[want.1, 0, 0],
+            "{what}, static N = {N}, wide"
+        );
         if a == b {
             let mut out = vec![0x5a5a; full - 1];
             let c = ntt_sqr_entry_static_at::<N>(a, &mut out, t);
-            assert_eq_result(&out, c, &want.0, want.1, &format!("{what}, static square N = {N}"));
+            assert_eq_result(
+                &out,
+                c,
+                &want.0,
+                want.1,
+                &format!("{what}, static square N = {N}"),
+            );
         }
     }
     fn run<const EXACT: usize, const PAST: usize>(la: usize, lb: usize, seed: u64) {
@@ -3395,7 +3545,11 @@ fn test_ntt_entries_structured_operands_on_both_tiers() {
                         let c = ntt_sqr_entry_dyn_at(a, &mut out, &t);
                         assert_eq_result(&out, c, &want.0, want.1, &format!("{what}, square"));
                         let mut wide = vec![0x5a5a; 2 * la + 1];
-                        assert_eq!(ntt_sqr_entry_dyn_at(a, &mut wide, &t), 0, "{what}, wide square");
+                        assert_eq!(
+                            ntt_sqr_entry_dyn_at(a, &mut wide, &t),
+                            0,
+                            "{what}, wide square"
+                        );
                         assert_eq!(&wide[..2 * la - 1], &want.0[..], "{what}, wide square");
                         assert_eq!(&wide[2 * la - 1..], &[want.1, 0], "{what}, wide square");
                     }
@@ -3446,12 +3600,21 @@ fn test_ntt_mid_mul_structured_operands_on_both_tiers() {
     fn close(got: &(Vec<u64>, (u64, u64)), want: &(Vec<u64>, (u64, u64)), what: &str) {
         let value = |r: &(Vec<u64>, (u64, u64))| [&r.0[..], &[r.1 .0, r.1 .1]].concat();
         let (got, want) = (value(got), value(want));
-        let gap = limbs_gap(&got, &want).or_else(|| limbs_gap(&want, &got)).unwrap();
+        let gap = limbs_gap(&got, &want)
+            .or_else(|| limbs_gap(&want, &got))
+            .unwrap();
         let bound = got.len() as u64;
-        assert!(gap[2..].iter().all(|&l| l == 0) && gap[1] <= bound, "{what}: off schoolbook by {:x?}", &gap[..4.min(gap.len())]);
+        assert!(
+            gap[2..].iter().all(|&l| l == 0) && gap[1] <= bound,
+            "{what}: off schoolbook by {:x?}",
+            &gap[..4.min(gap.len())]
+        );
     }
     fn run<const N: usize>(n: usize, seed: u64) {
-        let (longs, shorts) = (ntt_structured(2 * n - 1, seed), ntt_structured(n, seed + 10));
+        let (longs, shorts) = (
+            ntt_structured(2 * n - 1, seed),
+            ntt_structured(n, seed + 10),
+        );
         for (i, (kind_l, long)) in longs.iter().enumerate() {
             for (kind_s, short) in [&shorts[i], &shorts[(i + 1) % shorts.len()]] {
                 let mut school = (vec![0; n], (0, 0));
@@ -3462,12 +3625,21 @@ fn test_ntt_mid_mul_structured_operands_on_both_tiers() {
                     let mut got = (vec![0x5a5a; n], (0, 0));
                     got.1 = ntt_mid_mul_dyn_at(long, short, &mut got.0, &t);
                     close(&got, &school, &what);
-                    assert_eq!(&got, first.get_or_insert_with(|| got.clone()), "{what}: differs from one thread's");
+                    assert_eq!(
+                        &got,
+                        first.get_or_insert_with(|| got.clone()),
+                        "{what}: differs from one thread's"
+                    );
                     let mut fixed = (vec![0x5a5a; n], (0, 0));
                     fixed.1 = ntt_mid_mul_static_at::<N>(long, short, &mut fixed.0, &t);
                     match static_mid_ntt_lens::<N>(n) {
-                        Some(_) => assert_eq!(fixed, got, "{what}: static N = {N} differs from dynamic"),
-                        None => assert_eq!(fixed, school, "{what}: static N = {N} is schoolbook past its guard"),
+                        Some(_) => {
+                            assert_eq!(fixed, got, "{what}: static N = {N} differs from dynamic")
+                        }
+                        None => assert_eq!(
+                            fixed, school,
+                            "{what}: static N = {N} is schoolbook past its guard"
+                        ),
                     }
                 }
             }
@@ -3532,20 +3704,34 @@ fn test_karatsuba_static_fallback_scratch() {
         let mut out = vec![0u64; 2 * n - 1];
         let c = karatsuba_entry_static::<N>(&a, &b, &mut out);
         let (exp_buf, exp_carry) = mul_ref_parts(&a, &b);
-        assert_eq_result(&out, c, &exp_buf, exp_carry, "karatsuba static fallback scratch");
+        assert_eq_result(
+            &out,
+            c,
+            &exp_buf,
+            exp_carry,
+            "karatsuba static fallback scratch",
+        );
     }
     fn sqr_at<const N: usize>(n: usize) {
         let a = rand_nonzero_vec(n, 8970);
         let mut out = vec![0u64; 2 * n - 1];
         let c = karatsuba_sqr_entry_static::<N>(&a, &mut out);
         let (exp_buf, exp_carry) = sqr_ref_parts(&a);
-        assert_eq_result(&out, c, &exp_buf, exp_carry, "karatsuba sqr static fallback scratch");
+        assert_eq_result(
+            &out,
+            c,
+            &exp_buf,
+            exp_carry,
+            "karatsuba sqr static fallback scratch",
+        );
     }
     // The N of `SIZES` with 2 half + 1 <= N < scratch, and n <= N.
     const SIZES: [usize; 8] = [64, 96, 128, 192, 256, 384, 512, 768];
     let pick = |n: usize, scratch: usize| {
         let half = (n + 1) / 2;
-        SIZES.into_iter().find(|&cap| 2 * half + 1 <= cap && n <= cap && cap < scratch)
+        SIZES
+            .into_iter()
+            .find(|&cap| 2 * half + 1 <= cap && n <= cap && cap < scratch)
     };
     macro_rules! at {
         ($f:ident, $cap:expr, $n:expr) => {
@@ -3594,7 +3780,9 @@ fn test_karatsuba_static_unbalanced_scratch_exact() {
     // sizes below follow from that boundary. Under a preset with another `mul.kara` the N values
     // would no longer sit at the capacity edge, so the test runs only at the default.
     use crate::tuning::schema_types::DefaultValue;
-    let DefaultValue::Table(default) = crate::tuning::knob("mul.kara").unwrap().default else { panic!() };
+    let DefaultValue::Table(default) = crate::tuning::knob("mul.kara").unwrap().default else {
+        panic!()
+    };
     if crate::tuning::get("mul.kara") != Some(crate::tuning::Value::Table(default.to_vec())) {
         return;
     }
@@ -3616,11 +3804,23 @@ fn karatsuba_need(a: usize, b: usize) -> usize {
     let kids = if s > split {
         let (a1, b1) = (l - split, s - split);
         let b_long = split.max(b1);
-        vec![(split, split), (a1, b1), (a1, b_long), (a1 + 1, b_long), (a1, b_long + 1), (a1 + 1, b_long + 1)]
+        vec![
+            (split, split),
+            (a1, b1),
+            (a1, b_long),
+            (a1 + 1, b_long),
+            (a1, b_long + 1),
+            (a1 + 1, b_long + 1),
+        ]
     } else {
         vec![(split, s), (l - split, s)]
     };
-    cross + kids.into_iter().map(|(x, y)| karatsuba_need(x, y)).max().unwrap()
+    cross
+        + kids
+            .into_iter()
+            .map(|(x, y)| karatsuba_need(x, y))
+            .max()
+            .unwrap()
 }
 
 // find_karatsuba_scratch covers what any operands take under the live `mul.kara`, at every shape
@@ -3632,8 +3832,14 @@ fn test_karatsuba_scratch_covers_need() {
     for l in 3..=260 {
         for s in 1..=l {
             let need = karatsuba_need(l, s);
-            assert!(find_karatsuba_scratch(l, s) >= need, "{l} x {s}: {need} needed");
-            assert!(find_karatsuba_scratch(s, l) >= need, "{s} x {l}: {need} needed");
+            assert!(
+                find_karatsuba_scratch(l, s) >= need,
+                "{l} x {s}: {need} needed"
+            );
+            assert!(
+                find_karatsuba_scratch(s, l) >= need,
+                "{s} x {l}: {need} needed"
+            );
             kara += (need > 0) as usize;
         }
     }
@@ -3662,16 +3868,30 @@ fn test_karatsuba_scratch_covers_every_table() {
         let kids = if s > split {
             let (a1, b1) = (l - split, s - split);
             let b_long = split.max(b1);
-            vec![(split, split), (a1, b1), (a1, b_long), (a1 + 1, b_long), (a1, b_long + 1), (a1 + 1, b_long + 1)]
+            vec![
+                (split, split),
+                (a1, b1),
+                (a1, b_long),
+                (a1 + 1, b_long),
+                (a1, b_long + 1),
+                (a1 + 1, b_long + 1),
+            ]
         } else {
             vec![(split, s), (l - split, s)]
         };
-        let n = cross + kids.into_iter().map(|(x, y)| worst(x, y, memo)).max().unwrap();
+        let n = cross
+            + kids
+                .into_iter()
+                .map(|(x, y)| worst(x, y, memo))
+                .max()
+                .unwrap();
         memo.insert((l, s), n);
         n
     }
     let mut rng = rand::rngs::StdRng::seed_from_u64(22_500);
-    let mut shapes: Vec<(usize, usize)> = (4..=700).flat_map(|l| (4..=l).map(move |s| (l, s))).collect();
+    let mut shapes: Vec<(usize, usize)> = (4..=700)
+        .flat_map(|l| (4..=l).map(move |s| (l, s)))
+        .collect();
     shapes.extend((0..3000).map(|_| {
         let top = 1usize << rng.gen_range(3..23);
         let l = rng.gen_range(4..top);
@@ -3681,7 +3901,10 @@ fn test_karatsuba_scratch_covers_every_table() {
     for (l, s) in shapes {
         let (need, got) = (worst(l, s, &mut memo), karatsuba_level_scratch(l, s));
         let slack = 2 * (usize::BITS - l.leading_zeros()) as usize + 4;
-        assert!(got >= need && got <= need + slack, "{l} x {s}: {got} limbs for a need of {need}");
+        assert!(
+            got >= need && got <= need + slack,
+            "{l} x {s}: {got} limbs for a need of {need}"
+        );
     }
 }
 
@@ -3846,7 +4069,10 @@ fn test_karatsuba_structured_operands() {
 // written shows.
 fn check_toom_3(a: &[u64], b: &[u64], label: &str) {
     let n = a.len() + b.len() - 1;
-    assert!(n + 3 <= 1300, "check_toom_3 runs the static entry at N = 1300");
+    assert!(
+        n + 3 <= 1300,
+        "check_toom_3 runs the static entry at N = 1300"
+    );
     let (want, want_c) = mul_ref_parts(a, b);
     for extra in [0usize, 1, 3] {
         let (mut expect, mut expect_c) = (want.clone(), want_c);
@@ -3857,10 +4083,22 @@ fn check_toom_3(a: &[u64], b: &[u64], label: &str) {
         }
         let mut out = vec![0xdead_beef_u64; n + extra];
         let c = toom_3_entry_dyn(a, b, &mut out);
-        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 dyn {label} extra={extra}"));
+        assert_eq_result(
+            &out,
+            c,
+            &expect,
+            expect_c,
+            &format!("toom_3 dyn {label} extra={extra}"),
+        );
         let mut out = vec![0xdead_beef_u64; n + extra];
         let c = toom_3_entry_static::<1300>(a, b, &mut out);
-        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3 static {label} extra={extra}"));
+        assert_eq_result(
+            &out,
+            c,
+            &expect,
+            expect_c,
+            &format!("toom_3 static {label} extra={extra}"),
+        );
     }
 }
 
@@ -3878,12 +4116,18 @@ fn test_toom_3_sweep_near_cut() {
     for (l, s) in shapes {
         assert!(is_toom_3(l, s), "{l}x{s} must take a Toom level");
         if (l + s) % 3 == 0 {
-            let (a, b) = (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng));
+            let (a, b) = (
+                super::structured_vec(l, &mut rng),
+                super::structured_vec(s, &mut rng),
+            );
             check_toom_3(&a, &b, &format!("structured {l}x{s}"));
             check_toom_3(&b, &a, &format!("structured {s}x{l}"));
         } else {
             let seed = (l * 1000 + s) as u64;
-            let (a, b) = (rand_nonzero_vec(l, seed), rand_nonzero_vec(s, seed + 500_000));
+            let (a, b) = (
+                rand_nonzero_vec(l, seed),
+                rand_nonzero_vec(s, seed + 500_000),
+            );
             check_toom_3(&a, &b, &format!("random {l}x{s}"));
         }
     }
@@ -3921,7 +4165,17 @@ fn test_toom_3_variant_boundaries_worst_operands() {
         for l in [3 * k - 2, 3 * k - 1, 3 * k] {
             assert_eq!(l.div_ceil(3), k);
             let half = l / 2;
-            for s in [k, half, half + 1, 2 * k - 1, 2 * k, 2 * k + 1, 2 * k + 2, l - 1, l] {
+            for s in [
+                k,
+                half,
+                half + 1,
+                2 * k - 1,
+                2 * k,
+                2 * k + 1,
+                2 * k + 2,
+                l - 1,
+                l,
+            ] {
                 if s > l || !is_toom_3(l, s) {
                     continue;
                 }
@@ -3953,12 +4207,25 @@ fn test_toom_3_variant_boundaries_worst_operands() {
 fn test_toom_3_entries_at_guess_cut() {
     use rand::{rngs::StdRng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(93_000);
-    for (l, s) in [(200, 200), (301, 299), (450, 220), (500, 300), (700, 200), (700, 690)] {
+    for (l, s) in [
+        (200, 200),
+        (301, 299),
+        (450, 220),
+        (500, 300),
+        (700, 200),
+        (700, 690),
+    ] {
         assert!(is_toom_3(l, s), "{l}x{s} must take a Toom level");
         let operands = [
-            (rand_nonzero_vec(l, l as u64), rand_nonzero_vec(s, s as u64 + 1)),
+            (
+                rand_nonzero_vec(l, l as u64),
+                rand_nonzero_vec(s, s as u64 + 1),
+            ),
             (vec![u64::MAX; l], vec![u64::MAX; s]),
-            (super::structured_vec(l, &mut rng), super::structured_vec(s, &mut rng)),
+            (
+                super::structured_vec(l, &mut rng),
+                super::structured_vec(s, &mut rng),
+            ),
         ];
         for (a, b) in operands {
             let (want, want_c) = mul_ref_parts(&a, &b);
@@ -3967,7 +4234,13 @@ fn test_toom_3_entries_at_guess_cut() {
             assert_eq_result(&out, c, &want, want_c, &format!("toom_3_entry_dyn {l}x{s}"));
             let mut out = vec![0xdead_beef_u64; l + s - 1];
             let c = toom_3_entry_static::<1400>(&a, &b, &mut out);
-            assert_eq_result(&out, c, &want, want_c, &format!("toom_3_entry_static {l}x{s}"));
+            assert_eq_result(
+                &out,
+                c,
+                &want,
+                want_c,
+                &format!("toom_3_entry_static {l}x{s}"),
+            );
         }
     }
 }
@@ -3975,7 +4248,10 @@ fn test_toom_3_entries_at_guess_cut() {
 // The Toom-3 square's entries against schoolbook, as check_toom_3 holds the product's.
 fn check_toom_3_sqr(a: &[u64], label: &str) {
     let n = 2 * a.len() - 1;
-    assert!(n + 3 <= 1300, "check_toom_3_sqr runs the static entry at N = 1300");
+    assert!(
+        n + 3 <= 1300,
+        "check_toom_3_sqr runs the static entry at N = 1300"
+    );
     let (want, want_c) = sqr_ref_parts(a);
     for extra in [0usize, 1, 3] {
         let (mut expect, mut expect_c) = (want.clone(), want_c);
@@ -3986,10 +4262,22 @@ fn check_toom_3_sqr(a: &[u64], label: &str) {
         }
         let mut out = vec![0xdead_beef_u64; n + extra];
         let c = toom_3_sqr_entry_dyn(a, &mut out);
-        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3_sqr dyn {label} extra={extra}"));
+        assert_eq_result(
+            &out,
+            c,
+            &expect,
+            expect_c,
+            &format!("toom_3_sqr dyn {label} extra={extra}"),
+        );
         let mut out = vec![0xdead_beef_u64; n + extra];
         let c = toom_3_sqr_entry_static::<1300>(a, &mut out);
-        assert_eq_result(&out, c, &expect, expect_c, &format!("toom_3_sqr static {label} extra={extra}"));
+        assert_eq_result(
+            &out,
+            c,
+            &expect,
+            expect_c,
+            &format!("toom_3_sqr static {label} extra={extra}"),
+        );
     }
 }
 
@@ -4003,8 +4291,14 @@ fn test_toom_3_sqr_sweep_near_cut() {
     let c = k::mul::toom3_sqr_leaf();
     for n in (c..=c + 40).chain(3 * c - 6..=3 * c + 6) {
         assert!(is_toom_3_sqr(n), "{n} must take a Toom level");
-        check_toom_3_sqr(&rand_nonzero_vec(n, n as u64 + 95_000), &format!("random {n}"));
-        check_toom_3_sqr(&super::structured_vec(n, &mut rng), &format!("structured {n}"));
+        check_toom_3_sqr(
+            &rand_nonzero_vec(n, n as u64 + 95_000),
+            &format!("random {n}"),
+        );
+        check_toom_3_sqr(
+            &super::structured_vec(n, &mut rng),
+            &format!("structured {n}"),
+        );
         check_toom_3_sqr(&vec![u64::MAX; n], &format!("all-ones {n}"));
     }
 }
@@ -4063,7 +4357,13 @@ fn test_toom_3_sqr_equals_toom_3_mul() {
         let c_sq = toom_3_sqr_entry_dyn(&a, &mut sq);
         let mut pr = vec![0; 2 * n - 1];
         let c_pr = toom_3_entry_dyn(&a, &a, &mut pr);
-        assert_eq_result(&sq, c_sq, &pr, c_pr, &format!("toom_3 square against product {n}"));
+        assert_eq_result(
+            &sq,
+            c_sq,
+            &pr,
+            c_pr,
+            &format!("toom_3 square against product {n}"),
+        );
     }
 }
 
@@ -4071,7 +4371,10 @@ fn test_toom_3_sqr_equals_toom_3_mul() {
 
 #[test]
 fn test_hi_mul_static_split_matches_dyn() {
-    const N: usize = 1 + max_usize(resolved::mul::DYN_PARTIAL_MUL, resolved::mul::STATIC_PARTIAL_MUL);
+    const N: usize = 1 + max_usize(
+        resolved::mul::DYN_PARTIAL_MUL,
+        resolved::mul::STATIC_PARTIAL_MUL,
+    );
     for seed in 0u64..5 {
         let a = rand_nonzero_vec(N, seed + 9_700);
         let b = rand_nonzero_vec(N, seed + 9_800);
@@ -4101,7 +4404,10 @@ fn test_hi_mul_static_split_matches_dyn() {
 
 #[test]
 fn test_hi_sqr_static_split_matches_dyn() {
-    const N: usize = 1 + max_usize(resolved::mul::DYN_PARTIAL_SQR, resolved::mul::STATIC_PARTIAL_SQR);
+    const N: usize = 1 + max_usize(
+        resolved::mul::DYN_PARTIAL_SQR,
+        resolved::mul::STATIC_PARTIAL_SQR,
+    );
     for seed in 0u64..5 {
         let a = rand_nonzero_vec(N, seed + 9_900);
 
@@ -4159,26 +4465,42 @@ fn test_dispatch_cost_helpers() {
     assert!(fft_cost(50, 30) > 0.0);
     assert!(fft_cost(1000, 500) > 0.0);
 
-    use crate::utils::fmath::{Own, Std};
+    use crate::utils::utils::fmath::{Own, Std};
     assert!(chunking_karatsuba_cost::<Own>(100, 30) > 0.0);
     assert!(karatsuba_cost::<Own>(100, 60) > 0.0);
     // The static models' power and the fitted equations' read the same forms: within the
     // quick power's own error (16 bits), which Karatsuba's difference of two is measured
     // against.
     for (l, s) in [(100, 30), (100, 60), (5000, 4999), (70_000, 3), (64, 64)] {
-        let (own, std) = (chunking_karatsuba_cost::<Own>(l, s), chunking_karatsuba_cost::<Std>(l, s));
-        assert!((own - std).abs() <= 2e-5 * std, "chunking {l} x {s}: {own} for {std}");
+        let (own, std) = (
+            chunking_karatsuba_cost::<Own>(l, s),
+            chunking_karatsuba_cost::<Std>(l, s),
+        );
+        assert!(
+            (own - std).abs() <= 2e-5 * std,
+            "chunking {l} x {s}: {own} for {std}"
+        );
         let (own, std) = (karatsuba_cost::<Own>(l, s), karatsuba_cost::<Std>(l, s));
         let scale = (l as f64).powf(1.584962501);
-        assert!((own - std).abs() <= 6e-5 * scale, "{l} x {s}: {own} for {std}");
+        assert!(
+            (own - std).abs() <= 6e-5 * scale,
+            "{l} x {s}: {own} for {std}"
+        );
     }
     // And the difference itself keeps its size where the two powers are a few limbs apart (the
     // quick power is a smooth polynomial: its error moves slowly with its argument), across a
     // power of two as well.
-    for l in (40..70_000).step_by(7).chain(4090..4102).chain((1 << 20) - 3..(1 << 20) + 4) {
+    for l in (40..70_000)
+        .step_by(7)
+        .chain(4090..4102)
+        .chain((1 << 20) - 3..(1 << 20) + 4)
+    {
         for s in 1..=3 {
             let (own, std) = (karatsuba_cost::<Own>(l, s), karatsuba_cost::<Std>(l, s));
-            assert!((own - std).abs() <= 0.005 * std, "{l} x {s}: {own} for {std}");
+            assert!(
+                (own - std).abs() <= 0.005 * std,
+                "{l} x {s}: {own} for {std}"
+            );
         }
     }
 
@@ -4211,7 +4533,12 @@ fn test_mul_stack_pick_networks() {
     assert_eq!(dyn_dispatch_at(500, 2, &kn), MulDynDispatch::Prim2);
     assert_eq!(dyn_dispatch_at(8, 8, &kn), MulDynDispatch::School);
 
-    let calm_kn = MulPickKnobs { fft_calm: 50_000, ntt_calm: 50_000, gpu_from: None, ..kn };
+    let calm_kn = MulPickKnobs {
+        fft_calm: 50_000,
+        ntt_calm: 50_000,
+        gpu_from: None,
+        ..kn
+    };
     let x = mul_net_inputs(200, 150, false, &calm_kn, || {
         panic!("small product must not wake pool")
     });
@@ -4231,15 +4558,36 @@ fn test_mul_stack_pick_networks() {
     let prefer_fft = bias_net(12, 32, 8, &[0.0, 1.0, 2.0, 5.0, 3.0]);
     let prefer_ntt = bias_net(12, 32, 8, &[0.0, 1.0, 2.0, 3.0, 5.0]);
     assert_eq!(
-        dyn_dispatch_at(240, 240, &MulPickKnobs { net: &prefer_toom, ..kn }),
+        dyn_dispatch_at(
+            240,
+            240,
+            &MulPickKnobs {
+                net: &prefer_toom,
+                ..kn
+            }
+        ),
         MulDynDispatch::Toom3
     );
     assert_eq!(
-        dyn_dispatch_at(240, 240, &MulPickKnobs { net: &prefer_fft, ..kn }),
+        dyn_dispatch_at(
+            240,
+            240,
+            &MulPickKnobs {
+                net: &prefer_fft,
+                ..kn
+            }
+        ),
         MulDynDispatch::FFT
     );
     assert_eq!(
-        dyn_dispatch_at(240, 240, &MulPickKnobs { net: &prefer_ntt, ..kn }),
+        dyn_dispatch_at(
+            240,
+            240,
+            &MulPickKnobs {
+                net: &prefer_ntt,
+                ..kn
+            }
+        ),
         MulDynDispatch::NTT
     );
     // Past FFT limit, FFT is masked out -> prefer_fft falls through to NTT.
@@ -4250,7 +4598,14 @@ fn test_mul_stack_pick_networks() {
     };
     assert!(!fft_product_allowed(past_fft, past_fft));
     assert_eq!(
-        dyn_dispatch_at(past_fft, past_fft, &MulPickKnobs { net: &prefer_fft, ..kn }),
+        dyn_dispatch_at(
+            past_fft,
+            past_fft,
+            &MulPickKnobs {
+                net: &prefer_fft,
+                ..kn
+            }
+        ),
         MulDynDispatch::NTT
     );
     // Bootstrap defaults: Kara -> Toom3 -> FFT -> NTT, and thin lopsided stays Kara.
@@ -4263,8 +4618,15 @@ fn test_mul_stack_pick_networks() {
     assert_eq!(dyn_sqr_dispatch(240), MulDynDispatch::Toom3);
     assert_eq!(dyn_sqr_dispatch(1000), MulDynDispatch::FFT);
     // GPU boost in bootstrap net selects NTT when gpu_from triggers.
-    let gpu_kn = MulPickKnobs { gpu_from: Some(4096), ntt_threads: 4, ..kn };
-    assert_eq!(dyn_mul_pick_at(5000, 5000, false, &gpu_kn, || 4), MulDynDispatch::NTT);
+    let gpu_kn = MulPickKnobs {
+        gpu_from: Some(4096),
+        ntt_threads: 4,
+        ..kn
+    };
+    assert_eq!(
+        dyn_mul_pick_at(5000, 5000, false, &gpu_kn, || 4),
+        MulDynDispatch::NTT
+    );
 
     // 2. Static mul_static_pick (pure core): Kara -> Toom3 -> FFT -> NTT.
     assert_eq!(static_dispatch(80, 80), StaticDispatch::Karatsuba);
@@ -4286,7 +4648,10 @@ fn test_mul_stack_pick_networks() {
     assert_eq!(
         mid_static_pick_at::<2048>(
             200,
-            &MidStaticPickKnobs { floor: 64, net: &mid_pref_ntt }
+            &MidStaticPickKnobs {
+                floor: 64,
+                net: &mid_pref_ntt
+            }
         ),
         MidPick::Ntt
     );
@@ -4295,7 +4660,10 @@ fn test_mul_stack_pick_networks() {
     assert_eq!(bnm1_pick(60, bnm1_size(60)), Bnm1Pick::SqrFold);
     assert_eq!(bnm1_pick(1000, bnm1_size(1000)), Bnm1Pick::CyclicFft);
     let past_bnm1 = bnm1_size(FFT_BNM1_16BIT_CUTOFF + 1);
-    assert_eq!(bnm1_pick(FFT_BNM1_16BIT_CUTOFF, past_bnm1), Bnm1Pick::CyclicNtt);
+    assert_eq!(
+        bnm1_pick(FFT_BNM1_16BIT_CUTOFF, past_bnm1),
+        Bnm1Pick::CyclicNtt
+    );
 }
 
 // ─── Section 9: bigbits-fft soundness, verification & NTT fallback ──────────
@@ -4323,7 +4691,7 @@ fn mid_values_agree(a: &[u64], ac: (u64, u64), b: &[u64], bc: (u64, u64)) -> boo
 #[test]
 fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
     use crate::utils::utils::fold_mod_bnm1;
-    use crate::utils::verify::{verify_mul, verify_sqr};
+    use super::verify::{verify_mul, verify_sqr};
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xf1f1);
 
@@ -4338,7 +4706,10 @@ fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
     top[0] = fft_sqr_entry(&a, body);
     assert!(verify_sqr(&a, &got), "fft_sqr_entry past checked limit");
     if matches!(FFT_VERIFICATION, FftVerification::Exact) {
-        assert!(fft_reroutes() > before, "Exact build must reroute past checked limit");
+        assert!(
+            fft_reroutes() > before,
+            "Exact build must reroute past checked limit"
+        );
     }
 
     // Worst-case operands inside the checked zone (above guaranteed 4,096) where structured
@@ -4365,7 +4736,10 @@ fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(prod_s, prod_d, "fft_entry_static matches dyn in checked zone");
+    assert_eq!(
+        prod_s, prod_d,
+        "fft_entry_static matches dyn in checked zone"
+    );
 
     // Middle product past `FFT_MID_16BIT_CUTOFF` always reroutes to NTT and agrees.
     let before = fft_reroutes();
@@ -4376,7 +4750,10 @@ fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
     let carry = fft_mid_mul(&long, &short, &mut got);
     let exact_carry = ntt_mid_mul_dyn(&long, &short, &mut exact);
     assert!(mid_values_agree(&got, carry, &exact, exact_carry));
-    assert!(fft_reroutes() > before, "mid past checked limit must reroute");
+    assert!(
+        fft_reroutes() > before,
+        "mid past checked limit must reroute"
+    );
 
     // Cyclic square past `FFT_BNM1_16BIT_CUTOFF` always reroutes and agrees.
     let before = fft_reroutes();
@@ -4390,7 +4767,10 @@ fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
     let mut got = vec![0u64; m_past];
     fft_sqr_mod_bnm1(&cyc_a, &mut got);
     assert_eq!(got, exact, "cyclic square past checked limit");
-    assert!(fft_reroutes() > before, "cyclic past checked limit must reroute");
+    assert!(
+        fft_reroutes() > before,
+        "cyclic past checked limit must reroute"
+    );
 }
 
 // The dynamic dispatchers on a worst-case and a random operand around bigbits-fft's guaranteed
@@ -4399,7 +4779,7 @@ fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
 fn test_dyn_dispatch_exact_around_fft_limits() {
     use super::fft_worst_operand as worst;
     use crate::utils::utils::fold_mod_bnm1;
-    use crate::utils::verify::{verify_mul, verify_sqr};
+    use super::verify::{verify_mul, verify_sqr};
     use rand::{Rng, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xd15b);
     let operand = |kind: usize, len: usize, rng: &mut rand::rngs::StdRng| match kind {
@@ -4421,9 +4801,24 @@ fn test_dyn_dispatch_exact_around_fft_limits() {
         }
     }
     for ((l, s), kinds) in [
-        ((FftProduct::MAX_SQUARE_LIMBS, FftProduct::MAX_SQUARE_LIMBS), both),
-        ((FftProduct::MAX_CHECKED_SQUARE_LIMBS, FftProduct::MAX_CHECKED_SQUARE_LIMBS), both),
-        ((FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1, FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1), both),
+        (
+            (FftProduct::MAX_SQUARE_LIMBS, FftProduct::MAX_SQUARE_LIMBS),
+            both,
+        ),
+        (
+            (
+                FftProduct::MAX_CHECKED_SQUARE_LIMBS,
+                FftProduct::MAX_CHECKED_SQUARE_LIMBS,
+            ),
+            both,
+        ),
+        (
+            (
+                FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1,
+                FftProduct::MAX_CHECKED_SQUARE_LIMBS + 1,
+            ),
+            both,
+        ),
     ] {
         for &kind in kinds {
             let (a, b) = (operand(kind, l, &mut rng), operand(kind, s, &mut rng));
@@ -4797,9 +5192,15 @@ fn test_bnm1_size_is_a_cyclic_size() {
         let m = bnm1_size(t);
         assert!(m >= t, "bnm1_size({t}) = {m}");
         if m <= FFT_BNM1_16BIT_CUTOFF {
-            assert!(bnm1_fft_can(m), "bnm1_size({t}) = {m} is not an FFT cyclic size");
+            assert!(
+                bnm1_fft_can(m),
+                "bnm1_size({t}) = {m} is not an FFT cyclic size"
+            );
         } else {
-            assert!(bnm1_ntt_can(m), "bnm1_size({t}) = {m} is not an NTT cyclic size");
+            assert!(
+                bnm1_ntt_can(m),
+                "bnm1_size({t}) = {m} is not an NTT cyclic size"
+            );
         }
         assert_eq!(bnm1_size(m), m, "bnm1_size is not idempotent at {m}");
         assert!(m >= last, "bnm1_size not monotone at {t}");
@@ -4906,29 +5307,68 @@ pub(super) fn fft_random_knob_check(rng: &mut rand::rngs::StdRng) {
     use rand::Rng;
     let live = FftKnobs::read();
     let width = rayon::current_num_threads().max(2);
-    let tuned = FftKnobs { enabled: true, ..live }.at(width);
+    let tuned = FftKnobs {
+        enabled: true,
+        ..live
+    }
+    .at(width);
     let expect_from = (live.par_fft_from < FFT_NEVER).then_some(live.par_fft_from);
-    assert_eq!(tuned.par_fft_from(), expect_from, "fft.par_fft_from matches crate tuning");
-    for (l, s) in [(1usize, 1usize), (rng.gen_range(2..=40), 3), (rng.gen_range(40..=300), rng.gen_range(1..=300))] {
-        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(s, rng.gen()));
+    assert_eq!(
+        tuned.par_fft_from(),
+        expect_from,
+        "fft.par_fft_from matches crate tuning"
+    );
+    for (l, s) in [
+        (1usize, 1usize),
+        (rng.gen_range(2..=40), 3),
+        (rng.gen_range(40..=300), rng.gen_range(1..=300)),
+    ] {
+        let (a, b) = (
+            rand_nonzero_vec(l, rng.gen()),
+            rand_nonzero_vec(s, rng.gen()),
+        );
         let want = mul_ref_parts(&a, &b);
         let mut out = vec![0; l + s - 1];
         let c = fft_entry_dyn(&a, &b, &mut out);
         assert_eq_result(&out, c, &want.0, want.1, &format!("fft_entry_dyn {l}x{s}"));
         let c = fft_entry_dyn_at(&a, &b, &mut out, &tuned);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_entry_dyn {l}x{s}, tuned"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("fft_entry_dyn {l}x{s}, tuned"),
+        );
         let c = fft_entry_static::<1024>(&a, &b, &mut out);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_entry_static {l}x{s}"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("fft_entry_static {l}x{s}"),
+        );
         let want = sqr_ref_parts(&a);
         let mut out = vec![0; 2 * l - 1];
         let c = fft_sqr_entry_dyn(&a, &mut out);
         assert_eq_result(&out, c, &want.0, want.1, &format!("fft_sqr_entry_dyn {l}"));
         let c = fft_sqr_entry_static::<1024>(&a, &mut out);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("fft_sqr_entry_static {l}"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("fft_sqr_entry_static {l}"),
+        );
     }
     let n = rng.gen_range(4..=120);
-    let (long, short) = (rand_nonzero_vec(2 * n - 1, rng.gen()), rand_nonzero_vec(n, rng.gen()));
-    let (want, want_carry) = (mid_mul_ref(&long, &short), mid_mul_school_carry(&long, &short));
+    let (long, short) = (
+        rand_nonzero_vec(2 * n - 1, rng.gen()),
+        rand_nonzero_vec(n, rng.gen()),
+    );
+    let (want, want_carry) = (
+        mid_mul_ref(&long, &short),
+        mid_mul_school_carry(&long, &short),
+    );
     let mut out = vec![0; n];
     let c = fft_mid_mul_dyn_at(&long, &short, &mut out, &tuned);
     assert_approx_mid_result(&out, c, &want, want_carry, &format!("fft_mid_mul_dyn {n}"));
@@ -4945,56 +5385,133 @@ pub(super) fn ntt_random_knob_check(rng: &mut rand::rngs::StdRng) {
     use rand::Rng;
     let live = NttKnobs::read();
     let width = rayon::current_num_threads().max(2);
-    let tuned = NttKnobs { threads: width, ..live }.at(width);
+    let tuned = NttKnobs {
+        threads: width,
+        ..live
+    }
+    .at(width);
     let expect_from = ((live.pool_from as u64) < NTT_NEVER).then_some(live.pool_from);
-    assert_eq!(tuned.pool_from(), expect_from, "the section's floor is the crate's, unclamped");
-    for (l, s) in [(1usize, 1usize), (rng.gen_range(2..=40), 3), (rng.gen_range(40..=400), rng.gen_range(1..=400)), (700, 650)] {
-        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(s, rng.gen()));
+    assert_eq!(
+        tuned.pool_from(),
+        expect_from,
+        "the section's floor is the crate's, unclamped"
+    );
+    for (l, s) in [
+        (1usize, 1usize),
+        (rng.gen_range(2..=40), 3),
+        (rng.gen_range(40..=400), rng.gen_range(1..=400)),
+        (700, 650),
+    ] {
+        let (a, b) = (
+            rand_nonzero_vec(l, rng.gen()),
+            rand_nonzero_vec(s, rng.gen()),
+        );
         let want = mul_ref_parts(&a, &b);
         let mut out = vec![0; l + s - 1];
         let c = ntt_entry_dyn(&a, &b, &mut out);
         assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_dyn {l}x{s}"));
         let c = ntt_entry_dyn_at(&a, &b, &mut out, &tuned);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_dyn {l}x{s}, tuned"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("ntt_entry_dyn {l}x{s}, tuned"),
+        );
         let c = ntt_entry_static::<1400>(&a, &b, &mut out);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_static {l}x{s}"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("ntt_entry_static {l}x{s}"),
+        );
         let c = ntt_entry_static_at::<1400>(&a, &b, &mut out, &tuned);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_entry_static {l}x{s}, tuned"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("ntt_entry_static {l}x{s}, tuned"),
+        );
         let want = sqr_ref_parts(&a);
         let mut out = vec![0; 2 * l - 1];
         let c = ntt_sqr_entry_dyn(&a, &mut out);
         assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_sqr_entry_dyn {l}"));
         let c = ntt_sqr_entry_dyn_at(&a, &mut out, &tuned);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_sqr_entry_dyn {l}, tuned"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("ntt_sqr_entry_dyn {l}, tuned"),
+        );
         let c = ntt_sqr_entry_static_at::<1400>(&a, &mut out, &tuned);
-        assert_eq_result(&out, c, &want.0, want.1, &format!("ntt_sqr_entry_static {l}, tuned"));
+        assert_eq_result(
+            &out,
+            c,
+            &want.0,
+            want.1,
+            &format!("ntt_sqr_entry_static {l}, tuned"),
+        );
     }
     for n in [3usize, rng.gen_range(4..=60), rng.gen_range(60..=500)] {
-        let (long, short) = (rand_nonzero_vec(2 * n - 1, rng.gen()), rand_nonzero_vec(n, rng.gen()));
-        let (want, want_carry) = (mid_mul_ref(&long, &short), mid_mul_school_carry(&long, &short));
+        let (long, short) = (
+            rand_nonzero_vec(2 * n - 1, rng.gen()),
+            rand_nonzero_vec(n, rng.gen()),
+        );
+        let (want, want_carry) = (
+            mid_mul_ref(&long, &short),
+            mid_mul_school_carry(&long, &short),
+        );
         let mut out = vec![0; n];
         let c = ntt_mid_mul_dyn(&long, &short, &mut out);
         assert_approx_mid_result(&out, c, &want, want_carry, &format!("ntt_mid_mul_dyn {n}"));
         let mut again = vec![0; n];
         for (what, got) in [
-            ("dyn, tuned", ntt_mid_mul_dyn_at(&long, &short, &mut again, &tuned)),
-            ("static", ntt_mid_mul_static::<1024>(&long, &short, &mut again)),
-            ("static, tuned", ntt_mid_mul_static_at::<1024>(&long, &short, &mut again, &tuned)),
+            (
+                "dyn, tuned",
+                ntt_mid_mul_dyn_at(&long, &short, &mut again, &tuned),
+            ),
+            (
+                "static",
+                ntt_mid_mul_static::<1024>(&long, &short, &mut again),
+            ),
+            (
+                "static, tuned",
+                ntt_mid_mul_static_at::<1024>(&long, &short, &mut again, &tuned),
+            ),
         ] {
             assert_eq!((&again, got), (&out, c), "ntt_mid_mul {n}, {what}");
         }
     }
     for l in [5usize, rng.gen_range(6..=80), rng.gen_range(80..=300)] {
-        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(l + l / 3, rng.gen()));
+        let (a, b) = (
+            rand_nonzero_vec(l, rng.gen()),
+            rand_nonzero_vec(l + l / 3, rng.gen()),
+        );
         let z = Form::<2>::zero;
-        let forms = [z().with::<0, 0>(Coef::ONE).with::<0, 1>(Coef { sh: 67, neg: true }), z().with::<1, 1>(Coef::ONE)];
+        let forms = [
+            z().with::<0, 0>(Coef::ONE)
+                .with::<0, 1>(Coef { sh: 67, neg: true }),
+            z().with::<1, 1>(Coef::ONE),
+        ];
         let lens = batch_out_lens(&[&a[..], &b], &forms);
         let run = |t: Option<&Tuning>, fixed: bool| {
             let mut outs = lens.map(|len| vec![0u64; len]);
             let [x, y] = &mut outs;
             let signs = match fixed {
-                false => ntt_batch_mul_dyn_at([&a[..], &b], &forms, [x, y], BatchSplit::Solved, t).map(|(neg, _)| neg),
-                true => ntt_batch_mul_static_at::<1024, 2, 2>([&a[..], &b], &forms, [x, y], BatchSplit::Solved, t).unwrap().map(|(neg, _)| neg),
+                false => ntt_batch_mul_dyn_at([&a[..], &b], &forms, [x, y], BatchSplit::Solved, t)
+                    .map(|(neg, _)| neg),
+                true => ntt_batch_mul_static_at::<1024, 2, 2>(
+                    [&a[..], &b],
+                    &forms,
+                    [x, y],
+                    BatchSplit::Solved,
+                    t,
+                )
+                .unwrap()
+                .map(|(neg, _)| neg),
             };
             (outs, signs)
         };
@@ -5013,9 +5530,21 @@ pub(super) fn ntt_random_knob_check(rng: &mut rand::rngs::StdRng) {
             Some(gap) => (gap, false),
             None => (limbs_gap(&shifted, &aa).unwrap(), true),
         };
-        assert_eq!((trimmed_limbs(&got[0]), signs[0]), (trimmed_limbs(&gap), neg), "ntt batch {l}: a^2 - 2^67 a b");
-        assert_eq!((trimmed_limbs(&got[1]), signs[1]), (trimmed_limbs(&mul_ref(&b, &b)), false), "ntt batch {l}: b^2");
-        for (what, other) in [("dyn, tuned", run(Some(&tuned), false)), ("static", run(None, true)), ("static, tuned", run(Some(&tuned), true))] {
+        assert_eq!(
+            (trimmed_limbs(&got[0]), signs[0]),
+            (trimmed_limbs(&gap), neg),
+            "ntt batch {l}: a^2 - 2^67 a b"
+        );
+        assert_eq!(
+            (trimmed_limbs(&got[1]), signs[1]),
+            (trimmed_limbs(&mul_ref(&b, &b)), false),
+            "ntt batch {l}: b^2"
+        );
+        for (what, other) in [
+            ("dyn, tuned", run(Some(&tuned), false)),
+            ("static", run(None, true)),
+            ("static, tuned", run(Some(&tuned), true)),
+        ] {
             assert_eq!(other, (got.clone(), signs), "ntt batch {l}, {what}");
         }
     }
@@ -5039,7 +5568,10 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
     for _ in 0..3 {
         let l = rng.gen_range(1..=420);
         let s = rng.gen_range(1..=l);
-        let (a, b) = (rand_nonzero_vec(l, rng.gen()), rand_nonzero_vec(s, rng.gen()));
+        let (a, b) = (
+            rand_nonzero_vec(l, rng.gen()),
+            rand_nonzero_vec(s, rng.gen()),
+        );
         let want = mul_ref_oversized(&a, &b, l + s);
         let mut out = vec![0; l + s];
         out[l + s - 1] = mul_dyn(&a, &b, &mut out[..l + s - 1]);
@@ -5073,8 +5605,14 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
         assert_approx_buf(&hi, &want, &format!("hi_sqr_static {l} window {w}"));
     }
     let n = rng.gen_range(2..=260);
-    let (long, short) = (rand_nonzero_vec(2 * n - 1, rng.gen()), rand_nonzero_vec(n, rng.gen()));
-    let (want, want_carry) = (mid_mul_ref(&long, &short), mid_mul_school_carry(&long, &short));
+    let (long, short) = (
+        rand_nonzero_vec(2 * n - 1, rng.gen()),
+        rand_nonzero_vec(n, rng.gen()),
+    );
+    let (want, want_carry) = (
+        mid_mul_ref(&long, &short),
+        mid_mul_school_carry(&long, &short),
+    );
     let mut out = vec![0; n];
     let c = mid_mul_dyn(&long, &short, &mut out);
     assert_approx_mid_result(&out, c, &want, want_carry, &format!("mid_mul_dyn {n}"));
@@ -5085,5 +5623,545 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
     let a = rand_nonzero_vec(rng.gen_range(1..=m), rng.gen());
     let mut out = vec![0; m];
     sqr_mod_bnm1_dyn(&a, &mut out);
-    assert_eq!(out, sqr_mod_bnm1_ref(&a, m), "sqr_mod_bnm1_dyn m {m} a {}", a.len());
+    assert_eq!(
+        out,
+        sqr_mod_bnm1_ref(&a, m),
+        "sqr_mod_bnm1_dyn m {m} a {}",
+        a.len()
+    );
+}
+
+#[test]
+fn test_mid_mul_buf_rows_matches_cols_bit_identically() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0x517c_c1b7_2722_0a95);
+    for n in (1..=48).chain([63, 64, 65, 96]) {
+        let mut cases = Vec::new();
+        cases.push((vec![u64::MAX; 2 * n - 1], vec![u64::MAX; n]));
+        cases.push((vec![1u64 << 63; 2 * n - 1], vec![u64::MAX; n]));
+        cases.push((vec![0u64; 2 * n - 1], vec![u64::MAX; n]));
+        cases.push((
+            super::structured_vec(2 * n - 1, &mut rng),
+            super::structured_vec(n, &mut rng),
+        ));
+        cases.push((
+            rand_nonzero_vec(2 * n - 1, n as u64 * 97 + 3),
+            rand_nonzero_vec(n, n as u64 * 131 + 4),
+        ));
+        for (long, short) in cases {
+            let mut out_cols = vec![0xA5A5_A5A5_A5A5_A5A5u64; n];
+            let mut out_rows = vec![0x5A5A_5A5A_5A5A_5A5Au64; n];
+            let c_cols = mid_mul_buf_cols(&long, &short, &mut out_cols);
+            let c_rows = mid_mul_buf_by_rows(&long, &short, &mut out_rows);
+            assert_eq!(out_rows, out_cols, "mid_mul_buf_rows != cols at n={n}");
+            assert_eq!(c_rows, c_cols, "mid_mul_buf_rows carry != cols at n={n}");
+        }
+    }
+}
+
+fn assert_exact_and_wide(
+    len: usize,
+    extra: usize,
+    want: &[u64],
+    want_top: u64,
+    label: &str,
+    run: impl Fn(&mut [u64]) -> u64,
+) {
+    let mut out = vec![0xDEAD_BEEF_CAFE_BABEu64; len];
+    let top = run(&mut out);
+    assert_eq_result(&out, top, want, want_top, label);
+    let mut wide = vec![0xDEAD_BEEF_CAFE_BABEu64; len + extra];
+    let top = run(&mut wide);
+    assert_eq!(top, 0, "{label} wide top");
+    assert_eq!(&wide[..len], want, "{label} wide limbs");
+    assert_eq!(wide[len], want_top, "{label} wide overflow");
+    assert!(wide[len + 1..].iter().all(|&x| x == 0), "{label} wide tail");
+}
+
+#[test]
+fn test_copy_free_thin_products_s1_s2() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0x9e37_79b9_7f4a_7c15);
+    let shorts: &[&[u64]] = &[
+        &[0],
+        &[1],
+        &[u64::MAX],
+        &[0x9e37_79b9_7f4a_7c15],
+        &[0, 0],
+        &[0, 1],
+        &[1, 0],
+        &[u64::MAX, 0],
+        &[0, u64::MAX],
+        &[u64::MAX, u64::MAX],
+        &[0xfeed_face_dead_beef, 0xcafe_babe_0123_4567],
+    ];
+    for &l in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 64, 129] {
+        let longs = [
+            vec![u64::MAX; l],
+            super::structured_vec(l, &mut rng),
+            rand_nonzero_vec(l, l as u64 * 53 + 2),
+        ];
+        for long in &longs {
+            for &short in shorts {
+                let s = short.len();
+                let n = l + s - 1;
+                let (want, want_top) = mul_ref_parts(long, short);
+                for &(a, b) in &[(long.as_slice(), short), (short, long.as_slice())] {
+                    assert_exact_and_wide(
+                        n,
+                        4,
+                        &want,
+                        want_top,
+                        &format!("mul_dyn {l}x{s}"),
+                        |o| mul_dyn(a, b, o),
+                    );
+                    assert_exact_and_wide(
+                        n,
+                        4,
+                        &want,
+                        want_top,
+                        &format!("mul_static {l}x{s}"),
+                        |o| mul_static::<256>(a, b, o),
+                    );
+                    let mut kout = vec![0xDEAD_BEEF_CAFE_BABEu64; n + 3];
+                    assert_eq!(karatsuba_entry_dyn(a, b, &mut kout), 0);
+                    assert_eq!((&kout[..n], kout[n]), (&want[..], want_top));
+                    assert!(kout[n + 1..].iter().all(|&x| x == 0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_four_row_mul_and_doubled_sqr_exhaustive() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0x1122_3344_5566_7788);
+
+    for n in 1..=4 {
+        let cases = [
+            (vec![u64::MAX; n], vec![u64::MAX; n]),
+            (vec![1u64 << 63; n], vec![u64::MAX; n]),
+            (vec![0u64; n], vec![u64::MAX; n]),
+            (
+                super::structured_vec(n, &mut rng),
+                super::structured_vec(n, &mut rng),
+            ),
+            (
+                rand_nonzero_vec(n, n as u64 * 17),
+                rand_nonzero_vec(n, n as u64 * 31),
+            ),
+        ];
+        for (a, b) in cases {
+            let (want, want_top) = mul_ref_parts(&a, &b);
+            assert_exact_and_wide(
+                2 * n - 1,
+                4,
+                &want,
+                want_top,
+                &format!("fixed {n}x{n}"),
+                |o| mul_buf(&a, &b, o),
+            );
+        }
+    }
+
+    for s in (4..=20).chain([24, 32]) {
+        for l in [s, s + 1, s + 3, s + 4, s + 11] {
+            let cases = [
+                (vec![u64::MAX; l], vec![u64::MAX; s]),
+                (
+                    super::structured_vec(l, &mut rng),
+                    super::structured_vec(s, &mut rng),
+                ),
+                (
+                    rand_nonzero_vec(l, (l * 97 + s) as u64),
+                    rand_nonzero_vec(s, (s * 131 + l) as u64),
+                ),
+            ];
+            for (a, b) in cases {
+                let (want, want_top) = mul_ref_parts(&a, &b);
+                assert_exact_and_wide(
+                    l + s - 1,
+                    3,
+                    &want,
+                    want_top,
+                    &format!("four_row {l}x{s}"),
+                    |o| mul_buf_by_four_rows(&a, &b, o),
+                );
+            }
+        }
+    }
+
+    for n in 1..=64 {
+        let cases = [
+            vec![0u64; n],
+            vec![1u64; n],
+            vec![u64::MAX; n],
+            vec![1u64 << 63; n],
+            vec![(1u64 << 63) - 1; n],
+            super::structured_vec(n, &mut rng),
+            rand_nonzero_vec(n, n as u64 * 193 + 7),
+        ];
+        for a in cases {
+            let (want, want_top) = mul_ref_parts(&a, &a);
+            assert_exact_and_wide(
+                2 * n - 1,
+                4,
+                &want,
+                want_top,
+                &format!("sqr_doubled n={n}"),
+                |o| sqr_buf_doubled(&a, o),
+            );
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn test_simd_output_strips_exhaustive() {
+    use rand::{rngs::StdRng, SeedableRng};
+
+    // Independent 32-bit-digit schoolbook oracle (zero shared code with BigBits).
+    fn oracle_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let to_u32 = |s: &[u64]| -> Vec<u32> {
+            s.iter()
+                .flat_map(|&x| [x as u32, (x >> 32) as u32])
+                .collect()
+        };
+        let (a32, b32) = (to_u32(a), to_u32(b));
+        let mut c32 = vec![0u32; a32.len() + b32.len()];
+        for (i, &av) in a32.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &bv) in b32.iter().enumerate() {
+                let sum = c32[i + j] as u64 + av as u64 * bv as u64 + carry;
+                c32[i + j] = sum as u32;
+                carry = sum >> 32;
+            }
+            c32[i + b32.len()] = carry as u32;
+        }
+        c32.chunks_exact(2)
+            .map(|p| p[0] as u64 | ((p[1] as u64) << 32))
+            .collect()
+    }
+
+    fn oracle_add_term(dst: &mut Vec<u64>, pos: usize, val: u128) {
+        if dst.len() < pos + 2 {
+            dst.resize(pos + 2, 0);
+        }
+        let mut c = val;
+        let mut i = pos;
+        while c != 0 {
+            if i == dst.len() {
+                dst.push(0);
+            }
+            let s = dst[i] as u128 + (c & (u64::MAX as u128));
+            dst[i] = s as u64;
+            c = (c >> 64) + (s >> 64);
+            i += 1;
+        }
+    }
+
+    fn oracle_cmp(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
+        for i in (0..a.len().max(b.len())).rev() {
+            let av = *a.get(i).unwrap_or(&0);
+            let bv = *b.get(i).unwrap_or(&0);
+            if av != bv {
+                return av.cmp(&bv);
+            }
+        }
+        core::cmp::Ordering::Equal
+    }
+
+    // Returns a - b assuming a >= b.
+    fn oracle_sub_nonneg(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let n = a.len().max(b.len());
+        let mut out = Vec::with_capacity(n);
+        let mut borrow = 0i128;
+        for i in 0..n {
+            let diff = *a.get(i).unwrap_or(&0) as i128 - *b.get(i).unwrap_or(&0) as i128 - borrow;
+            if diff < 0 {
+                out.push((diff + (1i128 << 64)) as u64);
+                borrow = 1;
+            } else {
+                out.push(diff as u64);
+                borrow = 0;
+            }
+        }
+        assert_eq!(borrow, 0, "underflow in oracle_sub_nonneg");
+        out
+    }
+
+    fn check_engine(
+        name: &str,
+        max_s: usize,
+        mul_fn: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
+        sqr_fn: impl Fn(&[u64], &mut [u64]) -> u64,
+        mid_fn: impl Fn(&[u64], &[u64], &mut [u64]) -> (u64, u64),
+        hi_fn: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
+    ) {
+        let mut rng = StdRng::seed_from_u64(0xCAFE_F00D_1234_5678);
+
+        // 1. Full products: small 1..=28, residues mod 6/7, panel edges, headroom cap, multi-panel.
+        let mut mul_shapes: Vec<(usize, usize)> = Vec::new();
+        for n in 1..=28 {
+            mul_shapes.push((n, n));
+        }
+        for &(l, s) in &[
+            (29, 13),
+            (31, 17),
+            (35, 21),
+            (48, 12),
+            (48, 48),
+            (64, 64),
+            (95, 95),
+            (96, 96),
+            (97, 96),
+            (192, 96),
+            (193, 37),
+            (256, 32),
+            (max_s, max_s),
+            (max_s + 1, max_s),
+            (2 * max_s, max_s),
+            (2 * max_s + 7, max_s),
+        ] {
+            if s <= max_s {
+                mul_shapes.push((l, s));
+            }
+        }
+        for (l, s) in mul_shapes {
+            let cases = [
+                (vec![u64::MAX; l], vec![u64::MAX; s]),
+                (
+                    super::structured_vec(l, &mut rng),
+                    super::structured_vec(s, &mut rng),
+                ),
+                (
+                    rand_nonzero_vec(l, (l * 131 + s) as u64),
+                    rand_nonzero_vec(s, (s * 197 + l) as u64),
+                ),
+            ];
+            for (a, b) in cases {
+                let want = oracle_mul(&a, &b);
+                let len = l + s - 1;
+                assert_exact_and_wide(
+                    len,
+                    5,
+                    &want[..len],
+                    want[len],
+                    &format!("{name} mul {l}x{s}"),
+                    |o| mul_fn(&a, &b, o),
+                );
+            }
+        }
+
+        // 2. Squares: 1..=28 plus boundaries up to max_s.
+        let mut sqr_sizes: Vec<usize> = (1..=28).collect();
+        for &n in &[32, 35, 36, 48, 63, 64, 65, 95, 96, max_s - 1, max_s] {
+            if n <= max_s {
+                sqr_sizes.push(n);
+            }
+        }
+        for n in sqr_sizes {
+            let cases = [
+                vec![0u64; n],
+                vec![u64::MAX; n],
+                vec![1u64 << 63; n],
+                super::structured_vec(n, &mut rng),
+                rand_nonzero_vec(n, n as u64 * 251 + 9),
+            ];
+            for a in cases {
+                let want = oracle_mul(&a, &a);
+                let len = 2 * n - 1;
+                assert_exact_and_wide(
+                    len,
+                    4,
+                    &want[..len],
+                    want[len],
+                    &format!("{name} sqr {n}"),
+                    |o| sqr_fn(&a, o),
+                );
+            }
+        }
+
+        // 3. Middle products: strict band <= got <= true_mid and true_mid - got <= 1 unit of out[0].
+        let mut mid_sizes: Vec<usize> = (2..=28).collect();
+        for &n in &[32, 48, 63, 64, 65, 95, 96, max_s - 1, max_s] {
+            if n <= max_s {
+                mid_sizes.push(n);
+            }
+        }
+        for n in mid_sizes {
+            let cases = [
+                (vec![u64::MAX; 2 * n - 1], vec![u64::MAX; n]),
+                (vec![1u64 << 63; 2 * n - 1], vec![u64::MAX; n]),
+                (vec![0u64; 2 * n - 1], vec![u64::MAX; n]),
+                (
+                    super::structured_vec(2 * n - 1, &mut rng),
+                    super::structured_vec(n, &mut rng),
+                ),
+                (
+                    rand_nonzero_vec(2 * n - 1, n as u64 * 311),
+                    rand_nonzero_vec(n, n as u64 * 353),
+                ),
+            ];
+            for (long, short) in cases {
+                let mut out = vec![0x5A5A_5A5A_5A5A_5A5Au64; n];
+                let (of0, of1) = mid_fn(&long, &short, &mut out);
+                let mut got = out.clone();
+                got.push(of0);
+                got.push(of1);
+
+                // Compute exact band (i + j in n - 1 ..= 2n - 2) and exact true_mid (full[n-1..] - upper).
+                let full = oracle_mul(&long, &short);
+                let mut band = vec![0u64; n + 2];
+                let mut upper = vec![0u64; n + 2];
+                for i in 0..long.len() {
+                    for j in 0..n {
+                        let col = i + j;
+                        if col >= n - 1 && col <= 2 * n - 2 {
+                            oracle_add_term(
+                                &mut band,
+                                col - (n - 1),
+                                long[i] as u128 * short[j] as u128,
+                            );
+                        } else if col >= 2 * n - 1 {
+                            oracle_add_term(
+                                &mut upper,
+                                col - (n - 1),
+                                long[i] as u128 * short[j] as u128,
+                            );
+                        }
+                    }
+                }
+                let true_mid = oracle_sub_nonneg(&full[n - 1..], &upper);
+                assert!(
+                    oracle_cmp(&got, &band) != core::cmp::Ordering::Less,
+                    "{name} mid n={n}: got < band"
+                );
+                assert!(
+                    oracle_cmp(&got, &true_mid) != core::cmp::Ordering::Greater,
+                    "{name} mid n={n}: got > true_mid"
+                );
+                let gap = oracle_sub_nonneg(&true_mid, &got);
+                assert!(
+                    oracle_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
+                    "{name} mid n={n}: true_mid - got > 1 unit: {gap:?}"
+                );
+            }
+        }
+
+        // 4. High products: 0 <= full[d..] - got <= 1 unit of out[0].
+        let hi_shapes = [
+            (8, 8, 8),
+            (12, 8, 10),
+            (16, 16, 16),
+            (24, 24, 24),
+            (25, 19, 17),
+            (32, 32, 32),
+            (48, 24, 30),
+            (64, 64, 64),
+            (96, 96, 96),
+            (96, 48, 32),
+            (140, 48, 64),
+            (max_s, max_s, max_s),
+            (max_s + 20, max_s, max_s),
+            (20, 12, 1),
+            (20, 12, 30), // d = 1
+            (20, 12, 29), // d = 2
+        ];
+        for (l, s, w) in hi_shapes {
+            if s > max_s || w > max_s || w >= l + s - 1 {
+                continue;
+            }
+            let d = (l + s - 1) - w;
+            let cases = [
+                (vec![u64::MAX; l], vec![u64::MAX; s]),
+                (
+                    super::structured_vec(l, &mut rng),
+                    super::structured_vec(s, &mut rng),
+                ),
+                (
+                    rand_nonzero_vec(l, (l * 401 + s + w) as u64),
+                    rand_nonzero_vec(s, (s * 439 + w) as u64),
+                ),
+            ];
+            for (a, b) in cases {
+                let mut out = vec![0x9999_9999_9999_9999u64; w];
+                let top = hi_fn(&a, &b, &mut out);
+                let full = oracle_mul(&a, &b);
+                let mut got = out.clone();
+                got.push(top);
+                let want = &full[d..];
+                assert!(
+                    oracle_cmp(&got, want) != core::cmp::Ordering::Greater,
+                    "{name} hi {l}x{s} w={w} d={d}: got > exact"
+                );
+                let gap = oracle_sub_nonneg(want, &got);
+                assert!(
+                    oracle_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
+                    "{name} hi {l}x{s} w={w} d={d}: gap > 1: {gap:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    check_engine(
+        "neon28",
+        crate::utils::mul::strips::STRIP28_MAX_S,
+        crate::utils::mul::strips::mul_neon_strips,
+        crate::utils::mul::strips::sqr_neon_strips,
+        crate::utils::mul::strips::mid_neon_strips,
+        crate::utils::mul::strips::hi_neon_strips,
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::utils::avx2_available() {
+            check_engine(
+                "avx2_28",
+                crate::utils::mul::strips::STRIP28_MAX_S,
+                |a, b, o| unsafe { crate::utils::mul::strips::mul_avx2_strips(a, b, o) },
+                |x, o| unsafe { crate::utils::mul::strips::sqr_avx2_strips(x, o) },
+                |l, s, o| unsafe { crate::utils::mul::strips::mid_avx2_strips(l, s, o) },
+                |a, b, o| unsafe { crate::utils::mul::strips::hi_avx2_strips(a, b, o) },
+            );
+        }
+        if crate::utils::avx2_fma_available() {
+            unsafe fn get_mxcsr() -> u32 {
+                let mut m = 0u32;
+                core::arch::asm!("stmxcsr [{p}]", p = in(reg) &mut m, options(nostack, preserves_flags));
+                m
+            }
+            unsafe fn set_mxcsr(m: u32) {
+                core::arch::asm!("ldmxcsr [{p}]", p = in(reg) &m, options(nostack, preserves_flags));
+            }
+            struct MxcsrGuard(u32);
+            impl Drop for MxcsrGuard {
+                fn drop(&mut self) {
+                    unsafe { set_mxcsr(self.0) };
+                }
+            }
+            // Test all four IEEE 754 FP rounding modes (MXCSR bits 14:13):
+            // 0 = Nearest, 1 = Toward -inf, 2 = Toward +inf, 3 = Toward 0.
+            let orig = unsafe { get_mxcsr() };
+            let _guard = MxcsrGuard(orig);
+            for (rc, label) in [
+                (0u32 << 13, "fma48_nearest"),
+                (1u32 << 13, "fma48_down"),
+                (2u32 << 13, "fma48_up"),
+                (3u32 << 13, "fma48_zero"),
+            ] {
+                unsafe { set_mxcsr((orig & !(3u32 << 13)) | rc) };
+                check_engine(
+                    label,
+                    crate::utils::mul::strips::STRIP48_MAX_S,
+                    |a, b, o| unsafe { crate::utils::mul::strips::mul_fma48_strips(a, b, o) },
+                    |x, o| unsafe { crate::utils::mul::strips::sqr_fma48_strips(x, o) },
+                    |l, s, o| unsafe { crate::utils::mul::strips::mid_fma48_strips(l, s, o) },
+                    |a, b, o| unsafe { crate::utils::mul::strips::hi_fma48_strips(a, b, o) },
+                );
+            }
+        }
+    }
 }

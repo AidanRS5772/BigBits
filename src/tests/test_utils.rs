@@ -1,9 +1,9 @@
 use super::{rand_vec, structured_vec, to_u128};
-use crate::utils::utils::*;
 use crate::utils::mul::{
-    add_into, add_rsh1, addsub_divexact_by3, rsub_rsh1, split_buf, split_buf_mut, sub_into, sub_rsh1,
-    sub_twice,
+    add_into, add_rsh1, addsub_divexact_by3, rsub_rsh1, split_buf, split_buf_mut, sub_into,
+    sub_rsh1, sub_twice,
 };
+use crate::utils::utils::*;
 use crate::utils::DynScratch;
 use std::cmp::Ordering::*;
 
@@ -189,7 +189,11 @@ fn test_split_buf_by_sizes() {
     for sizes in cases {
         let ([p0, p1], rest) = split_buf(&buf, sizes);
         let (a, b) = (sizes[0], sizes[0] + sizes[1]);
-        assert_eq!((p0, p1, rest), (&buf[..a], &buf[a..b], &buf[b..]), "sizes {sizes:?}");
+        assert_eq!(
+            (p0, p1, rest),
+            (&buf[..a], &buf[a..b], &buf[b..]),
+            "sizes {sizes:?}"
+        );
 
         let mut copy = buf.clone();
         let ([m0, m1], mrest) = split_buf_mut(&mut copy, sizes);
@@ -198,7 +202,11 @@ fn test_split_buf_by_sizes() {
         m1.fill(u64::MAX);
         assert!(copy[a..b].iter().all(|&x| x == u64::MAX), "sizes {sizes:?}");
 
-        assert_eq!(safe_split_buf(&buf, sizes), ([Some(p0), Some(p1)], rest), "sizes {sizes:?}");
+        assert_eq!(
+            safe_split_buf(&buf, sizes),
+            ([Some(p0), Some(p1)], rest),
+            "sizes {sizes:?}"
+        );
     }
 }
 
@@ -206,7 +214,10 @@ fn test_split_buf_by_sizes() {
 fn test_safe_split_buf_runs_out() {
     let buf: Vec<u64> = (0..10).collect();
     // The second piece does not fit: the rest is all after the first.
-    assert_eq!(safe_split_buf(&buf, [4, 7]), ([Some(&buf[..4]), None], &buf[4..]));
+    assert_eq!(
+        safe_split_buf(&buf, [4, 7]),
+        ([Some(&buf[..4]), None], &buf[4..])
+    );
     // A piece after one that did not fit is None even where it would fit.
     assert_eq!(safe_split_buf(&buf, [11, 1]), ([None, None], &buf[..]));
 }
@@ -233,8 +244,16 @@ fn test_add_buf_sub_buf_every_length() {
         let v: Vec<u64> = (0..x.len())
             .map(|i| {
                 let yi = y.get(i).copied().unwrap_or(0);
-                let (s, o1) = if add { x[i].overflowing_add(yi) } else { x[i].overflowing_sub(yi) };
-                let (s, o2) = if add { s.overflowing_add(c as u64) } else { s.overflowing_sub(c as u64) };
+                let (s, o1) = if add {
+                    x[i].overflowing_add(yi)
+                } else {
+                    x[i].overflowing_sub(yi)
+                };
+                let (s, o2) = if add {
+                    s.overflowing_add(c as u64)
+                } else {
+                    s.overflowing_sub(c as u64)
+                };
                 c = o1 | o2;
                 s
             })
@@ -256,7 +275,10 @@ fn test_add_buf_sub_buf_every_length() {
         ];
         for seed in 0..6u64 {
             pairs.push((structured_vec(m, &mut rng), structured_vec(m, &mut rng)));
-            pairs.push((rand_vec(m, seed * 7 + m as u64), rand_vec(m, seed * 11 + m as u64 + 1)));
+            pairs.push((
+                rand_vec(m, seed * 7 + m as u64),
+                rand_vec(m, seed * 11 + m as u64 + 1),
+            ));
         }
         for (x, y) in pairs {
             for extra in 0..=2 {
@@ -264,8 +286,16 @@ fn test_add_buf_sub_buf_every_length() {
                     let mut lhs = x.clone();
                     lhs.resize(m + extra, if add { u64::MAX } else { 0 });
                     let want = reference(&lhs, &y, add);
-                    let c = if add { add_buf(&mut lhs, &y) } else { sub_buf(&mut lhs, &y) };
-                    assert_eq!((lhs, c), want, "m {m} extra {extra} add {add} x {x:x?} y {y:x?}");
+                    let c = if add {
+                        add_buf(&mut lhs, &y)
+                    } else {
+                        sub_buf(&mut lhs, &y)
+                    };
+                    assert_eq!(
+                        (lhs, c),
+                        want,
+                        "m {m} extra {extra} add {add} x {x:x?} y {y:x?}"
+                    );
                 }
             }
         }
@@ -421,7 +451,9 @@ fn test_sub_twice() {
     // x - 2y over x.len() limbs, returning what the limb above x owes.
     fn reference(x: &mut [u64], y: &[u64]) -> u64 {
         let m = y.len();
-        let mut d: Vec<u64> = (0..m).map(|i| y[i] << 1 | if i > 0 { y[i - 1] >> 63 } else { 0 }).collect();
+        let mut d: Vec<u64> = (0..m)
+            .map(|i| y[i] << 1 | if i > 0 { y[i - 1] >> 63 } else { 0 })
+            .collect();
         d.push(if m > 0 { y[m - 1] >> 63 } else { 0 });
         let mut borrow = 0u64;
         for (i, o) in x.iter_mut().enumerate() {
@@ -451,7 +483,10 @@ fn test_sub_twice() {
             (vec![1; m], vec![u64::MAX >> 1; m]),
         ];
         for seed in 0..6u64 {
-            cases.push((rand_vec(m, seed * 101 + m as u64), rand_vec(m, seed * 103 + m as u64 + 1)));
+            cases.push((
+                rand_vec(m, seed * 101 + m as u64),
+                rand_vec(m, seed * 103 + m as u64 + 1),
+            ));
             cases.push((structured_vec(m, &mut rng), structured_vec(m, &mut rng)));
         }
         for (x0, y) in cases {
@@ -467,8 +502,16 @@ fn test_sub_twice() {
                     buf[1..=m + tail].copy_from_slice(&x);
                     let owed = sub_twice(&mut buf[1..=m + tail], &y);
                     let label = format!("m={m} tail={tail} fill={fill:#x} y={y:x?}");
-                    assert_eq!((&buf[1..=m + tail], owed), (&want[..], want_owed), "{label}");
-                    assert_eq!((buf[0], buf[m + tail + 1]), (GUARD, GUARD), "guards {label}");
+                    assert_eq!(
+                        (&buf[1..=m + tail], owed),
+                        (&want[..], want_owed),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        (buf[0], buf[m + tail + 1]),
+                        (GUARD, GUARD),
+                        "guards {label}"
+                    );
 
                     let mut row = x.clone();
                     let row_owed = sub_mul(&mut row, &y, 2);
@@ -854,7 +897,11 @@ fn test_inc_buf_dec_buf_stop_sweep() {
                 if k < len {
                     want[k] = if inc { v[k] + 1 } else { v[k] - 1 };
                 }
-                let c = if inc { inc_buf(&mut v) } else { dec_buf(&mut v) };
+                let c = if inc {
+                    inc_buf(&mut v)
+                } else {
+                    dec_buf(&mut v)
+                };
                 assert_eq!((v, c), (want, k == len), "len {len} k {k} inc {inc}");
             }
         }
@@ -1006,13 +1053,21 @@ fn test_mul_limb_random_sweep() {
             let mut x = x0.clone();
             let mut expected = x0.clone();
             let expected_carry = add_mul_limb_ref(&mut expected, &s, d);
-            assert_eq!(add_mul_limb(&mut x, &s, d), expected_carry, "add len={len} d={d:#x}");
+            assert_eq!(
+                add_mul_limb(&mut x, &s, d),
+                expected_carry,
+                "add len={len} d={d:#x}"
+            );
             assert_eq!(x, expected, "add len={len} d={d:#x}");
 
             let mut x = x0.clone();
             let mut expected = x0;
             let expected_borrow = sub_mul_limb_ref(&mut expected, &s, d);
-            assert_eq!(sub_mul_limb(&mut x, &s, d), expected_borrow, "sub len={len} d={d:#x}");
+            assert_eq!(
+                sub_mul_limb(&mut x, &s, d),
+                expected_borrow,
+                "sub len={len} d={d:#x}"
+            );
             assert_eq!(x, expected, "sub len={len} d={d:#x}");
         }
     }
@@ -1074,7 +1129,10 @@ fn test_add_mul_carry_ripples_through_tail() {
 #[test]
 fn test_add_mul_stays_within_slice() {
     let mut storage = [u64::MAX, u64::MAX, u64::MAX, 7];
-    assert_eq!(add_mul(&mut storage[..3], &[u64::MAX, u64::MAX], u64::MAX), 1);
+    assert_eq!(
+        add_mul(&mut storage[..3], &[u64::MAX, u64::MAX], u64::MAX),
+        1
+    );
     assert_eq!(storage[3], 7);
 }
 
@@ -1137,7 +1195,10 @@ fn test_sub_mul_borrow_ripples_through_tail() {
 #[test]
 fn test_sub_mul_stays_within_slice() {
     let mut storage = [0u64, 0, 0, 7];
-    assert_eq!(sub_mul(&mut storage[..3], &[u64::MAX, u64::MAX], u64::MAX), 1);
+    assert_eq!(
+        sub_mul(&mut storage[..3], &[u64::MAX, u64::MAX], u64::MAX),
+        1
+    );
     assert_eq!(storage[3], 7);
 }
 
@@ -1156,14 +1217,20 @@ fn test_add_sub_mul_random_sweep() {
                 let expected_carry = add_mul_ref(&mut expected, &s, d);
                 let carry = add_mul(&mut x, &s, d);
                 assert_eq!(x, expected, "add s_len={s_len} tail={tail} d={d:#x}");
-                assert_eq!(carry, expected_carry, "add s_len={s_len} tail={tail} d={d:#x}");
+                assert_eq!(
+                    carry, expected_carry,
+                    "add s_len={s_len} tail={tail} d={d:#x}"
+                );
 
                 let mut x = x0.clone();
                 let mut expected = x0;
                 let expected_borrow = sub_mul_ref(&mut expected, &s, d);
                 let borrow = sub_mul(&mut x, &s, d);
                 assert_eq!(x, expected, "sub s_len={s_len} tail={tail} d={d:#x}");
-                assert_eq!(borrow, expected_borrow, "sub s_len={s_len} tail={tail} d={d:#x}");
+                assert_eq!(
+                    borrow, expected_borrow,
+                    "sub s_len={s_len} tail={tail} d={d:#x}"
+                );
             }
         }
     }
@@ -1537,11 +1604,20 @@ fn test_net_logits_and_pick() {
         let (w1, rest) = w.split_at(I * H);
         let (b1, rest) = rest.split_at(H);
         let (w2, b2) = rest.split_at(H * O);
-        let hid: Vec<f32> = (0..H).map(|h| (b1[h] + (0..I).map(|i| w1[i * H + h] * x[i]).sum::<f32>()).max(0.0)).collect();
-        let by_hand: Vec<f32> = (0..O).map(|k| b2[k] + (0..H).map(|h| w2[h * O + k] * hid[h]).sum::<f32>()).collect();
+        let hid: Vec<f32> = (0..H)
+            .map(|h| (b1[h] + (0..I).map(|i| w1[i * H + h] * x[i]).sum::<f32>()).max(0.0))
+            .collect();
+        let by_hand: Vec<f32> = (0..O)
+            .map(|k| b2[k] + (0..H).map(|h| w2[h * O + k] * hid[h]).sum::<f32>())
+            .collect();
         let z = logits::<I, H, O>(&w, &x);
         for k in 0..O {
-            assert!((z[k] - by_hand[k]).abs() <= 1e-4 * (1.0 + by_hand[k].abs()), "{} against {}", z[k], by_hand[k]);
+            assert!(
+                (z[k] - by_hand[k]).abs() <= 1e-4 * (1.0 + by_hand[k].abs()),
+                "{} against {}",
+                z[k],
+                by_hand[k]
+            );
         }
         // The greatest of the allowed, for every mask of three algorithms but the empty one.
         for mask in 1..8usize {
@@ -1563,7 +1639,9 @@ fn test_net_logits_and_pick() {
     }
     // Weights whose logits overflow and compare with nothing still pick one that may run.
     for fill in [f32::MAX, f32::MIN, 0.0] {
-        let w: Vec<f32> = (0..len(I, H, O)).map(|i| if i % 2 == 0 { fill } else { -fill }).collect();
+        let w: Vec<f32> = (0..len(I, H, O))
+            .map(|i| if i % 2 == 0 { fill } else { -fill })
+            .collect();
         for mask in 1..8usize {
             let can = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
             assert!(can[pick::<I, H, O, 3>(&w, &[1e30; I], can)]);
@@ -1574,25 +1652,288 @@ fn test_net_logits_and_pick() {
 #[test]
 fn test_plog2_and_octave() {
     use crate::utils::net::{octave, plog2};
-    assert_eq!([0, 1, 2, 3, 4, 6].map(plog2), [0.0, 0.0, 1.0, 1.5, 2.0, 2.5]);
+    assert_eq!(
+        [0, 1, 2, 3, 4, 6].map(plog2),
+        [0.0, 0.0, 1.0, 1.5, 2.0, 2.5]
+    );
     assert_eq!([0, 1, 3, 6, 7].map(octave), [0.0, 0.0, 0.5, 0.5, 0.75]);
     // Never falling, in [0, 1) within an octave, and within 0.0861 of log2 (at 1 / ln 2 - 1).
     let mut last = -1.0f32;
     for x in (1..5000u64).chain([1 << 40, (1 << 40) + 12345, u64::MAX >> 1, u64::MAX]) {
         let p = plog2(x);
-        assert!(p >= last && (p - (x as f64).log2() as f32).abs() <= 0.0862, "{x}");
+        assert!(
+            p >= last && (p - (x as f64).log2() as f32).abs() <= 0.0862,
+            "{x}"
+        );
         assert!((0.0..1.0).contains(&octave(x)), "{x}");
         last = p;
     }
 }
 
-// The Adx rows' check asks the CPU in core alone (static code has no std to ask): it finds what
-// std's macro finds, the first time and from the byte it keeps.
+// Pure CPUID + XCR0 feature decoder checks (run on every architecture).
+#[test]
+fn test_decode_x86_features_gates() {
+    use crate::utils::{
+        decode_x86_features, X86_FEAT_ADX_BMI2, X86_FEAT_AVX2, X86_FEAT_AVX512F,
+        X86_FEAT_AVX512IFMA, X86_FEAT_AVX512VL, X86_FEAT_AVX_IFMA, X86_FEAT_F16C, X86_FEAT_FMA,
+    };
+
+    let all_l1 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+    let all_l7_0 = (1 << 5) | (1 << 8) | (1 << 16) | (1 << 19) | (1 << 21) | (1 << 31);
+    let all_l7_1 = 1 << 23;
+    let all_bits = X86_FEAT_ADX_BMI2
+        | X86_FEAT_AVX2
+        | X86_FEAT_FMA
+        | X86_FEAT_F16C
+        | X86_FEAT_AVX512F
+        | X86_FEAT_AVX512VL
+        | X86_FEAT_AVX512IFMA
+        | X86_FEAT_AVX_IFMA;
+
+    // Everything enabled with full ZMM XCR0.
+    assert_eq!(
+        decode_x86_features(7, all_l1, 0xe6, all_l7_0, all_l7_1),
+        all_bits
+    );
+
+    // max_leaf < 7: leaf 7 features (BMI2+ADX, AVX2, AVX-512, AVX-IFMA) must be zero,
+    // while leaf 1 YMM features (FMA, F16C) remain set when XCR0 enables YMM.
+    assert_eq!(
+        decode_x86_features(6, all_l1, 0xe6, all_l7_0, all_l7_1),
+        X86_FEAT_FMA | X86_FEAT_F16C
+    );
+
+    // BMI2 alone or ADX alone must not report X86_FEAT_ADX_BMI2.
+    assert_eq!(decode_x86_features(7, 0, 0, 1 << 8, 0), 0);
+    assert_eq!(decode_x86_features(7, 0, 0, 1 << 19, 0), 0);
+    assert_eq!(
+        decode_x86_features(7, 0, 0, (1 << 8) | (1 << 19), 0),
+        X86_FEAT_ADX_BMI2
+    );
+
+    // Missing OSXSAVE or XSAVE or YMM XCR0 bits must suppress all AVX/FMA/AVX-512/AVX-IFMA
+    // features while preserving GPR-only BMI2+ADX.
+    assert_eq!(
+        decode_x86_features(7, all_l1 & !(1 << 27), 0xe6, all_l7_0, all_l7_1),
+        X86_FEAT_ADX_BMI2
+    );
+    assert_eq!(
+        decode_x86_features(7, all_l1 & !(1 << 26), 0xe6, all_l7_0, all_l7_1),
+        X86_FEAT_ADX_BMI2
+    );
+    assert_eq!(
+        decode_x86_features(7, all_l1 & !(1 << 28), 0xe6, all_l7_0, all_l7_1),
+        X86_FEAT_ADX_BMI2
+    );
+    assert_eq!(
+        decode_x86_features(7, all_l1, 0x2, all_l7_0, all_l7_1),
+        X86_FEAT_ADX_BMI2
+    );
+
+    // YMM XCR0 (0x6) without ZMM bits (0xe0) enables AVX2/FMA/F16C/AVX_IFMA, not AVX-512.
+    assert_eq!(
+        decode_x86_features(7, all_l1, 0x6, all_l7_0, all_l7_1),
+        X86_FEAT_ADX_BMI2 | X86_FEAT_AVX2 | X86_FEAT_FMA | X86_FEAT_F16C | X86_FEAT_AVX_IFMA
+    );
+
+    // Partial ZMM XCR0 (missing opmask or Hi16_ZMM) must suppress AVX-512.
+    assert_eq!(
+        decode_x86_features(7, all_l1, 0x66, all_l7_0, all_l7_1)
+            & (X86_FEAT_AVX512F | X86_FEAT_AVX512VL | X86_FEAT_AVX512IFMA),
+        0
+    );
+
+    // AVX512VL / AVX512IFMA require AVX512F.
+    assert_eq!(
+        decode_x86_features(7, all_l1, 0xe6, all_l7_0 & !(1 << 16), 0)
+            & (X86_FEAT_AVX512F | X86_FEAT_AVX512VL | X86_FEAT_AVX512IFMA),
+        0
+    );
+}
+
+// The x86-64 feature check asks the CPU in core alone (static code has no std to ask): every
+// detected extension matches std's `is_x86_feature_detected!`, both direct and cached.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn test_adx_is_found_as_std_finds_it() {
-    let std = is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("adx");
-    assert_eq!(crate::utils::adx_on_cpu(), std);
-    assert_eq!(crate::utils::adx_available(), std);
-    assert_eq!(crate::utils::adx_available(), std);
+    use crate::utils::{
+        adx_available, avx2_available, avx2_fma_available, cpu_features, x86_features_on_cpu,
+        X86_FEAT_ADX_BMI2, X86_FEAT_AVX2, X86_FEAT_AVX512F, X86_FEAT_AVX512IFMA, X86_FEAT_AVX512VL,
+        X86_FEAT_F16C, X86_FEAT_FMA,
+    };
+
+    let raw = x86_features_on_cpu();
+    let cached1 = cpu_features();
+    let cached2 = cpu_features();
+    assert_eq!(raw, cached1);
+    assert_eq!(cached1, cached2);
+
+    let std_adx = is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("adx");
+    assert_eq!(adx_available(), std_adx);
+    assert_eq!((cached1 & X86_FEAT_ADX_BMI2) != 0, std_adx);
+
+    let std_avx2 = is_x86_feature_detected!("avx2");
+    let std_fma = is_x86_feature_detected!("fma");
+    assert_eq!((cached1 & X86_FEAT_AVX2) != 0, std_avx2);
+    assert_eq!(avx2_available(), std_avx2);
+    assert_eq!((cached1 & X86_FEAT_FMA) != 0, std_fma);
+    assert_eq!(avx2_fma_available(), std_avx2 && std_fma);
+    assert_eq!(
+        (cached1 & X86_FEAT_F16C) != 0,
+        is_x86_feature_detected!("f16c")
+    );
+    assert_eq!(
+        (cached1 & X86_FEAT_AVX512F) != 0,
+        is_x86_feature_detected!("avx512f")
+    );
+    assert_eq!(
+        (cached1 & X86_FEAT_AVX512VL) != 0,
+        is_x86_feature_detected!("avx512vl")
+    );
+    assert_eq!(
+        (cached1 & X86_FEAT_AVX512IFMA) != 0,
+        is_x86_feature_detected!("avx512ifma")
+    );
+}
+
+// Exhaustive structured & boundary check of every `Rows` linear kernel (add_c, set_c, set2, sub)
+// on Base (and Adx on x86-64 when available) against an independent u128 reference.
+#[test]
+fn test_rows_linear_kernels_against_u128_oracle() {
+    use crate::utils::{Base, Rows};
+
+    fn oracle_add_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+        for (o, &x) in out.iter_mut().zip(l) {
+            let t = *o as u128 + s as u128 * x as u128 + c as u128;
+            *o = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
+
+    fn oracle_set_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+        for (o, &x) in out.iter_mut().zip(l) {
+            let t = s as u128 * x as u128 + c as u128;
+            *o = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
+
+    fn oracle_sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        let mut b = 0u64;
+        for (o, &x) in out.iter_mut().zip(l) {
+            let t = s as u128 * x as u128 + b as u128;
+            let (r, br) = o.overflowing_sub(t as u64);
+            *o = r;
+            b = (t >> 64) as u64 + br as u64;
+        }
+        b
+    }
+
+    fn oracle_set2(p0: u64, p1: u64, l: &[u64], out: &mut [u64]) -> u128 {
+        let mut c = 0u128;
+        for (o, &x) in out.iter_mut().zip(l) {
+            let lo = (x as u128) * (p0 as u128) + (c & (u64::MAX as u128));
+            *o = lo as u64;
+            c = (x as u128) * (p1 as u128) + (c >> 64) + (lo >> 64);
+        }
+        c
+    }
+
+    fn run_backend<K: Rows>(label: &str) {
+        let carries = [0u64, 1, u64::MAX - 1, u64::MAX, 1u64 << 63];
+        let lens: Vec<usize> = (0..=33).chain([47, 48, 63, 64, 65, 96, 128]).collect();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for &len in &lens {
+            let mut cases: Vec<(Vec<u64>, Vec<u64>, u64, u64)> = Vec::new();
+            for &pat in &[0u64, u64::MAX, 1u64 << 63, 0xAAAA_AAAA_AAAA_AAAA] {
+                cases.push((vec![pat; len], vec![!pat; len], u64::MAX, u64::MAX));
+                cases.push((vec![pat; len], vec![pat; len], pat, !pat));
+            }
+            for _ in 0..3 {
+                let l: Vec<u64> = (0..len).map(|_| next()).collect();
+                let o: Vec<u64> = (0..len).map(|_| next()).collect();
+                cases.push((l, o, next(), next()));
+            }
+            for (l, init_o, s, p1) in cases {
+                for &c in &carries {
+                    let (mut got, mut want) = (init_o.clone(), init_o.clone());
+                    let gc = unsafe { K::add_c(s, &l, &mut got, c) };
+                    let wc = oracle_add_c(s, &l, &mut want, c);
+                    assert_eq!(
+                        (&got, gc),
+                        (&want, wc),
+                        "{label} add_c len={len} s={s:#x} c={c:#x}"
+                    );
+
+                    let mut got = vec![0xDEAD_BEEF_CAFE_BABEu64; len];
+                    let mut want = got.clone();
+                    let gc = unsafe { K::set_c(s, &l, &mut got, c) };
+                    let wc = oracle_set_c(s, &l, &mut want, c);
+                    assert_eq!(
+                        (&got, gc),
+                        (&want, wc),
+                        "{label} set_c len={len} s={s:#x} c={c:#x}"
+                    );
+                }
+                let (mut got, mut want) = (init_o.clone(), init_o.clone());
+                let gb = unsafe { K::sub(s, &l, &mut got) };
+                let wb = oracle_sub(s, &l, &mut want);
+                assert_eq!((&got, gb), (&want, wb), "{label} sub len={len} s={s:#x}");
+
+                let mut got = vec![0xDEAD_BEEF_CAFE_BABEu64; len];
+                let mut want = got.clone();
+                let gt = unsafe { K::set2(s, p1, &l, &mut got) };
+                let wt = oracle_set2(s, p1, &l, &mut want);
+                assert_eq!(
+                    (&got, gt),
+                    (&want, wt),
+                    "{label} set2 len={len} p0={s:#x} p1={p1:#x}"
+                );
+
+                let b4 = [s, p1, s ^ 0x5555_5555_5555_5555, p1 ^ u64::MAX];
+                let mix = |x: u64| x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 32);
+                let init_w = [mix(s), mix(p1), s, p1];
+                let (mut got, mut want) = (init_o.clone(), init_o.clone());
+                let gw = unsafe { K::add4(&l, b4, &mut got, init_w) };
+                let ww = oracle_add4(&l, b4, &mut want, init_w);
+                assert_eq!((&got, gw), (&want, ww), "{label} add4 len={len}");
+            }
+        }
+    }
+
+    fn oracle_add4(a: &[u64], b: [u64; 4], out: &mut [u64], mut w: [u64; 4]) -> [u64; 4] {
+        for (o, &aj) in out.iter_mut().zip(a) {
+            let aj = aj as u128;
+            let t0 = w[0] as u128 + *o as u128 + aj * b[0] as u128;
+            *o = t0 as u64;
+            let t1 = w[1] as u128 + (t0 >> 64) + aj * b[1] as u128;
+            w[0] = t1 as u64;
+            let t2 = w[2] as u128 + (t1 >> 64) + aj * b[2] as u128;
+            w[1] = t2 as u64;
+            let t3 = w[3] as u128 + (t2 >> 64) + aj * b[3] as u128;
+            w[2] = t3 as u64;
+            w[3] = (t3 >> 64) as u64;
+        }
+        w
+    }
+
+    run_backend::<Base>("Base");
+
+    #[cfg(target_arch = "x86_64")]
+    if crate::utils::adx_available() {
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn run_adx() {
+            run_backend::<crate::utils::Adx>("Adx");
+        }
+        unsafe { run_adx() };
+    }
 }

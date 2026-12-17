@@ -122,7 +122,7 @@ the steps from b2 on need about l/2 fewer.
 
 The series needs q^(n²) for n = 1..2N+1 (odd n to θ2, even to θ3). A power's window is about
 1 − n²/(4(N+1)²) of the frame, which depends only on N, so the cheapest way to build the powers is
-fixed at compile time per N (`theta_plan.rs`: a least-work `SERIAL` plan and a shortest-path
+fixed at compile time per N (`trans::theta_plan` in `trans.rs`: a least-work `SERIAL` plan and a shortest-path
 `PARALLEL` one). Squares cost about ⅔ of a product, and the plans mix both where the old recurrence
 q^((n+1)²) = q^(n²)·q^(2n+1) spent two products a term: about 0.59× its work at N = 3.
 

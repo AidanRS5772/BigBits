@@ -1,6 +1,6 @@
 use super::{mul_ref, rand_nonzero_vec, rand_vec};
 use crate::utils::utils::{add_buf, sub_buf};
-use crate::utils::verify::{verify_mul, verify_sqr, Residues, B1, B2, PRIMES, P_INV};
+use super::verify::{verify_mul, verify_sqr, Residues, B1, B2, PRIMES, P_INV};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 

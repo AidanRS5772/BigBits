@@ -33,11 +33,18 @@ fn value_bits(v: &Value) -> u64 {
 fn build_layers() -> Vec<(String, file::File)> {
     let (arch, os) = (std::env::consts::ARCH, std::env::consts::OS);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut layers: Vec<(String, file::File)> = [format!("presets/{arch}-{os}.toml"), format!("presets/{arch}.toml")]
-        .into_iter()
-        .find_map(|n| std::fs::read_to_string(root.join(&n)).ok().map(|t| (n, file::parse(&t).unwrap())))
-        .into_iter()
-        .collect();
+    let mut layers: Vec<(String, file::File)> = [
+        format!("presets/{arch}-{os}.toml"),
+        format!("presets/{arch}.toml"),
+    ]
+    .into_iter()
+    .find_map(|n| {
+        std::fs::read_to_string(root.join(&n))
+            .ok()
+            .map(|t| (n, file::parse(&t).unwrap()))
+    })
+    .into_iter()
+    .collect();
     // Then the machine's own file, as build.rs layers it: the one BIGBITS_TUNING named when this
     // was built (presets/local.toml in a checkout, which `cargo tune tune` writes), unless it
     // was tuned on another target. Without it this file's first test failed on any machine
@@ -58,9 +65,16 @@ fn build_layers() -> Vec<(String, file::File)> {
 fn test_accessors_match_resolved() {
     assert_eq!(tuning::all_accessor_bits(), RESOLVED_BITS);
     let files = build_layers();
-    let layers: Vec<Layer> = files.iter().map(|(n, f)| Layer { name: n, file: f }).collect();
-    let target = Target { arch: std::env::consts::ARCH, os: std::env::consts::OS };
-    let r = resolve::resolve(tuning::schema(), &layers, &target).expect("the build's values resolve");
+    let layers: Vec<Layer> = files
+        .iter()
+        .map(|(n, f)| Layer { name: n, file: f })
+        .collect();
+    let target = Target {
+        arch: std::env::consts::ARCH,
+        os: std::env::consts::OS,
+    };
+    let r =
+        resolve::resolve(tuning::schema(), &layers, &target).expect("the build's values resolve");
     let bits: Vec<u64> = r.values.iter().map(value_bits).collect();
     assert_eq!(bits, RESOLVED_BITS.to_vec());
     for (p, want) in PATHS.iter().zip(&r.values) {
@@ -96,13 +110,23 @@ fn test_utils_never_read_resolved() {
     let mut hits = Vec::new();
     walk(&root, &mut hits);
     // The scan itself must be able to find a name it looks for.
-    assert!(std::fs::read_to_string(root.join("mod.rs")).unwrap().contains("DynScratch"));
+    assert!(std::fs::read_to_string(root.join("mod.rs"))
+        .unwrap()
+        .contains("DynScratch"));
     assert!(hits.is_empty(), "src/utils reads `resolved::` at {hits:?}");
 }
 
 #[test]
 fn test_sqrt_wrapped_rem_default() {
-    let r = resolve::resolve(tuning::schema(), &[], &Target { arch: std::env::consts::ARCH, os: "" }).unwrap();
+    let r = resolve::resolve(
+        tuning::schema(),
+        &[],
+        &Target {
+            arch: std::env::consts::ARCH,
+            os: "",
+        },
+    )
+    .unwrap();
     let v = |p: &str| r.values[tuning::index(p).unwrap()].clone();
     assert_eq!(v("sqrt.dyn_wrapped_rem"), Value::Int(341));
     assert_eq!(v("mul.bnm1_floor"), Value::Int(128));
@@ -135,14 +159,20 @@ fn pick2(t: &[u32], s: u64, l: u64) -> usize {
 
 #[test]
 fn test_kara_default_is_todays_boundary() {
+    use crate::tuning::resolve::row_index;
     use crate::tuning::resolved::mul::{KARA as RESOLVED, KARA_ROWS};
     use crate::tuning::schema_types::DefaultValue;
-    use crate::tuning::resolve::row_index;
     use crate::tuning::table::Table2;
     use crate::utils::mul::{is_school_at, school_at};
-    assert_eq!(row_index(RESOLVED), KARA_ROWS, "the generated index is the resolved table's");
+    assert_eq!(
+        row_index(RESOLVED),
+        KARA_ROWS,
+        "the generated index is the resolved table's"
+    );
     // The schema's default, whatever a preset resolves it to.
-    let DefaultValue::Table(table) = tuning::knob("mul.kara").unwrap().default else { panic!("mul.kara is a table") };
+    let DefaultValue::Table(table) = tuning::knob("mul.kara").unwrap().default else {
+        panic!("mul.kara is a table")
+    };
     let rows: &'static [u32] = Box::leak(row_index(table).into_boxed_slice());
     let kara = Table2 { t: table, rows };
     for s in 3..300 {
@@ -192,13 +222,22 @@ fn test_ntt_knobs_cover_the_crates_fields() {
     let names: Vec<String> = Tuning::NAMES.iter().flat_map(|n| parts(n)).collect();
     for name in &names {
         let set = NTT_SET.iter().any(|(n, _)| n == name);
-        assert!(set != NTT_LEFT.contains(&name.as_str()), "`{name}` must be set by the section or listed as left, and not both");
+        assert!(
+            set != NTT_LEFT.contains(&name.as_str()),
+            "`{name}` must be set by the section or listed as left, and not both"
+        );
     }
     for (name, _) in NTT_SET {
-        assert!(names.iter().any(|n| n == name), "the crate has no field `{name}`");
+        assert!(
+            names.iter().any(|n| n == name),
+            "the crate has no field `{name}`"
+        );
     }
     for name in NTT_LEFT {
-        assert!(names.iter().any(|n| n == name), "the crate has no field `{name}`");
+        assert!(
+            names.iter().any(|n| n == name),
+            "the crate has no field `{name}`"
+        );
     }
 
     let knobs = |threads| NttKnobs {
@@ -228,14 +267,24 @@ fn test_ntt_knobs_cover_the_crates_fields() {
                 let want = match NTT_SET.iter().find(|(n, _)| n == name) {
                     Some(&("load_top_from", v)) => Some(Some(v)),
                     Some(&("chunk_from" | "wide", v)) if same_w => Some(Some(v)),
-                    Some(&("pool_from" | "pool_from64" | "split_from" | "cut_light.least" | "cut_light.count" | "trip", v)) if pool => {
+                    Some(&(
+                        "pool_from" | "pool_from64" | "split_from" | "cut_light.least"
+                        | "cut_light.count" | "trip",
+                        v,
+                    )) if pool => Some(Some(v)),
+                    Some(&("device_group" | "device_wide" | "device_native64", v))
+                        if GPU_ENABLED =>
+                    {
                         Some(Some(v))
                     }
-                    Some(&("device_group" | "device_wide" | "device_native64", v)) if GPU_ENABLED => Some(Some(v)),
                     Some(&("device_from", v)) if GPU_ENABLED && same_w => Some(Some(v)),
                     _ => preset.named(name),
                 };
-                assert_eq!(t.named(name), want, "`{name}` on {width} thread(s), tuned at {tuned_at}");
+                assert_eq!(
+                    t.named(name),
+                    want,
+                    "`{name}` on {width} thread(s), tuned at {tuned_at}"
+                );
             }
         }
     }
@@ -263,7 +312,10 @@ fn test_ntt_knob_ranges_are_the_crates_clamps() {
         ("device_wide", "ntt.device_wide"),
         ("device_native64", "ntt.device_native64"),
     ] {
-        let Range::Int { min, max } = tuning::knob(knob).unwrap_or_else(|| panic!("no knob `{knob}`")).valid else {
+        let Range::Int { min, max } = tuning::knob(knob)
+            .unwrap_or_else(|| panic!("no knob `{knob}`"))
+            .valid
+        else {
             panic!("`{knob}` is an integer knob");
         };
         let probes: Vec<u64> = if field == "device_group" {
@@ -271,19 +323,38 @@ fn test_ntt_knob_ranges_are_the_crates_clamps() {
         } else if field == "device_native64" {
             vec![0, 1]
         } else {
-            vec![min, min + 1, 4096.clamp(min, max), (usize::MAX as u64).min(max)]
+            vec![
+                min,
+                min + 1,
+                4096.clamp(min, max),
+                (usize::MAX as u64).min(max),
+            ]
         };
         for v in probes {
-            let set = base.with_named(field, Some(v as usize)).unwrap_or_else(|| panic!("the crate has no field `{field}`"));
-            assert_eq!(set.named(field), Some(Some(v as usize)), "`{knob}` = {v} reaches `{field}` unclamped");
+            let set = base
+                .with_named(field, Some(v as usize))
+                .unwrap_or_else(|| panic!("the crate has no field `{field}`"));
+            assert_eq!(
+                set.named(field),
+                Some(Some(v as usize)),
+                "`{knob}` = {v} reaches `{field}` unclamped"
+            );
         }
         if min > 0 {
             let under = base.with_named(field, Some(min as usize - 1)).unwrap();
-            assert_ne!(under.named(field), Some(Some(min as usize - 1)), "`{knob}`'s range starts above the crate's clamp");
+            assert_ne!(
+                under.named(field),
+                Some(Some(min as usize - 1)),
+                "`{knob}`'s range starts above the crate's clamp"
+            );
         }
         if max < usize::MAX as u64 && field != "device_group" {
             let over = base.with_named(field, Some(max as usize + 1)).unwrap();
-            assert_ne!(over.named(field), Some(Some(max as usize + 1)), "`{knob}`'s range ends below the crate's clamp");
+            assert_ne!(
+                over.named(field),
+                Some(Some(max as usize + 1)),
+                "`{knob}`'s range ends below the crate's clamp"
+            );
         }
     }
 }
@@ -312,9 +383,19 @@ fn test_ntt_calm_calls_reach_no_pool_floor() {
         device_native64: 0,
         device_spec_from: NTT_NEVER,
     };
-    for kn in [knobs(0, 49152), knobs(4, 49152), knobs(8, 3000), knobs(8, 200), knobs(2, 0), knobs(1, 0)] {
+    for kn in [
+        knobs(0, 49152),
+        knobs(4, 49152),
+        knobs(8, 3000),
+        knobs(8, 200),
+        knobs(2, 0),
+        knobs(1, 0),
+    ] {
         let calm = kn.calm();
-        let floors = (2..=128usize).filter_map(|w| kn.at(w).pool_from()).min().expect("a pool has a floor");
+        let floors = (2..=128usize)
+            .filter_map(|w| kn.at(w).pool_from())
+            .min()
+            .expect("a pool has a floor");
         for coefs in [calm, calm.saturating_sub(1), calm / 2, 2] {
             if coefs < 2 || coefs > calm {
                 continue;
@@ -322,16 +403,27 @@ fn test_ntt_calm_calls_reach_no_pool_floor() {
             for la in [1, coefs / 2] {
                 let points = Product::table_len(la, coefs - la, &Tuning::preset(1)).unwrap();
                 let work = 3 * points + points * 3 / 8;
-                assert!(work < floors, "{kn:?}: a product of {coefs} coefficients has {work} of work, floor {floors}");
+                assert!(
+                    work < floors,
+                    "{kn:?}: a product of {coefs} coefficients has {work} of work, floor {floors}"
+                );
             }
             for bound in [Bound::Terms(coefs as u64), Bound::Signed(176)] {
                 let points = SpectrumPlan::table_len32(coefs, bound).unwrap();
-                assert!(3 * points < floors, "{kn:?}: a middle spectrum of {coefs} coefficients has {} work, floor {floors}", 3 * points);
+                assert!(
+                    3 * points < floors,
+                    "{kn:?}: a middle spectrum of {coefs} coefficients has {} work, floor {floors}",
+                    3 * points
+                );
             }
         }
     }
     let untuned = knobs(0, 0);
-    assert!(untuned.calm() > 64, "calm is {} coefficients", untuned.calm());
+    assert!(
+        untuned.calm() > 64,
+        "calm is {} coefficients",
+        untuned.calm()
+    );
 }
 
 // --- The FFT crate's tuning (section `fft`) ---
@@ -351,13 +443,22 @@ fn test_fft_knobs_cover_the_crates_fields() {
     use bigbits_fft::Tuning;
     for &name in Tuning::NAMES {
         let set = FFT_SET.iter().any(|&(n, _)| n == name);
-        assert!(set != FFT_LEFT.contains(&name), "`{name}` must be set by section `fft` or listed as left");
+        assert!(
+            set != FFT_LEFT.contains(&name),
+            "`{name}` must be set by section `fft` or listed as left"
+        );
     }
     for (name, _) in FFT_SET {
-        assert!(Tuning::NAMES.contains(&name), "bigbits-fft has no field `{name}`");
+        assert!(
+            Tuning::NAMES.contains(&name),
+            "bigbits-fft has no field `{name}`"
+        );
     }
     for name in FFT_LEFT {
-        assert!(Tuning::NAMES.contains(&name), "bigbits-fft has no field `{name}`");
+        assert!(
+            Tuning::NAMES.contains(&name),
+            "bigbits-fft has no field `{name}`"
+        );
     }
     let kn = |enabled| FftKnobs {
         enabled,
@@ -391,7 +492,10 @@ fn test_fft_knob_ranges_are_the_crates_clamps() {
         ("par_chunk_from", "fft.par_chunk_from", 1u64 << 30),
         ("par_linear_from", "fft.par_linear_from", 1u64 << 30),
     ] {
-        let Range::Int { min, .. } = tuning::knob(knob).unwrap_or_else(|| panic!("no knob `{knob}`")).valid else {
+        let Range::Int { min, .. } = tuning::knob(knob)
+            .unwrap_or_else(|| panic!("no knob `{knob}`"))
+            .valid
+        else {
             panic!("`{knob}` is an integer knob");
         };
         for v in [min, min + 1, 4096, crate_max] {
@@ -399,7 +503,11 @@ fn test_fft_knob_ranges_are_the_crates_clamps() {
             assert_eq!(set.named(field), Some(Some(v as usize)), "`{knob}` = {v}");
         }
         let under = base.with_named(field, Some(min as usize - 1)).unwrap();
-        assert_ne!(under.named(field), Some(Some(min as usize - 1)), "`{knob}` min above clamp");
+        assert_ne!(
+            under.named(field),
+            Some(Some(min as usize - 1)),
+            "`{knob}` min above clamp"
+        );
     }
 }
 
@@ -414,7 +522,10 @@ fn test_fft_calm_calls_reach_no_pool_floor() {
         par_chunk_from: 6144,
         par_linear_from: 32768,
     };
-    let tuned = FftKnobs { enabled: true, ..untuned };
+    let tuned = FftKnobs {
+        enabled: true,
+        ..untuned
+    };
     let never = FftKnobs {
         enabled: true,
         par_fft_grain: 8192,
@@ -443,26 +554,41 @@ fn test_fft_calm_calls_reach_no_pool_floor() {
 fn test_table_lookups() {
     use crate::tuning::table::pick1;
     let t = [1, 0, 9, 1, 40, 2];
-    for (n, want) in [(0, 0), (1, 0), (8, 0), (9, 1), (39, 1), (40, 2), (u64::MAX, 2)] {
+    for (n, want) in [
+        (0, 0),
+        (1, 0),
+        (8, 0),
+        (9, 1),
+        (39, 1),
+        (40, 2),
+        (u64::MAX, 2),
+    ] {
         assert_eq!(pick1(&t, n), want, "pick1 at {n}");
     }
     // Rows s = 1, 4, 10: within a row, the last change point at or below l.
     let t2 = [1, 1, 0, 4, 4, 0, 4, 12, 1, 10, 10, 0, 10, 20, 1, 10, 50, 2];
     for ((s, l), want) in [
         ((1, 1), 0),
-        ((3, 100), 0),  // row 1
+        ((3, 100), 0), // row 1
         ((4, 11), 0),
-        ((4, 12), 1),   // row 4
+        ((4, 12), 1), // row 4
         ((9, 1000), 1),
         ((10, 19), 0),
         ((10, 20), 1),
-        ((12, 50), 2),  // row 10
-        ((0, 0), 0),    // below every row: the first row's first
+        ((12, 50), 2), // row 10
+        ((0, 0), 0),   // below every row: the first row's first
     ] {
         assert_eq!(pick2(&t2, s, l), want, "pick2 at ({s}, {l})");
         let rows = crate::tuning::resolve::row_index(&t2);
-        let leaked = crate::tuning::table::Table2 { t: Box::leak(Box::new(t2)), rows: Box::leak(rows.into_boxed_slice()) };
-        assert_eq!(leaked.pick(s as usize, l as usize), want, "Table2::pick at ({s}, {l})");
+        let leaked = crate::tuning::table::Table2 {
+            t: Box::leak(Box::new(t2)),
+            rows: Box::leak(rows.into_boxed_slice()),
+        };
+        assert_eq!(
+            leaked.pick(s as usize, l as usize),
+            want,
+            "Table2::pick at ({s}, {l})"
+        );
     }
 }
 
@@ -479,13 +605,21 @@ fn test_param_sweep_choice() {
     let t = [100.0, 105.0, 130.0, 130.0, 100.0, 100.0];
     let (best, ev) = pick_param(2, &cands, &t, Some(&Value::Int(0)), 0.0);
     assert_eq!(best, 1, "{ev}");
-    assert!(ev.contains("mean 2.50%") && ev.contains("the previous value 0 lost 15.00%"), "{ev}");
+    assert!(
+        ev.contains("mean 2.50%") && ev.contains("the previous value 0 lost 15.00%"),
+        "{ev}"
+    );
     // A previous value outside the candidates is left out of the evidence.
-    assert!(!pick_param(2, &cands, &t, Some(&Value::Int(9)), 0.0).1.contains("previous"));
+    assert!(!pick_param(2, &cands, &t, Some(&Value::Int(9)), 0.0)
+        .1
+        .contains("previous"));
     // The previous value stays when it is within the tie band of the best (15% - 2.5% here),
     // and not when the band is narrower.
     let (kept, ev) = pick_param(2, &cands, &t, Some(&Value::Int(0)), 0.13);
-    assert!(kept == 0 && ev.contains("kept") && ev.contains("mean 15.00%"), "{ev}");
+    assert!(
+        kept == 0 && ev.contains("kept") && ev.contains("mean 15.00%"),
+        "{ev}"
+    );
     assert_eq!(pick_param(2, &cands, &t, Some(&Value::Int(0)), 0.12).0, 1);
 }
 
@@ -526,10 +660,18 @@ fn test_fits_recover_coefficients() {
     // t = 0.4 n + 12, with +-1% multiplicative noise.
     let ns: Vec<f64> = (1..=40).map(|i| (i * i) as f64).collect();
     let noise = |i: usize| 1.0 + 0.01 * (((i * 7919) % 21) as f64 / 10.0 - 1.0);
-    let t: Vec<f64> = ns.iter().enumerate().map(|(i, n)| (0.4 * n + 12.0) * noise(i)).collect();
+    let t: Vec<f64> = ns
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (0.4 * n + 12.0) * noise(i))
+        .collect();
     let x: Vec<Vec<f64>> = ns.iter().map(|&n| vec![n, 1.0]).collect();
     let f = fit_rel(&x, &t);
-    assert!((f.beta[0] / 0.4 - 1.0).abs() < 0.02 && (f.beta[1] / 12.0 - 1.0).abs() < 0.1, "{:?}", f.beta);
+    assert!(
+        (f.beta[0] / 0.4 - 1.0).abs() < 0.02 && (f.beta[1] / 12.0 - 1.0).abs() < 0.1,
+        "{:?}",
+        f.beta
+    );
     assert!(f.rel_rms < 0.015, "{}", f.rel_rms);
     // A term the timings put below zero isn't needed: it is left out and reads 0, the rest are
     // solved again without it, and the fit says which term went and what it had solved.
@@ -538,14 +680,36 @@ fn test_fits_recover_coefficients() {
     let f = fit_rel(&rows, &t);
     // (On relative error the slope left is below 3: the small times, which the shift took most
     // from, weigh as much as the large.)
-    assert!(f.beta[1] == 0.0 && f.beta[0] > 1.0 && f.beta[0] < 3.0, "{:?}", f.beta);
-    assert!(f.dropped.len() == 1 && f.dropped[0].0 == 1 && (f.dropped[0].1 + 2.0).abs() < 1e-9, "{:?}", f.dropped);
-    assert!(f.dropped_text(&["slope", "shift"]).contains("shift solved -2.000e0"), "{}", f.dropped_text(&["slope", "shift"]));
+    assert!(
+        f.beta[1] == 0.0 && f.beta[0] > 1.0 && f.beta[0] < 3.0,
+        "{:?}",
+        f.beta
+    );
+    assert!(
+        f.dropped.len() == 1 && f.dropped[0].0 == 1 && (f.dropped[0].1 + 2.0).abs() < 1e-9,
+        "{:?}",
+        f.dropped
+    );
+    assert!(
+        f.dropped_text(&["slope", "shift"])
+            .contains("shift solved -2.000e0"),
+        "{}",
+        f.dropped_text(&["slope", "shift"])
+    );
     // A term no row exercises reads 0 and isn't solved; the rest are.
-    let z = solve(&[vec![1.0, 0.0], vec![2.0, 0.0], vec![3.0, 0.0]], &[2.0, 4.0, 6.0]);
-    assert!((z.beta[0] - 2.0).abs() < 1e-12 && z.beta[1] == 0.0 && z.se[1] == 0.0, "{:?}", z.beta);
+    let z = solve(
+        &[vec![1.0, 0.0], vec![2.0, 0.0], vec![3.0, 0.0]],
+        &[2.0, 4.0, 6.0],
+    );
+    assert!(
+        (z.beta[0] - 2.0).abs() < 1e-12 && z.beta[1] == 0.0 && z.se[1] == 0.0,
+        "{:?}",
+        z.beta
+    );
     // Two kinds sharing a shift, as base's passes are fitted.
-    let rows: Vec<Vec<f64>> = (1..=8).flat_map(|n| [vec![n as f64, 0.0, 1.0], vec![0.0, n as f64, 1.0]]).collect();
+    let rows: Vec<Vec<f64>> = (1..=8)
+        .flat_map(|n| [vec![n as f64, 0.0, 1.0], vec![0.0, n as f64, 1.0]])
+        .collect();
     let t: Vec<f64> = rows.iter().map(|r| 0.2 * r[0] + 3.5 * r[1] + 1.0).collect();
     let f = fit_rel(&rows, &t);
     for (got, want) in f.beta.iter().zip([0.2, 3.5, 1.0]) {
@@ -553,37 +717,86 @@ fn test_fits_recover_coefficients() {
     }
     // Part of each time already priced (an equation taking some constants from another's fit):
     // t = 3 n + 0.5 m + 7 with the 0.5 m given, so only 3 and 7 are fitted.
-    let rows: Vec<(f64, f64)> = (1..=12).map(|i| (i as f64, ((i * 5) % 7 + 1) as f64)).collect();
+    let rows: Vec<(f64, f64)> = (1..=12)
+        .map(|i| (i as f64, ((i * 5) % 7 + 1) as f64))
+        .collect();
     let t: Vec<f64> = rows.iter().map(|&(n, m)| 3.0 * n + 0.5 * m + 7.0).collect();
     let x: Vec<Vec<f64>> = rows.iter().map(|&(n, _)| vec![n, 1.0]).collect();
     let fixed: Vec<f64> = rows.iter().map(|&(_, m)| 0.5 * m).collect();
     let f = crate::tuning::tuner::fit::fit_rel_over(&x, &t, &fixed);
-    assert!((f.beta[0] - 3.0).abs() < 1e-9 && (f.beta[1] - 7.0).abs() < 1e-9 && f.rel_rms < 1e-12, "{:?}", f.beta);
+    assert!(
+        (f.beta[0] - 3.0).abs() < 1e-9 && (f.beta[1] - 7.0).abs() < 1e-9 && f.rel_rms < 1e-12,
+        "{:?}",
+        f.beta
+    );
     // A time between two powers (2.5 n^1.63, as recursive Karatsuba over schoolbook leaves) is
     // fitted linearly by weights on the two: n^log2(3) and n^2, in place of a fitted exponent.
     let ns: Vec<f64> = (0..24).map(|i| 96.0 * 2f64.powf(i as f64 / 6.0)).collect();
-    let t: Vec<f64> = ns.iter().enumerate().map(|(i, n)| 2.5 * n.powf(1.63) * noise(i)).collect();
-    let x: Vec<Vec<f64>> = ns.iter().map(|n| vec![n.powf(1.584962501), n * n]).collect();
+    let t: Vec<f64> = ns
+        .iter()
+        .enumerate()
+        .map(|(i, n)| 2.5 * n.powf(1.63) * noise(i))
+        .collect();
+    let x: Vec<Vec<f64>> = ns
+        .iter()
+        .map(|n| vec![n.powf(1.584962501), n * n])
+        .collect();
     let f = fit_rel(&x, &t);
-    assert!(f.dropped.is_empty() && f.rel_rms < 0.015, "{:?} rms {}", f.beta, f.rel_rms);
+    assert!(
+        f.dropped.is_empty() && f.rel_rms < 0.015,
+        "{:?} rms {}",
+        f.beta,
+        f.rel_rms
+    );
     // The standard errors say how well each constant is known: the n^2 weight, a small part of
     // every time, far less well than the main term's.
-    assert!(f.se[0] / f.beta[0] < 0.02 && f.se[1] / f.beta[1] > f.se[0] / f.beta[0], "{:?} {:?}", f.beta, f.se);
+    assert!(
+        f.se[0] / f.beta[0] < 0.02 && f.se[1] / f.beta[1] > f.se[0] / f.beta[0],
+        "{:?} {:?}",
+        f.beta,
+        f.se
+    );
     // Judged on shapes it didn't fit: a right form predicts the held-out half as well as it
     // fits, a wrong one (a line through a parabola) worse than it fits.
     let held: Vec<bool> = (0..ns.len()).map(|i| i % 2 == 1).collect();
     let good = fit_split(&x, &t, &vec![0.0; t.len()], &held);
     let (n_held, rms_held) = good.held.expect("some shapes were held out");
-    assert!(n_held == 12 && rms_held < 0.02 && good.judged() == rms_held && good.accepted(), "{:?}", good.held);
+    assert!(
+        n_held == 12 && rms_held < 0.02 && good.judged() == rms_held && good.accepted(),
+        "{:?}",
+        good.held
+    );
     let line: Vec<Vec<f64>> = ns.iter().map(|n| vec![*n]).collect();
     let bad = fit_split(&line, &t, &vec![0.0; t.len()], &held);
-    assert!(bad.held.unwrap().1 > ACCEPT_RMS && !bad.accepted(), "{:?}", bad.held);
+    assert!(
+        bad.held.unwrap().1 > ACCEPT_RMS && !bad.accepted(),
+        "{:?}",
+        bad.held
+    );
     // The developer's analysis of a form: of t = 2 n^1.585 + 5 n with a junk term and a shift
     // offered too, the form to consider is the two terms the times are made of.
-    let t: Vec<f64> = ns.iter().enumerate().map(|(i, n)| (2.0 * n.powf(1.584962501) + 5.0 * n) * noise(i)).collect();
-    let x: Vec<Vec<f64>> = ns.iter().map(|n| vec![n.powf(1.584962501), *n, n.sqrt(), 1.0]).collect();
-    let text = analysis("a test form", &["power", "linear", "root", "shift"], &x, &t, &vec![0.0; t.len()], &held);
-    assert!(text.contains("the smallest within 0.2 points of the best") && text.contains("): power + linear at "), "{text}");
+    let t: Vec<f64> = ns
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (2.0 * n.powf(1.584962501) + 5.0 * n) * noise(i))
+        .collect();
+    let x: Vec<Vec<f64>> = ns
+        .iter()
+        .map(|n| vec![n.powf(1.584962501), *n, n.sqrt(), 1.0])
+        .collect();
+    let text = analysis(
+        "a test form",
+        &["power", "linear", "root", "shift"],
+        &x,
+        &t,
+        &vec![0.0; t.len()],
+        &held,
+    );
+    assert!(
+        text.contains("the smallest within 0.2 points of the best")
+            && text.contains("): power + linear at "),
+        "{text}"
+    );
 }
 
 // A fit above the acceptance line reads REJECTED on its model's first form (report, propose and
@@ -593,20 +806,52 @@ fn test_fits_recover_coefficients() {
 #[test]
 fn test_fit_evidence_marks() {
     use crate::tuning::tuner::fit::{Fit, ACCEPT_RMS, NOISY, REJECTED};
-    let fit = |rms: f64| Fit { beta: vec![1.0], se: vec![0.1], cond: 1.0, rel_rms: rms, max_rel: 2.0 * rms, worst: None, n: 100, held: None, noise: None, dropped: vec![] };
+    let fit = |rms: f64| Fit {
+        beta: vec![1.0],
+        se: vec![0.1],
+        cond: 1.0,
+        rel_rms: rms,
+        max_rel: 2.0 * rms,
+        worst: None,
+        n: 100,
+        held: None,
+        noise: None,
+        dropped: vec![],
+    };
     let (good, bad) = (fit(ACCEPT_RMS), fit(ACCEPT_RMS + 0.02));
     for e in [good.evidence(), good.evidence_revised()] {
         assert!(!e.contains(REJECTED) && !e.contains(NOISY), "{e}");
     }
-    assert!(bad.evidence().contains(REJECTED) && !bad.evidence().contains(NOISY), "{}", bad.evidence());
-    assert!(bad.evidence_revised().contains(NOISY) && !bad.evidence_revised().contains(REJECTED), "{}", bad.evidence_revised());
+    assert!(
+        bad.evidence().contains(REJECTED) && !bad.evidence().contains(NOISY),
+        "{}",
+        bad.evidence()
+    );
+    assert!(
+        bad.evidence_revised().contains(NOISY) && !bad.evidence_revised().contains(REJECTED),
+        "{}",
+        bad.evidence_revised()
+    );
     // Where shapes were held out, theirs is the rms the line reads, whatever the fitted ones'.
-    let held_bad = Fit { held: Some((50, ACCEPT_RMS + 0.01)), ..good.clone() };
-    let held_good = Fit { held: Some((50, ACCEPT_RMS)), ..bad.clone() };
+    let held_bad = Fit {
+        held: Some((50, ACCEPT_RMS + 0.01)),
+        ..good.clone()
+    };
+    let held_good = Fit {
+        held: Some((50, ACCEPT_RMS)),
+        ..bad.clone()
+    };
     assert!(held_bad.evidence().contains(REJECTED) && !held_good.evidence().contains(REJECTED));
     // A term left out for solving negative is named in the evidence and rejects nothing.
-    let short = Fit { dropped: vec![(0, -0.5, 0.1)], ..good };
-    assert!(short.accepted() && !short.evidence().contains(REJECTED) && short.dropped_text(&["shift"]).contains("shift solved"));
+    let short = Fit {
+        dropped: vec![(0, -0.5, 0.1)],
+        ..good
+    };
+    assert!(
+        short.accepted()
+            && !short.evidence().contains(REJECTED)
+            && short.dropped_text(&["shift"]).contains("shift solved")
+    );
 }
 
 // A fit's shapes are scattered over the area its algorithm competes on, and every other one is
@@ -620,50 +865,139 @@ fn test_fit_designs_cover_their_area() {
     // coordinate's log range holds about a quarter of them, as does each quadrant.
     let pts = scatter(0, 200, (10.0, 1000.0), (1.0, 8.0));
     // A report's points are further along the same sequence: none of a tune's.
-    let unseen = scatter(crate::tuning::tuner::design::UNSEEN, 200, (10.0, 1000.0), (1.0, 8.0));
+    let unseen = scatter(
+        crate::tuning::tuner::design::UNSEEN,
+        200,
+        (10.0, 1000.0),
+        (1.0, 8.0),
+    );
     assert!(unseen.iter().all(|p| !pts.contains(p)));
-    assert!(pts.iter().all(|&(x, y)| (10.0..=1000.0).contains(&x) && (1.0..=8.0).contains(&y)));
-    let (u, v): (Vec<f64>, Vec<f64>) = pts.iter().map(|&(x, y)| ((x / 10.0).log(100.0), y.log(8.0))).unzip();
+    assert!(pts
+        .iter()
+        .all(|&(x, y)| (10.0..=1000.0).contains(&x) && (1.0..=8.0).contains(&y)));
+    let (u, v): (Vec<f64>, Vec<f64>) = pts
+        .iter()
+        .map(|&(x, y)| ((x / 10.0).log(100.0), y.log(8.0)))
+        .unzip();
     for q in 0..4 {
-        let band = |w: &[f64]| w.iter().filter(|&&z| (0.25 * q as f64..0.25 * (q + 1) as f64).contains(&z)).count();
-        assert!((40..=60).contains(&band(&u)) && (40..=60).contains(&band(&v)), "quarter {q}: {} {}", band(&u), band(&v));
-        let quadrant = pts.iter().zip(u.iter().zip(&v)).filter(|(_, (&a, &b))| (a < 0.5) == (q % 2 == 0) && (b < 0.5) == (q / 2 == 0)).count();
+        let band = |w: &[f64]| {
+            w.iter()
+                .filter(|&&z| (0.25 * q as f64..0.25 * (q + 1) as f64).contains(&z))
+                .count()
+        };
+        assert!(
+            (40..=60).contains(&band(&u)) && (40..=60).contains(&band(&v)),
+            "quarter {q}: {} {}",
+            band(&u),
+            band(&v)
+        );
+        let quadrant = pts
+            .iter()
+            .zip(u.iter().zip(&v))
+            .filter(|(_, (&a, &b))| (a < 0.5) == (q % 2 == 0) && (b < 0.5) == (q / 2 == 0))
+            .count();
         assert!((40..=60).contains(&quadrant), "quadrant {q}: {quadrant}");
     }
     // Three dials: each coordinate's quarters and each octant take their share.
-    let pts3 = crate::tuning::tuner::design::scatter3(0, 400, (4.0, 1024.0), (1.0, 2.0), (1.0, 2.0));
-    let unit: Vec<[f64; 3]> = pts3.iter().map(|&(x, y, z)| [(x / 4.0).log(256.0), y.log2(), z.log2()]).collect();
-    assert!(unit.iter().all(|p| p.iter().all(|c| (0.0..=1.0).contains(c))));
+    let pts3 =
+        crate::tuning::tuner::design::scatter3(0, 400, (4.0, 1024.0), (1.0, 2.0), (1.0, 2.0));
+    let unit: Vec<[f64; 3]> = pts3
+        .iter()
+        .map(|&(x, y, z)| [(x / 4.0).log(256.0), y.log2(), z.log2()])
+        .collect();
+    assert!(unit
+        .iter()
+        .all(|p| p.iter().all(|c| (0.0..=1.0).contains(c))));
     for c in 0..3 {
         for q in 0..4 {
-            let n = unit.iter().filter(|p| (0.25 * q as f64..0.25 * (q + 1) as f64).contains(&p[c])).count();
+            let n = unit
+                .iter()
+                .filter(|p| (0.25 * q as f64..0.25 * (q + 1) as f64).contains(&p[c]))
+                .count();
             assert!((85..=115).contains(&n), "coordinate {c}, quarter {q}: {n}");
         }
     }
     for o in 0..8 {
-        let n = unit.iter().filter(|p| (0..3).all(|c| (p[c] < 0.5) == (o >> c & 1 == 0))).count();
+        let n = unit
+            .iter()
+            .filter(|p| (0..3).all(|c| (p[c] < 0.5) == (o >> c & 1 == 0)))
+            .count();
         assert!((35..=65).contains(&n), "octant {o}: {n}");
     }
     // Held out two by two, a dozen points still put both halves of the third coordinate (whose
     // step is near a half) in each half of the split; by parity they don't.
-    let d3 = crate::tuning::tuner::design::Design::of3(0, 12, (4.0, 1024.0), (1.0, 2.0), (1.0, 2.0), |x, y, z| Some(((x * 1e6) as u64, (y * 1e6) as u64, (z * 1e6) as u64)));
-    let low = |held: &[bool], half: bool| d3.shapes.iter().zip(held).filter(|(s, &h)| h == half && s.2 < 1_414_214).count();
-    assert!(low(&d3.held, false).abs_diff(low(&d3.held, true)) >= 3, "by parity the halves are lopsided: {} {}", low(&d3.held, false), low(&d3.held, true));
-    let pairs = crate::tuning::tuner::design::Design::of3(0, 12, (4.0, 1024.0), (1.0, 2.0), (1.0, 2.0), |x, y, z| Some(((x * 1e6) as u64, (y * 1e6) as u64, (z * 1e6) as u64))).in_pairs();
+    let d3 = crate::tuning::tuner::design::Design::of3(
+        0,
+        12,
+        (4.0, 1024.0),
+        (1.0, 2.0),
+        (1.0, 2.0),
+        |x, y, z| Some(((x * 1e6) as u64, (y * 1e6) as u64, (z * 1e6) as u64)),
+    );
+    let low = |held: &[bool], half: bool| {
+        d3.shapes
+            .iter()
+            .zip(held)
+            .filter(|(s, &h)| h == half && s.2 < 1_414_214)
+            .count()
+    };
+    assert!(
+        low(&d3.held, false).abs_diff(low(&d3.held, true)) >= 3,
+        "by parity the halves are lopsided: {} {}",
+        low(&d3.held, false),
+        low(&d3.held, true)
+    );
+    let pairs = crate::tuning::tuner::design::Design::of3(
+        0,
+        12,
+        (4.0, 1024.0),
+        (1.0, 2.0),
+        (1.0, 2.0),
+        |x, y, z| Some(((x * 1e6) as u64, (y * 1e6) as u64, (z * 1e6) as u64)),
+    )
+    .in_pairs();
     assert_eq!(pairs.held.iter().filter(|&&h| h).count(), 6);
-    assert!((2..=4).contains(&low(&pairs.held, false)) && (2..=4).contains(&low(&pairs.held, true)), "{} {}", low(&pairs.held, false), low(&pairs.held, true));
+    assert!(
+        (2..=4).contains(&low(&pairs.held, false)) && (2..=4).contains(&low(&pairs.held, true)),
+        "{} {}",
+        low(&pairs.held, false),
+        low(&pairs.held, true)
+    );
     // A design keeps only its algorithm's shapes, each once, and holds out every other one; the
     // held-out half spans the same sizes and ratios as the fitted half.
     let d = products(120, (24, 96), (1.0, 2.0), |l, s| s > (l + 1) / 2);
     assert!(d.shapes.len() > 80 && d.shapes.len() == d.held.len());
-    assert!(d.shapes.iter().all(|&(l, s)| (24..=96).contains(&s) && l >= s && s > (l + 1) / 2));
-    assert!(d.shapes.iter().enumerate().all(|(i, a)| !d.shapes[..i].contains(a)));
+    assert!(d
+        .shapes
+        .iter()
+        .all(|&(l, s)| (24..=96).contains(&s) && l >= s && s > (l + 1) / 2));
+    assert!(d
+        .shapes
+        .iter()
+        .enumerate()
+        .all(|(i, a)| !d.shapes[..i].contains(a)));
     for half in [false, true] {
-        let of: Vec<(usize, usize)> = d.shapes.iter().zip(&d.held).filter(|(_, &h)| h == half).map(|(s, _)| *s).collect();
-        let (lo, hi) = (of.iter().map(|x| x.1).min().unwrap(), of.iter().map(|x| x.1).max().unwrap());
+        let of: Vec<(usize, usize)> = d
+            .shapes
+            .iter()
+            .zip(&d.held)
+            .filter(|(_, &h)| h == half)
+            .map(|(s, _)| *s)
+            .collect();
+        let (lo, hi) = (
+            of.iter().map(|x| x.1).min().unwrap(),
+            of.iter().map(|x| x.1).max().unwrap(),
+        );
         let ratios: Vec<f64> = of.iter().map(|&(l, s)| l as f64 / s as f64).collect();
-        assert!(of.len() * 2 + 1 >= d.shapes.len() && lo <= 30 && hi >= 85, "held {half}: {} shapes, s {lo}-{hi}", of.len());
-        assert!(ratios.iter().any(|&r| r < 1.15) && ratios.iter().any(|&r| r > 1.8), "held {half}");
+        assert!(
+            of.len() * 2 + 1 >= d.shapes.len() && lo <= 30 && hi >= 85,
+            "held {half}: {} shapes, s {lo}-{hi}",
+            of.len()
+        );
+        assert!(
+            ratios.iter().any(|&r| r < 1.15) && ratios.iter().any(|&r| r > 1.8),
+            "held {half}"
+        );
     }
     // Two passes 2% apart at every probe read 2% / √2 of noise each; equal passes read none.
     let a = [100.0, 2000.0, 3.0e6];
@@ -680,14 +1014,20 @@ fn test_fit_designs_cover_their_area() {
 #[test]
 fn test_synthetic_series_converge_and_agree() {
     use crate::tuning::tuner::synth::{x_of, Big, Den, Fact, Geo, Odd, Synth};
-    use crate::utils::series::{series_eval_dyn_at, Bbp, Engel, Hyper, Series, SeriesAlg, SeriesNode};
+    use crate::utils::series::{
+        series_eval_dyn_at, Bbp, Engel, Hyper, Series, SeriesAlg, SeriesNode,
+    };
     use crate::utils::utils::{buf_len, cmp_buf, sub_buf};
     fn check<C: Series>(what: &str, ctx: C, w: usize, t: u64) {
         let zeros = ctx.zeros();
         let len = w - zeros;
         let (a, b) = ctx.range(64 * w as u64);
         // The terms asked for, give or take the floor in the shift and the tail bound's slack.
-        assert!((b - a) * 2 >= t && b - a <= t + t / 4 + 3, "{what}: {} terms for {t}", b - a);
+        assert!(
+            (b - a) * 2 >= t && b - a <= t + t / 4 + 3,
+            "{what}: {} terms for {t}",
+            b - a
+        );
         let ok = <C::Dyn as SeriesNode>::eligible(&ctx.dyn_ctx(), a, b, len, zeros);
         assert!(ok.horner, "{what}");
         let mut tree = vec![0u64; len];
@@ -699,18 +1039,41 @@ fn test_synthetic_series_converge_and_agree() {
             }
             let mut out = vec![0u64; len];
             series_eval_dyn_at(&ctx, &mut out, alg);
-            let (hi, lo) = if cmp_buf(&out, &tree) == std::cmp::Ordering::Less { (&tree, &out) } else { (&out, &tree) };
+            let (hi, lo) = if cmp_buf(&out, &tree) == std::cmp::Ordering::Less {
+                (&tree, &out)
+            } else {
+                (&out, &tree)
+            };
             let mut d = hi.clone();
             sub_buf(&mut d, lo);
-            assert!(buf_len(&d) <= 1 && d[0] <= 2, "{what}: {alg:?} is {} units off", d[0]);
+            assert!(
+                buf_len(&d) <= 1 && d[0] <= 2,
+                "{what}: {alg:?} is {} units off",
+                d[0]
+            );
         }
     }
     fn hyper<S: crate::utils::series::HyperSeries + Synth>((w, t, xb): (usize, u64, u64)) {
-        let x = if xb == 0 { vec![1] } else { x_of(xb, 7 * xb + 1) };
+        let x = if xb == 0 {
+            vec![1]
+        } else {
+            x_of(xb, 7 * xb + 1)
+        };
         assert!(xb == 0 || crate::utils::series::bits(&x) == xb && x[0] & 1 == 1);
-        check(&format!("hyper {} w{w} t{t} x{xb}", S::name()), Hyper::<S>::new(&x, xb + S::decay(64 * w as u64, t)).unwrap(), w, t);
+        check(
+            &format!("hyper {} w{w} t{t} x{xb}", S::name()),
+            Hyper::<S>::new(&x, xb + S::decay(64 * w as u64, t)).unwrap(),
+            w,
+            t,
+        );
     }
-    for shape in [(12, 30, 200), (40, 400, 64), (40, 20, 2560), (30, 6, 0), (60, 900, 1000)] {
+    for shape in [
+        (12, 30, 200),
+        (40, 400, 64),
+        (40, 20, 2560),
+        (30, 6, 0),
+        (60, 900, 1000),
+    ] {
         hyper::<Geo<8>>(shape);
         hyper::<Geo<56>>(shape);
         hyper::<Fact>(shape);
@@ -720,10 +1083,30 @@ fn test_synthetic_series_converge_and_agree() {
         hyper::<Den<32>>(shape);
     }
     for (w, t) in [(12, 30), (40, 60), (60, 100)] {
-        check(&format!("engel fact w{w} t{t}"), Engel::<Fact>::new(Fact::decay(64 * w as u64, t)), w, t);
-        check(&format!("engel den32 w{w} t{t}"), Engel::<Den<32>>::new(<Den<32>>::decay(64 * w as u64, t)), w, t);
-        check(&format!("bbp odd w{w} t{t}"), Bbp::<Odd>::new(Odd::decay(64 * w as u64, t)), w, t);
-        check(&format!("bbp big40 w{w} t{t}"), Bbp::<Big<40>>::new(<Big<40>>::decay(64 * w as u64, t)), w, t);
+        check(
+            &format!("engel fact w{w} t{t}"),
+            Engel::<Fact>::new(Fact::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
+        check(
+            &format!("engel den32 w{w} t{t}"),
+            Engel::<Den<32>>::new(<Den<32>>::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
+        check(
+            &format!("bbp odd w{w} t{t}"),
+            Bbp::<Odd>::new(Odd::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
+        check(
+            &format!("bbp big40 w{w} t{t}"),
+            Bbp::<Big<40>>::new(<Big<40>>::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
     }
     // The members the pick network's family adds (`series_net`): a p of some size under its q,
     // whose bits come off the tail bound and go into the shift's aim, and terms of alternating
@@ -742,9 +1125,24 @@ fn test_synthetic_series_converge_and_agree() {
     for (w, t) in [(12, 30), (40, 60), (60, 100)] {
         type P8 = Num<Den<32>, 8>;
         type P40 = Num<Big<56>, 40>;
-        check(&format!("engel den32-p8 w{w} t{t}"), Engel::<P8>::new(P8::decay(64 * w as u64, t)), w, t);
-        check(&format!("bbp big56-p40 w{w} t{t}"), Bbp::<P40>::new(P40::decay(64 * w as u64, t)), w, t);
-        check(&format!("bbp odd-alt w{w} t{t}"), Bbp::<Alt<Odd>>::new(<Alt<Odd>>::decay(64 * w as u64, t)), w, t);
+        check(
+            &format!("engel den32-p8 w{w} t{t}"),
+            Engel::<P8>::new(P8::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
+        check(
+            &format!("bbp big56-p40 w{w} t{t}"),
+            Bbp::<P40>::new(P40::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
+        check(
+            &format!("bbp odd-alt w{w} t{t}"),
+            Bbp::<Alt<Odd>>::new(<Alt<Odd>>::decay(64 * w as u64, t)),
+            w,
+            t,
+        );
     }
 }
 
@@ -757,7 +1155,8 @@ fn test_synthetic_series_converge_and_agree() {
 #[test]
 fn test_table_rule_on_made_up_timings() {
     use crate::tuning::tuner::tables::{assemble, row, rows_at, Cell, Row, SHARE};
-    let cell = |size: u32, ns: &[(u32, f64)], decide: f64| Cell::one(size, ns.to_vec(), Some(decide));
+    let cell =
+        |size: u32, ns: &[(u32, f64)], decide: f64| Cell::one(size, ns.to_vec(), Some(decide));
     // A decision of 50 ns. Algorithm 0 is the faster to 4 terms, 1 from 6; at 5 they are within
     // 2% of each other. The call passes 1000 ns (20 decisions) at 9.
     let cells = vec![
@@ -771,12 +1170,24 @@ fn test_table_rule_on_made_up_timings() {
         cell(12, &[(0, 1500.0), (1, 1300.0)], 50.0),
     ];
     assert_eq!(SHARE, 0.05);
-    assert_eq!(row(&cells, Some(9), 0.03, SHARE), [(1, 0), (6, 1), (9, 9)], "0 holds at 5 within the tie band, and 9 is the equations'");
-    assert_eq!(row(&cells, Some(9), 0.0, SHARE), [(1, 0), (5, 1), (9, 9)], "with no tie band the faster at 5 takes it");
+    assert_eq!(
+        row(&cells, Some(9), 0.03, SHARE),
+        [(1, 0), (6, 1), (9, 9)],
+        "0 holds at 5 within the tie band, and 9 is the equations'"
+    );
+    assert_eq!(
+        row(&cells, Some(9), 0.0, SHARE),
+        [(1, 0), (5, 1), (9, 9)],
+        "with no tie band the faster at 5 takes it"
+    );
     // At a share of 10% the call only has to pass 500 ns, which the cell at 5 misses by a hair
     // (500 is the fastest there, and 50 / 500 is the share exactly: within it).
     assert_eq!(row(&cells, Some(9), 0.03, 0.10), [(1, 0), (5, 9)]);
-    assert_eq!(row(&cells, Some(9), 0.03, 0.60), [(1, 9)], "a decision under the share from the first index: the row is the equations'");
+    assert_eq!(
+        row(&cells, Some(9), 0.03, 0.60),
+        [(1, 9)],
+        "a decision under the share from the first index: the row is the equations'"
+    );
     // A table with no equations (it decides at every size) reads every cell.
     assert_eq!(row(&cells, None, 0.03, SHARE), [(1, 0), (6, 1)]);
     // A pick that lasts one cell between two of another is dropped.
@@ -788,7 +1199,10 @@ fn test_table_rule_on_made_up_timings() {
     ];
     assert_eq!(row(&blip, Some(9), 0.03, SHARE), [(1, 0)]);
     // An index nothing can run at, or with no decision to read, never ends a row on its own.
-    let bare = vec![Cell::one(1, vec![(0, 10.0)], None), Cell::one(2, vec![(0, 1e6)], None)];
+    let bare = vec![
+        Cell::one(1, vec![(0, 10.0)], None),
+        Cell::one(2, vec![(0, 1e6)], None),
+    ];
     assert_eq!(row(&bare, Some(9), 0.03, SHARE), [(1, 0)]);
     assert!(!bare[1].past(SHARE) && cells[6].past(SHARE) && !cells[5].past(SHARE));
     // A cell's pick and its cost, the time under it over the fastest algorithm's: 1 where one
@@ -801,48 +1215,141 @@ fn test_table_rule_on_made_up_timings() {
     // 1 is at 1.5 and 1.0. The decision's share is the largest among them, so the index is the
     // equations' only when it is within the share of every call.
     use crate::tuning::tuner::tables::Timed;
-    let call = |ns: &[(u32, f64)], decide: f64| Timed { ns: ns.to_vec(), decide: Some(decide), note: Vec::new() };
-    let two = Cell { size: 3, of: vec![call(&[(0, 100.0), (1, 150.0)], 50.0), call(&[(0, 240.0), (1, 200.0)], 50.0)], least: 1.0 };
+    let call = |ns: &[(u32, f64)], decide: f64| Timed {
+        ns: ns.to_vec(),
+        decide: Some(decide),
+        note: Vec::new(),
+    };
+    let two = Cell {
+        size: 3,
+        of: vec![
+            call(&[(0, 100.0), (1, 150.0)], 50.0),
+            call(&[(0, 240.0), (1, 200.0)], 50.0),
+        ],
+        least: 1.0,
+    };
     assert_eq!(two.fastest().map(|f| f.0), Some(0));
-    assert!((two.cost(0).unwrap() - 1.1).abs() < 1e-12 && (two.cost(1).unwrap() - 1.25).abs() < 1e-12);
+    assert!(
+        (two.cost(0).unwrap() - 1.1).abs() < 1e-12 && (two.cost(1).unwrap() - 1.25).abs() < 1e-12
+    );
     assert_eq!(two.share(), Some(0.5));
-    assert!(!two.past(0.3) && two.past(0.5), "the first call's decision is half of it, the second's a quarter");
+    assert!(
+        !two.past(0.3) && two.past(0.5),
+        "the first call's decision is half of it, the second's a quarter"
+    );
     // A pick one of the calls can't run leaves that call to the equations: their pick taken as
     // its fastest, and the decision paid. Here 1 still costs least (1.0 and 1.1 against 1.67
     // and 1.0).
-    let part = Cell { size: 3, of: vec![call(&[(0, 100.0), (1, 60.0)], 10.0), call(&[(0, 100.0)], 10.0)], least: 1.0 };
+    let part = Cell {
+        size: 3,
+        of: vec![
+            call(&[(0, 100.0), (1, 60.0)], 10.0),
+            call(&[(0, 100.0)], 10.0),
+        ],
+        least: 1.0,
+    };
     assert_eq!(part.fastest().map(|f| f.0), Some(1));
-    assert!((part.cost(1).unwrap() - 1.05).abs() < 1e-12 && (part.cost(0).unwrap() - (100.0 / 60.0 + 1.0) / 2.0).abs() < 1e-12);
-    assert!(!Cell::one(1, vec![(0, 10.0)], None).bare() && Cell { size: 1, of: Vec::new(), least: 1.0 }.bare() && Cell::one(1, Vec::new(), Some(5.0)).bare());
+    assert!(
+        (part.cost(1).unwrap() - 1.05).abs() < 1e-12
+            && (part.cost(0).unwrap() - (100.0 / 60.0 + 1.0) / 2.0).abs() < 1e-12
+    );
+    assert!(
+        !Cell::one(1, vec![(0, 10.0)], None).bare()
+            && Cell {
+                size: 1,
+                of: Vec::new(),
+                least: 1.0
+            }
+            .bare()
+            && Cell::one(1, Vec::new(), Some(5.0)).bare()
+    );
     // Reading the equations is a pick of an index too, at its own cost: the decision paid on
     // every call. With one call the fastest algorithm always costs less (1 against 1 + its
     // share). Where an index stands for calls that no one algorithm serves, it costs least:
     // here either algorithm is 3x off for one call (a cost of 2), and the decision is a fifth
     // of each (1.2), so the index is the equations', and the row goes on to the next.
-    let split = |size: u32| Cell { size, of: vec![call(&[(0, 100.0), (1, 300.0)], 20.0), call(&[(0, 300.0), (1, 100.0)], 20.0)], least: 1.0 };
-    assert!((split(1).read().unwrap() - 1.2).abs() < 1e-12 && (split(1).cost(0).unwrap() - 2.0).abs() < 1e-12);
+    let split = |size: u32| Cell {
+        size,
+        of: vec![
+            call(&[(0, 100.0), (1, 300.0)], 20.0),
+            call(&[(0, 300.0), (1, 100.0)], 20.0),
+        ],
+        least: 1.0,
+    };
+    assert!(
+        (split(1).read().unwrap() - 1.2).abs() < 1e-12
+            && (split(1).cost(0).unwrap() - 2.0).abs() < 1e-12
+    );
     assert_eq!(cells[0].read(), Some(1.5));
-    let mixed = vec![cell(1, &[(0, 100.0), (1, 180.0)], 50.0), split(2), split(3), cell(4, &[(0, 400.0), (1, 300.0)], 50.0), cell(40, &[(0, 4000.0), (1, 3000.0)], 50.0)];
-    assert_eq!(row(&mixed, Some(9), 0.03, SHARE), [(1, 0), (2, 9), (4, 1), (40, 9)]);
+    let mixed = vec![
+        cell(1, &[(0, 100.0), (1, 180.0)], 50.0),
+        split(2),
+        split(3),
+        cell(4, &[(0, 400.0), (1, 300.0)], 50.0),
+        cell(40, &[(0, 4000.0), (1, 3000.0)], 50.0),
+    ];
+    assert_eq!(
+        row(&mixed, Some(9), 0.03, SHARE),
+        [(1, 0), (2, 9), (4, 1), (40, 9)]
+    );
     // Such a row doesn't end at its first index, though it may start as the equations'.
-    let starts = Row { key: 0, sizes: vec![2, 3, 4], points: row(&mixed[1..4], Some(9), 0.03, SHARE), cells: mixed[1..4].to_vec() };
+    let starts = Row {
+        key: 0,
+        sizes: vec![2, 3, 4],
+        points: row(&mixed[1..4], Some(9), 0.03, SHARE),
+        cells: mixed[1..4].to_vec(),
+    };
     assert_eq!(starts.points, [(2, 9), (4, 1)]);
     assert!(!starts.all_equations(Some(9)));
-    let ends = Row { key: 0, sizes: vec![40], points: row(&mixed[4..], Some(9), 0.03, SHARE), cells: mixed[4..].to_vec() };
+    let ends = Row {
+        key: 0,
+        sizes: vec![40],
+        points: row(&mixed[4..], Some(9), 0.03, SHARE),
+        cells: mixed[4..].to_vec(),
+    };
     assert!(ends.points == [(40, 9)] && ends.all_equations(Some(9)));
     // A step of a coarse grid stands for calls shorter than the one timed: the rule is read at
     // the shortest. At 12 terms timed for a step from 10, the call that counts is 10 / 12 of it.
-    let step = Cell { least: 10.0 / 12.0, ..cell(10, &[(0, 1100.0)], 50.0) };
-    assert!(cell(10, &[(0, 1100.0)], 50.0).past(SHARE) && !step.past(SHARE) && (step.share().unwrap() - 50.0 / (1100.0 * 10.0 / 12.0)).abs() < 1e-12);
+    let step = Cell {
+        least: 10.0 / 12.0,
+        ..cell(10, &[(0, 1100.0)], 50.0)
+    };
+    assert!(
+        cell(10, &[(0, 1100.0)], 50.0).past(SHARE)
+            && !step.past(SHARE)
+            && (step.share().unwrap() - 50.0 / (1100.0 * 10.0 / 12.0)).abs() < 1e-12
+    );
     // Rows into a table: a row that repeats the one before it is left out where the keys are of
     // one family, and the same rows at a larger share are a smaller table.
-    let rows: Vec<Row> = [16u32, 17, 32].iter().map(|&key| Row { key, sizes: vec![1, 2, 4, 5, 6, 8, 9, 12], points: row(&cells, Some(9), 0.03, SHARE), cells: cells.clone() }).collect();
+    let rows: Vec<Row> = [16u32, 17, 32]
+        .iter()
+        .map(|&key| Row {
+            key,
+            sizes: vec![1, 2, 4, 5, 6, 8, 9, 12],
+            points: row(&cells, Some(9), 0.03, SHARE),
+            cells: cells.clone(),
+        })
+        .collect();
     let family = |a: u32, b: u32| a / 16 == b / 16;
-    assert_eq!(assemble(&rows, family), [16, 1, 0, 16, 6, 1, 16, 9, 9, 32, 1, 0, 32, 6, 1, 32, 9, 9]);
-    assert_eq!(assemble(&rows_at(&rows, Some(9), 0.03, 0.10), family), [16, 1, 0, 16, 5, 9, 32, 1, 0, 32, 5, 9]);
+    assert_eq!(
+        assemble(&rows, family),
+        [16, 1, 0, 16, 6, 1, 16, 9, 9, 32, 1, 0, 32, 6, 1, 32, 9, 9]
+    );
+    assert_eq!(
+        assemble(&rows_at(&rows, Some(9), 0.03, 0.10), family),
+        [16, 1, 0, 16, 5, 9, 32, 1, 0, 32, 5, 9]
+    );
     // A row whose grid ended inside the table hands what is past the grid to the equations.
-    let short = vec![Row { key: 1, sizes: vec![1, 2], points: vec![], cells: cells[..2].to_vec() }];
-    assert_eq!(assemble(&rows_at(&short, Some(9), 0.03, SHARE), family), [1, 1, 0, 1, 3, 9]);
+    let short = vec![Row {
+        key: 1,
+        sizes: vec![1, 2],
+        points: vec![],
+        cells: cells[..2].to_vec(),
+    }];
+    assert_eq!(
+        assemble(&rows_at(&short, Some(9), 0.03, SHARE), family),
+        [1, 1, 0, 1, 3, 9]
+    );
 }
 
 // The rule is system-wide: the schema's table knobs are exactly the tables of the dispatchers
@@ -853,15 +1360,32 @@ fn test_table_rule_on_made_up_timings() {
 fn test_every_table_is_a_dispatchers() {
     use crate::tuning::tuner::dispatch::TABLES;
     let flat = resolve::flat(tuning::schema());
-    let tables: Vec<&str> = flat.iter().filter(|f| f.knob.kind == Kind::Table).map(|f| f.path.as_str()).collect();
+    let tables: Vec<&str> = flat
+        .iter()
+        .filter(|f| f.knob.kind == Kind::Table)
+        .map(|f| f.path.as_str())
+        .collect();
     let mut listed: Vec<&str> = TABLES.iter().map(|t| t.1).collect();
     listed.sort_unstable();
     let mut found = tables.clone();
     found.sort_unstable();
-    assert_eq!(found, listed, "a table knob and a dispatcher's table are the same thing");
+    assert_eq!(
+        found, listed,
+        "a table knob and a dispatcher's table are the same thing"
+    );
     for f in &flat {
-        assert_eq!(matches!(f.knob.ty, Ty::Table { .. }), f.knob.kind == Kind::Table, "{}", f.path);
-        assert_eq!(matches!(f.knob.ty, Ty::Net { .. }), f.knob.kind == Kind::Net, "{}", f.path);
+        assert_eq!(
+            matches!(f.knob.ty, Ty::Table { .. }),
+            f.knob.kind == Kind::Table,
+            "{}",
+            f.path
+        );
+        assert_eq!(
+            matches!(f.knob.ty, Ty::Net { .. }),
+            f.knob.kind == Kind::Net,
+            "{}",
+            f.path
+        );
     }
 }
 
@@ -881,10 +1405,21 @@ fn test_series_table_cells_are_of_their_class() {
         for (len, n) in [(1usize, 1u64), (20, 30), (300, 5)] {
             let mut probes = Vec::new();
             let plan = member_cell(member, len, n, &mut probes);
-            assert_eq!(plan.is_some(), !(width < 2 && rc == 1), "member {member} at {len} limbs, {n} terms");
+            assert_eq!(
+                plan.is_some(),
+                !(width < 2 && rc == 1),
+                "member {member} at {len} limbs, {n} terms"
+            );
             let Some(plan) = plan else { continue };
-            assert!(plan.decide && !plan.harness && plan.picks.contains(&2) && plan.picks.contains(&0), "member {member}: {plan:?}");
-            assert_eq!(plan.picks.contains(&1), width >= 5, "member {member}: rect needs an x of two limbs");
+            assert!(
+                plan.decide && !plan.harness && plan.picks.contains(&2) && plan.picks.contains(&0),
+                "member {member}: {plan:?}"
+            );
+            assert_eq!(
+                plan.picks.contains(&1),
+                width >= 5,
+                "member {member}: rect needs an x of two limbs"
+            );
             assert_eq!(probes.len(), plan.picks.len() + 1);
             // Its series' numbers and two ratios are kept with it, for the dump.
             assert_eq!(plan.note.len(), 15);
@@ -914,13 +1449,22 @@ fn test_fastest_cores_from_ratings() {
     assert_eq!(fastest_of(&[]), None);
     assert_eq!(fastest_of(&rate(&[3_600_000; 8])), None, "a uniform CPU");
     // A hybrid Intel CPU: eight performance threads, two of them favored, and four efficiency cores.
-    let intel = rate(&[5_300_000, 5_300_000, 5_100_000, 5_100_000, 5_100_000, 5_100_000, 5_100_000, 5_100_000, 3_900_000, 3_900_000, 3_900_000, 3_900_000]);
+    let intel = rate(&[
+        5_300_000, 5_300_000, 5_100_000, 5_100_000, 5_100_000, 5_100_000, 5_100_000, 5_100_000,
+        3_900_000, 3_900_000, 3_900_000, 3_900_000,
+    ]);
     assert_eq!(fastest_of(&intel), Some((0..8).collect()));
     // ARM capacities: one prime core, three big, four little.
-    assert_eq!(fastest_of(&rate(&[250, 250, 250, 250, 800, 800, 800, 1024])), Some(vec![7]));
+    assert_eq!(
+        fastest_of(&rate(&[250, 250, 250, 250, 800, 800, 800, 1024])),
+        Some(vec![7])
+    );
     assert_eq!(fastest_of(&rate(&[1024, 1024, 512, 512])), Some(vec![0, 1]));
     // Ratings a few percent apart are one kind of core.
-    assert_eq!(fastest_of(&rate(&[4_000_000, 3_900_000, 3_800_000, 3_700_000])), None);
+    assert_eq!(
+        fastest_of(&rate(&[4_000_000, 3_900_000, 3_800_000, 3_700_000])),
+        None
+    );
 }
 
 // The end-to-end gate's verdict, on made-up rounds (ln of time after over time before): values
@@ -931,38 +1475,77 @@ fn test_fastest_cores_from_ratings() {
 #[test]
 fn test_check_gate_verdicts() {
     use crate::tuning::tuner::check::{exact, in_gate, verdict, Rounds};
-    let item = |name: &str, logs: &[f64], same: bool| Rounds { section: "mul", name: name.to_string(), logs: logs.to_vec(), same };
+    let item = |name: &str, logs: &[f64], same: bool| Rounds {
+        section: "mul",
+        name: name.to_string(),
+        logs: logs.to_vec(),
+        same,
+    };
     let noise = [0.004, -0.003, 0.001, -0.002, 0.0, 0.002, -0.002];
-    let unchanged = vec![item("mul_dyn 30x30", &noise, true), item("sqr_dyn 60", &noise.map(|x| -x), true)];
+    let unchanged = vec![
+        item("mul_dyn 30x30", &noise, true),
+        item("sqr_dyn 60", &noise.map(|x| -x), true),
+    ];
     for eps in [0.0, 0.005, 0.03] {
         let v = verdict(&unchanged, eps);
-        assert!(!v.dropped && v.slower.is_empty() && v.differ.is_empty(), "eps {eps}: {v:?}");
+        assert!(
+            !v.dropped && v.slower.is_empty() && v.differ.is_empty(),
+            "eps {eps}: {v:?}"
+        );
     }
 
     // 5% slower on every round.
     let slow = [0.050, 0.047, 0.052, 0.049, 0.051];
     let v = verdict(&[item("mul_dyn 30x30", &slow, true)], 0.01);
-    assert!(v.dropped && v.slower.len() == 1 && (v.all.ratio - 1.051).abs() < 0.002 && v.all.lo > 1.04, "{v:?}");
-    assert!(!verdict(&[item("mul_dyn 30x30", &slow, true)], 0.10).dropped, "inside a 10% tie band");
+    assert!(
+        v.dropped && v.slower.len() == 1 && (v.all.ratio - 1.051).abs() < 0.002 && v.all.lo > 1.04,
+        "{v:?}"
+    );
+    assert!(
+        !verdict(&[item("mul_dyn 30x30", &slow, true)], 0.10).dropped,
+        "inside a 10% tie band"
+    );
     // Slower on average, but the rounds disagree too much to say so.
     let noisy = [0.20, -0.15, 0.18, -0.12, 0.10];
     let v = verdict(&[item("mul_dyn 30x30", &noisy, true)], 0.01);
     assert!(v.all.ratio > 1.01 && v.all.lo < 1.0 && !v.dropped, "{v:?}");
     // One item 5% slower among nine unchanged: the mean stays inside the band.
-    let mut mixed: Vec<Rounds> = (0..9).map(|i| item(&format!("sqr_dyn {i}"), &noise[..5], true)).collect();
+    let mut mixed: Vec<Rounds> = (0..9)
+        .map(|i| item(&format!("sqr_dyn {i}"), &noise[..5], true))
+        .collect();
     mixed.push(item("mul_dyn 400x400", &slow, true));
     let v = verdict(&mixed, 0.01);
-    assert!(!v.dropped && v.slower.len() == 1 && v.slower[0].name == "mul_dyn 400x400", "{v:?}");
+    assert!(
+        !v.dropped && v.slower.len() == 1 && v.slower[0].name == "mul_dyn 400x400",
+        "{v:?}"
+    );
 
     // An exact output that differs is a correctness failure, whatever the times say; an entry
     // specified only to within its error may differ with the algorithm chosen.
     let v = verdict(&[item("div_rem_dyn 200/100", &noise, false)], 0.03);
     assert!(v.dropped && v.differ == ["div_rem_dyn 200/100"], "{v:?}");
     assert!(!verdict(&[item("hi_mul_dyn 300", &noise, false)], 0.03).dropped);
-    for name in ["mul_dyn 30x30", "mul_static<2048> 64x64", "sqr_dyn 60", "sqr_static<8192> 60", "sqr_mod_bnm1_dyn 300", "div_dyn 120/60", "div_rem_static<2048> 200/100"] {
+    for name in [
+        "mul_dyn 30x30",
+        "mul_static<2048> 64x64",
+        "sqr_dyn 60",
+        "sqr_static<8192> 60",
+        "sqr_mod_bnm1_dyn 300",
+        "div_dyn 120/60",
+        "div_rem_static<2048> 200/100",
+    ] {
         assert!(exact(name), "{name}");
     }
-    for name in ["hi_mul_dyn 30", "hi_sqr_dyn 30", "mid_mul_dyn 100", "rcp_dyn 100", "sqrt_dyn 16", "sqrt_only_dyn 16", "exp_dyn 8", "ln2_static<1100> 1030"] {
+    for name in [
+        "hi_mul_dyn 30",
+        "hi_sqr_dyn 30",
+        "mid_mul_dyn 100",
+        "rcp_dyn 100",
+        "sqrt_dyn 16",
+        "sqrt_only_dyn 16",
+        "exp_dyn 8",
+        "ln2_static<1100> 1030",
+    ] {
         assert!(!exact(name), "{name}");
     }
     assert!(verdict(&[], 0.01).items == 0 && !verdict(&[], 0.01).dropped);
@@ -974,17 +1557,37 @@ fn test_check_gate_verdicts() {
     }
     // The NTT's tuning is under mul, so its gate holds every item, its own among them; its own
     // items call the NTT's entries, which no other section's knob reaches.
-    for sec in ["ntt", "mul", "batch", "div", "divgrid", "sqrt", "series", "consts", "trans"] {
-        assert!(in_gate(s, "ntt", sec), "everything is built on the NTT's tuning: {sec}");
+    for sec in [
+        "ntt", "mul", "batch", "div", "divgrid", "sqrt", "series", "consts", "trans",
+    ] {
+        assert!(
+            in_gate(s, "ntt", sec),
+            "everything is built on the NTT's tuning: {sec}"
+        );
     }
     assert!(!in_gate(s, "mul", "ntt") && !in_gate(s, "batch", "ntt"));
-    assert!(in_gate(s, "div", "divgrid") && in_gate(s, "div", "sqrt") && in_gate(s, "div", "trans") && !in_gate(s, "div", "mul"));
-    assert!(in_gate(s, "bin_split", "series") && in_gate(s, "bin_split", "consts") && in_gate(s, "bin_split", "trans") && !in_gate(s, "bin_split", "sqrt"));
+    assert!(
+        in_gate(s, "div", "divgrid")
+            && in_gate(s, "div", "sqrt")
+            && in_gate(s, "div", "trans")
+            && !in_gate(s, "div", "mul")
+    );
+    assert!(
+        in_gate(s, "bin_split", "series")
+            && in_gate(s, "bin_split", "consts")
+            && in_gate(s, "bin_split", "trans")
+            && !in_gate(s, "bin_split", "sqrt")
+    );
     assert!(in_gate(s, "ln", "trans") && !in_gate(s, "ln", "consts") && !in_gate(s, "ln", "sqrt"));
     // The series' own items are series evaluations, which no transcendental knob reaches; the
     // series section's gate holds them and everything built on it.
     assert!(!in_gate(s, "ln", "series") && !in_gate(s, "exp", "series"));
-    assert!(in_gate(s, "series", "series") && in_gate(s, "series", "trans") && in_gate(s, "series", "consts") && !in_gate(s, "series", "sqrt"));
+    assert!(
+        in_gate(s, "series", "series")
+            && in_gate(s, "series", "trans")
+            && in_gate(s, "series", "consts")
+            && !in_gate(s, "series", "sqrt")
+    );
     // Every registered tuner section must hit at least one gate workload (including standalone NN
     // sections like `batch_pick`, `div_pick`, `rect_len`, and `fft`).
     for sec in crate::tuning::tuner::sections::sections() {
@@ -992,7 +1595,11 @@ fn test_check_gate_verdicts() {
             .iter()
             .filter(|(item_sec, _)| in_gate(s, sec.name, item_sec))
             .count();
-        assert!(hits > 0, "tuner section `{}` has 0 gate workloads", sec.name);
+        assert!(
+            hits > 0,
+            "tuner section `{}` has 0 gate workloads",
+            sec.name
+        );
     }
     assert!(in_gate(s, "fft", "fft") && in_gate(s, "fft", "mul") && !in_gate(s, "mul", "fft"));
 }
@@ -1010,35 +1617,66 @@ fn test_meta_features_validation() {
     let matching = file::parse("[meta]\nformat = 1\nfeatures = \"gpu,verify-120\"\n").unwrap();
     assert!(resolve::layer_features_ok(&matching, "gpu,verify-120").is_ok());
     let err = resolve::layer_features_ok(&matching, "cpu,exact").unwrap_err();
-    assert!(err.contains("gpu,verify-120") && err.contains("cpu,exact"), "{err}");
+    assert!(
+        err.contains("gpu,verify-120") && err.contains("cpu,exact"),
+        "{err}"
+    );
 }
 
 #[cfg(feature = "tune")]
 #[test]
 fn test_tuner_output_resolves() {
     use crate::tuning::tuner::out::{merge_into, section, Tuned};
-    let path = std::env::temp_dir().join(format!("bigbits-tuning-test-{}.toml", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("bigbits-tuning-test-{}.toml", std::process::id()));
     let _ = std::fs::remove_file(&path);
     // The values the file will be resolved over (the defaults), which its upstream hash records.
-    let target = Target { arch: std::env::consts::ARCH, os: std::env::consts::OS };
-    let values = resolve::resolve(tuning::schema(), &[], &target).unwrap().values;
+    let target = Target {
+        arch: std::env::consts::ARCH,
+        os: std::env::consts::OS,
+    };
+    let values = resolve::resolve(tuning::schema(), &[], &target)
+        .unwrap()
+        .values;
     let mul = tuning::schema().iter().find(|s| s.name == "mul").unwrap();
-    let tuned = vec![Tuned { key: "karatsuba_sqr", value: Value::Int(68), evidence: "sweep: test".into() }];
+    let tuned = vec![Tuned {
+        key: "karatsuba_sqr",
+        value: Value::Int(68),
+        evidence: "sweep: test".into(),
+    }];
     merge_into(&path, section(mul, &tuned, "quick", &values), 8).unwrap();
     let f = file::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!(f.sections[0].name, "meta");
-    let r = resolve::resolve(tuning::schema(), &[Layer { name: "test", file: &f }], &target).unwrap();
+    let r = resolve::resolve(
+        tuning::schema(),
+        &[Layer {
+            name: "test",
+            file: &f,
+        }],
+        &target,
+    )
+    .unwrap();
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     let i = tuning::index("mul.karatsuba_sqr").unwrap();
     assert_eq!(r.values[i], Value::Int(68));
-    assert_eq!(f.section("mul").unwrap().get("karatsuba_sqr").unwrap().comment.as_deref(), Some("sweep: test"));
+    assert_eq!(
+        f.section("mul")
+            .unwrap()
+            .get("karatsuba_sqr")
+            .unwrap()
+            .comment
+            .as_deref(),
+        Some("sweep: test")
+    );
 }
 
 #[cfg(feature = "tune")]
 #[test]
 fn test_net_trainer_learns_repeats_and_folds() {
-    use crate::tuning::tuner::net::{copy, council, picks, split, Mlp, Rng, Samples, COUNCIL, HIDDEN};
+    use crate::tuning::tuner::net::{
+        copy, council, picks, split, Mlp, Rng, Samples, COUNCIL, HIDDEN,
+    };
     // Algorithm 0 is the faster where the first input is the greater, by half again; a third
     // input never varies.
     let mut rng = Rng::new(7);
@@ -1048,13 +1686,24 @@ fn test_net_trainer_learns_repeats_and_folds() {
     for _ in 0..120 {
         let (a, b) = (8.0 * unit(), 8.0 * unit());
         truth.push((a < b) as usize);
-        s.push_times(&[a, b, 5.0], if a >= b { &[100.0, 150.0] } else { &[150.0, 100.0] });
+        s.push_times(
+            &[a, b, 5.0],
+            if a >= b {
+                &[100.0, 150.0]
+            } else {
+                &[150.0, 100.0]
+            },
+        );
     }
     let net = Mlp::train(&s, 3);
     // The same samples and seed: the same weights.
     assert_eq!(net.weights(4), Mlp::train(&s, 3).weights(4));
     let z = net.logits(&s.x);
-    let right = picks(&z, &s.can, 2).iter().zip(&truth).filter(|(a, b)| a == b).count();
+    let right = picks(&z, &s.can, 2)
+        .iter()
+        .zip(&truth)
+        .filter(|(a, b)| a == b)
+        .count();
     assert!(right >= 112, "{right} of 120");
     // The input that never varied has no weight ...
     assert_eq!(net.flat, vec![2]);
@@ -1066,12 +1715,20 @@ fn test_net_trainer_learns_repeats_and_folds() {
     let (w1, rest) = w.split_at(3 * HIDDEN);
     let (b1, rest) = rest.split_at(HIDDEN);
     let (w2, b2) = rest.split_at(4 * HIDDEN);
-    assert!((0..HIDDEN).all(|h| w2[4 * h + 2] == 0.0 && w2[4 * h + 3] == 0.0) && b2[2..] == [0.0, 0.0]);
+    assert!(
+        (0..HIDDEN).all(|h| w2[4 * h + 2] == 0.0 && w2[4 * h + 3] == 0.0) && b2[2..] == [0.0, 0.0]
+    );
     for (x, z) in s.x.chunks(3).zip(z.chunks(2)).take(20) {
-        let hid: Vec<f32> = (0..HIDDEN).map(|h| (b1[h] + (0..3).map(|i| w1[i * HIDDEN + h] * x[i]).sum::<f32>()).max(0.0)).collect();
+        let hid: Vec<f32> = (0..HIDDEN)
+            .map(|h| (b1[h] + (0..3).map(|i| w1[i * HIDDEN + h] * x[i]).sum::<f32>()).max(0.0))
+            .collect();
         for k in 0..2 {
             let out = b2[k] + (0..HIDDEN).map(|h| w2[4 * h + k] * hid[h]).sum::<f32>();
-            assert!((out - z[k]).abs() <= 2e-3 * (1.0 + z[k].abs()), "{out} against {}", z[k]);
+            assert!(
+                (out - z[k]).abs() <= 2e-3 * (1.0 + z[k].abs()),
+                "{out} against {}",
+                z[k]
+            );
         }
     }
     // The run-time kernel on those weights gives the trainer's logits and its picks.
@@ -1079,10 +1736,18 @@ fn test_net_trainer_learns_repeats_and_folds() {
         let x: [f32; 3] = x.try_into().unwrap();
         let out = crate::utils::net::logits::<3, HIDDEN, 4>(&w, &x);
         for k in 0..2 {
-            assert!((out[k] - z[k]).abs() <= 2e-3 * (1.0 + z[k].abs()), "{} against {}", out[k], z[k]);
+            assert!(
+                (out[k] - z[k]).abs() <= 2e-3 * (1.0 + z[k].abs()),
+                "{} against {}",
+                out[k],
+                z[k]
+            );
         }
         if (z[0] - z[1]).abs() > 1e-2 {
-            assert_eq!(crate::utils::net::pick::<3, HIDDEN, 4, 2>(&w, &x, [true, true]), (z[1] > z[0]) as usize);
+            assert_eq!(
+                crate::utils::net::pick::<3, HIDDEN, 4, 2>(&w, &x, [true, true]),
+                (z[1] > z[0]) as usize
+            );
         }
     }
     // An algorithm that can't run is never the pick.
@@ -1093,7 +1758,10 @@ fn test_net_trainer_learns_repeats_and_folds() {
     assert_ne!(members[0].weights(4), members[1].weights(4));
     let (far, can) = ([7.0f32, 1.0, 5.0, 1.0, 7.0, 5.0], [true; 4]);
     assert_eq!(split(&members, &far, &can), vec![false, false]);
-    assert_eq!(picks(&copy(&members, &s.x, &s.can, 100).logits(&far), &can, 2), vec![0, 1]);
+    assert_eq!(
+        picks(&copy(&members, &s.x, &s.can, 100).logits(&far), &can, 2),
+        vec![0, 1]
+    );
 }
 
 // --- The file format ---
@@ -1111,18 +1779,29 @@ fn test_file_parses_the_format() {
     assert_eq!(meta.get("cpu").unwrap().value, Raw::Str("Apple M1".into()));
     let s = f.section("sqrt").unwrap();
     assert_eq!(s.get("scale").unwrap().value, Raw::Float(0.41));
-    assert_eq!(s.get("scale").unwrap().comment.as_deref(), Some("fit: 9 shapes"));
+    assert_eq!(
+        s.get("scale").unwrap().comment.as_deref(),
+        Some("fit: 9 shapes")
+    );
     assert_eq!(s.get("big").unwrap().value, Raw::Int(1_000_000));
     assert_eq!(s.get("neg").unwrap().value, Raw::Int(-3));
     assert_eq!(s.get("ext").unwrap().value, Raw::Float(f64::INFINITY));
     assert_eq!(s.get("flag").unwrap().value, Raw::Bool(true));
     assert_eq!(s.get("exp").unwrap().value, Raw::Float(1.5e-3));
     let stage = s.get("stage").unwrap();
-    assert_eq!(stage.value, Raw::Array(vec![Num::Int(1), Num::Int(0), Num::Int(12), Num::Int(1)]));
+    assert_eq!(
+        stage.value,
+        Raw::Array(vec![Num::Int(1), Num::Int(0), Num::Int(12), Num::Int(1)])
+    );
     assert_eq!(stage.comment.as_deref(), Some("derived (table)"));
     assert_eq!(
         s.get("steps").unwrap().value,
-        Raw::Array(vec![Num::Int(1), Num::Int(5), Num::Int(8), Num::Float(10.5)])
+        Raw::Array(vec![
+            Num::Int(1),
+            Num::Int(5),
+            Num::Int(8),
+            Num::Float(10.5)
+        ])
     );
 }
 
@@ -1143,7 +1822,10 @@ fn test_file_round_trips() {
     // Floats keep their type and exact value; integral floats keep a decimal point.
     for v in [52.0, 0.1, 1e300, 5e-324, f64::INFINITY, 0.30000000000000004] {
         let t = file::float_text(v);
-        assert_eq!(file::parse(&format!("[s]\nk = {t}\n")).unwrap().sections[0].entries[0].value, Raw::Float(v));
+        assert_eq!(
+            file::parse(&format!("[s]\nk = {t}\n")).unwrap().sections[0].entries[0].value,
+            Raw::Float(v)
+        );
     }
 }
 
@@ -1154,24 +1836,31 @@ fn test_file_merge_replaces_whole_sections() {
     a.merge(&b);
     let names: Vec<&str> = a.sections.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["meta", "mul", "div", "sqrt"]);
-    assert_eq!(a.section("mul").unwrap().entries.len(), 1, "y goes with the old section");
-    assert_eq!(a.section("mul").unwrap().get("x").unwrap().value, Raw::Int(5));
+    assert_eq!(
+        a.section("mul").unwrap().entries.len(),
+        1,
+        "y goes with the old section"
+    );
+    assert_eq!(
+        a.section("mul").unwrap().get("x").unwrap().value,
+        Raw::Int(5)
+    );
 }
 
 #[test]
 fn test_file_rejects_what_the_format_excludes() {
     for bad in [
-        "k = 1\n",                       // before any section
-        "[a]\nk = [1, [2]]\n",           // nested array
-        "[a]\nk = [1, 2\n",              // unterminated array
-        "[a]\nk = 1.\n",                 // TOML needs digits after the point
-        "[a]\nk = \"a\\\"b\"\n",         // escapes
-        "[a]\nk = 1\nk = 2\n",           // duplicate key
-        "[a]\n[a]\n",                    // duplicate section
-        "[a b]\n",                       // bad header
-        "[a]\nk = {x = 1}\n",            // inline table
+        "k = 1\n",               // before any section
+        "[a]\nk = [1, [2]]\n",   // nested array
+        "[a]\nk = [1, 2\n",      // unterminated array
+        "[a]\nk = 1.\n",         // TOML needs digits after the point
+        "[a]\nk = \"a\\\"b\"\n", // escapes
+        "[a]\nk = 1\nk = 2\n",   // duplicate key
+        "[a]\n[a]\n",            // duplicate section
+        "[a b]\n",               // bad header
+        "[a]\nk = {x = 1}\n",    // inline table
         "[a]\nk = nan\n",
-        "[a]\nk = [\"s\"]\n",            // arrays hold numbers
+        "[a]\nk = [\"s\"]\n", // arrays hold numbers
     ] {
         assert!(file::parse(bad).is_err(), "accepted {bad:?}");
     }
@@ -1179,7 +1868,16 @@ fn test_file_rejects_what_the_format_excludes() {
 
 // --- The resolver, on a schema of its own ---
 
-const ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "kara", min: 4 }];
+const ALGS: &[Alg] = &[
+    Alg {
+        name: "school",
+        min: 1,
+    },
+    Alg {
+        name: "kara",
+        min: 4,
+    },
+];
 
 static TEST_SCHEMA: &[Section] = &[
     Section {
@@ -1194,12 +1892,36 @@ static TEST_SCHEMA: &[Section] = &[
             Knob::bool("b", "", false),
             Knob::usize("fol", "", 0).follows("a.i", 1),
             Knob::usize("adx", "", 20).arch("x86_64"),
-            Knob::new("t", "", Ty::Table { algs: ALGS, measure: "n", inputs: 1 }, crate::tuning::schema_types::DefaultValue::Table(&[1, 0, 9, 1]))
-                .kind(Kind::Table),
-            Knob::new("st", "", Ty::U64, crate::tuning::schema_types::DefaultValue::Steps(&[(1, 5.0), (8, 11.0)]))
-                .threads(Threads::Pool),
+            Knob::new(
+                "t",
+                "",
+                Ty::Table {
+                    algs: ALGS,
+                    measure: "n",
+                    inputs: 1,
+                },
+                crate::tuning::schema_types::DefaultValue::Table(&[1, 0, 9, 1]),
+            )
+            .kind(Kind::Table),
+            Knob::new(
+                "st",
+                "",
+                Ty::U64,
+                crate::tuning::schema_types::DefaultValue::Steps(&[(1, 5.0), (8, 11.0)]),
+            )
+            .threads(Threads::Pool),
             // One input, four units, four logits: 28 weights.
-            Knob::new("n", "", Ty::Net { inputs: 1, hidden: 4, outputs: 4 }, crate::tuning::schema_types::DefaultValue::Net(&[0.0; 28])).kind(Kind::Net),
+            Knob::new(
+                "n",
+                "",
+                Ty::Net {
+                    inputs: 1,
+                    hidden: 4,
+                    outputs: 4,
+                },
+                crate::tuning::schema_types::DefaultValue::Net(&[0.0; 28]),
+            )
+            .kind(Kind::Net),
         ],
     },
     Section {
@@ -1208,71 +1930,155 @@ static TEST_SCHEMA: &[Section] = &[
         derive: 1,
         after: &["a"],
         doc: "",
-        knobs: &[Knob::u64("x", "", 3), Knob::u64("chain", "", 0).follows("a.fol", 2)],
+        knobs: &[
+            Knob::u64("x", "", 3),
+            Knob::u64("chain", "", 0).follows("a.fol", 2),
+        ],
     },
 ];
 
 fn res(text: &str) -> Result<resolve::Resolved, Vec<String>> {
     let f = file::parse(text).unwrap();
-    resolve::resolve(TEST_SCHEMA, &[Layer { name: "test", file: &f }], &Target { arch: "aarch64", os: "macos" })
+    resolve::resolve(
+        TEST_SCHEMA,
+        &[Layer {
+            name: "test",
+            file: &f,
+        }],
+        &Target {
+            arch: "aarch64",
+            os: "macos",
+        },
+    )
 }
 
 fn val(r: &resolve::Resolved, path: &str) -> Value {
-    let i = flat(TEST_SCHEMA).iter().position(|f| f.path == path).unwrap();
+    let i = flat(TEST_SCHEMA)
+        .iter()
+        .position(|f| f.path == path)
+        .unwrap();
     r.values[i].clone()
 }
 
 #[test]
 fn test_resolver_layers_and_follows() {
     resolve::check_schema(TEST_SCHEMA).unwrap();
-    let r = resolve::resolve(TEST_SCHEMA, &[], &Target { arch: "aarch64", os: "macos" }).unwrap();
+    let r = resolve::resolve(
+        TEST_SCHEMA,
+        &[],
+        &Target {
+            arch: "aarch64",
+            os: "macos",
+        },
+    )
+    .unwrap();
     assert_eq!(val(&r, "a.fol"), Value::Int(11));
-    assert_eq!(val(&r, "c.chain"), Value::Int(13), "a Follows chain resolves in order");
+    assert_eq!(
+        val(&r, "c.chain"),
+        Value::Int(13),
+        "a Follows chain resolves in order"
+    );
     assert_eq!(val(&r, "a.st"), Value::Steps(vec![(1, 5.0), (8, 11.0)]));
 
     let r = res("[a]\nversion = 2\nderive = 3\ni = 20\nf = 1\n").unwrap();
     assert_eq!(val(&r, "a.i"), Value::Int(20));
-    assert_eq!(val(&r, "a.f"), Value::Float(1.0), "a float knob reads an integer");
-    assert_eq!(val(&r, "a.fol"), Value::Int(21), "Follows tracks the layered value");
+    assert_eq!(
+        val(&r, "a.f"),
+        Value::Float(1.0),
+        "a float knob reads an integer"
+    );
+    assert_eq!(
+        val(&r, "a.fol"),
+        Value::Int(21),
+        "Follows tracks the layered value"
+    );
     assert_eq!(val(&r, "c.chain"), Value::Int(23));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 
     let r = res("[a]\nversion = 2\nderive = 3\nfol = 5\n").unwrap();
-    assert_eq!(val(&r, "a.fol"), Value::Int(5), "a layer overrides a Follows default");
+    assert_eq!(
+        val(&r, "a.fol"),
+        Value::Int(5),
+        "a layer overrides a Follows default"
+    );
 
     // A later layer wins, key by key.
     let f1 = file::parse("[a]\nversion = 2\nderive = 3\ni = 20\nb = true\n").unwrap();
     let f2 = file::parse("[a]\nversion = 2\nderive = 3\ni = 30\n").unwrap();
-    let layers = [Layer { name: "preset", file: &f1 }, Layer { name: "user", file: &f2 }];
-    let r = resolve::resolve(TEST_SCHEMA, &layers, &Target { arch: "aarch64", os: "" }).unwrap();
+    let layers = [
+        Layer {
+            name: "preset",
+            file: &f1,
+        },
+        Layer {
+            name: "user",
+            file: &f2,
+        },
+    ];
+    let r = resolve::resolve(
+        TEST_SCHEMA,
+        &layers,
+        &Target {
+            arch: "aarch64",
+            os: "",
+        },
+    )
+    .unwrap();
     assert_eq!(val(&r, "a.i"), Value::Int(30));
     assert_eq!(val(&r, "a.b"), Value::Bool(true));
-    let i = flat(TEST_SCHEMA).iter().position(|f| f.path == "a.i").unwrap();
+    let i = flat(TEST_SCHEMA)
+        .iter()
+        .position(|f| f.path == "a.i")
+        .unwrap();
     assert_eq!(r.origin[i], Origin::Layer(1));
 }
 
 #[test]
 fn test_resolver_versions_fall_through() {
     let r = res("[a]\nversion = 1\nderive = 3\ni = 20\n").unwrap();
-    assert_eq!(val(&r, "a.i"), Value::Int(10), "another version falls through whole");
+    assert_eq!(
+        val(&r, "a.i"),
+        Value::Int(10),
+        "another version falls through whole"
+    );
     assert!(r.warnings.iter().any(|w| w.contains("falls through")));
 
     // A table's layout is the section's `derive` number: under another it would be misread, so
     // it falls through alone and the section's other values stay.
     let r = res("[a]\nversion = 2\nderive = 2\ni = 20\nt = [1, 0, 5, 1]\n").unwrap();
-    assert_eq!(val(&r, "a.i"), Value::Int(20), "a stale layout number keeps the section's values");
-    assert_eq!(val(&r, "a.t"), Value::Table(vec![1, 0, 9, 1]), "and drops its table");
+    assert_eq!(
+        val(&r, "a.i"),
+        Value::Int(20),
+        "a stale layout number keeps the section's values"
+    );
+    assert_eq!(
+        val(&r, "a.t"),
+        Value::Table(vec![1, 0, 9, 1]),
+        "and drops its table"
+    );
     assert!(r.warnings.iter().any(|w| w.contains("derive")));
     let r = res("[a]\nversion = 2\nderive = 3\nt = [1, 0, 5, 1]\n").unwrap();
     assert_eq!(val(&r, "a.t"), Value::Table(vec![1, 0, 5, 1]));
 
     // A network's inputs and widths are that number too: it falls through with the tables.
     let net: Vec<String> = (0..28).map(|i| format!("{}.5", i)).collect();
-    let text = |derive: u32| format!("[a]\nversion = 2\nderive = {derive}\ni = 20\nn = [{}]\n", net.join(", "));
+    let text = |derive: u32| {
+        format!(
+            "[a]\nversion = 2\nderive = {derive}\ni = 20\nn = [{}]\n",
+            net.join(", ")
+        )
+    };
     let r = res(&text(2)).unwrap();
-    assert_eq!((val(&r, "a.i"), val(&r, "a.n")), (Value::Int(20), Value::Net(vec![0.0; 28])), "a stale layout number drops the network alone");
+    assert_eq!(
+        (val(&r, "a.i"), val(&r, "a.n")),
+        (Value::Int(20), Value::Net(vec![0.0; 28])),
+        "a stale layout number drops the network alone"
+    );
     assert!(r.warnings.iter().any(|w| w.contains("derive")));
-    assert_eq!(val(&res(&text(3)).unwrap(), "a.n"), Value::Net((0..28).map(|i| i as f32 + 0.5).collect()));
+    assert_eq!(
+        val(&res(&text(3)).unwrap(), "a.n"),
+        Value::Net((0..28).map(|i| i as f32 + 0.5).collect())
+    );
 }
 
 // A network knob's value: its type's number of weights, each finite, and nothing else is asked
@@ -1283,10 +2089,19 @@ fn test_network_knob_values() {
     let k = &TEST_SCHEMA[0].knobs.iter().find(|k| k.name == "n").unwrap();
     assert_eq!(net_len(1, 4, 4), 28);
     for (i, h, o) in [(1, 4, 4), (26, 32, 4), (3, 8, 4)] {
-        assert_eq!(net_len(i, h, o), crate::utils::net::len(i as usize, h as usize, o as usize));
+        assert_eq!(
+            net_len(i, h, o),
+            crate::utils::net::len(i as usize, h as usize, o as usize)
+        );
     }
-    assert!(resolve::check_value(k, &Value::Net(vec![f32::MAX; 28])).is_ok(), "any finite weights");
-    assert!(resolve::check_value(k, &Value::Net(vec![0.0; 27])).is_err(), "another length");
+    assert!(
+        resolve::check_value(k, &Value::Net(vec![f32::MAX; 28])).is_ok(),
+        "any finite weights"
+    );
+    assert!(
+        resolve::check_value(k, &Value::Net(vec![0.0; 27])).is_err(),
+        "another length"
+    );
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut w = vec![0.0; 28];
         w[9] = bad;
@@ -1294,7 +2109,21 @@ fn test_network_knob_values() {
     }
     assert!(resolve::check_value(k, &Value::Table(vec![1, 0])).is_err());
     // Weights whose shortest decimals are awkward, and many at random by their bits.
-    let mut awkward = vec![0.1f32, -0.0, 1.0, f32::MAX, f32::MIN, f32::MIN_POSITIVE, f32::from_bits(1), 16_777_217.0, 3.4e-39, -7.006e-45, 1e10, 0.3, 2.5e-8];
+    let mut awkward = vec![
+        0.1f32,
+        -0.0,
+        1.0,
+        f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        16_777_217.0,
+        3.4e-39,
+        -7.006e-45,
+        1e10,
+        0.3,
+        2.5e-8,
+    ];
     let mut bits = 0x1234_5678u32;
     while awkward.len() < 28 * 40 {
         bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1306,12 +2135,23 @@ fn test_network_knob_values() {
     for w in awkward.chunks(28).filter(|w| w.len() == 28) {
         let v = Value::Net(w.to_vec());
         let parsed = file::parse(&format!("[s]\nk = {}\n", v.text())).unwrap();
-        let Value::Net(back) = resolve::parse_raw(k, &parsed.sections[0].entries[0].value).unwrap() else { panic!("a network") };
-        assert_eq!(back.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), w.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
-        assert_eq!(crate::tuning::hash::net_bits(&back), crate::tuning::hash::net_bits(w));
+        let Value::Net(back) = resolve::parse_raw(k, &parsed.sections[0].entries[0].value).unwrap()
+        else {
+            panic!("a network")
+        };
+        assert_eq!(
+            back.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            w.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::tuning::hash::net_bits(&back),
+            crate::tuning::hash::net_bits(w)
+        );
     }
     // The series' own: its default is of its type, and the accessor returns it.
-    let Some(Value::Net(live)) = tuning::get("series.pick_net") else { panic!("series.pick_net is a network") };
+    let Some(Value::Net(live)) = tuning::get("series.pick_net") else {
+        panic!("series.pick_net is a network")
+    };
     let (i, h, o) = crate::tuning::schema::SERIES_NET;
     assert_eq!(live.len(), net_len(i, h, o));
     assert_eq!(crate::tuning::k::series::pick_net(), &live[..]);
@@ -1321,14 +2161,18 @@ fn test_network_knob_values() {
 fn test_resolver_warnings_and_errors() {
     let r = res("[zzz]\nk = 1\n[a]\nversion = 2\nderive = 3\nnope = 1\nadx = 9\n").unwrap();
     assert_eq!(r.warnings.len(), 3, "{:?}", r.warnings);
-    assert_eq!(val(&r, "a.adx"), Value::Int(20), "another architecture's value is ignored");
+    assert_eq!(
+        val(&r, "a.adx"),
+        Value::Int(20),
+        "another architecture's value is ignored"
+    );
     for bad in [
-        "[a]\nversion = 2\nderive = 3\ni = 0\n",     // below the valid range
-        "[a]\nversion = 2\nderive = 3\ni = 101\n",   // above it
-        "[a]\nversion = 2\nderive = 3\ni = 1.5\n",   // an integer knob doesn't read a float
-        "[a]\nversion = 2\nderive = 3\nb = 1\n",     // nor a bool an integer
+        "[a]\nversion = 2\nderive = 3\ni = 0\n", // below the valid range
+        "[a]\nversion = 2\nderive = 3\ni = 101\n", // above it
+        "[a]\nversion = 2\nderive = 3\ni = 1.5\n", // an integer knob doesn't read a float
+        "[a]\nversion = 2\nderive = 3\nb = 1\n", // nor a bool an integer
         "[a]\nversion = 2\nderive = 3\nt = [1, 0, 3, 1]\n", // kara picked below its minimum
-        "[a]\nversion = 2\nderive = 3\nst = [2, 5]\n",      // steps start at one thread
+        "[a]\nversion = 2\nderive = 3\nst = [2, 5]\n", // steps start at one thread
         "[meta]\nformat = 2\n",
     ] {
         assert!(res(bad).is_err(), "accepted {bad:?}");
@@ -1338,13 +2182,31 @@ fn test_resolver_warnings_and_errors() {
 #[test]
 fn test_resolver_upstream_hash() {
     let fl = flat(TEST_SCHEMA);
-    let r0 = resolve::resolve(TEST_SCHEMA, &[], &Target { arch: "aarch64", os: "" }).unwrap();
+    let r0 = resolve::resolve(
+        TEST_SCHEMA,
+        &[],
+        &Target {
+            arch: "aarch64",
+            os: "",
+        },
+    )
+    .unwrap();
     let up = resolve::upstream_text(&fl, &r0.values, &TEST_SCHEMA[1]);
     assert!(up.starts_with("a:"), "{up}");
-    let ok = res(&format!("[c]\nversion = 1\nderive = 1\nupstream = \"{up}\"\n")).unwrap();
+    let ok = res(&format!(
+        "[c]\nversion = 1\nderive = 1\nupstream = \"{up}\"\n"
+    ))
+    .unwrap();
     assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
-    let stale = res(&format!("[a]\nversion = 2\nderive = 3\ni = 50\n[c]\nversion = 1\nderive = 1\nupstream = \"{up}\"\n")).unwrap();
-    assert!(stale.warnings.iter().any(|w| w.contains("upstream")), "{:?}", stale.warnings);
+    let stale = res(&format!(
+        "[a]\nversion = 2\nderive = 3\ni = 50\n[c]\nversion = 1\nderive = 1\nupstream = \"{up}\"\n"
+    ))
+    .unwrap();
+    assert!(
+        stale.warnings.iter().any(|w| w.contains("upstream")),
+        "{:?}",
+        stale.warnings
+    );
 }
 
 // A machine's own tuning file is a second layer over the target's preset. Its sections replace
@@ -1354,24 +2216,71 @@ fn test_resolver_upstream_hash() {
 #[test]
 fn test_resolver_machine_layer_over_a_preset() {
     let fl = flat(TEST_SCHEMA);
-    let target = Target { arch: "aarch64", os: "macos" };
+    let target = Target {
+        arch: "aarch64",
+        os: "macos",
+    };
     // A preset whose [c] was measured over its own [a].
     let preset_a = "[a]\nversion = 2\nderive = 3\nf = 0.25\n";
-    let under_a = resolve::resolve(TEST_SCHEMA, &[Layer { name: "preset", file: &file::parse(preset_a).unwrap() }], &target).unwrap();
+    let under_a = resolve::resolve(
+        TEST_SCHEMA,
+        &[Layer {
+            name: "preset",
+            file: &file::parse(preset_a).unwrap(),
+        }],
+        &target,
+    )
+    .unwrap();
     let up_preset = resolve::upstream_text(&fl, &under_a.values, &TEST_SCHEMA[1]);
-    let preset = file::parse(&format!("{preset_a}[c]\nversion = 1\nderive = 1\nupstream = \"{up_preset}\"\nx = 4\n")).unwrap();
-    let alone = resolve::resolve(TEST_SCHEMA, &[Layer { name: "preset", file: &preset }], &target).unwrap();
+    let preset = file::parse(&format!(
+        "{preset_a}[c]\nversion = 1\nderive = 1\nupstream = \"{up_preset}\"\nx = 4\n"
+    ))
+    .unwrap();
+    let alone = resolve::resolve(
+        TEST_SCHEMA,
+        &[Layer {
+            name: "preset",
+            file: &preset,
+        }],
+        &target,
+    )
+    .unwrap();
     assert!(alone.warnings.is_empty(), "{:?}", alone.warnings);
     let two = |machine: &file::File| {
-        resolve::resolve(TEST_SCHEMA, &[Layer { name: "preset", file: &preset }, Layer { name: "machine", file: machine }], &target).unwrap()
+        resolve::resolve(
+            TEST_SCHEMA,
+            &[
+                Layer {
+                    name: "preset",
+                    file: &preset,
+                },
+                Layer {
+                    name: "machine",
+                    file: machine,
+                },
+            ],
+            &target,
+        )
+        .unwrap()
     };
 
     // The machine tuned [a] only: its values win knob by knob, and the preset's [c], measured
     // over other upstream values, is reported.
-    let only_a = file::parse("[meta]\ntarget = \"aarch64-macos\"\n[a]\nversion = 2\nderive = 3\ni = 50\n").unwrap();
+    let only_a =
+        file::parse("[meta]\ntarget = \"aarch64-macos\"\n[a]\nversion = 2\nderive = 3\ni = 50\n")
+            .unwrap();
     let r = two(&only_a);
-    assert_eq!((val(&r, "a.i"), val(&r, "a.f"), val(&r, "c.x")), (Value::Int(50), Value::Float(0.25), Value::Int(4)));
-    assert!(r.warnings.iter().any(|w| w.starts_with("preset") && w.contains("[c]") && w.contains("upstream")), "{:?}", r.warnings);
+    assert_eq!(
+        (val(&r, "a.i"), val(&r, "a.f"), val(&r, "c.x")),
+        (Value::Int(50), Value::Float(0.25), Value::Int(4))
+    );
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.starts_with("preset") && w.contains("[c]") && w.contains("upstream")),
+        "{:?}",
+        r.warnings
+    );
 
     // The machine tuned [c] as well, over its own [a]: nothing is stale.
     let up_machine = resolve::upstream_text(&fl, &r.values, &TEST_SCHEMA[1]);
@@ -1383,35 +2292,223 @@ fn test_resolver_machine_layer_over_a_preset() {
 
     // Whose machine a file is: its [meta] target, when it has one.
     assert!(resolve::layer_target_ok(&only_a, &target).is_ok());
-    assert!(resolve::layer_target_ok(&both, &target).is_ok(), "a file with no [meta] target is taken as it is");
-    let err = resolve::layer_target_ok(&only_a, &Target { arch: "x86_64", os: "macos" }).unwrap_err();
-    assert!(err.contains("aarch64-macos") && err.contains("x86_64-macos"), "{err}");
-    assert!(resolve::layer_target_ok(&only_a, &Target { arch: "aarch64", os: "linux" }).is_err());
+    assert!(
+        resolve::layer_target_ok(&both, &target).is_ok(),
+        "a file with no [meta] target is taken as it is"
+    );
+    let err = resolve::layer_target_ok(
+        &only_a,
+        &Target {
+            arch: "x86_64",
+            os: "macos",
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("aarch64-macos") && err.contains("x86_64-macos"),
+        "{err}"
+    );
+    assert!(resolve::layer_target_ok(
+        &only_a,
+        &Target {
+            arch: "aarch64",
+            os: "linux"
+        }
+    )
+    .is_err());
 }
 
 #[test]
 fn test_schema_checks_catch_errors() {
     static BAD: &[(&str, &[Section])] = &[
-        ("dup knob", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("i", "", 1), Knob::usize("i", "", 1)] }]),
-        ("default out of range", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("i", "", 0).min(1)] }]),
-        ("search outside valid", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("i", "", 5).int_range(1, 9).search(Range::Int { min: 0, max: 9 })] }]),
-        ("default type", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::new("i", "", Ty::Usize, crate::tuning::schema_types::DefaultValue::Float(1.0))] }]),
-        ("unknown after", &[Section { name: "a", version: 1, derive: 1, after: &["b"], doc: "", knobs: &[] }]),
-        ("after cycle", &[
-            Section { name: "a", version: 1, derive: 1, after: &["b"], doc: "", knobs: &[] },
-            Section { name: "b", version: 1, derive: 1, after: &["a"], doc: "", knobs: &[] },
-        ]),
-        ("follows unknown", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("i", "", 0).follows("a.z", 0)] }]),
-        ("follows cycle", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("i", "", 0).follows("a.j", 0), Knob::usize("j", "", 0).follows("a.i", 0)] }]),
-        ("follows another type", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::f64("f", "", 1.0), Knob::usize("i", "", 0).follows("a.f", 0)] }]),
-        ("bad name", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("Bad", "", 0)] }]),
-        ("unknown arch", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("i", "", 0).arch("vax")] }]),
-        ("steps on one thread", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::new("s", "", Ty::U64, crate::tuning::schema_types::DefaultValue::Steps(&[(1, 1.0)]))] }]),
-        ("meta key collision", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::bool("tuned", "", false)] }]),
-        ("version meta collision", &[Section { name: "a", version: 1, derive: 1, after: &[], doc: "", knobs: &[Knob::usize("version", "", 1)] }]),
+        (
+            "dup knob",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("i", "", 1), Knob::usize("i", "", 1)],
+            }],
+        ),
+        (
+            "default out of range",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("i", "", 0).min(1)],
+            }],
+        ),
+        (
+            "search outside valid",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("i", "", 5)
+                    .int_range(1, 9)
+                    .search(Range::Int { min: 0, max: 9 })],
+            }],
+        ),
+        (
+            "default type",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::new(
+                    "i",
+                    "",
+                    Ty::Usize,
+                    crate::tuning::schema_types::DefaultValue::Float(1.0),
+                )],
+            }],
+        ),
+        (
+            "unknown after",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &["b"],
+                doc: "",
+                knobs: &[],
+            }],
+        ),
+        (
+            "after cycle",
+            &[
+                Section {
+                    name: "a",
+                    version: 1,
+                    derive: 1,
+                    after: &["b"],
+                    doc: "",
+                    knobs: &[],
+                },
+                Section {
+                    name: "b",
+                    version: 1,
+                    derive: 1,
+                    after: &["a"],
+                    doc: "",
+                    knobs: &[],
+                },
+            ],
+        ),
+        (
+            "follows unknown",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("i", "", 0).follows("a.z", 0)],
+            }],
+        ),
+        (
+            "follows cycle",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[
+                    Knob::usize("i", "", 0).follows("a.j", 0),
+                    Knob::usize("j", "", 0).follows("a.i", 0),
+                ],
+            }],
+        ),
+        (
+            "follows another type",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[
+                    Knob::f64("f", "", 1.0),
+                    Knob::usize("i", "", 0).follows("a.f", 0),
+                ],
+            }],
+        ),
+        (
+            "bad name",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("Bad", "", 0)],
+            }],
+        ),
+        (
+            "unknown arch",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("i", "", 0).arch("vax")],
+            }],
+        ),
+        (
+            "steps on one thread",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::new(
+                    "s",
+                    "",
+                    Ty::U64,
+                    crate::tuning::schema_types::DefaultValue::Steps(&[(1, 1.0)]),
+                )],
+            }],
+        ),
+        (
+            "meta key collision",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::bool("tuned", "", false)],
+            }],
+        ),
+        (
+            "version meta collision",
+            &[Section {
+                name: "a",
+                version: 1,
+                derive: 1,
+                after: &[],
+                doc: "",
+                knobs: &[Knob::usize("version", "", 1)],
+            }],
+        ),
     ];
     for (what, schema) in BAD {
-        assert!(resolve::check_schema(schema).is_err(), "check_schema accepted: {what}");
+        assert!(
+            resolve::check_schema(schema).is_err(),
+            "check_schema accepted: {what}"
+        );
     }
 }
 
@@ -1421,12 +2518,24 @@ fn test_check_table() {
     assert!(check_table(ALGS, 1, &[1, 0]).is_ok());
     assert!(check_table(ALGS, 1, &[1, 0, 9]).is_err(), "odd length");
     assert!(check_table(ALGS, 1, &[]).is_err());
-    assert!(check_table(ALGS, 1, &[9, 0, 9, 1]).is_err(), "not ascending");
+    assert!(
+        check_table(ALGS, 1, &[9, 0, 9, 1]).is_err(),
+        "not ascending"
+    );
     assert!(check_table(ALGS, 1, &[1, 2]).is_err(), "no third algorithm");
-    assert!(check_table(ALGS, 1, &[1, 1]).is_err(), "kara below its minimum");
+    assert!(
+        check_table(ALGS, 1, &[1, 1]).is_err(),
+        "kara below its minimum"
+    );
     assert!(check_table(ALGS, 2, &[1, 1, 0, 4, 1, 0, 4, 10, 1, 5, 2, 0]).is_ok());
-    assert!(check_table(ALGS, 2, &[4, 10, 1, 4, 9, 0]).is_err(), "l must ascend within a row");
-    assert!(check_table(ALGS, 2, &[4, 10, 1, 3, 1, 0]).is_err(), "s must not descend");
+    assert!(
+        check_table(ALGS, 2, &[4, 10, 1, 4, 9, 0]).is_err(),
+        "l must ascend within a row"
+    );
+    assert!(
+        check_table(ALGS, 2, &[4, 10, 1, 3, 1, 0]).is_err(),
+        "s must not descend"
+    );
 }
 
 #[test]
@@ -1440,11 +2549,16 @@ fn test_parse_spec_checks_values() {
         let outside = match k.valid {
             Range::Int { min, .. } if min > 0 => Some((min - 1).to_string()),
             Range::Int { max, .. } if max < u64::MAX => Some((max as u128 + 1).to_string()),
-            Range::Float { min, .. } if min > f64::MIN => Some(file::float_text(min - min.abs() - 1.0)),
+            Range::Float { min, .. } if min > f64::MIN => {
+                Some(file::float_text(min - min.abs() - 1.0))
+            }
             _ => None,
         };
         if let Some(v) = outside {
-            assert!(tuning::parse_spec(&format!("{p}={v}")).is_err(), "{p}={v} accepted");
+            assert!(
+                tuning::parse_spec(&format!("{p}={v}")).is_err(),
+                "{p}={v} accepted"
+            );
         }
     }
 }
@@ -1455,7 +2569,10 @@ fn test_parse_spec_checks_values() {
 #[cfg(feature = "tune")]
 #[test]
 fn test_live_store_rejects_bad_values() {
-    assert!(matches!(tuning::set("nope.nope", Value::Int(1)), Err(tuning::KnobError::Unknown(_))));
+    assert!(matches!(
+        tuning::set("nope.nope", Value::Int(1)),
+        Err(tuning::KnobError::Unknown(_))
+    ));
     for p in PATHS {
         let k = tuning::knob(p).unwrap();
         let v = tuning::get(p).unwrap();
@@ -1464,13 +2581,22 @@ fn test_live_store_rejects_bad_values() {
             Ty::Bool => Value::Int(1),
             _ => Value::Bool(true),
         };
-        assert!(tuning::set(p, wrong).is_err(), "{p} took a value of the wrong type");
+        assert!(
+            tuning::set(p, wrong).is_err(),
+            "{p} took a value of the wrong type"
+        );
         assert_eq!(tuning::get(p).unwrap(), v);
     }
     // Setting every knob to its own value changes no value (a table's cell may point at a new copy).
     let before: Vec<Value> = PATHS.iter().map(|p| tuning::get(p).unwrap()).collect();
     tuning::apply(&tuning::spec()).unwrap();
-    assert_eq!(PATHS.iter().map(|p| tuning::get(p).unwrap()).collect::<Vec<_>>(), before);
+    assert_eq!(
+        PATHS
+            .iter()
+            .map(|p| tuning::get(p).unwrap())
+            .collect::<Vec<_>>(),
+        before
+    );
     assert_eq!(tuning::all_accessor_bits(), RESOLVED_BITS);
 }
 
@@ -1478,25 +2604,67 @@ fn test_live_store_rejects_bad_values() {
 #[test]
 fn test_fft_section_write_and_resolve_roundtrip() {
     use crate::tuning::tuner::out::{self, Tuned};
-    let sec = tuning::schema().iter().find(|s| s.name == "fft").expect("fft section");
+    let sec = tuning::schema()
+        .iter()
+        .find(|s| s.name == "fft")
+        .expect("fft section");
     let vals: Vec<Value> = PATHS.iter().map(|p| tuning::get(p).unwrap()).collect();
     let tuned = vec![
-        Tuned { key: "enabled", value: Value::Bool(true), evidence: "tuned on 8 thread(s)".into() },
-        Tuned { key: "par_fft_grain", value: Value::Int(4096), evidence: "swept".into() },
-        Tuned { key: "par_fft_from", value: Value::Int(16384), evidence: "swept".into() },
-        Tuned { key: "par_pair_from", value: Value::Int(8192), evidence: "swept".into() },
-        Tuned { key: "par_chunk_from", value: Value::Int(12288), evidence: "swept".into() },
-        Tuned { key: "par_linear_from", value: Value::Int(24576), evidence: "swept".into() },
+        Tuned {
+            key: "enabled",
+            value: Value::Bool(true),
+            evidence: "tuned on 8 thread(s)".into(),
+        },
+        Tuned {
+            key: "par_fft_grain",
+            value: Value::Int(4096),
+            evidence: "swept".into(),
+        },
+        Tuned {
+            key: "par_fft_from",
+            value: Value::Int(16384),
+            evidence: "swept".into(),
+        },
+        Tuned {
+            key: "par_pair_from",
+            value: Value::Int(8192),
+            evidence: "swept".into(),
+        },
+        Tuned {
+            key: "par_chunk_from",
+            value: Value::Int(12288),
+            evidence: "swept".into(),
+        },
+        Tuned {
+            key: "par_linear_from",
+            value: Value::Int(24576),
+            evidence: "swept".into(),
+        },
     ];
     let fs = out::section(sec, &tuned, "quick", &vals);
-    assert!(matches!(fs.get("tuned").map(|e| &e.value), Some(Raw::Str(_))), "metadata date `tuned` must remain a string");
+    assert!(
+        matches!(fs.get("tuned").map(|e| &e.value), Some(Raw::Str(_))),
+        "metadata date `tuned` must remain a string"
+    );
     assert_eq!(fs.get("enabled").map(|e| &e.value), Some(&Raw::Bool(true)));
     let mut f = file::File::default();
     f.sections.push(fs);
     let text = file::write(&f);
     let parsed = file::parse(&text).unwrap();
-    let res = resolve::resolve(tuning::schema(), &[Layer { name: "test", file: &parsed }], &crate::tuning::tuner::HOST).unwrap();
-    assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+    let res = resolve::resolve(
+        tuning::schema(),
+        &[Layer {
+            name: "test",
+            file: &parsed,
+        }],
+        &crate::tuning::tuner::HOST,
+    )
+    .unwrap();
+    assert!(
+        res.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        res.warnings
+    );
     let idx = PATHS.iter().position(|&p| p == "fft.enabled").unwrap();
     assert_eq!(res.values[idx], Value::Bool(true));
 }
@@ -1515,25 +2683,37 @@ pub(super) mod random {
     pub(crate) type Check = fn(&mut StdRng);
 
     /// Each migrated section adds its check here.
-    pub(crate) const SECTION_CHECKS: &[(&str, Check)] =
-        &[
-            ("fft", crate::tests::test_mul::fft_random_knob_check),
-            ("ntt", crate::tests::test_mul::ntt_random_knob_check),
-            ("mul", crate::tests::test_mul::random_knob_check),
-            ("batch", crate::tests::test_batch::random_knob_check),
-            ("div", crate::tests::test_div::random_knob_check),
-            ("sqrt", crate::tests::test_sqrt::random_knob_check),
-            ("bin_split", crate::tests::test_bin_split::random_knob_check),
-            ("series", crate::tests::test_series::random_knob_check),
-            ("consts", crate::tests::test_bin_split::consts_random_knob_check),
-            ("exp, ln, agm, theta", crate::tests::test_trans::random_knob_check),
-        ];
+    pub(crate) const SECTION_CHECKS: &[(&str, Check)] = &[
+        ("fft", crate::tests::test_mul::fft_random_knob_check),
+        ("ntt", crate::tests::test_mul::ntt_random_knob_check),
+        ("mul", crate::tests::test_mul::random_knob_check),
+        ("batch", crate::tests::test_batch::random_knob_check),
+        ("div", crate::tests::test_div::random_knob_check),
+        ("sqrt", crate::tests::test_sqrt::random_knob_check),
+        ("bin_split", crate::tests::test_bin_split::random_knob_check),
+        ("series", crate::tests::test_series::random_knob_check),
+        (
+            "consts",
+            crate::tests::test_bin_split::consts_random_knob_check,
+        ),
+        (
+            "exp, ln, agm, theta",
+            crate::tests::test_trans::random_knob_check,
+        ),
+    ];
 
     /// Sampling caps for integer knobs, by path: random values stay at or below the cap so that
     /// they fall among the checks' sizes; the knob's true maximum is still tried as an extreme.
     pub(crate) const CAPS: &[(&str, u64)] = &[
         ("base.prim_adx", 64),
         ("base.limb_adx", 64),
+        ("base.mid_row_min", 64),
+        ("base.four_row_max", 64),
+        ("base.sqr_doubled_max", 64),
+        ("base.simd_mul_min", 96),
+        ("base.simd_sqr_min", 96),
+        ("base.simd_mid_min", 96),
+        ("base.simd_hi_min", 96),
         ("mul.chunking_karatsuba", 300),
         ("mul.kara", 200),
         ("div.dyn_small", 300),
@@ -1614,7 +2794,9 @@ pub(super) mod random {
     const DEFAULT_CAP: u64 = 1024;
 
     fn cap(path: &str) -> u64 {
-        CAPS.iter().find(|(p, _)| *p == path).map_or(DEFAULT_CAP, |&(_, c)| c)
+        CAPS.iter()
+            .find(|(p, _)| *p == path)
+            .map_or(DEFAULT_CAP, |&(_, c)| c)
     }
 
     // A table's algorithms and inputs.
@@ -1628,14 +2810,22 @@ pub(super) mod random {
     // A network knob's number of weights.
     fn net_weights(k: &Knob) -> usize {
         match k.ty {
-            Ty::Net { inputs, hidden, outputs } => crate::tuning::schema_types::net_len(inputs, hidden, outputs),
+            Ty::Net {
+                inputs,
+                hidden,
+                outputs,
+            } => crate::tuning::schema_types::net_len(inputs, hidden, outputs),
             _ => unreachable!("only network knobs have a network's range"),
         }
     }
 
     // One change point (or row entry) for algorithm `a` at size `n`, in the table's layout.
     fn point(inputs: u8, n: u32, l: u32, a: u32) -> Vec<u32> {
-        if inputs == 1 { vec![n, a] } else { vec![n, l, a] }
+        if inputs == 1 {
+            vec![n, a]
+        } else {
+            vec![n, l, a]
+        }
     }
 
     fn low(k: &Knob) -> Value {
@@ -1655,20 +2845,43 @@ pub(super) mod random {
 
     fn high(k: &Knob, path: &str, capped: bool) -> Value {
         match k.valid {
-            Range::Int { min, max } => Value::Int(if capped { max.min(cap(path).max(min)) } else { max }),
-            Range::Float { min, max } => Value::Float(if capped { max.min(min.max(1.0) * 1e3) } else { max }),
+            Range::Int { min, max } => Value::Int(if capped {
+                max.min(cap(path).max(min))
+            } else {
+                max
+            }),
+            Range::Float { min, max } => Value::Float(if capped {
+                max.min(min.max(1.0) * 1e3)
+            } else {
+                max
+            }),
             Range::Bool => Value::Bool(true),
             // The last algorithm wherever it is eligible, the first below.
             Range::Table => {
                 let (algs, inputs) = table_ty(k);
                 let last = algs.len() - 1;
                 let mut t = point(inputs, algs[0].min, algs[0].min, 0);
-                t.extend(point(inputs, algs[last].min.max(algs[0].min + 1), algs[last].min.max(algs[0].min + 1), last as u32));
+                t.extend(point(
+                    inputs,
+                    algs[last].min.max(algs[0].min + 1),
+                    algs[last].min.max(algs[0].min + 1),
+                    last as u32,
+                ));
                 Value::Table(t)
             }
             // Weights of both signs, large; at the maximum the logits overflow and compare with
             // nothing, which is still a pick that can run.
-            Range::Net => Value::Net((0..net_weights(k)).map(|i| if capped { [1e3, -1e3][i % 2] } else { [f32::MAX, f32::MIN][i % 3 % 2] }).collect()),
+            Range::Net => Value::Net(
+                (0..net_weights(k))
+                    .map(|i| {
+                        if capped {
+                            [1e3, -1e3][i % 2]
+                        } else {
+                            [f32::MAX, f32::MIN][i % 3 % 2]
+                        }
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -1677,18 +2890,30 @@ pub(super) mod random {
     fn random_table(k: &Knob, path: &str, rng: &mut StdRng) -> Value {
         let (algs, inputs) = table_ty(k);
         let top = cap(path).max(8) as u32;
-        let mut sizes: Vec<u32> = (0..rng.gen_range(1..5)).map(|_| rng.gen_range(algs[0].min..top)).collect();
+        let mut sizes: Vec<u32> = (0..rng.gen_range(1..5))
+            .map(|_| rng.gen_range(algs[0].min..top))
+            .collect();
         sizes.push(algs[0].min);
         sizes.sort_unstable();
         sizes.dedup();
         let mut t = Vec::new();
         for (i, &n) in sizes.iter().enumerate() {
-            let ok: Vec<u32> = (0..algs.len() as u32).filter(|&a| algs[a as usize].min <= n).collect();
-            let pick = |rng: &mut StdRng| if i == 0 { 0 } else { ok[rng.gen_range(0..ok.len())] };
+            let ok: Vec<u32> = (0..algs.len() as u32)
+                .filter(|&a| algs[a as usize].min <= n)
+                .collect();
+            let pick = |rng: &mut StdRng| {
+                if i == 0 {
+                    0
+                } else {
+                    ok[rng.gen_range(0..ok.len())]
+                }
+            };
             if inputs == 1 {
                 t.extend([n, pick(rng)]);
             } else {
-                let mut ls: Vec<u32> = (0..rng.gen_range(1..4)).map(|_| rng.gen_range(n..n.saturating_mul(4).max(n + 1))).collect();
+                let mut ls: Vec<u32> = (0..rng.gen_range(1..4))
+                    .map(|_| rng.gen_range(n..n.saturating_mul(4).max(n + 1)))
+                    .collect();
                 ls.push(n);
                 ls.sort_unstable();
                 ls.dedup();
@@ -1715,12 +2940,19 @@ pub(super) mod random {
             }
             Range::Bool => Value::Bool(rng.gen()),
             Range::Table => random_table(k, path, rng),
-            Range::Net => Value::Net((0..net_weights(k)).map(|_| rng.gen_range(-2.0f32..2.0)).collect()),
+            Range::Net => Value::Net(
+                (0..net_weights(k))
+                    .map(|_| rng.gen_range(-2.0f32..2.0))
+                    .collect(),
+            ),
         }
     }
 
     fn knobs() -> Vec<(&'static str, &'static Knob)> {
-        PATHS.iter().map(|&p| (p, tuning::knob(p).unwrap())).collect()
+        PATHS
+            .iter()
+            .map(|&p| (p, tuning::knob(p).unwrap()))
+            .collect()
     }
 
     /// The knob vectors to try, each as `(name, values)`: everything low, everything high (capped
@@ -1730,12 +2962,25 @@ pub(super) mod random {
         let default: Vec<Value> = PATHS.iter().map(|p| tuning::get(p).unwrap()).collect();
         let mut out = vec![
             ("defaults".to_string(), default.clone()),
-            ("everything low".to_string(), ks.iter().map(|(_, k)| low(k)).collect()),
-            ("everything high".to_string(), ks.iter().map(|(p, k)| high(k, p, true)).collect()),
-            ("everything at its maximum".to_string(), ks.iter().map(|(p, k)| high(k, p, false)).collect()),
+            (
+                "everything low".to_string(),
+                ks.iter().map(|(_, k)| low(k)).collect(),
+            ),
+            (
+                "everything high".to_string(),
+                ks.iter().map(|(p, k)| high(k, p, true)).collect(),
+            ),
+            (
+                "everything at its maximum".to_string(),
+                ks.iter().map(|(p, k)| high(k, p, false)).collect(),
+            ),
         ];
         for (i, (p, k)) in ks.iter().enumerate() {
-            for (what, v) in [("low", low(k)), ("high", high(k, p, true)), ("max", high(k, p, false))] {
+            for (what, v) in [
+                ("low", low(k)),
+                ("high", high(k, p, true)),
+                ("max", high(k, p, false)),
+            ] {
                 let mut vec = default.clone();
                 vec[i] = v;
                 out.push((format!("{p} {what}"), vec));
@@ -1743,17 +2988,28 @@ pub(super) mod random {
         }
         let mut rng = StdRng::seed_from_u64(seed);
         for r in 0..n {
-            out.push((format!("random {r}"), ks.iter().map(|(p, k)| random(k, p, &mut rng)).collect()));
+            out.push((
+                format!("random {r}"),
+                ks.iter().map(|(p, k)| random(k, p, &mut rng)).collect(),
+            ));
         }
         out
     }
 
     fn spec_of(values: &[Value]) -> String {
-        PATHS.iter().zip(values).map(|(p, v)| format!("{p}={}", v.text())).collect::<Vec<_>>().join(";")
+        PATHS
+            .iter()
+            .zip(values)
+            .map(|(p, v)| format!("{p}={}", v.text()))
+            .collect::<Vec<_>>()
+            .join(";")
     }
 
     fn env_u64(name: &str, default: u64) -> u64 {
-        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
     }
 
     /// Runs every vector in this process. Only `random_knobs_child` may call it.
@@ -1777,16 +3033,23 @@ pub(super) mod random {
             let vector_seed = seed ^ crate::tuning::hash::fnv1a(spec.bytes());
             for (section, check) in SECTION_CHECKS {
                 let mut rng = StdRng::seed_from_u64(vector_seed);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&mut rng)));
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&mut rng)));
                 if let Err(e) = result {
-                    eprintln!("random-knob failure in section `{section}`, vector `{name}`; replay with");
+                    eprintln!(
+                        "random-knob failure in section `{section}`, vector `{name}`; replay with"
+                    );
                     eprintln!("BIGBITS_KNOB_VECTOR='{spec}' BIGBITS_KNOB_SEED={seed}");
                     std::panic::resume_unwind(e);
                 }
             }
             tuning::reset();
         }
-        println!("random-knob vectors passed: {} vectors x {} sections", list.len(), SECTION_CHECKS.len());
+        println!(
+            "random-knob vectors passed: {} vectors x {} sections",
+            list.len(),
+            SECTION_CHECKS.len()
+        );
     }
 
     // Starts `random_knobs_child` in its own process, so no other test runs while knobs change.
@@ -1795,15 +3058,25 @@ pub(super) mod random {
     #[test]
     fn random_knobs() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["tests::test_tuning::random::random_knobs_child", "--exact", "--ignored"])
+            .args([
+                "tests::test_tuning::random::random_knobs_child",
+                "--exact",
+                "--ignored",
+            ])
             .args(["--test-threads=1", "--nocapture"])
             .env("BIGBITS_KNOB_CHILD", "1")
             .output()
             .expect("start the random-knob child");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "random-knob child failed:\n{stdout}\n{stderr}");
-        assert!(stdout.contains("random-knob vectors passed"), "the child ran no vectors:\n{stdout}\n{stderr}");
+        assert!(
+            out.status.success(),
+            "random-knob child failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("random-knob vectors passed"),
+            "the child ran no vectors:\n{stdout}\n{stderr}"
+        );
     }
 
     #[test]

@@ -7,8 +7,10 @@ use crate::utils::{
         batch_floored, batch_out_lens, hi_mul_static, mul_add_prim,
         mul_prim, mul_prim2, mul_static, mul_work, Coef, Form,
     },
-    utils::{add_buf, add_mul, add_prim, buf_len, inc_buf, shl_buf, shr_buf, split_sh, sub_mul},
-    fmath, CapacityError, StaticScratch,
+    utils::{
+        add_buf, add_mul, add_prim, buf_len, fmath, inc_buf, shl_buf, shr_buf, split_sh, sub_mul,
+    },
+    CapacityError, StaticScratch,
 };
 #[cfg(feature = "std")]
 use crate::utils::{in_section, join, DynScratch};

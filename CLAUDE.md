@@ -91,6 +91,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (mul, mul-static
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/ntt_integration.md` | `bigbits-ntt` integration (`e9df366`), resolved API gaps, opt-in `gpu` feature (`Product` + `SpectrumPlan` + `Convolution` GPU paths with silent CPU fallback), `NttKnobs` v2 |
 | `docs/holonomic_series.md` | a design sketch for joint sin/cos (nothing built) |
+| `docs/schoolbook_optimization_plan.md` | schoolbook and row optimization plan and implementation record: scalar 4-limb (AArch64, x86 non-ADX) and 8-limb (x86 ADX) `Rows` kernels, copy-free `s = 1, 2` thin products, row-based `mid_mul_buf`, fixed `N = 1..=4` / `N = 1..=3` tiny products and squares, four-row pass (`Rows::add4`), doubled-multiplier squares, `#![no_std]` output-strip SIMD engines (`mul::strips` in `src/utils/mul.rs`: AArch64 NEON 28-bit, x86-64 AVX2 28-bit and FMA 48-bit), `base` v5 tuner, `benches/schoolbook_profile.rs`, measured M1 results, and deferred ISA extensions (IFMA, `ummla`, SVE2) |
 | `docs/nn_dispatch.md` | small neural networks in place of the fitted equations: what was measured, the verdict, the recipe, how to rerun; and the build, series first: the user's decisions, what is built (the dynamic series entry picks by `series.pick_net`; binary splitting's equation and the rect guard are gone), the runs so far (the series' preset written 2026-11-30, then 2026-12-02 under rect's lengths); one tune for every stack (`tuner/council.rs`), and the batch's network (21 inputs, kept at parity with its equations); rules 1-4 for networks (the user's, 2026-12-01); the user's word of 2026-12-01 on what was waiting; division's network (built 2026-12-01, the equations' copy as default; timed 2026-12-02: 0.21% on the unseen, ACCEPTED, parity end to end; in the preset with its tables); rect's block length tested on the standard classifier, then built on it on the user's word (2026-12-01: 1.46% lost on the unseen against the equations' 5.7%, short of 1%; the council takes a stack's own number of ways; the series' equations purged; timed 2026-12-02: 1.57%, REJECTED at parity with its default, where its loss sits; the series retuned under it, 0.955 end to end; both in the preset, the six sections' stale-hash warnings left for the end, `nn_div` merged into master) |
 
 Reports removed in the 2026-11-13 condensation are in git history at `fee4f90`; the pre-tuner
@@ -139,8 +140,8 @@ harnesses still run in a worktree at `faa9971`.
 - **Exactness comes before speed.** A dispatcher that silently returns wrong limbs is worse than a
   slower tier.
 - **No asm kernel belongs to one architecture alone** (the user, 2026-12-07): a kernel in x86-64
-  asm has an AArch64 one, and the other way round. Open: `mul_prim2_adx` is x86's alone (AArch64's
-  `mul_prim2` is Rust over `mul_asm`).
+  asm has an AArch64 one, and the other way round. (`aarch64_set2_row` now pairs with `adx_set2_row`
+  for `Rows::set2` and `mul_prim2`, closing the earlier parity gap.)
 - **A helper only one module uses lives in that module**, beside its first user (the user,
   2026-12-07); `utils.rs` holds what several share. **`mul.rs` depends on `utils.rs`, never the
   other way** (the user, 2026-12-07): nothing in `utils.rs` or `mod.rs` (but its `mod` line) names
@@ -148,7 +149,13 @@ harnesses still run in a worktree at `faa9971`.
 
 ## The utils layer
 
-- **`mul.rs`** — schoolbook (the asm rows, in `utils.rs`) → Karatsuba → Toom-3 (`mul.toom3_leaf`,
+- **`mul.rs`** — schoolbook (the asm rows in `utils.rs` and `#![no_std]` output-strip SIMD engines
+  in inline `mod strips`: AArch64 NEON 28-bit `STRIP28_MAX_S = 112`, x86-64 AVX2 28-bit `STRIP28_MAX_S = 112`,
+  and AVX2+FMA 48-bit 5-op split `STRIP48_MAX_S = 96`, exact under all 4 IEEE 754 rounding modes,
+  `#[inline(never)]` ~3–4.6 KB panel frames, off by default via `BASE_NEVER = 1 << 30` until tuned; fixed tiny
+  `N = 1..=4` products and `N = 1..=3` squares, copy-free `s = 1, 2` thin products, four-row
+  `Rows::add4` pass, doubled-multiplier squares, row-based `mid_mul_buf`, all governed by section
+  `base` v5) → Karatsuba → Toom-3 (`mul.toom3_leaf`,
   `mul.toom3_sqr_leaf`) → FFT (`bigbits-fft`, both dynamic and static `no_std`; `rustfft` removed)
   → NTT (`bigbits-ntt`, CPU and optional `--features gpu`). All multi-input / thread-dependent
   dispatchers are neural networks (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`,
@@ -177,8 +184,6 @@ harnesses still run in a worktree at `faa9971`.
   `SpectrumPlan::gpu32`/`gpu64` / `Convolution::gpu32`/`gpu64` (`ntt.device_spec_from`) with silent
   CPU fallback. Without `std` it has no pool, no cache, no dependency, and lent-table plans only.
   BigBits tunes it through section `ntt` v2 (`utils::NttKnobs`). `../bigbits-ntt` is read-only.
-- **`verify.rs`** — linear-time product checks by residues mod three 63-bit primes of its own
-  (the first NTT's; none of the crate's).
 - **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth,
   Burnikel–Ziegler and Newton–Raphson. A call is preflight, dispatch, then a prepared driver; NR
   falls back to BZ and the reciprocal to Knuth for correctness. `RcpCarry` shares a reciprocal
@@ -193,38 +198,33 @@ harnesses still run in a worktree at `faa9971`.
   on the batch. Public entries `series_eval_dyn`/`series_eval_static` take a typed
   context (`Bbp`, `Engel`, `Hyper`); `bin_split*` builds exact (dynamic) or truncated (static) nodes.
   A static tree is built in turn (`Node::fork`'s default; the dynamic nodes fork on the pool).
-- **`trans.rs`**, **`theta_plan.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
-  `ln` (square roots, atanh chunks; or theta and the AGM), `theta_*`, `agm_*`, compile-time plans
-  for theta's powers. The static entries sum their chunks in turn, run theta's serial plan and
+- **`trans.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
+  `ln` (square roots, atanh chunks; or theta and the AGM), `theta_*`, `agm_*`, and inline
+  `mod theta_plan` (compile-time plans for theta's powers, placed with the logarithm/theta code).
+  The static entries sum their chunks in turn, run theta's serial plan and
   take the AGM by the one-thread rule (`ln_agm_serial`).
 - **`consts/`** — ln 2 and π: compile-time tables to 1024 limbs, a growable cache past them.
 - **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1:
-  the helpers more than one module uses. Its limb loops are asm: inc and dec one loop
+  the helpers more than one module uses, plus inline `#[doc(hidden)] pub mod fmath` (the float
+  functions `core` lacks — `ln`, `log2`, `powf`, `sqrt`, `floor`, `ceil`, `round` — on `core` alone,
+  each held to `std`'s by `test_fmath.rs`: `sqrt` and rounding give `std`'s bits; `log2`, `ln`, and
+  `powf` are quick, good to 16 bits, no table, `log2` exact at powers of two and never over except by
+  rounding; `Pow` (`Own`, `Std`) selects `powf` in shared cost forms). Its limb loops are asm: inc and dec one loop
   (`carry_asm`), add and sub one template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a
   block; `add_asm`/`sub_asm` are `pub(crate)` for `mul.rs`'s `add_into`/`sub_into`), and the
-  row kernels behind `Rows` (`mod.rs`): `Base` (AArch64 asm; x86 asm add and sub) and `Adx`
-  (x86's mulx/adcx/adox rows), multiply by a limb and add, set or subtract, and a square's
-  diagonal pass (`diag`; `double_add_sqr_diag` its Rust default). Schoolbook, the high products,
-  Knuth's division, `add_mul`/`sub_mul` and the tuner run them (in `mul.rs` until 2026-12-07).
-- **`fmath.rs`** — the float functions `core` lacks (`ln`, `log2`, `powf`, `sqrt`, `floor`,
-  `ceil`, `round`), on `core` alone, each held to `std`'s by `test_fmath.rs`. `sqrt` and the
-  rounding give `std`'s bits. `log2`, `ln` and `powf` are **quick, good to 16 bits, and use
-  no table** (the user, 2026-12-03): the exponent off the bits, then a short polynomial in
-  the mantissa. `log2` is exact at a power of two, under the true value by at most 1.6e-5 and
-  over it by rounding alone, so a tail bound made with it is still a bound. They price, gate
-  and count terms, where an answer a little off is a correct one: static cost models read
-  them, never `std`'s, and so do exp's tail bound, ln's root count and the AGM's gate in both
-  families. Exp's bound is asked at every step of a term count's search, so under 1,024
-  terms it is read from a table of it made at compile time (`trans::EXP_LOG2_FACT`). `exp2`
-  is `powf`'s second half and nothing else's (x^y = 2^(y log2 x), there for Karatsuba's
-  n^log2 3: cost forms a network's dispatch is to replace once the multiplication stack is
-  changed, so nothing is to be invested in them; the user, 2026-12-03). `Pow` (`Own`, `Std`)
-  is whose `powf` a cost form both families share is read with.
-- **`net.rs`** (pure `core`, available in both `std` and `no_std`) — a dispatch network at run time:
-  how a size is shown to one (`plog2`, `octave`), and its `logits` and `pick` (one hidden layer of
-  ReLU units, with x86-64 SSE2 4-wide `layer`; the pick is the greatest logit among the algorithms
-  allowed, so any finite weights are valid). Used by dynamic and static multiplication-stack
-  dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`,
+  row kernels behind `Rows` (`mod.rs`, alongside `#![no_std]` `CPUID`+`XGETBV(0)` feature detection):
+  `Base` (4-limb AArch64 asm `add_c`/`set_c`/`set2`/`sub`/`add4`/`diag`, 4-limb staged x86-64
+  non-ADX asm `add_c`/`set_c`/`sub`) and `Adx` (8-limb x86-64 `mulx`/`adcx`/`adox` `add_c`/`set_c`/`sub`,
+  4-limb `set2`, `add4`, and `diag`; `double_add_sqr_diag` the Rust default). Schoolbook, the high
+  and middle products, Knuth's division, `add_mul`/`sub_mul` and the tuner run them (in `mul.rs`
+  until 2026-12-07).
+- **`mod.rs`** — `CapacityError`, `Rows` trait + `rows_dispatch!`, `#![no_std]` x86-64 CPUID/XGETBV
+  feature detection, `DynScratch`/`StaticScratch`, FFT/NTT tuning helpers, and inline `pub mod net`
+  (pure `core`, available in both `std` and `no_std`: runtime dispatch network — `plog2`, `octave`,
+  `logits`, and `pick` over one hidden ReLU layer with NEON/SSE2 4-wide `layer`, picking the greatest
+  logit among allowed algorithms so any finite weights are valid). Used by dynamic and static
+  multiplication-stack dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`,
+  `bnm1_pick`,
   `batch_pick`, `batch_static_pick`), `div_pick`, `bz_top_pick`, `series.pick_net`, and `rect_len`.
 
 `src/bit_nums/` compiles `UBitInt`, `BitInt` (both with `std` only), `UBitIntStatic<N>`,

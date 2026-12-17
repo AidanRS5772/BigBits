@@ -142,7 +142,7 @@ or `div.bz_2_1_karatsuba_to_fft`·d·log2²d). Until 2026-12-03 it classed d × 
 dispatcher, which a static build does not hold and `mul_static` never ran; the three static
 values were swept under that classing and are stale with the other static knobs
 (`tuning_implementation.md`, "Static code without std"). The models' logarithms and powers are
-`utils/fmath.rs`'s, on `core`.
+`utils::utils::fmath`'s (in `utils/utils.rs`), on `core`.
 
 **Reciprocals** depend only on R: Knuth up to `div.dyn_rcp_knuth_nr` / `div.static_rcp_knuth_nr`,
 NR above. There is no BZ reciprocal.

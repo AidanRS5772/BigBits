@@ -1,20 +1,20 @@
+#[cfg(feature = "std")]
 use core::cell::{Cell, RefCell};
 use core::mem::MaybeUninit;
 #[cfg(debug_assertions)]
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
+#[cfg(feature = "std")]
+use core::sync::atomic::AtomicUsize;
+#[cfg(any(debug_assertions, feature = "std", target_arch = "x86_64"))]
+use core::sync::atomic::Ordering;
 
 pub mod consts;
 pub mod div;
-#[doc(hidden)]
-pub mod fmath;
 pub mod mul;
-pub mod net;
 pub mod series;
 pub mod sqrt;
-pub mod theta_plan;
 pub mod trans;
 pub mod utils;
-pub mod verify;
 
 // A static entry's request needs more limbs than its N provides: a limit of the stack buffers,
 // not an arithmetic failure. The same call succeeds once N >= min_n.
@@ -31,16 +31,75 @@ impl core::fmt::Display for CapacityError {
 
 impl core::error::Error for CapacityError {}
 
-// Row kernels on out[..l.len()]: += s l (add) and = s l (set) return the limb that belongs at
-// out[l.len()], -= s l (sub) the borrow owed by it. diag is a square's last pass: out[..2n - 1] =
-// 2 out + bit + Σ x[k]² B^(2k) for x of n >= 1 limbs and bit 0 or 1, returning the limb that
-// belongs at out[2n - 1]; plain Rust by default. Base runs on every CPU of the architecture
-// (AArch64 asm, plain Rust elsewhere); Adx's mulx/adcx/adox rows (x86) assemble only inside
-// bmi2/adx functions, which can't inline into others. The impls live in utils.rs with the asm.
+// Row kernels on out[..l.len()]: add/set (+= / = s*l + c), set2 (= l*(p1*B + p0)), sub (-= s*l),
+// add4 (four fused rows), diag (square diagonal pass). Impls live in utils.rs.
 pub(crate) trait Rows {
-    unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64;
-    unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64;
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64;
+
+    #[inline(always)]
+    unsafe fn add(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        Self::add_c(s, l, out, 0)
+    }
+
+    #[inline(always)]
+    unsafe fn set(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        Self::set_c(s, l, out, 0)
+    }
+
+    #[inline(always)]
+    unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+        let (lp, op) = (l.as_ptr(), out.as_mut_ptr());
+        for i in 0..l.len() {
+            let t = (*lp.add(i) as u128) * (s as u128) + (*op.add(i) as u128) + (c as u128);
+            *op.add(i) = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
+
+    #[inline(always)]
+    unsafe fn set_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+        let (lp, op) = (l.as_ptr(), out.as_mut_ptr());
+        for i in 0..l.len() {
+            let t = (*lp.add(i) as u128) * (s as u128) + (c as u128);
+            *op.add(i) = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
+
+    #[inline(always)]
+    unsafe fn set2(p0: u64, p1: u64, l: &[u64], out: &mut [u64]) -> u128 {
+        let n = l.len();
+        if n == 0 {
+            return 0;
+        }
+        let top0 = Self::set(p0, l, out);
+        let top1 = if n > 1 {
+            Self::add(p1, &l[..n - 1], &mut out[1..n])
+        } else {
+            0
+        };
+        top0 as u128 + top1 as u128 + (*l.get_unchecked(n - 1) as u128) * (p1 as u128)
+    }
+
+    #[inline(always)]
+    unsafe fn add4(a: &[u64], b: [u64; 4], out: &mut [u64], mut w: [u64; 4]) -> [u64; 4] {
+        let (ap, op) = (a.as_ptr(), out.as_mut_ptr());
+        for j in 0..a.len() {
+            let aj = *ap.add(j) as u128;
+            let t0 = w[0] as u128 + *op.add(j) as u128 + aj * b[0] as u128;
+            *op.add(j) = t0 as u64;
+            let t1 = w[1] as u128 + (t0 >> 64) + aj * b[1] as u128;
+            w[0] = t1 as u64;
+            let t2 = w[2] as u128 + (t1 >> 64) + aj * b[2] as u128;
+            w[1] = t2 as u64;
+            let t3 = w[3] as u128 + (t2 >> 64) + aj * b[3] as u128;
+            w[2] = t3 as u64;
+            w[3] = (t3 >> 64) as u64;
+        }
+        w
+    }
 
     #[inline(always)]
     unsafe fn diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
@@ -61,71 +120,183 @@ compile_error!(
      RUSTFLAGS=\"-C target-feature=+sse2\""
 );
 
-// Whether the CPU has BMI2 and ADX, which the Adx rows need: known where the build turns both
-// on, and asked of the CPU once otherwise (a byte's load after the first call). In `core`
-// alone, as static code has no `std` to ask: `test_adx_is_found_as_std_finds_it` holds it to
-// `is_x86_feature_detected!`.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn adx_available() -> bool {
-    #[cfg(all(target_feature = "bmi2", target_feature = "adx"))]
-    {
-        true
-    }
-    #[cfg(not(all(target_feature = "bmi2", target_feature = "adx")))]
-    {
-        use core::sync::atomic::{AtomicU8, Ordering};
-        // 0 before the CPU is asked, then 1 (neither, or one alone) or 2 (both). Two threads
-        // that both ask first store the same byte.
-        static FOUND: AtomicU8 = AtomicU8::new(0);
-        #[cold]
-        #[inline(never)]
-        fn ask() -> bool {
-            let found = adx_on_cpu();
-            FOUND.store(1 + found as u8, Ordering::Relaxed);
-            found
+// Bitmask of x86-64 ISA extensions detected via CPUID + XGETBV(0) in `core` alone (no `std`, so
+// static / `#![no_std]` entries share the exact same runtime dispatch).
+#[cfg(any(target_arch = "x86_64", test))]
+pub(crate) const X86_FEAT_ADX_BMI2: u32 = 1 << 0;
+#[cfg(any(target_arch = "x86_64", test))]
+pub(crate) const X86_FEAT_AVX2: u32 = 1 << 1;
+#[cfg(any(target_arch = "x86_64", test))]
+pub(crate) const X86_FEAT_FMA: u32 = 1 << 2;
+#[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
+pub(crate) const X86_FEAT_F16C: u32 = 1 << 3;
+#[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
+pub(crate) const X86_FEAT_AVX512F: u32 = 1 << 4;
+#[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
+pub(crate) const X86_FEAT_AVX512VL: u32 = 1 << 5;
+#[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
+pub(crate) const X86_FEAT_AVX512IFMA: u32 = 1 << 6;
+#[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
+pub(crate) const X86_FEAT_AVX_IFMA: u32 = 1 << 7;
+
+// Pure CPUID + XCR0 feature decoder (compiled on x86-64 and tests so every gate is tested on all hosts).
+// `xcr0` is XGETBV(0) when XSAVE+OSXSAVE are set in `leaf1_ecx`, else 0.
+#[cfg(any(target_arch = "x86_64", test))]
+pub(crate) const fn decode_x86_features(
+    max_leaf: u32,
+    leaf1_ecx: u32,
+    xcr0: u64,
+    leaf7_0_ebx: u32,
+    leaf7_1_eax: u32,
+) -> u32 {
+    const XSAVE_OSXSAVE_AVX: u32 = (1 << 26) | (1 << 27) | (1 << 28);
+    const ADX_BMI2: u32 = (1 << 8) | (1 << 19);
+    const XCR0_YMM: u64 = 0x6;
+    const XCR0_ZMM: u64 = 0xe6;
+
+    let has7 = max_leaf >= 7;
+    let mut bits = if has7 && (leaf7_0_ebx & ADX_BMI2) == ADX_BMI2 {
+        X86_FEAT_ADX_BMI2
+    } else {
+        0
+    };
+    if (leaf1_ecx & XSAVE_OSXSAVE_AVX) == XSAVE_OSXSAVE_AVX && (xcr0 & XCR0_YMM) == XCR0_YMM {
+        if has7 && (leaf7_0_ebx & (1 << 5)) != 0 {
+            bits |= X86_FEAT_AVX2;
         }
-        match FOUND.load(Ordering::Relaxed) {
-            0 => ask(),
-            found => found == 2,
+        if (leaf1_ecx & (1 << 12)) != 0 {
+            bits |= X86_FEAT_FMA;
+        }
+        if (leaf1_ecx & (1 << 29)) != 0 {
+            bits |= X86_FEAT_F16C;
+        }
+        if has7 && (leaf7_1_eax & (1 << 23)) != 0 {
+            bits |= X86_FEAT_AVX_IFMA;
+        }
+        if has7 && (xcr0 & XCR0_ZMM) == XCR0_ZMM && (leaf7_0_ebx & (1 << 16)) != 0 {
+            bits |= X86_FEAT_AVX512F;
+            if (leaf7_0_ebx & (1 << 31)) != 0 {
+                bits |= X86_FEAT_AVX512VL;
+            }
+            if (leaf7_0_ebx & (1 << 21)) != 0 {
+                bits |= X86_FEAT_AVX512IFMA;
+            }
         }
     }
+    bits
 }
 
-// CPUID leaf 7's BMI2 and ADX bits. Both are instructions on the general registers, so nothing
-// of the system's is asked (no XGETBV, where a wider register's lanes need it). Under SGX
-// nothing is asked at all (CPUID faults in an enclave) and the base rows run.
-//
-// `__cpuid` is a safe fn on newer toolchains and was an unsafe one: the block builds on either.
+// Queries CPUID and XGETBV(0) directly; returns 0 under SGX (CPUID faults inside enclaves).
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(all(target_feature = "bmi2", target_feature = "adx", not(test)), allow(dead_code))]
 #[allow(unused_unsafe)]
-pub(crate) fn adx_on_cpu() -> bool {
+pub(crate) fn x86_features_on_cpu() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     if cfg!(target_env = "sgx") {
-        return false;
+        return 0;
     }
-    // SAFETY: every x86-64 CPU has CPUID.
-    let seven = unsafe {
-        if __cpuid(0).eax < 7 {
-            return false;
+    // SAFETY: every x86-64 CPU has CPUID, and XGETBV is guarded by XSAVE + OSXSAVE.
+    unsafe {
+        let max_leaf = __cpuid(0).eax;
+        if max_leaf < 1 {
+            return 0;
         }
-        __cpuid_count(7, 0).ebx
-    };
-    const BMI2: u32 = 1 << 8;
-    const ADX: u32 = 1 << 19;
-    seven & (BMI2 | ADX) == BMI2 | ADX
+        let leaf1_ecx = __cpuid(1).ecx;
+        const XSAVE_OSXSAVE: u32 = (1 << 26) | (1 << 27);
+        let xcr0 = if (leaf1_ecx & XSAVE_OSXSAVE) == XSAVE_OSXSAVE {
+            let (lo, hi): (u32, u32);
+            core::arch::asm!(
+                "xgetbv",
+                in("ecx") 0u32,
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags),
+            );
+            ((hi as u64) << 32) | (lo as u64)
+        } else {
+            0
+        };
+        let (l7_0_ebx, l7_1_eax) = if max_leaf >= 7 {
+            let l7_0 = __cpuid_count(7, 0);
+            (
+                l7_0.ebx,
+                if l7_0.eax >= 1 {
+                    __cpuid_count(7, 1).eax
+                } else {
+                    0
+                },
+            )
+        } else {
+            (0, 0)
+        };
+        decode_x86_features(max_leaf, leaf1_ecx, xcr0, l7_0_ebx, l7_1_eax)
+    }
 }
 
-// rows_dispatch!(fn name(args) -> ret = body) defines name, which runs body::<Adx> inside a
-// bmi2/adx copy when the CPU has both (and the optional `if cond` holds), else body::<Base>.
-// body is a safe function generic over K: Rows, written once; each copy fixes its rows at
-// compile time, so the asm inlines into the whole operation and only the CPU check runs per
-// call of name.
+// Cached x86-64 feature mask: asked of the CPU once, then a single relaxed atomic load.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn cpu_features() -> u32 {
+    use core::sync::atomic::AtomicU32;
+    const INIT: u32 = 1 << 31;
+    static CACHED: AtomicU32 = AtomicU32::new(0);
+    #[cold]
+    #[inline(never)]
+    fn ask() -> u32 {
+        let bits = x86_features_on_cpu();
+        CACHED.store(bits | INIT, Ordering::Relaxed);
+        bits
+    }
+    let v = CACHED.load(Ordering::Relaxed);
+    if v != 0 {
+        v & !INIT
+    } else {
+        ask()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! x86_has {
+    ($name:ident, $cfg:meta, $mask:expr) => {
+        #[inline(always)]
+        pub(crate) fn $name() -> bool {
+            #[cfg($cfg)]
+            {
+                true
+            }
+            #[cfg(not($cfg))]
+            {
+                (cpu_features() & ($mask)) == ($mask)
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+x86_has!(
+    adx_available,
+    all(target_feature = "bmi2", target_feature = "adx"),
+    X86_FEAT_ADX_BMI2
+);
+#[cfg(target_arch = "x86_64")]
+x86_has!(avx2_available, target_feature = "avx2", X86_FEAT_AVX2);
+#[cfg(target_arch = "x86_64")]
+x86_has!(
+    avx2_fma_available,
+    all(target_feature = "avx2", target_feature = "fma"),
+    X86_FEAT_AVX2 | X86_FEAT_FMA
+);
+
+// Dispatches `name` to `body::<Adx>` (bmi2,adx) when available (and `cond` holds), else `body::<Base>`.
+// Non-inlined entries keep `base` out-of-line on x86-64 so dispatch tail-calls without saving Base's regs.
 macro_rules! rows_dispatch {
-    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
+    (@emit [$($outer:meta)*] [$($base_attr:meta)*] $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
         = $body:ident $(if $cond:expr)?) => {
-        $(#[$attr])*
+        $(#[$outer])*
         $vis fn $name($($arg: $ty),*) -> $ret {
             #[cfg(target_arch = "x86_64")]
             {
@@ -137,14 +308,24 @@ macro_rules! rows_dispatch {
                     return unsafe { adx($($arg),*) };
                 }
             }
-            // The rows every CPU runs, optimized on their own before being inlined, with name's
-            // attributes, so an #[inline(always)] name inlines this copy into its callers too.
-            $(#[$attr])*
+            $(#[$base_attr])*
             fn base($($arg: $ty),*) -> $ret {
                 $body::<$crate::utils::Base>($($arg),*)
             }
             base($($arg),*)
         }
+    };
+    ($(#[$attr:meta])+ $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
+        = $body:ident $(if $cond:expr)?) => {
+        $crate::utils::rows_dispatch!(
+            @emit [$($attr)+] [$($attr)+] $vis fn $name($($arg: $ty),*) -> $ret = $body $(if $cond)?
+        );
+    };
+    ($vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
+        = $body:ident $(if $cond:expr)?) => {
+        $crate::utils::rows_dispatch!(
+            @emit [] [cfg_attr(target_arch = "x86_64", inline(never))] $vis fn $name($($arg: $ty),*) -> $ret = $body $(if $cond)?
+        );
     };
     ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?)
         = $body:ident $(if $cond:expr)?) => {
@@ -167,75 +348,60 @@ pub const FFT_BNM1_16BIT_CUTOFF: usize = 14_336;
 // A soundness limit, never a knob.
 pub const NTT_COEF_ROOM: u64 = 1u64 << (bigbits_ntt::SpectrumPlan::MAX_SIGNED_BITS32 - 128 - 1);
 
-/// Compile-time FFT verification policy selected via Cargo features (`fft-verify-{40,80,120,160,200}`).
-/// Default (no `fft-verify-*` feature enabled) is `Verification::Exact`. Under Cargo's additive
-/// feature unification, the strongest enabled security tier wins. Works in both `std` and `no_std`.
+/// Compile-time FFT verification policy (`fft-verify-{40,80,120,160,200}`; strongest wins, default `Exact`).
 pub const FFT_VERIFICATION: bigbits_fft::Verification = {
+    use bigbits_fft::Verification::*;
     if cfg!(feature = "fft-verify-200") {
-        bigbits_fft::Verification::Bits200
+        Bits200
     } else if cfg!(feature = "fft-verify-160") {
-        bigbits_fft::Verification::Bits160
+        Bits160
     } else if cfg!(feature = "fft-verify-120") {
-        bigbits_fft::Verification::Bits120
+        Bits120
     } else if cfg!(feature = "fft-verify-80") {
-        bigbits_fft::Verification::Bits80
+        Bits80
     } else if cfg!(feature = "fft-verify-40") {
-        bigbits_fft::Verification::Bits40
+        Bits40
     } else {
-        bigbits_fft::Verification::Exact
+        Exact
     }
 };
 
-/// Normalized security tier for neural-network inputs (`0.0` for `Exact`, `0.2..=1.0` for
-/// `Bits40..=Bits200`).
+/// Normalized security tier for neural-network inputs (`0.0` for `Exact`, `0.2..=1.0` for `Bits40..=Bits200`).
 pub const FFT_VERIFY_NORM: f32 = {
-    if cfg!(feature = "fft-verify-200") {
-        1.0
-    } else if cfg!(feature = "fft-verify-160") {
-        0.8
-    } else if cfg!(feature = "fft-verify-120") {
-        0.6
-    } else if cfg!(feature = "fft-verify-80") {
-        0.4
-    } else if cfg!(feature = "fft-verify-40") {
-        0.2
-    } else {
-        0.0
+    use bigbits_fft::Verification::*;
+    match FFT_VERIFICATION {
+        Exact => 0.0,
+        Bits40 => 0.2,
+        Bits80 => 0.4,
+        Bits120 => 0.6,
+        Bits160 => 0.8,
+        Bits200 => 1.0,
     }
 };
 
 /// Whether this build was compiled with opt-in GPU acceleration (`--features gpu`).
 pub const GPU_ENABLED: bool = cfg!(feature = "gpu");
 
-/// Whether `bigbits_fft::Product` can run an operand pair `(la, lb)` under this build's
-/// `FFT_VERIFICATION` policy: guaranteed or formally checked under `Exact`, plus verifiable under
-/// any probabilistic `fft-verify-*` tier.
+/// Whether `bigbits_fft::Product` allows `(la, lb)` under `FFT_VERIFICATION`.
 #[inline(always)]
 pub const fn fft_product_allowed(la: usize, lb: usize) -> bool {
-    if matches!(FFT_VERIFICATION, bigbits_fft::Verification::Exact) {
-        bigbits_fft::Product::is_guaranteed(la, lb) || bigbits_fft::Product::is_checked(la, lb)
-    } else {
-        bigbits_fft::Product::is_guaranteed(la, lb)
-            || bigbits_fft::Product::is_checked(la, lb)
-            || bigbits_fft::Product::is_verifiable(la, lb)
-    }
+    bigbits_fft::Product::is_guaranteed(la, lb)
+        || bigbits_fft::Product::is_checked(la, lb)
+        || (!matches!(FFT_VERIFICATION, bigbits_fft::Verification::Exact)
+            && bigbits_fft::Product::is_verifiable(la, lb))
 }
 
-// [u64; N] slots theta_static keeps for its powers, a capacity. Its least-work plan must fit (to
-// T = 9) and its parallel plan runs only if it fits too (to T = 6).
+// Stack slots `theta_static` reserves for powers (fits SERIAL to T = 9, PARALLEL to T = 6).
 pub const THETA_STATIC_SLOTS: usize = 8;
 
-// The dynamic entries' parallel sections run on rayon's global pool (docs/parallel.md). Every
-// two-way split goes through `join`, and every branch of a section through `section`.
+// Dynamic parallel sections run on rayon's global pool (`join`, `section`).
 
 #[cfg(feature = "std")]
-static CONFIGURED_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "std")]
 thread_local! {
-    // Whether set_threads made this thread one of the pool's.
     static MEMBER: Cell<bool> = const { Cell::new(false) };
-    // Whether the running code is a branch of a parallel section.
     static SECTION: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -248,35 +414,38 @@ pub struct ThreadsError {
 
 impl core::fmt::Display for ThreadsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the pool is already running with {} thread(s)", self.threads)
+        write!(
+            f,
+            "the pool is already running with {} thread(s)",
+            self.threads
+        )
     }
 }
 
 impl core::error::Error for ThreadsError {}
 
-/// Starts the pool the parallel sections run on with `threads` threads, the calling thread
-/// among them. 1 is single-threaded: nothing is spawned and every call stays on its caller.
-/// 0 is every CPU (or `RAYON_NUM_THREADS`, as rayon reads it).
-///
-/// Call it once, before anything else, from the thread that will call the library. The pool is
-/// rayon's global one, which starts once: at this call, at the library's first parallel section,
-/// or at the program's own first use of rayon, whichever comes first. After that this returns
-/// the count in force and changes nothing.
-///
-/// Without this call the library still runs in parallel, on rayon's pool as rayon starts it, but
-/// a parallel section started on your thread is handed to a pool thread while yours waits: about
-/// 12 us a section on an M1. A member starts its sections in place. Only the calling thread
-/// becomes a member; other threads calling the library work as they would without the call.
+/// Starts rayon's global pool with `threads` threads (including the calling thread; `1` = single-threaded,
+/// `0` = all CPUs / `RAYON_NUM_THREADS`). Must be called before the pool initializes, else returns `ThreadsError`.
 #[cfg(feature = "std")]
 pub fn set_threads(threads: usize) -> Result<(), ThreadsError> {
-    match rayon::ThreadPoolBuilder::new().num_threads(threads).use_current_thread().build_global() {
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .use_current_thread()
+        .build_global()
+    {
         Ok(()) => {
             MEMBER.set(true);
-            let actual = if threads == 1 { 1 } else { rayon::current_num_threads() };
-            CONFIGURED_THREADS.store(actual, core::sync::atomic::Ordering::Relaxed);
+            let actual = if threads == 1 {
+                1
+            } else {
+                rayon::current_num_threads()
+            };
+            CONFIGURED_THREADS.store(actual, Ordering::Relaxed);
             Ok(())
         }
-        Err(_) => Err(ThreadsError { threads: rayon::current_num_threads() }),
+        Err(_) => Err(ThreadsError {
+            threads: rayon::current_num_threads(),
+        }),
     }
 }
 
@@ -284,14 +453,13 @@ pub fn set_threads(threads: usize) -> Result<(), ThreadsError> {
 #[cfg(feature = "std")]
 #[inline(always)]
 pub(crate) fn pool_width() -> usize {
-    let configured = CONFIGURED_THREADS.load(core::sync::atomic::Ordering::Relaxed);
-    if configured == 1 {
+    if CONFIGURED_THREADS.load(Ordering::Relaxed) == 1 {
         return 1;
     }
     rayon::current_num_threads()
 }
 
-// Runs f as a branch of a parallel section, on whichever thread takes it.
+// Runs `f` marked as a parallel-section branch.
 #[cfg(feature = "std")]
 pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
     struct Leave(bool);
@@ -304,22 +472,22 @@ pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-// in_section from its parts: in a section's branch, or anywhere on a pool's own worker.
 #[cfg(feature = "std")]
 pub(crate) fn nested(section: bool, member: bool, on_pool: bool) -> bool {
     section || (!member && on_pool)
 }
 
-/// Whether a parallel section started here would be nested in another. False at a caller's top
-/// level, whether the caller is outside the pool or a member through [`set_threads`]: the gates
-/// and the series' equation treat the two alike, as they were tuned from outside.
+/// True if running inside a parallel section or on a rayon worker not owned by [`set_threads`].
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn in_section() -> bool {
-    nested(SECTION.get(), MEMBER.get(), rayon::current_thread_index().is_some())
+    nested(
+        SECTION.get(),
+        MEMBER.get(),
+        rayon::current_thread_index().is_some(),
+    )
 }
 
-// a and b, in parallel on the pool.
 #[cfg(feature = "std")]
 pub(crate) fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
@@ -331,8 +499,7 @@ where
     join_at(pool_width(), a, b)
 }
 
-// join on a pool of `threads` threads. On one they run in turn where they are: rayon would hand
-// a join started outside the pool to its lone worker and wait for it.
+// On 1 thread runs sequentially in place (avoids rayon handing off to its lone worker).
 #[cfg(feature = "std")]
 pub(crate) fn join_at<A, B, RA, RB>(threads: usize, a: A, b: B) -> (RA, RB)
 where
@@ -347,61 +514,39 @@ where
     rayon::join(|| section(a), || section(b))
 }
 
-// The NTT's tuning: what every plan of the bigbits-ntt crate is made under (docs/mul.md, "The
-// NTT"). The crate has measured rows by pool width (`Tuning::preset`), and where its work goes to
-// the pool is the tuning's `pool_from`, in the points its transforms go over. The `ntt` section's
-// knobs go over the row where it was tuned (NttKnobs).
+// NTT and FFT tuning adapters (`section ntt`, `section fft`, `section base` sentinels).
 
-/// Sentinel threshold at or above which an optional NTT threshold knob maps to `None` ("never").
+/// Sentinel at or above which an optional `base` SIMD threshold knob disables strips.
+#[doc(hidden)]
+pub const BASE_NEVER: usize = 1 << 30;
+
+/// Sentinel at or above which an optional NTT threshold knob maps to `None`.
 #[doc(hidden)]
 pub const NTT_NEVER: u64 = 1u64 << 40;
 
 #[inline(always)]
-const fn opt_ntt_u64(v: u64) -> Option<usize> {
-    if v >= NTT_NEVER {
-        None
-    } else if v > usize::MAX as u64 {
+const fn opt_ntt(v: u64) -> Option<usize> {
+    if v >= NTT_NEVER || v > usize::MAX as u64 {
         None
     } else {
         Some(v as usize)
     }
 }
 
-#[inline(always)]
-const fn opt_ntt_usize(v: usize) -> Option<usize> {
-    if (v as u64) >= NTT_NEVER {
-        None
-    } else {
-        Some(v)
-    }
-}
-
-/// The crate's preset for one thread, which never touches the pool: the `ntt` section left out.
+/// One-thread NTT preset (never touches the pool).
 #[doc(hidden)]
 pub const NTT_ONE: bigbits_ntt::Tuning = bigbits_ntt::Tuning::preset(1);
 
-// The least work at which any pool width's preset takes a call to the pool, directly from the crate.
 const NTT_POOL_LEAST: usize = match bigbits_ntt::Tuning::min_preset_pool_from() {
     Some(v) => v,
     None => usize::MAX,
 };
 
-// The most coefficients a plan can have with no call on it reaching a pool floor of `from` points
-// of work: a 30-bit product's work is 3n + 3/8 n = 27/8 n (the convolutions plus the CRT pass),
-// and a plan of n coefficients has at most SLOPE / 2 n + EXTRA points.
-const fn ntt_calm_under(from: usize) -> usize {
-    let (slope, extra) = (bigbits_ntt::SpectrumPlan::TABLE_SLOPE32 / 2, bigbits_ntt::SpectrumPlan::TABLE_EXTRA32);
-    // `27 * points / 8 < from` => `points <= (from * 8) / 27`.
-    let max_points = ((from as u128).saturating_mul(8) / 27) as usize;
-    max_points.saturating_sub(extra + 1) / slope
-}
-
-/// The `ntt` section's knobs, read once a call: the crate's `Tuning` fields a tune here times
-/// (`src/tuning/schema.rs`, section `ntt`).
+/// Section `ntt` knobs, read once per call.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NttKnobs {
-    /// The pool's width the section was tuned at; 0 is untuned, and the rest is then unread.
+    /// Pool width tuned at; `0` means untuned.
     pub threads: usize,
     pub pool_from: usize,
     pub pool_from64: u64,
@@ -439,112 +584,102 @@ impl NttKnobs {
         }
     }
 
-    /// The tuning of every NTT plan on a pool of `width` threads. Untuned it is the crate's
-    /// preset for the width (GPU disabled). Tuned, `load_top_from` applies at every width,
-    /// width-tuned CPU fields (`chunk_from`, `wide`, and on multi-thread pools `pool_from`,
-    /// `pool_from64`, `split_from`, `cut_light`, `trip`) apply at the width they were swept at,
-    /// and GPU fields apply only in `gpu` builds (`device_from` at the tuned width; hardware shape
-    /// knobs `device_group`, `device_wide`, `device_native64` at every width).
+    /// `bigbits_ntt::Tuning` for `width` threads; falls back to crate preset when untuned.
     pub fn at(&self, width: usize) -> bigbits_ntt::Tuning {
         let preset = bigbits_ntt::Tuning::preset(width);
         if self.threads == 0 {
             return preset;
         }
-        let mut tuned = preset.with_load_top_from(opt_ntt_usize(self.load_top_from));
+        let mut tuned = preset.with_load_top_from(opt_ntt(self.load_top_from as u64));
         if width == self.threads {
             tuned = tuned
-                .with_chunk_from(opt_ntt_u64(self.chunk_from))
-                .with_wide(opt_ntt_u64(self.wide));
+                .with_chunk_from(opt_ntt(self.chunk_from))
+                .with_wide(opt_ntt(self.wide));
             if width > 1 {
-                let (least, count) = self.cut_light;
                 tuned = tuned
-                    .with_pool_from(opt_ntt_usize(self.pool_from))
-                    .with_pool_from64(opt_ntt_u64(self.pool_from64))
-                    .with_split_from(opt_ntt_usize(self.split_from))
-                    .with_cut_light(bigbits_ntt::Cut { least, count })
-                    .with_trip(opt_ntt_u64(self.trip));
+                    .with_pool_from(opt_ntt(self.pool_from as u64))
+                    .with_pool_from64(opt_ntt(self.pool_from64))
+                    .with_split_from(opt_ntt(self.split_from as u64))
+                    .with_cut_light(bigbits_ntt::Cut {
+                        least: self.cut_light.0,
+                        count: self.cut_light.1,
+                    })
+                    .with_trip(opt_ntt(self.trip));
             }
         }
         if GPU_ENABLED {
             tuned = tuned
                 .with_device_group(self.device_group)
-                .with_device_wide(opt_ntt_u64(self.device_wide))
+                .with_device_wide(opt_ntt(self.device_wide))
                 .with_device_native64(self.device_native64);
             if width == self.threads {
-                tuned = tuned.with_device_from(opt_ntt_u64(self.device_from));
+                tuned = tuned.with_device_from(opt_ntt(self.device_from));
             }
         }
         tuned
     }
 
-    /// The most coefficients an NTT call can have and never reach the pool, on a pool of any
-    /// width: under the least floor of the crate's rows and of the section's own.
+    /// Max coefficients an NTT call can take without reaching any pool floor (`27/8 * points < from`).
     pub fn calm(&self) -> usize {
         let tuned = if self.threads > 1 {
-            opt_ntt_usize(self.pool_from).unwrap_or(usize::MAX)
+            opt_ntt(self.pool_from as u64).unwrap_or(usize::MAX)
         } else {
             usize::MAX
         };
-        ntt_calm_under(NTT_POOL_LEAST.min(tuned))
+        let from = NTT_POOL_LEAST.min(tuned);
+        let (slope, extra) = (
+            bigbits_ntt::SpectrumPlan::TABLE_SLOPE32 / 2,
+            bigbits_ntt::SpectrumPlan::TABLE_EXTRA32,
+        );
+        let max_points = ((from as u128).saturating_mul(8) / 27) as usize;
+        max_points.saturating_sub(extra + 1) / slope
     }
 
-    /// Whether a dynamic NTT product/square of `coefs` coefficients should try the GPU.
-    /// Always false without the `gpu` feature or when `threads == 0` (untuned).
-    #[cfg(feature = "std")]
-    pub fn product_uses_gpu(&self, coefs: usize, width: usize) -> bool {
-        if !GPU_ENABLED || self.threads == 0 || width != self.threads {
-            return false;
-        }
-        opt_ntt_u64(self.device_from).is_some_and(|from| coefs >= from)
-    }
-
-    /// The `device_from` threshold in coefficients when GPU is compiled in and `ntt` is tuned.
     #[cfg(feature = "std")]
     pub fn gpu_product_from(&self) -> Option<usize> {
-        if !GPU_ENABLED || self.threads == 0 {
-            return None;
+        if GPU_ENABLED && self.threads != 0 {
+            opt_ntt(self.device_from)
+        } else {
+            None
         }
-        opt_ntt_u64(self.device_from)
     }
 
-    /// The `device_spec_from` threshold in coefficients when GPU is compiled in and `ntt` is tuned.
     #[cfg(feature = "std")]
     pub fn gpu_spec_from(&self) -> Option<usize> {
-        if !GPU_ENABLED || self.threads == 0 {
-            return None;
+        if GPU_ENABLED && self.threads != 0 {
+            opt_ntt(self.device_spec_from)
+        } else {
+            None
         }
-        opt_ntt_u64(self.device_spec_from)
     }
 
-    /// Whether a dynamic NTT spectrum/cyclic call of `coefs` coefficients should try the GPU.
-    /// Always false without the `gpu` feature or when `threads == 0` (untuned).
+    #[cfg(feature = "std")]
+    pub fn product_uses_gpu(&self, coefs: usize, width: usize) -> bool {
+        width == self.threads && self.gpu_product_from().is_some_and(|from| coefs >= from)
+    }
+
     #[cfg(feature = "std")]
     pub fn spec_uses_gpu(&self, coefs: usize, width: usize) -> bool {
-        if !GPU_ENABLED || self.threads == 0 || width != self.threads {
-            return false;
-        }
-        opt_ntt_u64(self.device_spec_from).is_some_and(|from| coefs >= from)
+        width == self.threads && self.gpu_spec_from().is_some_and(|from| coefs >= from)
     }
 }
 
-/// [`NttKnobs::calm`] at this build's knobs.
 #[doc(hidden)]
 pub fn ntt_calm() -> usize {
     NttKnobs::read().calm()
 }
 
-/// The tuning an NTT call over `coefs` coefficients (a product's la + lb, a spectrum plan's
-/// length) passes its plan: [`NttKnobs::at`] the pool's width, or at one thread where no width
-/// could take the call to the pool. Such a call is not asked the pool's width, so it never
-/// starts the pool.
+/// Dynamic NTT tuning for `coefs` coefficients; stays on 1 thread without starting rayon when calm.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn ntt_tuning(coefs: usize) -> bigbits_ntt::Tuning {
     let knobs = NttKnobs::read();
-    let gpu_near = GPU_ENABLED
-        && knobs.threads > 0
-        && opt_ntt_u64(knobs.device_from).is_some_and(|from| coefs >= from);
-    let width = if !gpu_near && coefs <= knobs.calm() { 1 } else { pool_width() };
+    let gpu_near = knobs.gpu_product_from().is_some_and(|from| coefs >= from);
+    let width = if !gpu_near && coefs <= knobs.calm() {
+        1
+    } else {
+        pool_width()
+    };
     knobs.at(width)
 }
 
@@ -556,38 +691,28 @@ pub fn ntt_spec_uses_gpu(coefs: usize) -> bool {
         return false;
     }
     let knobs = NttKnobs::read();
-    if knobs.threads == 0 {
-        return false;
-    }
-    if !opt_ntt_u64(knobs.device_spec_from).is_some_and(|from| coefs >= from) {
-        return false;
-    }
-    knobs.spec_uses_gpu(coefs, pool_width())
+    knobs.gpu_spec_from().is_some_and(|from| coefs >= from) && pool_width() == knobs.threads
 }
 
-/// The tuning of a static NTT call: one thread's, off the pool and off the GPU. It never asks
-/// rayon its width.
+/// Static NTT tuning: single-threaded, off pool and GPU.
 #[doc(hidden)]
 pub fn ntt_tuning_static() -> bigbits_ntt::Tuning {
     ntt_off_pool(&NttKnobs::read().at(1))
 }
 
-/// `t` with nothing in it that takes a call off the thread it is on: no pool floor, no device.
-/// What a static entry runs under whatever tuning it is handed, as static code is one thread's.
+/// Strips pool and GPU dispatch from an NTT tuning (for static single-threaded entries).
 #[doc(hidden)]
 pub const fn ntt_off_pool(t: &bigbits_ntt::Tuning) -> bigbits_ntt::Tuning {
-    t.with_pool_from(None).with_pool_from64(None).with_device_from(None)
+    t.with_pool_from(None)
+        .with_pool_from64(None)
+        .with_device_from(None)
 }
 
-// The FFT's tuning: what every plan of the bigbits-fft crate is made under. Its five parallel
-// knobs are grain-based (scale-invariant across thread counts >= 2), while `Tuning::preset(1)`
-// stays strictly single-threaded with zero rayon interaction.
-
-/// Sentinel threshold above `bigbits_fft::Tuning`'s 2^30 ceiling: maps to `None` ("never").
+/// Sentinel above `bigbits_fft::Tuning`'s 2^30 ceiling: maps to `None`.
 #[doc(hidden)]
 pub const FFT_NEVER: usize = 1 << 31;
 
-/// The FFT crate's one-thread preset, which never touches rayon.
+/// One-thread FFT preset (zero rayon calls).
 #[doc(hidden)]
 pub const FFT_ONE: bigbits_fft::Tuning = bigbits_fft::Tuning::preset(1);
 
@@ -600,28 +725,30 @@ const fn opt_fft(v: usize) -> Option<usize> {
     }
 }
 
-const fn min_opt(a: Option<usize>, b: Option<usize>) -> usize {
-    let va = match a {
-        Some(x) => x,
-        None => usize::MAX,
-    };
-    let vb = match b {
-        Some(x) => x,
-        None => usize::MAX,
-    };
-    if va < vb { va } else { vb }
+const fn min_opts(opts: [Option<usize>; 4]) -> usize {
+    let (mut best, mut i) = (usize::MAX, 0);
+    while i < 4 {
+        if let Some(v) = opts[i] {
+            if v < best {
+                best = v;
+            }
+        }
+        i += 1;
+    }
+    best
 }
 
-// Least point threshold in `bigbits_fft::Tuning::preset(2)` (all widths >= 2 share the same
-// grain-based thresholds in `bigbits-fft`).
 const FFT_PRESET_POOL_LEAST: usize = {
     let p = bigbits_fft::Tuning::preset(2);
-    let a = min_opt(p.par_pair_from(), p.par_fft_from());
-    let b = min_opt(p.par_chunk_from(), p.par_linear_from());
-    if a < b { a } else { b }
+    min_opts([
+        p.par_pair_from(),
+        p.par_fft_from(),
+        p.par_chunk_from(),
+        p.par_linear_from(),
+    ])
 };
 
-/// The `fft` section's knobs, read once per call (`src/tuning/schema.rs`, section `fft`).
+/// Section `fft` knobs, read once per call.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FftKnobs {
@@ -646,9 +773,7 @@ impl FftKnobs {
         }
     }
 
-    /// The `bigbits_fft::Tuning` for a pool of `width` threads. `width <= 1` always returns
-    /// `FFT_ONE` (zero rayon calls). Untuned (`enabled == false`), returns `Tuning::preset(width)`.
-    /// Tuned, applies all five parallel thresholds on top of `Tuning::preset(width)`.
+    /// `bigbits_fft::Tuning` for `width` threads (`width <= 1` always returns `FFT_ONE`).
     pub fn at(&self, width: usize) -> bigbits_fft::Tuning {
         if width <= 1 {
             return FFT_ONE;
@@ -665,27 +790,26 @@ impl FftKnobs {
             .with_par_linear_from(opt_fft(self.par_linear_from))
     }
 
-    /// Complex-point count below which no `bigbits-fft` call can touch rayon on any pool width.
-    /// `par_linear_from` can trigger inside a pool at `from / 4`, so we scale it conservatively.
+    /// Complex-point count below which `bigbits-fft` never touches rayon (`par_linear_from` scaled by 1/4).
     pub fn calm_points(&self) -> usize {
         if !self.enabled {
             return FFT_PRESET_POOL_LEAST / 4;
         }
-        let a = min_opt(opt_fft(self.par_pair_from), opt_fft(self.par_fft_from));
-        let lin = opt_fft(self.par_linear_from).map(|v| v / 4);
-        let b = min_opt(opt_fft(self.par_chunk_from), lin);
-        if a < b { a } else { b }
+        min_opts([
+            opt_fft(self.par_pair_from),
+            opt_fft(self.par_fft_from),
+            opt_fft(self.par_chunk_from),
+            opt_fft(self.par_linear_from).map(|v| v / 4),
+        ])
     }
 }
 
-/// [`FftKnobs::calm_points`] at this build's knobs.
 #[doc(hidden)]
 pub fn fft_calm_points() -> usize {
     FftKnobs::read().calm_points()
 }
 
-/// The tuning a dynamic FFT call over `points` complex points passes its plan: `FFT_ONE` without
-/// asking rayon its width when `points < calm_points()`, else `FftKnobs::at(pool_width())`.
+/// Dynamic FFT tuning for `points` complex points; stays on `FFT_ONE` without querying rayon when calm.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn fft_tuning(points: usize) -> bigbits_fft::Tuning {
@@ -696,13 +820,11 @@ pub fn fft_tuning(points: usize) -> bigbits_fft::Tuning {
     knobs.at(pool_width())
 }
 
-/// The tuning of a static FFT call: always `FFT_ONE` (`Tuning::preset(1)`), zero rayon.
 #[doc(hidden)]
 pub const fn fft_tuning_static() -> bigbits_fft::Tuning {
     FFT_ONE
 }
 
-/// Strips all parallelism from an FFT tuning (static entries always run single-threaded).
 #[doc(hidden)]
 pub const fn fft_off_pool(_t: &bigbits_fft::Tuning) -> bigbits_fft::Tuning {
     FFT_ONE
@@ -713,8 +835,7 @@ thread_local! {
     static SCRATCH_POOL: RefCell<Vec<Vec<u64>>> = RefCell::new(Vec::new());
 }
 
-// Pooled scratch for the dynamic path: a thread-local stack of vectors, one taken per guard and
-// returned on drop. A buffer comes back with whatever its last user left in it.
+// Thread-local pooled scratch vectors (contents unspecified on acquire; returned on drop).
 #[cfg(feature = "std")]
 pub struct DynScratch {
     buf: Vec<u64>,
@@ -749,7 +870,9 @@ impl DynScratch {
 // The limbs a split's sizes ask for together.
 #[inline(always)]
 fn total(mut sizes: impl Iterator<Item = usize>) -> usize {
-    sizes.try_fold(0usize, |sum, size| sum.checked_add(size)).expect("scratch split size overflow")
+    sizes
+        .try_fold(0usize, |sum, size| sum.checked_add(size))
+        .expect("scratch split size overflow")
 }
 
 // The next `size` limbs of `rest`, which keeps what follows them.
@@ -768,30 +891,19 @@ impl Drop for DynScratch {
     }
 }
 
-// What a debug build fills a StaticScratch request with: neither 0 nor all ones, so code that
-// counted on a zeroed buffer fails the debug suite the same way every run.
 #[cfg(debug_assertions)]
 static STATIC_SCRATCH_POISON: AtomicU64 = AtomicU64::new(0x5CA7_C4ED_5CA7_C4ED);
 
-// Swaps the debug fill pattern, returning the old one: a test runs a static entry under two
-// patterns and compares outputs, which a read of unwritten scratch would make differ.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn static_scratch_poison(pattern: u64) -> u64 {
     STATIC_SCRATCH_POISON.swap(pattern, Ordering::Relaxed)
 }
 
-// Scratch for the static path: C K N + E limbs in the frame that declares the guard, never
-// initialised, so a call pays for the limbs it writes and not for N. K and E give the multiples and
-// the few limbs past N that `[u64; N]` can't: `[[u64; N]; K]` is contiguous, and repr(C) puts the
-// tail straight after it. K, E and C must be literals, constants or bare parameters (stable Rust
-// has no `{ 2 * N }`), so a product of two of them is C copies of the K rows: `<N, I, 0, 2>` is
-// 2 I N limbs for a function generic over I.
-//
-// The guard is the storage, so a slice it hands out lives no longer than the guard does: declare
-// it in the function whose frame should hold the limbs. Nothing is freed, so there's no Drop.
+// Uninitialized stack scratch of `C * K * N + E` contiguous limbs (`repr(C)` places `tail` after `body`).
 #[repr(C)]
-pub struct StaticScratch<const N: usize, const K: usize = 1, const E: usize = 0, const C: usize = 1> {
+pub struct StaticScratch<const N: usize, const K: usize = 1, const E: usize = 0, const C: usize = 1>
+{
     body: [[[MaybeUninit<u64>; N]; K]; C],
     tail: [MaybeUninit<u64>; E],
 }
@@ -799,9 +911,7 @@ pub struct StaticScratch<const N: usize, const K: usize = 1, const E: usize = 0,
 impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScratch<N, K, E, C> {
     pub const LEN: usize = N * K * C + E;
 
-    // A constant rather than an array-repeat expression: unoptimized builds write a repeat's
-    // elements one at a time, which costs more than the zeroing this replaces.
-    // SAFETY: every field is MaybeUninit, which has no invalid values.
+    // SAFETY: every field is MaybeUninit.
     const UNINIT: Self = unsafe { MaybeUninit::<Self>::uninit().assume_init() };
 
     #[inline(always)]
@@ -809,42 +919,186 @@ impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScrat
         Self::UNINIT
     }
 
-    /// The first `n` limbs, with unspecified contents on every call.
-    ///
-    /// # Safety
-    /// The caller writes each limb before reading it.
+    /// First `n` limbs with unspecified contents; caller must write before reading.
     #[inline(always)]
     pub unsafe fn get(&mut self, n: usize) -> &mut [u64] {
-        // Checked in release builds too: past LEN is past the frame's storage.
         assert!(
             n <= Self::LEN,
             "static scratch request of {n} limbs exceeds its {} limbs",
             Self::LEN
         );
-        // SAFETY: body and tail are LEN contiguous limbs with u64's alignment and no padding, and
-        // n <= LEN.
-        let limbs = unsafe { core::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), n) };
+        // SAFETY: `body` + `tail` are `LEN` contiguous `u64`-aligned limbs with no padding, and `n <= LEN`.
+        let limbs =
+            unsafe { core::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), n) };
         #[cfg(debug_assertions)]
         limbs.fill(STATIC_SCRATCH_POISON.load(Ordering::Relaxed));
         limbs
     }
 
-    /// DynScratch::get_splits' twin: consecutive buffers of the given sizes.
-    ///
-    /// # Safety
-    /// As [`Self::get`].
+    /// Consecutive uninitialized slices of the requested sizes.
     #[inline(always)]
     pub unsafe fn get_splits<const M: usize>(&mut self, sizes: [usize; M]) -> [&mut [u64]; M] {
         let mut rest = unsafe { self.get(total(sizes.iter().copied())) };
         sizes.map(|size| split_off(&mut rest, size))
     }
 
-    /// K buffers of N limbs each (the tail isn't handed out, nor the rows past the first K).
-    ///
-    /// # Safety
-    /// As [`Self::get`].
+    /// `K` uninitialized buffers of `N` limbs each.
     #[inline(always)]
     pub unsafe fn rows(&mut self) -> [&mut [u64]; K] {
         unsafe { self.get_splits([N; K]) }
+    }
+}
+
+pub mod net {
+    //! Runtime dispatch MLP (`f32`, 1 ReLU hidden layer, `core`-only, NEON/SSE2 4-wide dense layer).
+
+    /// Position in its power-of-two octave `[0, 1)` to 23 bits; `0.0` for `0`.
+    #[inline(always)]
+    pub fn octave(x: u64) -> f32 {
+        let x = x.max(1);
+        ((x << x.leading_zeros() << 1) >> 41) as f32 * (1.0 / (1u64 << 23) as f32)
+    }
+
+    /// Piecewise-linear log2 (exponent + `octave`, within 0.086 of `log2`); `0.0` for `0`.
+    #[inline(always)]
+    pub fn plog2(x: u64) -> f32 {
+        (63 - x.max(1).leading_zeros()) as f32 + octave(x)
+    }
+
+    /// Flat weight count for an `i`-`h`-`o` MLP (`W1`, `b1`, `W2`, `b2`).
+    pub const fn len(i: usize, h: usize, o: usize) -> usize {
+        i * h + h + h * o + o
+    }
+
+    // Dense layer `b + x * w` (O a multiple of 4): 4-wide SIMD with 4 accumulators on AArch64/x86-64.
+    #[inline(always)]
+    fn layer<const I: usize, const O: usize>(
+        w: &[[f32; O]; I],
+        b: &[f32; O],
+        x: &[f32; I],
+    ) -> [f32; O] {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            const { assert!(O % 4 == 0) };
+            macro_rules! simd_layer {
+                ($load:ident, $zero:expr, |$acc:ident, $wv:ident, $xv:ident| $fma:expr, $add:ident, $store:ident) => {{
+                    let mut out = [0f32; O];
+                    let mut c = 0;
+                    while c < O {
+                        // SAFETY: c + 4 <= O (every row of w, b, and out); x86-64 mandates SSE2.
+                        unsafe {
+                            let mut a = [$load(b.as_ptr().add(c)), $zero, $zero, $zero];
+                            macro_rules! mac {
+                                ($lane:expr, $idx:expr) => {{
+                                    let ($acc, $wv, $xv) =
+                                        (a[$lane], $load(w[$idx].as_ptr().add(c)), x[$idx]);
+                                    a[$lane] = $fma;
+                                }};
+                            }
+                            let mut i = 0;
+                            while i + 4 <= I {
+                                mac!(0, i);
+                                mac!(1, i + 1);
+                                mac!(2, i + 2);
+                                mac!(3, i + 3);
+                                i += 4;
+                            }
+                            let mut k = 0;
+                            while i < I {
+                                mac!(k, i);
+                                i += 1;
+                                k += 1;
+                            }
+                            $store(
+                                out.as_mut_ptr().add(c),
+                                $add($add(a[0], a[1]), $add(a[2], a[3])),
+                            );
+                        }
+                        c += 4;
+                    }
+                    out
+                }};
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                use core::arch::aarch64::{
+                    vaddq_f32, vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vst1q_f32,
+                };
+                simd_layer!(
+                    vld1q_f32,
+                    vdupq_n_f32(0.0),
+                    |acc, wv, xv| vfmaq_n_f32(acc, wv, xv),
+                    vaddq_f32,
+                    vst1q_f32
+                )
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                use core::arch::x86_64::{
+                    _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
+                    _mm_storeu_ps,
+                };
+                simd_layer!(
+                    _mm_loadu_ps,
+                    _mm_setzero_ps(),
+                    |acc, wv, xv| _mm_add_ps(acc, _mm_mul_ps(wv, _mm_set1_ps(xv))),
+                    _mm_add_ps,
+                    _mm_storeu_ps
+                )
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let mut out = *b;
+            for i in 0..I {
+                for o in 0..O {
+                    out[o] += w[i][o] * x[i];
+                }
+            }
+            out
+        }
+    }
+
+    /// Evaluates `w` (`len(I, H, O)` flat weights) on `x` and returns the `O` output logits.
+    #[inline]
+    pub fn logits<const I: usize, const H: usize, const O: usize>(
+        w: &[f32],
+        x: &[f32; I],
+    ) -> [f32; O] {
+        assert_eq!(w.len(), len(I, H, O), "a network of {I}-{H}-{O}");
+        // SAFETY: `w.len() == I*H + H + H*O + O` (asserted) and nested arrays are contiguous `f32`s.
+        let (w1, b1, w2, b2) = unsafe {
+            let p = w.as_ptr();
+            (
+                &*(p as *const [[f32; H]; I]),
+                &*(p.add(I * H) as *const [f32; H]),
+                &*(p.add(I * H + H) as *const [[f32; O]; H]),
+                &*(p.add(I * H + H + H * O) as *const [f32; O]),
+            )
+        };
+        let mut hidden = layer(w1, b1, x);
+        for v in &mut hidden {
+            *v = v.max(0.0);
+        }
+        layer(w2, b2, &hidden)
+    }
+
+    /// Returns the index `< K` with the largest logit among entries where `can[k]` is true.
+    #[inline]
+    pub fn pick<const I: usize, const H: usize, const O: usize, const K: usize>(
+        w: &[f32],
+        x: &[f32; I],
+        can: [bool; K],
+    ) -> usize {
+        const { assert!(K <= O) };
+        let z = logits::<I, H, O>(w, x);
+        let mut best = usize::MAX;
+        for k in 0..K {
+            if can[k] && (best == usize::MAX || z[k] > z[best]) {
+                best = k;
+            }
+        }
+        debug_assert!(best != usize::MAX, "no algorithm is allowed");
+        best.min(K - 1)
     }
 }

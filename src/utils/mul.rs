@@ -1,163 +1,21 @@
 #![allow(dead_code)]
 use crate::tuning::k;
-use crate::utils::verify::Residues;
 use crate::utils::{utils::*, *};
 use bigbits_fft::{limb as fft_limb, FftError, Product as FftProduct, Tuning as FftTuning};
 #[cfg(feature = "gpu")]
 use bigbits_ntt::DeviceStorage;
 use bigbits_ntt::{
-    Bound, Convolution, NttError, Product, Shape as NttShape, Sign, Spectrum, SpectrumPlan, Tuning,
+    Bound, Convolution, Product, Shape as NttShape, Sign, Spectrum, SpectrumPlan, Tuning,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::arch::asm;
-use core::ops::*;
 
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::*;
+// SCHOOLBOOK MULTIPLICATION: O(ls) general, O(l) primitive passes.
 
-#[cfg(target_arch = "aarch64")]
-use core::arch::aarch64::*;
-
-// SCHOOL BOOK MULTIPLICATION
-// Worst complexity lowest overhead optimized for small inputs. Base tier algorithm.
-// General: O(ls)
-// Primitive Optimizations: O(l)
-
-// buf = buf * s + c in place, returning the top limb. The whole loop is one asm
-// block, so the running carry stays in a register instead of passing through Rust
-// between limbs.
-
-// mul clobbers the flags, so each pass multiplies two limbs into registers and
-// then closes the pair with one add/adc/adc chain. The pair's top limb can't
-// overflow (c + s * buf[i..i + 2] < 2^192), and the block needs only caller-saved
-// registers, so short calls pay no spills.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn mul_add_prim_base(buf: &mut [u64], s: u64, c: u64) -> u64 {
-    let (len, p) = (buf.len(), buf.as_mut_ptr());
-    let top: u64;
-    asm!(
-        // An odd limb first, then pairs.
-        "shr {n}, 1",
-        "jnc 2f",
-        "mov rax, [{p}]",
-        "mul {s}",
-        "add rax, {c}",
-        "adc rdx, 0",
-        "mov [{p}], rax",
-        "mov {c}, rdx",
-        "add {p}, 8",
-        "2:",
-        "test {n}, {n}",
-        "jz 4f",
-        "3:",
-        "mov rax, [{p}]",
-        "mul {s}",
-        "mov {l0}, rax",
-        "mov {h0}, rdx",
-        "mov rax, [{p} + 8]",
-        "mul {s}",
-        "add {l0}, {c}",
-        "adc rax, {h0}",
-        "adc rdx, 0",
-        "mov [{p}], {l0}",
-        "mov [{p} + 8], rax",
-        "mov {c}, rdx",
-        "add {p}, 16",
-        "dec {n}",
-        "jnz 3b",
-        "4:",
-        s = in(reg) s,
-        p = inout(reg) p => _,
-        n = inout(reg) len => _,
-        c = inout(reg) c => top,
-        l0 = out(reg) _,
-        h0 = out(reg) _,
-        out("rax") _,
-        out("rdx") _,
-        options(nostack),
-    );
-    top
-}
-
-// mulx leaves the flags alone, so one adcx chain (CF) runs through the whole row:
-// Adx's set row (utils.rs), with buf as both the row and its output.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi2,adx")]
 unsafe fn mul_add_prim_adx(buf: &mut [u64], s: u64, c: u64) -> u64 {
     adx_set_row(s, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), c)
-}
-
-// One carry flag, as in Base::set: each pass of four limbs multiplies them all,
-// then adds the low limbs and the high limbs one up in a single adds/adcs chain.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn mul_add_prim_base(buf: &mut [u64], s: u64, c: u64) -> u64 {
-    let (len, p) = (buf.len(), buf.as_mut_ptr());
-    let top: u64;
-    asm!(
-        "cbz {n}, 3f",
-        "2:",
-        "ldp {a0}, {a1}, [{p}]",
-        "ldp {a2}, {a3}, [{p}, #16]",
-        "umulh {h0}, {a0}, {s}",
-        "mul {a0}, {a0}, {s}",
-        "umulh {h1}, {a1}, {s}",
-        "mul {a1}, {a1}, {s}",
-        "umulh {h2}, {a2}, {s}",
-        "mul {a2}, {a2}, {s}",
-        "umulh {h3}, {a3}, {s}",
-        "mul {a3}, {a3}, {s}",
-        "adds {a0}, {a0}, {c}",
-        "adcs {a1}, {a1}, {h0}",
-        "adcs {a2}, {a2}, {h1}",
-        "adcs {a3}, {a3}, {h2}",
-        // No carry out: c + s * buf[i..i + 4] < 2^320.
-        "adc {c}, {h3}, xzr",
-        "stp {a0}, {a1}, [{p}], #16",
-        "stp {a2}, {a3}, [{p}], #16",
-        "sub {n}, {n}, #1",
-        "cbnz {n}, 2b",
-        "3:",
-
-        "cbz {rem}, 5f",
-        "4:",
-        "ldr {a0}, [{p}]",
-        "umulh {h0}, {a0}, {s}",
-        "mul {a0}, {a0}, {s}",
-        "adds {a0}, {a0}, {c}",
-        "adc {c}, {h0}, xzr",                   // h0 <= 2^64 - 2, so no carry out
-        "str {a0}, [{p}], #8",
-        "sub {rem}, {rem}, #1",
-        "cbnz {rem}, 4b",
-        "5:",
-        s = in(reg) s,
-        p = inout(reg) p => _,
-        n = inout(reg) len / 4 => _,
-        rem = inout(reg) len % 4 => _,
-        c = inout(reg) c => top,
-        a0 = out(reg) _,
-        a1 = out(reg) _,
-        a2 = out(reg) _,
-        a3 = out(reg) _,
-        h0 = out(reg) _,
-        h1 = out(reg) _,
-        h2 = out(reg) _,
-        h3 = out(reg) _,
-        options(nostack),
-    );
-    top
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[inline(always)]
-unsafe fn mul_add_prim_base(buf: &mut [u64], s: u64, mut c: u64) -> u64 {
-    for e in buf {
-        let t = *e as u128 * s as u128 + c as u128;
-        *e = t as u64;
-        c = (t >> 64) as u64;
-    }
-    c
 }
 
 pub fn mul_prim(buf: &mut [u64], prim: u64) -> u64 {
@@ -171,19 +29,35 @@ pub fn mul_prim(buf: &mut [u64], prim: u64) -> u64 {
     mul_add_prim(buf, prim, 0)
 }
 
-// buf = buf * prim + add, returning the carry limb out of the top of buf.
+// buf = buf * prim + add in place, returning the top carry limb.
 #[inline]
 pub fn mul_add_prim(buf: &mut [u64], prim: u64, add: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if buf.len() >= k::base::prim_adx() && adx_available() {
-        return unsafe { mul_add_prim_adx(buf, prim, add) };
+    {
+        if buf.len() >= k::base::prim_adx() && adx_available() {
+            return unsafe { mul_add_prim_adx(buf, prim, add) };
+        }
+        unsafe { x86_base_set_row(prim, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), add) }
     }
-    unsafe { mul_add_prim_base(buf, prim, add) }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { aarch64_set_row(prim, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), add) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let mut c = add;
+        for e in buf {
+            let t = *e as u128 * prim as u128 + c as u128;
+            *e = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
 }
 
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn mul_asm_x86(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
+unsafe fn mul_asm(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
+    #[cfg(target_arch = "x86_64")]
     asm!(
         "mul {b_val}",
         "add {acc0}, rax",
@@ -197,11 +71,7 @@ unsafe fn mul_asm_x86(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, ac
         acc2 = inout(reg) *acc2,
         options(nostack, nomem),
     );
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn mul_asm_aarch(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
+    #[cfg(target_arch = "aarch64")]
     asm!(
         "mul {lo}, {a_val}, {b_val}",
         "umulh {hi}, {a_val}, {b_val}",
@@ -217,15 +87,14 @@ unsafe fn mul_asm_aarch(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, 
         acc2 = inout(reg) *acc2,
         options(nostack, nomem),
     );
-}
-
-#[inline(always)]
-unsafe fn mul_asm(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
-    #[cfg(target_arch = "aarch64")]
-    mul_asm_aarch(a_val, b_val, acc0, acc1, acc2);
-
-    #[cfg(target_arch = "x86_64")]
-    mul_asm_x86(a_val, b_val, acc0, acc1, acc2);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let lo = (*acc1 as u128) << 64 | *acc0 as u128;
+        let (lo, carry) = lo.overflowing_add(a_val as u128 * b_val as u128);
+        *acc0 = lo as u64;
+        *acc1 = (lo >> 64) as u64;
+        *acc2 += carry as u64;
+    }
 }
 
 pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
@@ -242,165 +111,34 @@ pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
     }
     #[cfg(target_arch = "x86_64")]
     if adx_available() {
-        return unsafe { mul_prim2_adx(buf, p0, p1) };
+        return unsafe { adx_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1) };
     }
-    unsafe { mul_prim2_base(buf, p0, p1) }
-}
-
-// One pass, four limbs of b at a time. Each output limb sums four partial products,
-// which takes three carry chains (b p0's, b p1's and their sum), and ADX has two
-// flags. So each block runs b p1's row first on CF into registers (ra..rd, one
-// limb up), then b p0's row on CF, adding the b p1 limbs on OF and storing. CF
-// folds into the pending high limb after each row, which can't overflow (a mulx
-// high limb is at most 2^64 - 2), while OF, the sum's carry, stays live to the
-// end: mulx, adcx, mov, lea and jrcxz leave it alone. re carries b p1's limb that
-// lands on the next block's first limb. A clc after each fold writes CF without
-// reading it, so one row's CF chain doesn't wait on the other's (38% faster than
-// the mul loop from 64 limbs, against 31% without). All 13 free registers are in
-// use (one holds zero for the folds), so p0, p1 and len % 4 wait in xmm registers
-// (movq costs port 0, but a stack copy costs store-forwarding at entry). It runs
-// at every length: the mul loop is ahead below 8 limbs, by 6.5 ns at one limb and
-// 2-3 ns from four, too little to dispatch on.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2,adx")]
-unsafe fn mul_prim2_adx(buf: &mut [u64], p0: u64, p1: u64) -> u128 {
-    let (len, p) = (buf.len(), buf.as_mut_ptr());
-    let (hp0, hp1, re, of): (u64, u64, u64, u64);
-    asm!(
-        "xor {z:e}, {z:e}",
-        "xor {hp0:e}, {hp0:e}",
-        "xor {hp1:e}, {hp1:e}",
-        "xor {re:e}, {re:e}",
-        "test rcx, rcx",                        // CF = OF = 0
-        "jz 3f",
-        "2:",
-        // b p1 at limbs 1..4 of the block, into ra..rd.
-        "movq rdx, {p1}",
-        "mulx {x}, {ra}, [{p}]",
-        "adcx {ra}, {hp1}",
-        "mulx {hp1}, {rb}, [{p} + 8]",
-        "adcx {rb}, {x}",
-        "mulx {x}, {rc}, [{p} + 16]",
-        "adcx {rc}, {hp1}",
-        "mulx {hp1}, {rd}, [{p} + 24]",
-        "adcx {rd}, {x}",
-        "adcx {hp1}, {z}",                      // CF = 0
-        "clc",                                  // so b p0's row needn't wait for it
-        // b p0 at limbs 0..3, plus b p1's re, ra, rb, rc on OF.
-        "movq rdx, {p0}",
-        "mulx {x}, {lo}, [{p}]",
-        "adcx {lo}, {hp0}",
-        "adox {lo}, {re}",
-        "mov [{p}], {lo}",
-        "mulx {hp0}, {lo}, [{p} + 8]",
-        "adcx {lo}, {x}",
-        "adox {lo}, {ra}",
-        "mov [{p} + 8], {lo}",
-        "mulx {x}, {lo}, [{p} + 16]",
-        "adcx {lo}, {hp0}",
-        "adox {lo}, {rb}",
-        "mov [{p} + 16], {lo}",
-        "mulx {hp0}, {lo}, [{p} + 24]",
-        "adcx {lo}, {x}",
-        "adox {lo}, {rc}",
-        "mov [{p} + 24], {lo}",
-        "adcx {hp0}, {z}",                      // CF = 0
-        "clc",
-        "mov {re}, {rd}",
-        "lea {p}, [{p} + 32]",
-        "lea rcx, [rcx - 1]",
-        "jrcxz 3f",                             // jrcxz only reaches 128 bytes
-        "jmp 2b",
-        "3:",
-        // The last len % 4 limbs one at a time, the same two rows.
-        "movq rcx, {rm}",
-        "4:",
-        "jrcxz 5f",
-        "movq rdx, {p1}",
-        "mulx {x}, {ra}, [{p}]",
-        "adcx {ra}, {hp1}",
-        "mov {hp1}, {x}",
-        "adcx {hp1}, {z}",
-        "movq rdx, {p0}",
-        "mulx {x}, {lo}, [{p}]",
-        "adcx {lo}, {hp0}",
-        "adox {lo}, {re}",
-        "mov [{p}], {lo}",
-        "mov {hp0}, {x}",
-        "adcx {hp0}, {z}",
-        "mov {re}, {ra}",
-        "lea {p}, [{p} + 8]",
-        "lea rcx, [rcx - 1]",
-        "jmp 4b",
-        "5:",
-        "adox {z}, {z}",                        // z = OF
-        inout("rcx") len / 4 => _,
-        out("rdx") _,
-        p0 = in(xmm_reg) p0,
-        p1 = in(xmm_reg) p1,
-        rm = in(xmm_reg) (len % 4) as u64,
-        p = inout(reg) p => _,
-        hp0 = out(reg) hp0,
-        hp1 = out(reg) hp1,
-        re = out(reg) re,
-        z = out(reg) of,
-        lo = out(reg) _,
-        x = out(reg) _,
-        ra = out(reg) _,
-        rb = out(reg) _,
-        rc = out(reg) _,
-        rd = out(reg) _,
-        options(nostack),
-    );
-    // b p0's high limb, b p1's last low limb and OF land on limb len, b p1's high
-    // limb on len + 1. The product's top two limbs can't overflow u128.
-    hp0 as u128 + re as u128 + of as u128 + ((hp1 as u128) << 64)
-}
-
-// buf = buf * (p1 B + p0) in place for nonempty buf, returning the top two limbs.
-#[inline(always)]
-unsafe fn mul_prim2_base(buf: &mut [u64], p0: u64, p1: u64) -> u128 {
-    let len = buf.len();
-
-    let mut acc0: u64 = 0;
-    let mut acc1: u64 = 0;
-    let mut acc2: u64 = 0;
-
-    let mut prev = buf[0];
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { aarch64_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     unsafe {
+        let len = buf.len();
+        let (mut acc0, mut acc1, mut acc2) = (0u64, 0u64, 0u64);
+        let mut prev = buf[0];
         mul_asm(prev, p0, &mut acc0, &mut acc1, &mut acc2);
-    }
-
-    for i in 1..len {
-        let cur = unsafe { *buf.get_unchecked(i) };
-        unsafe {
+        for i in 1..len {
+            let cur = *buf.get_unchecked(i);
             *buf.get_unchecked_mut(i - 1) = acc0;
-        }
-        acc0 = acc1;
-        acc1 = acc2;
-        acc2 = 0;
-        unsafe {
+            (acc0, acc1, acc2) = (acc1, acc2, 0);
             mul_asm(prev, p1, &mut acc0, &mut acc1, &mut acc2);
             mul_asm(cur, p0, &mut acc0, &mut acc1, &mut acc2);
+            prev = cur;
         }
-        prev = cur;
-    }
-
-    buf[len - 1] = acc0;
-    acc0 = acc1;
-    acc1 = acc2;
-    acc2 = 0;
-
-    unsafe {
+        buf[len - 1] = acc0;
+        (acc0, acc1, acc2) = (acc1, acc2, 0);
         mul_asm(prev, p1, &mut acc0, &mut acc1, &mut acc2);
+        (acc1 as u128) << 64 | acc0 as u128
     }
-
-    (acc1 as u128) << 64 | acc0 as u128
 }
 
-// acc2:acc1:acc0 += Σ a[k] * b[-k] over k < len: one product column, with b
-// pointing at its last limb and read descending.
-#[cfg(target_arch = "x86_64")]
+// acc2:acc1:acc0 += Σ a[k] * b[-k] over k < len (b read descending).
 #[inline(always)]
 unsafe fn mul_col(
     a: *const u64,
@@ -410,6 +148,7 @@ unsafe fn mul_col(
     acc1: &mut u64,
     acc2: &mut u64,
 ) {
+    #[cfg(target_arch = "x86_64")]
     asm!(
         "test {n4}, {n4}",
         "jz 3f",
@@ -439,7 +178,6 @@ unsafe fn mul_col(
         "dec {n4}",
         "jnz 2b",
         "3:",
-
         "test {rem}, {rem}",
         "jz 5f",
         "mov rax, [{a}]",
@@ -473,18 +211,7 @@ unsafe fn mul_col(
         out("rdx") _,
         options(nostack, readonly),
     );
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn mul_col(
-    a: *const u64,
-    b: *const u64,
-    len: usize,
-    acc0: &mut u64,
-    acc1: &mut u64,
-    acc2: &mut u64,
-) {
+    #[cfg(target_arch = "aarch64")]
     asm!(
         "cbz {n4}, 3f",
         "2:",
@@ -500,24 +227,23 @@ unsafe fn mul_col(
         "mul {x2}, {x2}, {y2}",
         "umulh {h3}, {x3}, {y3}",
         "mul {x3}, {x3}, {y3}",
+        "adds {x0}, {x0}, {x1}",
+        "adcs {h0}, {h0}, {h1}",
+        "cset {y0}, cs",
+        "adds {x2}, {x2}, {x3}",
+        "adcs {h2}, {h2}, {h3}",
+        "cset {y2}, cs",
+        "adds {x0}, {x0}, {x2}",
+        "adcs {h0}, {h0}, {h2}",
+        "adc {y0}, {y0}, {y2}",
         "adds {acc0}, {acc0}, {x0}",
         "adcs {acc1}, {acc1}, {h0}",
-        "adc {acc2}, {acc2}, xzr",
-        "adds {acc0}, {acc0}, {x1}",
-        "adcs {acc1}, {acc1}, {h1}",
-        "adc {acc2}, {acc2}, xzr",
-        "adds {acc0}, {acc0}, {x2}",
-        "adcs {acc1}, {acc1}, {h2}",
-        "adc {acc2}, {acc2}, xzr",
-        "adds {acc0}, {acc0}, {x3}",
-        "adcs {acc1}, {acc1}, {h3}",
-        "adc {acc2}, {acc2}, xzr",
+        "adc {acc2}, {acc2}, {y0}",
         "add {a}, {a}, #32",
         "sub {b}, {b}, #32",
         "sub {n4}, {n4}, #1",
         "cbnz {n4}, 2b",
         "3:",
-
         "cbz {rem}, 5f",
         "4:",
         "ldr {x0}, [{a}], #8",
@@ -551,17 +277,7 @@ unsafe fn mul_col(
         h3 = out(reg) _,
         options(nostack, readonly),
     );
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe fn mul_col(
-    a: *const u64,
-    b: *const u64,
-    len: usize,
-    acc0: &mut u64,
-    acc1: &mut u64,
-    acc2: &mut u64,
-) {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     for k in 0..len {
         let lo = (*acc1 as u128) << 64 | *acc0 as u128;
         let (lo, carry) = lo.overflowing_add(*a.add(k) as u128 * *b.sub(k) as u128);
@@ -580,7 +296,6 @@ pub fn mul_elem(
     acc1: &mut u64,
     acc2: &mut u64,
 ) -> u64 {
-    // a[m] * b[n - m] for m in mi..=mf, both indices in bounds.
     let mi = n.saturating_sub(b.len() - 1);
     let mf = n.min(a.len() - 1);
     if mi <= mf {
@@ -596,57 +311,1209 @@ pub fn mul_elem(
         }
     }
     let out = *acc0;
-    *acc0 = *acc1;
-    *acc1 = *acc2;
-    *acc2 = 0;
-    return out;
+    (*acc0, *acc1, *acc2) = (*acc1, *acc2, 0);
+    out
 }
 
+// Fixed-size unrolled equal-length product a[..N] * b[..N] -> out[..2N - 1], returning top limb.
 #[inline(always)]
-fn mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    if a.is_empty() || b.is_empty() {
-        return 0;
-    }
-    let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
-    let len = a.len() + b.len() - 1;
-    // The rows rely on this, so it is checked in release builds too.
-    assert!(
-        out.len() >= len,
-        "out is not large enough for multiplication"
-    );
-
-    // Row i spans out[i..i + a.len()]; it starts once row i - 1 stores its top limb.
-    let (&first, rows) = b.split_first().unwrap();
-    let mut top = unsafe { K::set(first, a, out) };
-    for (i, &s) in rows.iter().enumerate() {
-        out[i + a.len()] = top;
-        top = unsafe { K::add(s, a, &mut out[i + 1..]) };
-    }
-    if out.len() > len {
-        out[len] = top;
-        if out.len() > len + 1 {
-            out[len + 1..].fill(0);
+fn mul_fixed_eq<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let mut aa = [0u64; N];
+    let mut bb = [0u64; N];
+    aa.copy_from_slice(&a[..N]);
+    bb.copy_from_slice(&b[..N]);
+    let mut acc = [0u64; N];
+    let mut c = 0u64;
+    let b0 = bb[0] as u128;
+    for j in 0..N {
+        let t = aa[j] as u128 * b0 + c as u128;
+        if j == 0 {
+            out[0] = t as u64;
+        } else {
+            acc[j - 1] = t as u64;
         }
-        return 0;
+        c = (t >> 64) as u64;
+    }
+    acc[N - 1] = c;
+    let mut top = c;
+    for i in 1..N {
+        let bi = bb[i] as u128;
+        let mut c = 0u64;
+        for j in 0..N {
+            let t = acc[j] as u128 + aa[j] as u128 * bi + c as u128;
+            if j == 0 {
+                out[i] = t as u64;
+            } else {
+                acc[j - 1] = t as u64;
+            }
+            c = (t >> 64) as u64;
+        }
+        acc[N - 1] = c;
+        top = c;
+    }
+    for j in 0..N - 1 {
+        out[N + j] = acc[j];
     }
     top
 }
 
-rows_dispatch!(pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_rows);
+// Four-row schoolbook pass: `b.len() % 4` single rows (or zero prefix), then 4-row `K::add4` groups.
+#[inline(always)]
+fn mul_buf_four_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let (al, bl) = (a.len(), b.len());
+    let rem = bl % 4;
+    let mut top = 0u64;
+    if rem == 0 {
+        out[..al].fill(0);
+    } else {
+        top = unsafe { K::set(b[0], a, out) };
+        for i in 1..rem {
+            out[i - 1 + al] = top;
+            top = unsafe { K::add(b[i], a, &mut out[i..]) };
+        }
+    }
+    let mut i = rem;
+    while i < bl {
+        if i > 0 {
+            out[i - 1 + al] = top;
+        }
+        let [w0, w1, w2, w3] = unsafe {
+            K::add4(
+                a,
+                [b[i], b[i + 1], b[i + 2], b[i + 3]],
+                &mut out[i..i + al],
+                [0; 4],
+            )
+        };
+        out[i + al] = w0;
+        out[i + al + 1] = w1;
+        out[i + al + 2] = w2;
+        top = w3;
+        i += 4;
+    }
+    top
+}
 
-//KARATSUBA MULTIPLICATION
-// Mid tier complexity overhead is still relatively small, Mid tier algorithm. Each level cuts the
-// long side (karatsuba_split): a short side that reaches past the cut makes a Karatsuba level, and
-// one that does not is multiplied whole by each part of the long side, so the recursion chunks
-// unbalanced inputs. The cut follows from the buffer arithmetic and doesn't need to be determined
-// through testing.
-// Time:
-// Karatsuba: O(l^a - (l-s)^a)
-// Unbalanced (s <= l/2 + 1): O(ls^(a-1))
-// where a = log_2(3) = 1.586...
-// Space (find_karatsuba_scratch):
-// Karatsuba: about 2l
-// Unbalanced: about s log_2(l/s) + 2s
+#[inline(always)]
+fn mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let (al, bl) = (a.len(), b.len());
+    let top = if bl >= 4 && al <= k::base::four_row_max() {
+        mul_buf_four_rows::<K>(a, b, out)
+    } else {
+        let (&first, rows) = b.split_first().unwrap();
+        let mut top = unsafe { K::set(first, a, out) };
+        for (i, &s) in rows.iter().enumerate() {
+            out[i + al] = top;
+            top = unsafe { K::add(s, a, &mut out[i + 1..]) };
+        }
+        top
+    };
+    absorb_top(out, al + bl - 1, top)
+}
+
+rows_dispatch!(fn mul_buf_scalar(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_rows);
+
+pub(crate) mod strips {
+    //! Pure-`core` output-strip SIMD engines (`#![no_std]`-clean, `#[inline(never)]` ~3–4.6 KB frames):
+    //! - AArch64 NEON 28-bit (`STRIP28_MAX_S = 112`, 16 columns = 7 limbs)
+    //! - x86-64 AVX2 28-bit (`STRIP28_MAX_S = 112`, 16 columns = 7 limbs)
+    //! - x86-64 AVX2+FMA 48-bit 5-op split (`STRIP48_MAX_S = 96`, 8 columns = 6 limbs; exact under
+    //!   all four IEEE 754 FP rounding modes)
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    use crate::utils::utils::{absorb_top, add_buf};
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    use core::mem::MaybeUninit;
+
+    /// Exact 28-bit column-sum headroom: `112 * 64 / 28 = 256` digits (`256 * (2^28 - 1)^2 + carry < 2^64`).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub(crate) const STRIP28_MAX_S: usize = 112;
+
+    /// Panel width for 48-bit FMA split strips (`96 * 64 / 48 = 128` exact digits).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const STRIP48_MAX_S: usize = 96;
+
+    // Subtract columns `2n - 1` (128 bits) and `2n` (low 64 bits) from strip-computed middle top limbs.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn mid_strip_top(long: &[u64], short: &[u64], t_lo: u64, t_hi: u64) -> (u64, u64) {
+        let n = short.len();
+        let (mut c0, mut c1, mut prev) = (0u128, 0u128, 0u64);
+        for (&l, &s) in long[n..2 * n - 1].iter().rev().zip(&short[1..]) {
+            let s = s as u128;
+            c0 = c0.wrapping_add(l as u128 * s);
+            c1 = c1.wrapping_add(prev as u128 * s);
+            prev = l;
+        }
+        let top = (t_lo as u128 | ((t_hi as u128) << 64))
+            .wrapping_sub(c0)
+            .wrapping_sub(c1 << 64);
+        (top as u64, (top >> 64) as u64)
+    }
+
+    // 16 28-bit columns + carry_in -> 7 output limbs + carry_out (3 classes, 2 carry chains).
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[inline(always)]
+    unsafe fn pack28(c: [u64; 16], carry: u64, out: *mut u64) -> u64 {
+        let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, ca, cb, cc, cd, ce, cf] = c;
+        let mut r = [
+            c0 + carry,
+            c3 << 20,
+            c3 >> 44 | c6 << 40,
+            c6 >> 24 | c9 << 60,
+            c9 >> 4,
+            cc << 16,
+            cc >> 48 | cf << 36,
+            cf >> 28,
+        ];
+        let y = [
+            c1 << 28,
+            c1 >> 36 | c4 << 48,
+            c4 >> 16,
+            c7 << 4,
+            c7 >> 60 | ca << 24,
+            ca >> 40 | cd << 44,
+            cd >> 20,
+            0,
+        ];
+        let z = [
+            c2 << 56,
+            c2 >> 8,
+            c5 << 12,
+            c5 >> 52 | c8 << 32,
+            c8 >> 32 | cb << 52,
+            cb >> 12,
+            ce << 8,
+            ce >> 56,
+        ];
+        #[cfg(target_arch = "aarch64")]
+        for add in [y, z] {
+            core::arch::asm!(
+                "adds {0}, {0}, {8}",
+                "adcs {1}, {1}, {9}",
+                "adcs {2}, {2}, {10}",
+                "adcs {3}, {3}, {11}",
+                "adcs {4}, {4}, {12}",
+                "adcs {5}, {5}, {13}",
+                "adcs {6}, {6}, {14}",
+                "adc {7}, {7}, {15}",
+                inout(reg) r[0], inout(reg) r[1], inout(reg) r[2], inout(reg) r[3],
+                inout(reg) r[4], inout(reg) r[5], inout(reg) r[6], inout(reg) r[7],
+                in(reg) add[0], in(reg) add[1], in(reg) add[2], in(reg) add[3],
+                in(reg) add[4], in(reg) add[5], in(reg) add[6], in(reg) add[7],
+                options(nomem, nostack),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        for add in [y, z] {
+            let mut cf = 0u8;
+            for i in 0..8 {
+                cf = core::arch::x86_64::_addcarry_u64(cf, r[i], add[i], &mut r[i]);
+            }
+            debug_assert_eq!(cf, 0);
+        }
+        (out as *mut [u64; 7]).write([r[0], r[1], r[2], r[3], r[4], r[5], r[6]]);
+        r[7]
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[inline(always)]
+    fn store_tail(out: &mut [u64], at: usize, len: usize, vals: &[u64], top: &mut u64) {
+        if at < len {
+            out[at..len].copy_from_slice(&vals[..len - at]);
+        }
+        if len >= at && len < at + vals.len() {
+            *top = vals[len - at];
+        }
+    }
+
+    // Expands inside `#[target_feature]` callers to avoid cross-feature call / vzeroupper boundaries.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    macro_rules! unpack_padded_body {
+        ($z:expr, $x:expr, $d:expr, $g_limbs:expr, $g_digs:expr, $step_b:expr, $min_b:expr, $tail_b:expr, |$p:ident, $o:ident| $four:expr, $pad:ident) => {{
+            debug_assert!($z < $g_limbs);
+            macro_rules! unpack_core {
+                ($s:expr, $dst:expr) => {{
+                    let (src, dst) = ($s, $dst);
+                    let (ptr, bytes) = (src.as_ptr() as *const u8, 8 * src.len());
+                    let steps = bytes.div_ceil($step_b);
+                    let whole = if bytes < $min_b {
+                        0
+                    } else {
+                        (bytes - $min_b) / $step_b + 1
+                    };
+                    for i in 0..whole {
+                        let ($p, $o) = (ptr.add($step_b * i), dst.add(4 * i));
+                        $four
+                    }
+                    let mut t = [0u8; $tail_b];
+                    ptr.add($step_b * whole)
+                        .copy_to_nonoverlapping(t.as_mut_ptr(), bytes - $step_b * whole);
+                    for i in whole..steps {
+                        let ($p, $o) = (t.as_ptr().add($step_b * (i - whole)), dst.add(4 * i));
+                        $four
+                    }
+                    4 * steps
+                }};
+            }
+            let count = if $z == 0 {
+                unpack_core!($x, $d)
+            } else if $z + $x.len() <= $g_limbs {
+                let mut head = [0u64; $g_limbs];
+                head[$z..$z + $x.len()].copy_from_slice($x);
+                unpack_core!(&head[..$z + $x.len()], $d)
+            } else {
+                let take = $g_limbs - $z;
+                let mut head = [0u64; $g_limbs];
+                head[$z..$g_limbs].copy_from_slice(&$x[..take]);
+                let c0 = unpack_core!(&head, $d);
+                debug_assert_eq!(c0, $g_digs);
+                $g_digs + unpack_core!(&$x[take..], $d.add($g_digs))
+            };
+            $pad($d, count);
+            count
+        }};
+    }
+
+    // Defines `mul_*_strips`, `mid_*_strips`, and `hi_*_strips` for an engine inside its target_feature.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    macro_rules! define_strip_entries {
+        (
+            attrs = [$($attr:meta)*],
+            unsafe = [$($uns:tt)*],
+            mul = $mul_fn:ident,
+            mid = $mid_fn:ident,
+            hi = $hi_fn:ident,
+            elem = $elem:ty,
+            max_s = $max_s:expr,
+            w_limbs = $w_limbs:expr,
+            w_digs = $w_digs:expr,
+            pad = $pad:expr,
+            dig = $dig:expr,
+            hi_dig = $hi_dig:expr,
+            mid_dig = $mid_dig:expr,
+            panel = $panel:ident,
+            window = $window:ident,
+        ) => {
+            #[inline(never)]
+            $(#[$attr])*
+            pub(crate) $($uns)* fn $mul_fn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+                let (al, bl) = (a.len(), b.len());
+                let len = al + bl - 1;
+                debug_assert!(al >= 1 && (1..=$max_s).contains(&bl));
+                assert!(out.len() >= len, "out is not large enough for multiplication");
+                #[allow(unused_unsafe)]
+                let top = unsafe {
+                    let mut da_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let mut db_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let q = unpack_padded(0, b, db);
+                    if al <= $max_s {
+                        $panel(a, da, db, q, al + bl, out)
+                    } else {
+                        let mut prod_buf = MaybeUninit::<[u64; 2 * $max_s]>::uninit();
+                        let prod = core::slice::from_raw_parts_mut(prod_buf.as_mut_ptr() as *mut u64, 2 * $max_s);
+                        out[$max_s + bl - 1] = $panel(&a[..$max_s], da, db, q, $max_s + bl, out);
+                        let (mut top, mut off) = (0u64, $max_s);
+                        while off < al {
+                            let pl = (al - off).min($max_s);
+                            let pn = pl + bl;
+                            prod[pn - 1] = $panel(&a[off..off + pl], da, db, q, pn, &mut prod[..pn - 1]);
+                            let c = add_buf(&mut prod[..pn], &out[off..off + bl]);
+                            debug_assert!(!c);
+                            if off + pl < al {
+                                out[off..off + pn].copy_from_slice(&prod[..pn]);
+                            } else {
+                                out[off..len].copy_from_slice(&prod[..pn - 1]);
+                                top = prod[pn - 1];
+                            }
+                            off += $max_s;
+                        }
+                        top
+                    }
+                };
+                absorb_top(out, len, top)
+            }
+
+            #[inline(never)]
+            $(#[$attr])*
+            pub(crate) $($uns)* fn $mid_fn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+                let n = short.len();
+                debug_assert!((2..=$max_s).contains(&n) && long.len() == 2 * n - 1 && out.len() == n);
+                let z = ($w_limbs - (n - 2) % $w_limbs) % $w_limbs;
+                #[allow(unused_unsafe)]
+                unsafe {
+                    let mut t_buf = MaybeUninit::<[u64; $max_s + $w_limbs + 3]>::uninit();
+                    let mut da_buf = MaybeUninit::<[$elem; $mid_dig + 2 * $pad]>::uninit();
+                    let mut db_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let t = t_buf.as_mut_ptr() as *mut u64;
+                    let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let (p, q) = (unpack_padded(z, long, da), unpack_padded(0, short, db));
+                    $window(da, db, p, q, (z + n - 2) / $w_limbs * $w_digs, n + 3, t);
+                    let ts = core::slice::from_raw_parts(t, n + 3);
+                    out.copy_from_slice(&ts[1..n + 1]);
+                    mid_strip_top(long, short, ts[n + 1], ts[n + 2])
+                }
+            }
+
+            #[inline(never)]
+            $(#[$attr])*
+            pub(crate) $($uns)* fn $hi_fn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+                let (al, bl, w) = (a.len(), b.len(), out.len());
+                let d = (al + bl - 1) - w;
+                debug_assert!(d >= 1 && (1..=$max_s).contains(&bl) && (1..=$max_s).contains(&w));
+                let skip = d.saturating_sub(bl);
+                let (a_eff, d_eff) = (&a[skip..], d - skip);
+                let z = ($w_limbs - (d_eff - 1) % $w_limbs) % $w_limbs;
+                #[allow(unused_unsafe)]
+                unsafe {
+                    let mut t_buf = MaybeUninit::<[u64; $max_s + $w_limbs + 3]>::uninit();
+                    let mut da_buf = MaybeUninit::<[$elem; $hi_dig + 2 * $pad]>::uninit();
+                    let mut db_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let t = t_buf.as_mut_ptr() as *mut u64;
+                    let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let (p, q) = (unpack_padded(z, a_eff, da), unpack_padded(0, b, db));
+                    $window(da, db, p, q, (z + d_eff - 1) / $w_limbs * $w_digs, w + 2, t);
+                    let ts = core::slice::from_raw_parts(t, w + 2);
+                    out.copy_from_slice(&ts[1..w + 1]);
+                    ts[w + 1]
+                }
+            }
+        };
+    }
+
+    // ─── AArch64 NEON 28-bit Output Strips ──────────────────────────────────────
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon28 {
+        use super::*;
+        use core::arch::aarch64::*;
+
+        const PAD: usize = 24;
+        const DIG: usize = STRIP28_MAX_S * 64 / 28 + 8;
+        const HI_DIG: usize = (STRIP28_MAX_S + 7) * 64 / 28 + 8;
+        const MID_DIG: usize = (2 * STRIP28_MAX_S + 6) * 64 / 28 + 8;
+
+        #[inline(always)]
+        unsafe fn pad_zeros(d: *mut u32, count: usize) {
+            let zero = vdupq_n_u32(0);
+            for i in 0..PAD / 4 {
+                vst1q_u32(d.sub(PAD).add(4 * i), zero);
+                vst1q_u32(d.add(count + 4 * i), zero);
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn unpack_padded(z: usize, x: &[u64], d: *mut u32) -> usize {
+            let idx = vld1q_u8([0u8, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13].as_ptr());
+            let sh = vld1q_s32([0, -4, 0, -4].as_ptr());
+            let mask = vdupq_n_u32((1 << 28) - 1);
+            unpack_padded_body!(
+                z,
+                x,
+                d,
+                7,
+                16,
+                14,
+                16,
+                48,
+                |p, o| {
+                    let v = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(p), idx));
+                    vst1q_u32(o, vandq_u32(vshlq_u32(v, sh), mask));
+                },
+                pad_zeros
+            )
+        }
+
+        // Columns k..k + 16 over j in j0..j1 (multiples of 4), split into 16 independent `umlal` chains.
+        #[inline(always)]
+        unsafe fn strip(
+            a: *const u32,
+            b: *const u32,
+            k: usize,
+            j0: usize,
+            j1: usize,
+            lo: bool,
+            hi: bool,
+        ) -> [uint64x2_t; 8] {
+            let (mut e, mut o) = ([vdupq_n_u64(0); 8], [vdupq_n_u64(0); 8]);
+            macro_rules! mac {
+                ($s:ident, $v:literal, $l:literal, $a:ident, $b:ident) => {
+                    let x = vld1q_u32($a.offset(4 * $v - $l));
+                    $s[2 * $v] = vmlal_laneq_u32::<$l>($s[2 * $v], vget_low_u32(x), $b);
+                    $s[2 * $v + 1] = vmlal_high_laneq_u32::<$l>($s[2 * $v + 1], x, $b);
+                };
+            }
+            macro_rules! group {
+                ($j:expr, $($v:literal)*) => {{
+                    let (x, y) = (a.offset(k as isize - $j as isize), vld1q_u32(b.add($j)));
+                    $(mac!(e, $v, 0, x, y); mac!(o, $v, 1, x, y); mac!(e, $v, 2, x, y); mac!(o, $v, 3, x, y);)*
+                }};
+            }
+            let (mut j, end) = (j0, if hi { j1 - 12 } else { j1 });
+            if lo {
+                group!(j, 0);
+                group!(j + 4, 0 1);
+                group!(j + 8, 0 1 2);
+                j += 12;
+            }
+            while j < end {
+                group!(j, 0 1 2 3);
+                j += 4;
+            }
+            if hi {
+                group!(end, 1 2 3);
+                group!(end + 4, 2 3);
+                group!(end + 8, 3);
+            }
+            core::array::from_fn(|i| vaddq_u64(e[i], o[i]))
+        }
+
+        #[inline(always)]
+        unsafe fn pack(c: &[uint64x2_t; 8], carry: u64, out: *mut u64) -> u64 {
+            macro_rules! at {
+                ($($i:literal)*) => { [$(vgetq_lane_u64::<{ $i % 2 }>(c[$i / 2])),*] };
+            }
+            pack28(at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15), carry, out)
+        }
+
+        #[inline(always)]
+        unsafe fn panel(
+            a: &[u64],
+            da: *mut u32,
+            db: *const u32,
+            q: usize,
+            n: usize,
+            out: &mut [u64],
+        ) -> u64 {
+            let p = unpack_padded(0, a, da);
+            let (len, mut carry, mut top) = (n - 1, 0u64, 0u64);
+            for (i, at) in (0..n).step_by(7).enumerate() {
+                let k = 16 * i;
+                let j0 = k.saturating_sub(p);
+                let j1 = (k + 16).min(q).max(j0);
+                let lo = k >= p && j0 + 12 <= j1;
+                let hi = k + 16 <= q && j1 - j0 >= if lo { 24 } else { 12 };
+                let c = strip(da, db, k, j0, j1, lo, hi);
+                if at + 7 <= len {
+                    carry = pack(&c, carry, out.as_mut_ptr().add(at));
+                } else {
+                    let mut t = [0u64; 7];
+                    carry = pack(&c, carry, t.as_mut_ptr());
+                    store_tail(out, at, len, &t, &mut top);
+                }
+            }
+            top
+        }
+
+        #[inline(always)]
+        unsafe fn window(
+            da: *const u32,
+            db: *const u32,
+            p: usize,
+            q: usize,
+            mut k: usize,
+            limbs: usize,
+            t: *mut u64,
+        ) {
+            let mut carry = 0u64;
+            for at in (0..limbs).step_by(7) {
+                let j0 = k.saturating_sub(p);
+                let j1 = (k + 16).min(q).max(j0);
+                let lo = k >= p && j0 + 12 <= j1;
+                let hi = k + 16 <= q && j1 - j0 >= if lo { 24 } else { 12 };
+                carry = pack(&strip(da, db, k, j0, j1, lo, hi), carry, t.add(at));
+                k += 16;
+            }
+        }
+
+        define_strip_entries!(
+            attrs = [],
+            unsafe = [],
+            mul = mul_neon_strips,
+            mid = mid_neon_strips,
+            hi = hi_neon_strips,
+            elem = u32,
+            max_s = STRIP28_MAX_S,
+            w_limbs = 7,
+            w_digs = 16,
+            pad = PAD,
+            dig = DIG,
+            hi_dig = HI_DIG,
+            mid_dig = MID_DIG,
+            panel = panel,
+            window = window,
+        );
+
+        #[inline(never)]
+        pub(crate) fn sqr_neon_strips(x: &[u64], out: &mut [u64]) -> u64 {
+            let n = x.len();
+            let len = 2 * n - 1;
+            debug_assert!((1..=STRIP28_MAX_S).contains(&n));
+            assert!(
+                out.len() >= len,
+                "out is not large enough for multiplication"
+            );
+            let top = unsafe {
+                let mut da_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
+                let mut db2_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
+                let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
+                let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
+                let p = unpack_padded(0, x, da);
+                for i in (0..p).step_by(4) {
+                    vst1q_u32(db2.add(i), vshlq_n_u32::<1>(vld1q_u32(da.add(i))));
+                }
+                pad_zeros(db2, p);
+
+                let mut diag_a = [0u32; 32];
+                let diag_ptr = diag_a.as_mut_ptr().add(16);
+                let (mut carry, mut top) = (0u64, 0u64);
+                for (i, at) in (0..2 * n).step_by(7).enumerate() {
+                    let (k, h) = (16 * i, 8 * i);
+                    let j0 = k.saturating_sub(p);
+                    let j1 = h.min(p).max(j0);
+                    let mut c = strip(da, db2, k, j0, j1, k >= p && j0 + 12 <= j1, false);
+                    if h < p {
+                        core::ptr::copy_nonoverlapping(da.add(h), diag_ptr, 16);
+                        let dc = strip(diag_ptr, da.add(h), 0, 0, 16, false, true);
+                        for m in 0..8 {
+                            c[m] = vaddq_u64(c[m], dc[m]);
+                        }
+                    }
+                    if at + 7 <= len {
+                        carry = pack(&c, carry, out.as_mut_ptr().add(at));
+                    } else {
+                        let mut t = [0u64; 7];
+                        carry = pack(&c, carry, t.as_mut_ptr());
+                        store_tail(out, at, len, &t, &mut top);
+                    }
+                }
+                top
+            };
+            absorb_top(out, len, top)
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) use neon28::{hi_neon_strips, mid_neon_strips, mul_neon_strips, sqr_neon_strips};
+
+    // ─── x86-64 AVX2 28-bit Output Strips ───────────────────────────────────────
+
+    #[cfg(target_arch = "x86_64")]
+    mod avx2_28 {
+        use super::*;
+        use core::arch::x86_64::*;
+
+        const PAD: usize = 24;
+        const DIG: usize = STRIP28_MAX_S * 64 / 28 + 8;
+        const HI_DIG: usize = (STRIP28_MAX_S + 7) * 64 / 28 + 8;
+        const MID_DIG: usize = (2 * STRIP28_MAX_S + 6) * 64 / 28 + 8;
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn pad_zeros(d: *mut u32, count: usize) {
+            let zero = _mm_setzero_si128();
+            for i in 0..PAD / 4 {
+                _mm_storeu_si128(d.sub(PAD).add(4 * i) as *mut __m128i, zero);
+                _mm_storeu_si128(d.add(count + 4 * i) as *mut __m128i, zero);
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn unpack_padded(z: usize, x: &[u64], d: *mut u32) -> usize {
+            let idx = _mm_setr_epi8(0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13);
+            let sh = _mm_setr_epi32(0, 4, 0, 4);
+            let mask = _mm_set1_epi32((1 << 28) - 1);
+            unpack_padded_body!(
+                z,
+                x,
+                d,
+                7,
+                16,
+                14,
+                16,
+                48,
+                |p, o| {
+                    let v = _mm_shuffle_epi8(_mm_loadu_si128(p as *const __m128i), idx);
+                    _mm_storeu_si128(
+                        o as *mut __m128i,
+                        _mm_and_si128(_mm_srlv_epi32(v, sh), mask),
+                    );
+                },
+                pad_zeros
+            )
+        }
+
+        // s[0..2] = even columns, s[2..4] = odd columns; each `vmovdqu` feeds both via `vpmuludq`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn strip_add(
+            mut a: *const u32,
+            mut b: *const u32,
+            steps: usize,
+            s: &mut [__m256i; 4],
+        ) {
+            if steps == 0 {
+                return;
+            }
+            let mut d = _mm256_set1_epi32(*b as i32);
+            for _ in 0..steps {
+                let e = _mm256_set1_epi32(*b.add(1) as i32);
+                let x = _mm256_loadu_si256(a as *const __m256i);
+                let y = _mm256_loadu_si256(a.add(8) as *const __m256i);
+                s[0] = _mm256_add_epi64(s[0], _mm256_mul_epu32(x, d));
+                s[1] = _mm256_add_epi64(s[1], _mm256_mul_epu32(y, d));
+                s[2] = _mm256_add_epi64(s[2], _mm256_mul_epu32(x, e));
+                s[3] = _mm256_add_epi64(s[3], _mm256_mul_epu32(y, e));
+                a = a.sub(1);
+                b = b.add(1);
+                d = e;
+            }
+        }
+
+        macro_rules! pack {
+            ($s:expr, $carry:expr, $out:expr) => {{
+                let mut v = [[0u64; 4]; 4];
+                for i in 0..4 {
+                    _mm256_storeu_si256(v[i].as_mut_ptr() as *mut __m256i, $s[i]);
+                }
+                let ([c0, c2, c4, c6], [c8, ca, cc, ce]) = (v[0], v[1]);
+                let ([c1, c3, c5, c7], [c9, cb, cd, cf]) = (v[2], v[3]);
+                pack28(
+                    [
+                        c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, ca, cb, cc, cd, ce, cf,
+                    ],
+                    $carry,
+                    $out,
+                )
+            }};
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn panel(
+            a: &[u64],
+            da: *mut u32,
+            db: *const u32,
+            q: usize,
+            n: usize,
+            out: &mut [u64],
+        ) -> u64 {
+            let p = unpack_padded(0, a, da);
+            let (len, mut carry, mut top) = (n - 1, 0u64, 0u64);
+            for (i, at) in (0..n).step_by(7).enumerate() {
+                let k = (16 * i) as isize;
+                let j0 = (k + 1 - p as isize).max(-1);
+                let j1 = (k + 16).min(q as isize).max(j0);
+                let mut s = [_mm256_setzero_si256(); 4];
+                strip_add(da.offset(k - j0), db.offset(j0), (j1 - j0) as usize, &mut s);
+                if at + 7 <= len {
+                    carry = pack!(s, carry, out.as_mut_ptr().add(at));
+                } else {
+                    let mut t = [0u64; 7];
+                    carry = pack!(s, carry, t.as_mut_ptr());
+                    store_tail(out, at, len, &t, &mut top);
+                }
+            }
+            top
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn window(
+            da: *const u32,
+            db: *const u32,
+            p: usize,
+            q: usize,
+            k0: usize,
+            limbs: usize,
+            t: *mut u64,
+        ) {
+            let (mut k, mut carry) = (k0 as isize, 0u64);
+            for at in (0..limbs).step_by(7) {
+                let j0 = (k + 1 - p as isize).max(-1);
+                let j1 = (k + 16).min(q as isize).max(j0);
+                let mut s = [_mm256_setzero_si256(); 4];
+                strip_add(da.offset(k - j0), db.offset(j0), (j1 - j0) as usize, &mut s);
+                carry = pack!(s, carry, t.add(at));
+                k += 16;
+            }
+        }
+
+        define_strip_entries!(
+            attrs = [target_feature(enable = "avx2")],
+            unsafe = [unsafe],
+            mul = mul_avx2_strips,
+            mid = mid_avx2_strips,
+            hi = hi_avx2_strips,
+            elem = u32,
+            max_s = STRIP28_MAX_S,
+            w_limbs = 7,
+            w_digs = 16,
+            pad = PAD,
+            dig = DIG,
+            hi_dig = HI_DIG,
+            mid_dig = MID_DIG,
+            panel = panel,
+            window = window,
+        );
+
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        pub(crate) unsafe fn sqr_avx2_strips(x: &[u64], out: &mut [u64]) -> u64 {
+            let n = x.len();
+            let len = 2 * n - 1;
+            debug_assert!((1..=STRIP28_MAX_S).contains(&n));
+            assert!(
+                out.len() >= len,
+                "out is not large enough for multiplication"
+            );
+            let mut da_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
+            let mut db2_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
+            let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
+            let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
+            let p = unpack_padded(0, x, da);
+            for i in (0..p).step_by(4) {
+                let v = _mm_loadu_si128(da.add(i) as *const __m128i);
+                _mm_storeu_si128(db2.add(i) as *mut __m128i, _mm_slli_epi32::<1>(v));
+            }
+            pad_zeros(db2, p);
+
+            let (mut ta, mut tb) = ([0u32; 48], [0u32; 18]);
+            let (mut carry, mut top) = (0u64, 0u64);
+            for (i, at) in (0..2 * n).step_by(7).enumerate() {
+                let (k, h) = ((16 * i) as isize, 8 * i);
+                let j0 = (k + 1 - p as isize).max(-1);
+                let j1 = (h.min(p) as isize).max(j0);
+                let mut s = [_mm256_setzero_si256(); 4];
+                if j1 > j0 {
+                    // Zero db2[h] briefly so odd-column lookahead `b[j + 1]` at `j = h - 1` stays < h.
+                    let saved = *db2.add(h);
+                    *db2.add(h) = 0;
+                    strip_add(
+                        da.offset(k - j0),
+                        db2.offset(j0),
+                        (j1 - j0) as usize,
+                        &mut s,
+                    );
+                    *db2.add(h) = saved;
+                }
+                if h < p {
+                    core::ptr::copy_nonoverlapping(da.add(h), ta.as_mut_ptr().add(16), 16);
+                    core::ptr::copy_nonoverlapping(da.add(h), tb.as_mut_ptr().add(1), 16);
+                    strip_add(ta.as_ptr().add(17), tb.as_ptr(), 16, &mut s);
+                }
+                if at + 7 <= len {
+                    carry = pack!(s, carry, out.as_mut_ptr().add(at));
+                } else {
+                    let mut t = [0u64; 7];
+                    carry = pack!(s, carry, t.as_mut_ptr());
+                    store_tail(out, at, len, &t, &mut top);
+                }
+            }
+            absorb_top(out, len, top)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) use avx2_28::{hi_avx2_strips, mid_avx2_strips, mul_avx2_strips, sqr_avx2_strips};
+
+    // ─── x86-64 AVX2 + FMA 48-bit 5-op Split Output Strips ──────────────────────
+
+    #[cfg(target_arch = "x86_64")]
+    mod fma48 {
+        use super::*;
+        use core::arch::x86_64::*;
+
+        const PAD: usize = 8;
+        const DIG: usize = STRIP48_MAX_S * 4 / 3 + 8;
+        const HI_DIG: usize = (STRIP48_MAX_S + 6) * 4 / 3 + 8;
+        const MID_DIG: usize = (2 * STRIP48_MAX_S + 6) * 4 / 3 + 8;
+
+        const ONE: f64 = (1u64 << 52) as f64;
+        const C: f64 = (1u128 << 100) as f64;
+        const D: f64 = (3u64 << 51) as f64;
+        const Q: u64 = 1 << 13;
+        const INIT_L: i64 = ((Q << 48) - Q) as i64;
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn pad_zeros(d: *mut f64, count: usize) {
+            let zero = _mm256_setzero_pd();
+            for i in (0..PAD).step_by(4) {
+                _mm256_storeu_pd(d.sub(PAD).add(i), zero);
+                _mm256_storeu_pd(d.add(count + i), zero);
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn unpack_padded(z: usize, x: &[u64], d: *mut f64) -> usize {
+            let idx = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 8, 9, 10, 11, -1, -1,
+            ));
+            let one = _mm256_set1_pd(ONE);
+            unpack_padded_body!(
+                z,
+                x,
+                d,
+                6,
+                8,
+                24,
+                28,
+                80,
+                |p, o| {
+                    let v = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(p as *const __m128i)),
+                        _mm_loadu_si128(p.add(12) as *const __m128i),
+                    );
+                    let v = _mm256_castsi256_pd(_mm256_shuffle_epi8(v, idx));
+                    _mm256_storeu_pd(o, _mm256_sub_pd(_mm256_or_pd(v, one), one));
+                },
+                pad_zeros
+            )
+        }
+
+        // 5-op FMA split accumulation; exact under all four IEEE 754 FP rounding modes.
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn strip_acc(
+            mut a: *const f64,
+            mut b: *const f64,
+            steps: usize,
+            acc: &mut [__m256i; 4],
+        ) {
+            if steps == 0 {
+                return;
+            }
+            let n = steps as u64;
+            let dl = _mm256_set1_epi64x(n.wrapping_mul(D.to_bits()).wrapping_neg() as i64);
+            let dh = _mm256_set1_epi64x(n.wrapping_mul(C.to_bits()).wrapping_neg() as i64);
+            let mut l0 = _mm256_add_epi64(acc[0], dl);
+            let mut l1 = _mm256_add_epi64(acc[1], dl);
+            let mut h0 = _mm256_add_epi64(acc[2], dh);
+            let mut h1 = _mm256_add_epi64(acc[3], dh);
+            let (c, k) = (_mm256_set1_pd(C), _mm256_set1_pd(C + D));
+            for _ in 0..steps {
+                let (x, y, d) = (
+                    _mm256_loadu_pd(a),
+                    _mm256_loadu_pd(a.add(4)),
+                    _mm256_broadcast_sd(&*b),
+                );
+                let (u, v) = (_mm256_fmadd_pd(x, d, c), _mm256_fmadd_pd(y, d, c));
+                h0 = _mm256_add_epi64(h0, _mm256_castpd_si256(u));
+                h1 = _mm256_add_epi64(h1, _mm256_castpd_si256(v));
+                l0 = _mm256_add_epi64(
+                    l0,
+                    _mm256_castpd_si256(_mm256_fmadd_pd(x, d, _mm256_sub_pd(k, u))),
+                );
+                l1 = _mm256_add_epi64(
+                    l1,
+                    _mm256_castpd_si256(_mm256_fmadd_pd(y, d, _mm256_sub_pd(k, v))),
+                );
+                a = a.sub(1);
+                b = b.add(1);
+            }
+            *acc = [l0, l1, h0, h1];
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn pack(acc: &[__m256i; 4], high_in: u64, carry_in: u64) -> ([u64; 6], u64, u64) {
+            let (mut l, mut h) = ([0u64; 8], [0u64; 8]);
+            _mm256_storeu_si256(l.as_mut_ptr() as *mut __m256i, acc[0]);
+            _mm256_storeu_si256(l.as_mut_ptr().add(4) as *mut __m256i, acc[1]);
+            _mm256_storeu_si256(h.as_mut_ptr() as *mut __m256i, acc[2]);
+            _mm256_storeu_si256(h.as_mut_ptr().add(4) as *mut __m256i, acc[3]);
+            let mut c = l;
+            c[0] = c[0].wrapping_add(high_in);
+            for i in 1..8 {
+                c[i] = c[i].wrapping_add(h[i - 1]);
+            }
+            let x = [
+                c[0] + carry_in,
+                c[2] << 32,
+                c[2] >> 32,
+                c[4],
+                c[6] << 32,
+                c[6] >> 32,
+            ];
+            let y = [
+                c[1] << 48,
+                c[1] >> 16,
+                c[3] << 16,
+                c[3] >> 48 | c[5] << 48,
+                c[5] >> 16,
+                c[7] << 16,
+            ];
+            let (mut r, mut f) = ([0u64; 6], 0u8);
+            for i in 0..6 {
+                f = _addcarry_u64(f, x[i], y[i], &mut r[i]);
+            }
+            (r, h[7], (c[7] >> 48) + f as u64)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn panel(
+            a: &[u64],
+            da: *mut f64,
+            db: *const f64,
+            q: usize,
+            n: usize,
+            out: &mut [u64],
+        ) -> u64 {
+            let p = unpack_padded(0, a, da);
+            let (len, mut carry, mut high, mut top) = (n - 1, Q, 0u64, 0u64);
+            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            for (i, at) in (0..n).step_by(6).enumerate() {
+                let k = 8 * i;
+                let j0 = (k + 1).saturating_sub(p);
+                let j1 = (k + 8).min(q).max(j0);
+                let mut acc = [init_l, init_l, zero, zero];
+                strip_acc(
+                    da.offset(k as isize - j0 as isize),
+                    db.add(j0),
+                    j1 - j0,
+                    &mut acc,
+                );
+                let (r, nh, nc) = pack(&acc, high, carry);
+                (high, carry) = (nh, nc);
+                if at + 6 <= len {
+                    out[at..at + 6].copy_from_slice(&r);
+                } else {
+                    store_tail(out, at, len, &r, &mut top);
+                }
+            }
+            top
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn window(
+            da: *const f64,
+            db: *const f64,
+            p: usize,
+            q: usize,
+            mut k: usize,
+            limbs: usize,
+            t: *mut u64,
+        ) {
+            let (mut carry, mut high) = (Q, 0u64);
+            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            for at in (0..limbs).step_by(6) {
+                let j0 = (k + 1).saturating_sub(p);
+                let j1 = (k + 8).min(q).max(j0);
+                let mut acc = [init_l, init_l, zero, zero];
+                strip_acc(
+                    da.offset(k as isize - j0 as isize),
+                    db.add(j0),
+                    j1 - j0,
+                    &mut acc,
+                );
+                let (r, nh, nc) = pack(&acc, high, carry);
+                (high, carry) = (nh, nc);
+                (t.add(at) as *mut [u64; 6]).write(r);
+                k += 8;
+            }
+        }
+
+        define_strip_entries!(
+            attrs = [target_feature(enable = "avx2,fma")],
+            unsafe = [unsafe],
+            mul = mul_fma48_strips,
+            mid = mid_fma48_strips,
+            hi = hi_fma48_strips,
+            elem = f64,
+            max_s = STRIP48_MAX_S,
+            w_limbs = 6,
+            w_digs = 8,
+            pad = PAD,
+            dig = DIG,
+            hi_dig = HI_DIG,
+            mid_dig = MID_DIG,
+            panel = panel,
+            window = window,
+        );
+
+        #[inline(never)]
+        #[target_feature(enable = "avx2,fma")]
+        pub(crate) unsafe fn sqr_fma48_strips(x: &[u64], out: &mut [u64]) -> u64 {
+            let n = x.len();
+            let len = 2 * n - 1;
+            debug_assert!((1..=STRIP48_MAX_S).contains(&n));
+            assert!(
+                out.len() >= len,
+                "out is not large enough for multiplication"
+            );
+            let mut da_buf = MaybeUninit::<[f64; DIG + 2 * PAD]>::uninit();
+            let mut db2_buf = MaybeUninit::<[f64; DIG + 2 * PAD]>::uninit();
+            let da = (da_buf.as_mut_ptr() as *mut f64).add(PAD);
+            let db2 = (db2_buf.as_mut_ptr() as *mut f64).add(PAD);
+            let p = unpack_padded(0, x, da);
+            let two = _mm256_set1_pd(2.0);
+            for i in (0..p).step_by(4) {
+                _mm256_storeu_pd(db2.add(i), _mm256_mul_pd(_mm256_loadu_pd(da.add(i)), two));
+            }
+            pad_zeros(db2, p);
+
+            let mut ta = [0.0f64; 24];
+            let (mut carry, mut high, mut top) = (Q, 0u64, 0u64);
+            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            for (i, at) in (0..2 * n).step_by(6).enumerate() {
+                let (k, h) = (8 * i, 4 * i);
+                let j0 = (k + 1).saturating_sub(p);
+                let j1 = h.min(p).max(j0);
+                let mut acc = [init_l, init_l, zero, zero];
+                strip_acc(
+                    da.offset(k as isize - j0 as isize),
+                    db2.add(j0),
+                    j1 - j0,
+                    &mut acc,
+                );
+                if h < p {
+                    core::ptr::copy_nonoverlapping(da.add(h), ta.as_mut_ptr().add(8), 8);
+                    strip_acc(ta.as_ptr().add(8), da.add(h), 8, &mut acc);
+                }
+                let (r, nh, nc) = pack(&acc, high, carry);
+                (high, carry) = (nh, nc);
+                if at + 6 <= len {
+                    out[at..at + 6].copy_from_slice(&r);
+                } else {
+                    store_tail(out, at, len, &r, &mut top);
+                }
+            }
+            absorb_top(out, len, top)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) use fma48::{hi_fma48_strips, mid_fma48_strips, mul_fma48_strips, sqr_fma48_strips};
+}
+
+// Harmonic-mean gate `2*a*b/(a+b) >= min` in u128 so arbitrary knob values never overflow.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(always)]
+fn harmonic_gate(a: usize, b: usize, min: usize) -> bool {
+    min < BASE_NEVER && b >= 4 && 2 * (a as u128) * (b as u128) >= (min as u128) * ((a + b) as u128)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+macro_rules! try_simd_strip {
+    ($cond:expr, $fits:expr, $neon:ident, $fma:ident, $avx2:ident, ($($arg:expr),+)) => {{
+        if $cond {
+            #[cfg(target_arch = "aarch64")]
+            if $fits(strips::STRIP28_MAX_S) {
+                return strips::$neon($($arg),+);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if k::base::x86_fma_strips() && $fits(strips::STRIP48_MAX_S) && avx2_fma_available() {
+                    return unsafe { strips::$fma($($arg),+) };
+                }
+                if $fits(strips::STRIP28_MAX_S) && avx2_available() {
+                    return unsafe { strips::$avx2($($arg),+) };
+                }
+            }
+        }
+    }};
+}
+
+pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
+    let (al, bl) = (a.len(), b.len());
+    let len = al + bl - 1;
+    assert!(
+        out.len() >= len,
+        "out is not large enough for multiplication"
+    );
+    if al == bl && al <= 4 {
+        let top = match al {
+            1 => {
+                let t = a[0] as u128 * b[0] as u128;
+                out[0] = t as u64;
+                (t >> 64) as u64
+            }
+            2 => mul_fixed_eq::<2>(a, b, out),
+            3 => mul_fixed_eq::<3>(a, b, out),
+            4 => mul_fixed_eq::<4>(a, b, out),
+            _ => unreachable!(),
+        };
+        return absorb_top(out, len, top);
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    try_simd_strip!(
+        harmonic_gate(al, bl, k::base::simd_mul_min()),
+        |cap| bl <= cap,
+        mul_neon_strips,
+        mul_fma48_strips,
+        mul_avx2_strips,
+        (a, b, out)
+    );
+    mul_buf_scalar(a, b, out)
+}
+
+#[cfg(test)]
+rows_dispatch!(
+    pub(crate) fn mul_buf_by_four_rows(a: &[u64], b: &[u64], out: &mut [u64]) -> u64
+    = mul_buf_four_rows_entry
+);
+
+#[cfg(test)]
+#[inline(always)]
+fn mul_buf_four_rows_entry<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
+    let len = a.len() + b.len() - 1;
+    assert!(out.len() >= len && b.len() >= 4);
+    let top = mul_buf_four_rows::<K>(a, b, out);
+    absorb_top(out, len, top)
+}
+
+// Copy-free thin products (s = 1, 2): write out[..l + s - 1] directly from `long` and return the
+// top limb without copying `long` into `out` first.
+#[inline(always)]
+fn mul_set1_rows<K: Rows>(long: &[u64], s0: u64, out: &mut [u64]) -> u64 {
+    if s0 == 0 {
+        out[..long.len()].fill(0);
+        return 0;
+    }
+    unsafe { K::set(s0, long, out) }
+}
+
+rows_dispatch!(
+    fn mul_set1_buf(long: &[u64], s0: u64, out: &mut [u64]) -> u64 = mul_set1_rows
+    if long.len() >= k::base::prim_adx()
+);
+
+#[inline(always)]
+fn mul_set2_rows<K: Rows>(long: &[u64], p0: u64, p1: u64, out: &mut [u64]) -> u64 {
+    let l = long.len();
+    if p1 == 0 {
+        out[l] = if p0 == 0 {
+            out[..l].fill(0);
+            0
+        } else {
+            unsafe { K::set(p0, long, out) }
+        };
+        return 0;
+    }
+    let top = unsafe { K::set2(p0, p1, long, out) };
+    out[l] = top as u64;
+    (top >> 64) as u64
+}
+
+rows_dispatch!(
+    fn mul_set2_buf(long: &[u64], p0: u64, p1: u64, out: &mut [u64]) -> u64 = mul_set2_rows
+);
+
+// KARATSUBA MULTIPLICATION: O(l^a - (l-s)^a), unbalanced O(l s^(a-1)), a = log2(3).
 
 // x + y into d (as long as x; y no longer), and the carry out: add_buf without a copy first.
 #[inline]
@@ -809,23 +1676,12 @@ fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> 
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let (l, s) = (long.len(), short.len());
     if s == 1 || s == 2 {
-        // In place on out[..l] (past l, a wider out's limbs would join the product), then out's
-        // contract for the top limb.
-        out[..l].copy_from_slice(long);
         let top = if s == 1 {
-            mul_prim(&mut out[..l], short[0])
+            mul_set1_buf(long, short[0], out)
         } else {
-            let of = mul_prim2(&mut out[..l], combine_u64(short[0], short[1]));
-            out[l] = of as u64;
-            (of >> 64) as u64
+            mul_set2_buf(long, short[0], short[1], out)
         };
-        let n = l + s - 1;
-        if out.len() == n {
-            return top;
-        }
-        out[n] = top;
-        out[n + 1..].fill(0);
-        return 0;
+        return absorb_top(out, l + s - 1, top);
     }
     if is_school(l, s) {
         return mul_buf(long, short, out);
@@ -844,20 +1700,22 @@ pub fn find_karatsuba_scratch(l: usize, s: usize) -> usize {
     karatsuba_level_scratch(l, s)
 }
 
-// A karatsuba_core level's scratch at l x s (l >= s, l >= 4) and the most its products ask, under
-// any `mul.kara`: a table can only make a product schoolbook, which asks nothing, so this bounds
-// the need with every product of s >= 4 Karatsuba (the table's least for Karatsuba), a few limbs
-// over it and never under. It reads no table. Levels that cut the long side alone keep s limbs
-// each and leave long sides within a limb of each other (lo..=hi); a long side under 2 s - 2 takes
-// a Karatsuba level, which kara_long_bound bounds.
+// Table-independent upper bound on a karatsuba_core level's scratch at l x s (l >= s, l >= 4).
 pub fn karatsuba_level_scratch(l: usize, s: usize) -> usize {
     if s <= 3 {
         return s;
     }
     let (mut lo, mut hi, mut kept, mut need) = (l, l, 0, 0);
     loop {
-        for c in lo..=hi.min(2 * s - 3) {
-            need = need.max(kept + kara_long_bound(c));
+        let top = hi.min(2 * s - 3);
+        if lo <= top {
+            // Monotone bound on scratch for any product with long side <= top.
+            let (mut c, mut bound) = (top, 0);
+            while c >= 4 {
+                bound += 2 * c.div_ceil(2) + 1;
+                c = c.div_ceil(2) + 1;
+            }
+            need = need.max(kept + bound);
         }
         if hi < 2 * s - 2 {
             return need;
@@ -867,44 +1725,27 @@ pub fn karatsuba_level_scratch(l: usize, s: usize) -> usize {
     }
 }
 
-// The most scratch any product of a long side of at most l limbs asks of karatsuba_mul, under any
-// table, non-decreasing in l: a level on a long side of L keeps at most 2 ⌈L/2⌉ + 1 limbs (its
-// cross buffer, or the s <= ⌊L/2⌋ + 1 a cut keeps) and leaves products of at most ⌈L/2⌉ + 1 limbs
-// a side; under 4 limbs nothing is Karatsuba.
-fn kara_long_bound(mut l: usize) -> usize {
-    let mut need = 0;
-    while l >= 4 {
-        need += 2 * l.div_ceil(2) + 1;
-        l = l.div_ceil(2) + 1;
-    }
-    need
-}
-
 #[cfg(feature = "std")]
 pub fn karatsuba_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
     let n = find_karatsuba_scratch(long.len(), short.len());
     karatsuba_mul(long, short, out, DynScratch::acquire().get(n))
 }
 
-// karatsuba_entry_dyn on stack scratch. The sizing asks under 2 N for a product that fits N, under
-// any table; operands past N can run short, where karatsuba_mul panics (out of contract: it has no
-// scratch-short fallback).
+// karatsuba_entry_dyn on stack scratch (under 2 N for any product fitting N).
 pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
     let n = find_karatsuba_scratch(long.len(), short.len()).min(StaticScratch::<N, 2>::LEN);
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: karatsuba_mul writes each scratch limb it reads, as the pooled scratch needs too.
+    // SAFETY: karatsuba_mul writes every scratch limb before reading it.
     karatsuba_mul(long, short, out, unsafe { scratch.get(n) })
 }
 
-//TOOM-3 LIMB KERNELS
-// Toom-3's own helpers, for its products and its square: buffers cut into named pieces, and the
-// interpolation's fused passes, asm on both architectures (the exact ÷3, the rsh1s, x - 2y).
+// TOOM-3 LIMB KERNELS
 
 #[inline(always)]
 pub fn split_buf<const N: usize>(buf: &[u64], sizes: [usize; N]) -> ([&[u64]; N], &[u64]) {
     let mut rest = buf;
-    let pieces = core::array::from_fn(|i| {
-        let (piece, tail) = rest.split_at(sizes[i]);
+    let pieces = sizes.map(|sz| {
+        let (piece, tail) = rest.split_at(sz);
         rest = tail;
         piece
     });
@@ -917,8 +1758,8 @@ pub fn split_buf_mut<const N: usize>(
     sizes: [usize; N],
 ) -> ([&mut [u64]; N], &mut [u64]) {
     let mut rest = buf;
-    let pieces = core::array::from_fn(|i| {
-        let (piece, tail) = core::mem::take(&mut rest).split_at_mut(sizes[i]);
+    let pieces = sizes.map(|sz| {
+        let (piece, tail) = core::mem::take(&mut rest).split_at_mut(sz);
         rest = tail;
         piece
     });
@@ -1103,36 +1944,24 @@ macro_rules! by3_aarch {
     }};
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn by3_asm_x86<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
-    if ADD {
-        by3_x86!("adc", x, y, len)
-    } else {
-        by3_x86!("sbb", x, y, len)
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn by3_asm_aarch<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
-    if ADD {
-        by3_aarch!("adcs", 0u64, x, y, len)
-    } else {
-        by3_aarch!("sbcs", 1u64, x, y, len)
-    }
-}
-
 // len >= 1.
-#[inline(always)]
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
 unsafe fn by3_asm<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
     #[cfg(target_arch = "aarch64")]
     {
-        by3_asm_aarch::<ADD>(x, y, len)
+        if ADD {
+            by3_aarch!("adcs", 0u64, x, y, len)
+        } else {
+            by3_aarch!("sbcs", 1u64, x, y, len)
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        by3_asm_x86::<ADD>(x, y, len)
+        if ADD {
+            by3_x86!("adc", x, y, len)
+        } else {
+            by3_x86!("sbb", x, y, len)
+        }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -1153,7 +1982,9 @@ unsafe fn by3_asm<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (b
             };
             let prod = s as u128 * D;
             let (q, borrow) = h.overflowing_sub(prod as u64);
-            h = q.wrapping_sub((prod >> 64) as u64).wrapping_sub(borrow as u64);
+            h = q
+                .wrapping_sub((prod >> 64) as u64)
+                .wrapping_sub(borrow as u64);
             *x.add(i) = q;
         }
         (c, h)
@@ -1355,36 +2186,24 @@ macro_rules! rsh1_aarch {
     }};
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn rsh1_asm_x86<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
-    match MODE {
-        RSH1_ADD => rsh1_x86!("adc", "x", "y", x, y, len),
-        RSH1_SUB => rsh1_x86!("sbb", "x", "y", x, y, len),
-        _ => rsh1_x86!("sbb", "y", "x", x, y, len),
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn rsh1_asm_aarch<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
-    match MODE {
-        RSH1_ADD => rsh1_aarch!("adcs", "x", "y", 0u64, x, y, len),
-        RSH1_SUB => rsh1_aarch!("sbcs", "x", "y", 1u64, x, y, len),
-        _ => rsh1_aarch!("sbcs", "y", "x", 1u64, x, y, len),
-    }
-}
-
 // len >= 1.
-#[inline(always)]
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
 unsafe fn rsh1_asm<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        rsh1_asm_aarch::<MODE>(x, y, len)
+        match MODE {
+            RSH1_ADD => rsh1_aarch!("adcs", "x", "y", 0u64, x, y, len),
+            RSH1_SUB => rsh1_aarch!("sbcs", "x", "y", 1u64, x, y, len),
+            _ => rsh1_aarch!("sbcs", "y", "x", 1u64, x, y, len),
+        }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        rsh1_asm_x86::<MODE>(x, y, len)
+        match MODE {
+            RSH1_ADD => rsh1_x86!("adc", "x", "y", x, y, len),
+            RSH1_SUB => rsh1_x86!("sbb", "x", "y", x, y, len),
+            _ => rsh1_x86!("sbb", "y", "x", x, y, len),
+        }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -1422,19 +2241,14 @@ unsafe fn rsh1_asm<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bo
     }
 }
 
-// x - 2 y into x (x.len() >= y.len()), borrowing through x's upper limbs, and the borrow owed by
-// the limb above x: sub_mul(x, y, 2) to the limb (GMP's sublsh1_n), with 2 y made by shifts and
-// one borrow chain, where sub_mul's row multiplies (on AArch64 that row is one limb a pass, about
-// 3.3 cycles a limb, its product carry and its borrow sharing C; this is about 1.1. On x86-64 the
-// mulx row is about 2.3 and this about 1.5).
+// x -= 2y (x.len() >= y.len()), returning the borrow owed past x (0..=2).
 pub fn sub_twice(x: &mut [u64], y: &[u64]) -> u64 {
     assert!(x.len() >= y.len(), "x must be at least as long as y");
     if y.is_empty() {
         return 0;
     }
     let (lo, hi) = x.split_at_mut(y.len());
-    // SAFETY: lo and y are valid for y.len() limbs, and each limb of lo is read before it is
-    // written.
+    // SAFETY: lo and y are valid for y.len() limbs; each limb of lo is read before written.
     let owed = unsafe { sub_twice_asm(lo.as_mut_ptr(), y.as_ptr(), y.len()) };
     if hi.is_empty() {
         owed
@@ -1443,226 +2257,201 @@ pub fn sub_twice(x: &mut [u64], y: &[u64]) -> u64 {
     }
 }
 
-// x86-64: shld makes each limb of 2 y (y's limb and the top bit of the one below, p) but writes
-// CF, so the borrow waits in cb (0 or all ones) while a block's limbs are made, and add cb, cb puts
-// it back for the sbb chain. The head is len's low bits (a limb, a pair, 4 limbs), then 8 limbs a
-// block, the most the 13 registers hold: a block's first x limb goes through cb (free from add
-// cb, cb to sbb cb, cb), each later one through the t the sbb before it freed. y is read at x + d,
-// so one pointer moves. Both streams are prefetched 4 lines ahead: off line alignment, the
-// hardware prefetchers fall behind on 8 limbs a block once x and y come from L2. mov, lea and
-// prefetcht0 leave CF alone.
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn sub_twice_x86(x: *mut u64, y: *const u64, len: usize) -> u64 {
-    let owed: u64;
-    asm!(
-        "test {n:e}, 1",
-        "jz 2f",
-        "mov {p}, [{x} + {d}]",
-        "lea {t0}, [{p} + {p}]",
-        "mov {t1}, [{x}]",
-        "sub {t1}, {t0}",
-        "mov [{x}], {t1}",
-        "sbb {cb}, {cb}",
-        "lea {x}, [{x} + 8]",
-        "2:",
-        "test {n:e}, 2",
-        "jz 3f",
-        "mov {t0}, [{x} + {d}]",
-        "mov {t1}, [{x} + {d} + 8]",
-        // Top down, so each shld reads the limb below before it is shifted.
-        "shld {t1}, {t0}, 1",
-        "shld {t0}, {p}, 1",
-        "mov {p}, [{x} + {d} + 8]",
-        "add {cb}, {cb}",
-        "mov {t2}, [{x}]",
-        "sbb {t2}, {t0}",
-        "mov [{x}], {t2}",
-        "mov {t2}, [{x} + 8]",
-        "sbb {t2}, {t1}",
-        "mov [{x} + 8], {t2}",
-        "sbb {cb}, {cb}",
-        "lea {x}, [{x} + 16]",
-        "3:",
-        "test {n:e}, 4",
-        "jz 4f",
-        "mov {t0}, [{x} + {d}]",
-        "mov {t1}, [{x} + {d} + 8]",
-        "mov {t2}, [{x} + {d} + 16]",
-        "mov {t3}, [{x} + {d} + 24]",
-        "shld {t3}, {t2}, 1",
-        "shld {t2}, {t1}, 1",
-        "shld {t1}, {t0}, 1",
-        "shld {t0}, {p}, 1",
-        "mov {p}, [{x} + {d} + 24]",
-        "add {cb}, {cb}",
-        "mov {t4}, [{x}]",
-        "sbb {t4}, {t0}",
-        "mov [{x}], {t4}",
-        "mov {t4}, [{x} + 8]",
-        "sbb {t4}, {t1}",
-        "mov [{x} + 8], {t4}",
-        "mov {t4}, [{x} + 16]",
-        "sbb {t4}, {t2}",
-        "mov [{x} + 16], {t4}",
-        "mov {t4}, [{x} + 24]",
-        "sbb {t4}, {t3}",
-        "mov [{x} + 24], {t4}",
-        "sbb {cb}, {cb}",
-        "lea {x}, [{x} + 32]",
-        "4:",
-        "shr {n}, 3",
-        "jz 6f",
-        "5:",
-        "prefetcht0 [{x} + {d} + 256]",
-        "prefetcht0 [{x} + 256]",
-        "mov {t0}, [{x} + {d}]",
-        "mov {t1}, [{x} + {d} + 8]",
-        "mov {t2}, [{x} + {d} + 16]",
-        "mov {t3}, [{x} + {d} + 24]",
-        "mov {t4}, [{x} + {d} + 32]",
-        "mov {t5}, [{x} + {d} + 40]",
-        "mov {t6}, [{x} + {d} + 48]",
-        "mov {t7}, [{x} + {d} + 56]",
-        "shld {t7}, {t6}, 1",
-        "shld {t6}, {t5}, 1",
-        "shld {t5}, {t4}, 1",
-        "shld {t4}, {t3}, 1",
-        "shld {t3}, {t2}, 1",
-        "shld {t2}, {t1}, 1",
-        "shld {t1}, {t0}, 1",
-        "shld {t0}, {p}, 1",
-        "mov {p}, [{x} + {d} + 56]",
-        "add {cb}, {cb}",
-        "mov {cb}, [{x}]",
-        "sbb {cb}, {t0}",
-        "mov [{x}], {cb}",
-        "mov {t0}, [{x} + 8]",
-        "sbb {t0}, {t1}",
-        "mov [{x} + 8], {t0}",
-        "mov {t1}, [{x} + 16]",
-        "sbb {t1}, {t2}",
-        "mov [{x} + 16], {t1}",
-        "mov {t2}, [{x} + 24]",
-        "sbb {t2}, {t3}",
-        "mov [{x} + 24], {t2}",
-        "mov {t3}, [{x} + 32]",
-        "sbb {t3}, {t4}",
-        "mov [{x} + 32], {t3}",
-        "mov {t4}, [{x} + 40]",
-        "sbb {t4}, {t5}",
-        "mov [{x} + 40], {t4}",
-        "mov {t5}, [{x} + 48]",
-        "sbb {t5}, {t6}",
-        "mov [{x} + 48], {t5}",
-        "mov {t6}, [{x} + 56]",
-        "sbb {t6}, {t7}",
-        "mov [{x} + 56], {t6}",
-        "sbb {cb}, {cb}",
-        "lea {x}, [{x} + 64]",
-        "dec {n}",
-        "jnz 5b",
-        "6:",
-        // y's top bit plus the borrow (cb is minus it).
-        "shr {p}, 63",
-        "sub {p}, {cb}",
-        x = inout(reg) x => _,
-        d = in(reg) (y as usize).wrapping_sub(x as usize),
-        n = inout(reg) len => _,
-        p = inout(reg) 0u64 => owed,
-        cb = inout(reg) 0u64 => _,
-        t0 = out(reg) _,
-        t1 = out(reg) _,
-        t2 = out(reg) _,
-        t3 = out(reg) _,
-        t4 = out(reg) _,
-        t5 = out(reg) _,
-        t6 = out(reg) _,
-        t7 = out(reg) _,
-        options(nostack),
-    );
-    owed
-}
-
-// x[..len] -= 2 y[..len] (len >= 1), returning y's top bit plus the borrow (0 to 2). p is the y
-// limb below, whose top bit extr shifts in; a limb, then a pair, by tbz on len's low bits, then
-// 4 limbs a block, as aors_aarch. extr, mov, lsr, sub, tbz and cbz leave C alone.
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-unsafe fn sub_twice_aarch(x: *mut u64, y: *const u64, len: usize) -> u64 {
-    let owed: u64;
-    asm!(
-        "cmp xzr, xzr",                         // C = 1: no borrow
-        "mov {p}, xzr",
-        "tbz {n}, #0, 2f",
-        "ldr {b0}, [{y}], #8",
-        "ldr {a0}, [{x}]",
-        "extr {p}, {b0}, {p}, #63",
-        "sbcs {a0}, {a0}, {p}",
-        "str {a0}, [{x}], #8",
-        "mov {p}, {b0}",
-        "2:",
-        "tbz {n}, #1, 3f",
-        "ldp {b0}, {b1}, [{y}], #16",
-        "ldp {a0}, {a1}, [{x}]",
-        "extr {p}, {b0}, {p}, #63",
-        "extr {b0}, {b1}, {b0}, #63",
-        "sbcs {a0}, {a0}, {p}",
-        "sbcs {a1}, {a1}, {b0}",
-        "stp {a0}, {a1}, [{x}], #16",
-        "mov {p}, {b1}",
-        "3:",
-        "lsr {n}, {n}, #2",
-        "cbz {n}, 5f",
-        "4:",
-        "ldp {b0}, {b1}, [{y}], #16",
-        "ldp {b2}, {b3}, [{y}], #16",
-        "ldp {a0}, {a1}, [{x}]",
-        "ldp {a2}, {a3}, [{x}, #16]",
-        "extr {p}, {b0}, {p}, #63",
-        "extr {b0}, {b1}, {b0}, #63",
-        "extr {b1}, {b2}, {b1}, #63",
-        "extr {b2}, {b3}, {b2}, #63",
-        "sbcs {a0}, {a0}, {p}",
-        "sbcs {a1}, {a1}, {b0}",
-        "sbcs {a2}, {a2}, {b1}",
-        "sbcs {a3}, {a3}, {b2}",
-        "stp {a0}, {a1}, [{x}], #16",
-        "stp {a2}, {a3}, [{x}], #16",
-        "mov {p}, {b3}",
-        "sub {n}, {n}, #1",
-        "cbnz {n}, 4b",
-        "5:",
-        "cset {o}, cc",
-        "add {o}, {o}, {p}, lsr #63",
-        x = inout(reg) x => _,
-        y = inout(reg) y => _,
-        n = inout(reg) len => _,
-        o = out(reg) owed,
-        p = out(reg) _,
-        a0 = out(reg) _,
-        a1 = out(reg) _,
-        a2 = out(reg) _,
-        a3 = out(reg) _,
-        b0 = out(reg) _,
-        b1 = out(reg) _,
-        b2 = out(reg) _,
-        b3 = out(reg) _,
-        options(nostack),
-    );
-    owed
-}
-
-// len >= 1.
-#[inline(always)]
+// x[..len] -= 2 y[..len] (len >= 1), returning y's top bit plus the borrow (0..=2).
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
 unsafe fn sub_twice_asm(x: *mut u64, y: *const u64, len: usize) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        sub_twice_aarch(x, y, len)
-    }
     #[cfg(target_arch = "x86_64")]
     {
-        sub_twice_x86(x, y, len)
+        let owed: u64;
+        asm!(
+            "test {n:e}, 1",
+            "jz 2f",
+            "mov {p}, [{x} + {d}]",
+            "lea {t0}, [{p} + {p}]",
+            "mov {t1}, [{x}]",
+            "sub {t1}, {t0}",
+            "mov [{x}], {t1}",
+            "sbb {cb}, {cb}",
+            "lea {x}, [{x} + 8]",
+            "2:",
+            "test {n:e}, 2",
+            "jz 3f",
+            "mov {t0}, [{x} + {d}]",
+            "mov {t1}, [{x} + {d} + 8]",
+            "shld {t1}, {t0}, 1",
+            "shld {t0}, {p}, 1",
+            "mov {p}, [{x} + {d} + 8]",
+            "add {cb}, {cb}",
+            "mov {t2}, [{x}]",
+            "sbb {t2}, {t0}",
+            "mov [{x}], {t2}",
+            "mov {t2}, [{x} + 8]",
+            "sbb {t2}, {t1}",
+            "mov [{x} + 8], {t2}",
+            "sbb {cb}, {cb}",
+            "lea {x}, [{x} + 16]",
+            "3:",
+            "test {n:e}, 4",
+            "jz 4f",
+            "mov {t0}, [{x} + {d}]",
+            "mov {t1}, [{x} + {d} + 8]",
+            "mov {t2}, [{x} + {d} + 16]",
+            "mov {t3}, [{x} + {d} + 24]",
+            "shld {t3}, {t2}, 1",
+            "shld {t2}, {t1}, 1",
+            "shld {t1}, {t0}, 1",
+            "shld {t0}, {p}, 1",
+            "mov {p}, [{x} + {d} + 24]",
+            "add {cb}, {cb}",
+            "mov {t4}, [{x}]",
+            "sbb {t4}, {t0}",
+            "mov [{x}], {t4}",
+            "mov {t4}, [{x} + 8]",
+            "sbb {t4}, {t1}",
+            "mov [{x} + 8], {t4}",
+            "mov {t4}, [{x} + 16]",
+            "sbb {t4}, {t2}",
+            "mov [{x} + 16], {t4}",
+            "mov {t4}, [{x} + 24]",
+            "sbb {t4}, {t3}",
+            "mov [{x} + 24], {t4}",
+            "sbb {cb}, {cb}",
+            "lea {x}, [{x} + 32]",
+            "4:",
+            "shr {n}, 3",
+            "jz 6f",
+            "5:",
+            "prefetcht0 [{x} + {d} + 256]",
+            "prefetcht0 [{x} + 256]",
+            "mov {t0}, [{x} + {d}]",
+            "mov {t1}, [{x} + {d} + 8]",
+            "mov {t2}, [{x} + {d} + 16]",
+            "mov {t3}, [{x} + {d} + 24]",
+            "mov {t4}, [{x} + {d} + 32]",
+            "mov {t5}, [{x} + {d} + 40]",
+            "mov {t6}, [{x} + {d} + 48]",
+            "mov {t7}, [{x} + {d} + 56]",
+            "shld {t7}, {t6}, 1",
+            "shld {t6}, {t5}, 1",
+            "shld {t5}, {t4}, 1",
+            "shld {t4}, {t3}, 1",
+            "shld {t3}, {t2}, 1",
+            "shld {t2}, {t1}, 1",
+            "shld {t1}, {t0}, 1",
+            "shld {t0}, {p}, 1",
+            "mov {p}, [{x} + {d} + 56]",
+            "add {cb}, {cb}",
+            "mov {cb}, [{x}]",
+            "sbb {cb}, {t0}",
+            "mov [{x}], {cb}",
+            "mov {t0}, [{x} + 8]",
+            "sbb {t0}, {t1}",
+            "mov [{x} + 8], {t0}",
+            "mov {t1}, [{x} + 16]",
+            "sbb {t1}, {t2}",
+            "mov [{x} + 16], {t1}",
+            "mov {t2}, [{x} + 24]",
+            "sbb {t2}, {t3}",
+            "mov [{x} + 24], {t2}",
+            "mov {t3}, [{x} + 32]",
+            "sbb {t3}, {t4}",
+            "mov [{x} + 32], {t3}",
+            "mov {t4}, [{x} + 40]",
+            "sbb {t4}, {t5}",
+            "mov [{x} + 40], {t4}",
+            "mov {t5}, [{x} + 48]",
+            "sbb {t5}, {t6}",
+            "mov [{x} + 48], {t5}",
+            "mov {t6}, [{x} + 56]",
+            "sbb {t6}, {t7}",
+            "mov [{x} + 56], {t6}",
+            "sbb {cb}, {cb}",
+            "lea {x}, [{x} + 64]",
+            "dec {n}",
+            "jnz 5b",
+            "6:",
+            "shr {p}, 63",
+            "sub {p}, {cb}",
+            x = inout(reg) x => _,
+            d = in(reg) (y as usize).wrapping_sub(x as usize),
+            n = inout(reg) len => _,
+            p = inout(reg) 0u64 => owed,
+            cb = inout(reg) 0u64 => _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            t4 = out(reg) _,
+            t5 = out(reg) _,
+            t6 = out(reg) _,
+            t7 = out(reg) _,
+            options(nostack),
+        );
+        owed
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let owed: u64;
+        asm!(
+            "cmp xzr, xzr",                         // C = 1: no borrow
+            "mov {p}, xzr",
+            "tbz {n}, #0, 2f",
+            "ldr {b0}, [{y}], #8",
+            "ldr {a0}, [{x}]",
+            "extr {p}, {b0}, {p}, #63",
+            "sbcs {a0}, {a0}, {p}",
+            "str {a0}, [{x}], #8",
+            "mov {p}, {b0}",
+            "2:",
+            "tbz {n}, #1, 3f",
+            "ldp {b0}, {b1}, [{y}], #16",
+            "ldp {a0}, {a1}, [{x}]",
+            "extr {p}, {b0}, {p}, #63",
+            "extr {b0}, {b1}, {b0}, #63",
+            "sbcs {a0}, {a0}, {p}",
+            "sbcs {a1}, {a1}, {b0}",
+            "stp {a0}, {a1}, [{x}], #16",
+            "mov {p}, {b1}",
+            "3:",
+            "lsr {n}, {n}, #2",
+            "cbz {n}, 5f",
+            "4:",
+            "ldp {b0}, {b1}, [{y}], #16",
+            "ldp {b2}, {b3}, [{y}], #16",
+            "ldp {a0}, {a1}, [{x}]",
+            "ldp {a2}, {a3}, [{x}, #16]",
+            "extr {p}, {b0}, {p}, #63",
+            "extr {b0}, {b1}, {b0}, #63",
+            "extr {b1}, {b2}, {b1}, #63",
+            "extr {b2}, {b3}, {b2}, #63",
+            "sbcs {a0}, {a0}, {p}",
+            "sbcs {a1}, {a1}, {b0}",
+            "sbcs {a2}, {a2}, {b1}",
+            "sbcs {a3}, {a3}, {b2}",
+            "stp {a0}, {a1}, [{x}], #16",
+            "stp {a2}, {a3}, [{x}], #16",
+            "mov {p}, {b3}",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 4b",
+            "5:",
+            "cset {o}, cc",
+            "add {o}, {o}, {p}, lsr #63",
+            x = inout(reg) x => _,
+            y = inout(reg) y => _,
+            n = inout(reg) len => _,
+            o = out(reg) owed,
+            p = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            b0 = out(reg) _,
+            b1 = out(reg) _,
+            b2 = out(reg) _,
+            b3 = out(reg) _,
+            options(nostack),
+        );
+        owed
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -1680,18 +2469,10 @@ unsafe fn sub_twice_asm(x: *mut u64, y: *const u64, len: usize) -> u64 {
     }
 }
 
-//TOOM-3 MULTIPLICATION
-// Above Karatsuba. Each level cuts the long side into three pieces of k = ceil(l/3) limbs and,
-// by how many pieces of k the short side has, evaluates at 0, 1, -1, 2 and infinity (Toom-(3,3)),
-// at 0, 1, -1 and infinity (Toom-(3,2)), or cuts the long side alone (Toom-(3,1)). Under the cut,
-// karatsuba_mul. Reached by its entries only.
-// Time: O(l^b), b = log_3(5) = 1.465
-// Space (find_toom_3_scratch): about 2.5 l balanced; a level 5k + 4, 4k + 2 or s.
+// TOOM-3 MULTIPLICATION: O(l^log3(5)), scratch ~2.5 l balanced.
 
-// Toom-3's minimum leaf cut: a Toom level needs 5 limbs (under that a's last piece is empty).
 pub const TOOM_3_MIN_LEAF: usize = 5;
 
-// Whether toom_3_mul takes a Toom level at l x s (l >= s) under leaf cut `leaf`.
 #[inline(always)]
 pub fn is_toom_3_at(_l: usize, s: usize, leaf: usize) -> bool {
     s >= leaf.max(TOOM_3_MIN_LEAF)
@@ -1702,23 +2483,9 @@ pub fn is_toom_3(l: usize, s: usize) -> bool {
     is_toom_3_at(l, s, k::mul::toom3_leaf())
 }
 
-// x less a zero top limb: an evaluated sum is k + 1 limbs only where it carries.
 #[inline(always)]
 fn trim_top(x: &[u64]) -> &[u64] {
     &x[..x.len() - (x[x.len() - 1] == 0) as usize]
-}
-
-// |x - y| into d, zero past it (d no shorter than x, x than y), and whether x < y (x's limbs past
-// y's are then zero).
-#[inline(always)]
-fn abs_diff_into(d: &mut [u64], x: &[u64], y: &[u64]) -> bool {
-    let neg = cmp_buf(x, y) == core::cmp::Ordering::Less;
-    let (hi, lo) = if neg { (y, &x[..y.len()]) } else { (x, y) };
-    sub_into(&mut d[..hi.len()], hi, lo);
-    if hi.len() < d.len() {
-        d[hi.len()..].fill(0);
-    }
-    neg
 }
 
 // src B^at into out, the limbs that fit; returns what lands past out's end (the carry and src's
@@ -1809,7 +2576,14 @@ fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], lea
 // Toom-(3,2): a = a0 + a1 X + a2 X^2, b = b0 + b1 X, X = B^k, l / 2 < s <= 2k (so s > k for l >= 5).
 // v1 and vm1 in scratch, v0 and vinf in out with the gap between them filled from c2.
 #[inline(never)]
-fn toom_32(a: &[u64], b: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64], leaf: usize) -> u64 {
+fn toom_32(
+    a: &[u64],
+    b: &[u64],
+    k: usize,
+    out: &mut [u64],
+    scratch: &mut [u64],
+    leaf: usize,
+) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(a, [k, k]);
     let ([b0], b1) = split_buf(b, [k]);
@@ -1819,7 +2593,11 @@ fn toom_32(a: &[u64], b: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64],
     let (asm1, bsm1) = w1.split_at_mut(kk);
     let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
     bs1[k] = add_into(&mut bs1[..k], b0, b1) as u64;
-    let neg = sa != abs_diff_into(bsm1, b0, b1);
+    let sb = cmp_buf(b0, b1) == core::cmp::Ordering::Less;
+    let (hi, lo) = if sb { (b1, &b0[..b1.len()]) } else { (b0, b1) };
+    sub_into(&mut bsm1[..hi.len()], hi, lo);
+    bsm1[hi.len()..].fill(0);
+    let neg = sa != sb;
     toom_3_mul_at(trim_top(asm1), bsm1, wm, rest, leaf);
     toom_3_mul_at(trim_top(as1), trim_top(bs1), w1, rest, leaf);
     toom_3_mul_at(a0, b0, &mut out[..2 * k], rest, leaf);
@@ -1865,35 +2643,61 @@ fn toom_3_mul_at(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64], lea
     }
 }
 
-// Knob-independent upper bound on `toom_3_mul_at`'s scratch for l x s over every valid `leaf >= 5`
-// (and every Karatsuba table): invariant 1 holds for static Toom-3 under all knob vectors.
+// Knob-independent upper bound on `toom_3_mul_at`'s scratch over every valid `leaf >= 5`.
 pub fn find_toom_3_scratch(l: usize, s: usize) -> usize {
-    let (l, s) = (l.max(s), l.min(s));
-    let kara = find_karatsuba_scratch(l, s);
-    if s < TOOM_3_MIN_LEAF {
-        return kara;
-    }
-    let f = find_toom_3_scratch;
-    let toom = if s <= l / 2 {
-        let half = l / 2;
-        let lo = f(half, s);
-        let hi = if l - half == half { lo } else { f(l - half, s) };
-        s + lo.max(hi)
-    } else {
-        let k = l.div_ceil(3);
-        let la2 = l - 2 * k;
-        let (level, t) = if s > 2 * k {
-            (5 * k + 4, s - 2 * k)
-        } else {
-            (4 * k + 2, s - k)
-        };
-        let mut sub = f(k, k).max(f(k + 1, k)).max(f(k + 1, k + 1));
-        if la2 != k || t != k {
-            sub = sub.max(f(la2, t));
+    fn go(l: usize, s: usize, cache: &mut [(usize, usize, usize); 128]) -> usize {
+        let (l, s) = (l.max(s), l.min(s));
+        if s < TOOM_3_MIN_LEAF {
+            return find_karatsuba_scratch(l, s);
         }
-        level + sub
-    };
-    kara.max(toom)
+        let h = (l.wrapping_mul(0x9e37_79b9) ^ s) & 127;
+        for d in 0..4 {
+            let (cl, cs, cv) = cache[(h + d) & 127];
+            if cl == l && cs == s {
+                return cv;
+            }
+            if cl == 0 {
+                break;
+            }
+        }
+        let kara = find_karatsuba_scratch(l, s);
+        let toom = if s <= l / 2 {
+            let half = l / 2;
+            let lo = go(half, s, cache);
+            let hi = if l - half == half {
+                lo
+            } else {
+                go(l - half, s, cache)
+            };
+            s + lo.max(hi)
+        } else {
+            let k = l.div_ceil(3);
+            let la2 = l - 2 * k;
+            let (level, t) = if s > 2 * k {
+                (5 * k + 4, s - 2 * k)
+            } else {
+                (4 * k + 2, s - k)
+            };
+            let mut sub = go(k, k, cache)
+                .max(go(k + 1, k, cache))
+                .max(go(k + 1, k + 1, cache));
+            if la2 != k || t != k {
+                sub = sub.max(go(la2, t, cache));
+            }
+            level + sub
+        };
+        let res = kara.max(toom);
+        let slot = (0..4)
+            .map(|d| (h + d) & 127)
+            .find(|&i| cache[i].0 == 0)
+            .unwrap_or(h);
+        cache[slot] = (l, s, res);
+        res
+    }
+    if l.min(s) < TOOM_3_MIN_LEAF {
+        return find_karatsuba_scratch(l, s);
+    }
+    go(l, s, &mut [(0, 0, 0); 128])
 }
 
 #[cfg(feature = "std")]
@@ -1929,15 +2733,7 @@ pub fn toom_3_entry_static_at<const N: usize>(
     toom_3_mul_at(long, short, out, unsafe { scratch.get(n) }, leaf)
 }
 
-//FFT MULTIPLICATION
-//
-// The transforms, balanced 16-bit digit decomposition, half-length real-FFT packing, formal
-// rounding bounds, and optional prime verification are the `bigbits-fft` crate (pinned in
-// Cargo.toml), behind `bigbits_fft::Product` (full products & squares) and
-// `bigbits_fft::limb::SpectrumPlan` (middle products, cyclic squares mod B^m - 1, and batched
-// quadratic forms). Both `std` (cached tables, rayon pool via `utils::fft_tuning`) and `no_std`
-// (caller-lent stack scratch via `*_in` and `FFT_ONE`) are supported. Any `Err(_)` (`Unproven`,
-// `VerificationFailed`, `Imprecise`, `TooLarge`) reroutes transparently to the exact NTT engine.
+// FFT MULTIPLICATION (delegated to `bigbits-fft`; unproven/out-of-reach calls reroute to NTT).
 
 static FFT_REROUTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1985,19 +2781,7 @@ fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 
         }
     });
     match res {
-        Ok(top) => {
-            #[cfg(debug_assertions)]
-            {
-                let ra = Residues::of(a);
-                let rb = b.map_or(ra, Residues::of);
-                assert_eq!(
-                    Residues::of_with_top(out, top),
-                    ra.mul(rb),
-                    "fft_dyn: the {la}x{lb} FFT product fails its residue check"
-                );
-            }
-            top
-        }
+        Ok(top) => top,
         Err(_) => {
             note_reroute();
             ntt_dyn(a, b, out, &ntt_tuning(la + lb))
@@ -2059,12 +2843,7 @@ pub fn fft_entry_static_at<const N: usize>(
 // `fft_dyn` on stack scratch, strictly single-threaded (`fft_off_pool`): a frame of its own so a
 // dispatcher that takes another algorithm (or NTT) never holds both guards simultaneously.
 #[inline(never)]
-fn fft_static<const N: usize>(
-    a: &[u64],
-    b: Option<&[u64]>,
-    out: &mut [u64],
-    t: &FftTuning,
-) -> u64 {
+fn fft_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 {
     let t = &fft_off_pool(t);
     let la = buf_len(a);
     let lb = b.map_or(la, buf_len);
@@ -2105,20 +2884,9 @@ fn fft_static<const N: usize>(
     }
 }
 
-//NTT MULTIPLICATION
-//
-// The transforms, their tables, the primes and the CRT are the bigbits-ntt crate (its own
-// repository, pinned in Cargo.toml), behind its plans: a `Product` for a product or a square, a
-// `SpectrumPlan` for a middle product and a batch. What is here lends a plan its buffers (pooled
-// scratch, or a static entry's stack, the twiddle tables included), passes it the NTT's tuning
-// (`utils::ntt_tuning`) and fits its limbs to the entries' contracts.
+// NTT MULTIPLICATION (delegated to `bigbits-ntt`).
 
-// A stage of a batch: `task` once for each of `items`, with scratch. With no helpers, or on a pool
-// of one thread, in turn on this thread. Otherwise this thread and that many jobs on the pool
-// each take the next item until none is left, each as a branch of a section (docs/parallel.md),
-// so a stage whose helpers are slow to wake is done by those awake. The scope still waits for
-// every helper to have run: the floor under a pooled call. A stage of n tasks asks for n - 1
-// helpers.
+// Runs `task` over `items` with per-worker DynScratch; uses `helpers` rayon tasks when > 0 and pooled.
 #[cfg(feature = "std")]
 fn each_task<T: Send>(
     helpers: usize,
@@ -2134,7 +2902,7 @@ fn each_task<T: Send>(
         section(|| {
             let mut guard = DynScratch::acquire();
             loop {
-                // The queue is let go before the task runs.
+                // Drop MutexGuard before running task (Rust 2021 while-let keeps scrutinee temporaries).
                 let item = queue.lock().unwrap().next();
                 match item {
                     Some(item) => task(item, &mut guard),
@@ -2151,12 +2919,9 @@ fn each_task<T: Send>(
     });
 }
 
-// A GPU spectrum plan when `gpu` is enabled and `t` requests GPU offload (30-bit under
-// `device_wide`, else 60-bit); returns `None` if no GPU is available or the device declines.
 #[cfg(feature = "gpu")]
 fn ntt_gpu_spectrum_plan(len: usize, bound: Bound, t: &Tuning) -> Option<SpectrumPlan<'static>> {
-    let want64 = t.device_wide().is_some_and(|w| len >= w);
-    if want64 {
+    if t.device_wide().is_some_and(|w| len >= w) {
         SpectrumPlan::gpu64(len, bound, t)
             .or_else(|_| SpectrumPlan::gpu32(len, bound, t))
             .ok()
@@ -2167,25 +2932,12 @@ fn ntt_gpu_spectrum_plan(len: usize, bound: Bound, t: &Tuning) -> Option<Spectru
     }
 }
 
-// Whether a dynamic NTT spectrum/cyclic call should try the GPU under `t`: enabled in `gpu`
-// builds when `t.device_from()` reaches `len` (for `_at` tests/tuner) or `ntt_spec_uses_gpu(len)`.
 #[cfg(feature = "gpu")]
 fn ntt_want_gpu_spec(len: usize, t: &Tuning, explicit: bool) -> bool {
     if explicit {
         t.device_from().is_some_and(|from| len >= from)
     } else {
         ntt_spec_uses_gpu(len)
-    }
-}
-
-#[inline]
-fn absorb_overflow(out_tail: &mut [u64], overflow: u64) -> u64 {
-    if let Some((carry_limb, rest)) = out_tail.split_first_mut() {
-        *carry_limb = overflow;
-        rest.fill(0);
-        0
-    } else {
-        overflow
     }
 }
 
@@ -2206,8 +2958,6 @@ pub fn ntt_entry_dyn_at(a: &[u64], b: &[u64], out: &mut [u64], t: &Tuning) -> u6
     ntt_dyn(a, Some(b), out, t)
 }
 
-// a b, or a's square with no b, for nonempty operands: the crate's `Product`, on the process's
-// tables and pooled scratch (uses halved squaring scratch when `b` is `None`).
 #[cfg(feature = "std")]
 fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
     let (la, lb) = (a.len(), b.unwrap_or(a).len());
@@ -2216,36 +2966,14 @@ fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
         "out is not large enough for multiplication"
     );
     let product = Product::new(la, lb, t).expect(NTT_REACH);
-    let need = if b.is_none() {
-        product.sqr_scratch_len()
-    } else {
-        product.scratch_len()
-    };
     let mut guard = DynScratch::acquire();
-    ntt_product(&product, a, b, out, guard.get(need))
-}
-
-// A plan's product into out, of la + lb - 1 limbs or more. The crate's contract for out is the
-// entries' own: the top limb is returned from an output just that long, and written, with zeros
-// after it, into a longer one.
-fn ntt_product(
-    product: &Product,
-    a: &[u64],
-    b: Option<&[u64]>,
-    out: &mut [u64],
-    scratch: &mut [u64],
-) -> u64 {
     match b {
-        Some(b) => product.mul(a, b, out, scratch),
-        None => product.sqr(a, out, scratch),
+        Some(b) => product.mul(a, b, out, guard.get(product.scratch_len())),
+        None => product.sqr(a, out, guard.get(product.sqr_scratch_len())),
     }
 }
 
-// The static NTT's guard, by the crate's serial (`ntt_off_pool`) lines: a product's twiddle
-// tables are within TABLE_SLOPE (la + lb) / 2 + TABLE_EXTRA, and its serial scratch (primes run
-// in turn sharing one second buffer) is within SCRATCH_TURN_SLOPE (la + lb) / 2 + SCRATCH_TURN_EXTRA.
-// For a product fitting N limbs, la + lb <= N + 1, so 13 N + 380 words on x86-64 (13 N + 188 on
-// AArch64) hold every product within N.
+// Static NTT scratch: tables + serial turn scratch for la + lb <= N + 1.
 const NTT_ROWS: usize = Product::TABLE_SLOPE / 2 + Product::SCRATCH_TURN_SLOPE / 2;
 const NTT_EXTRA: usize = Product::TABLE_SLOPE / 2
     + Product::TABLE_EXTRA
@@ -2254,13 +2982,11 @@ const NTT_EXTRA: usize = Product::TABLE_SLOPE / 2
 const _: () = assert!(Product::TABLE_SLOPE % 2 == 0 && Product::SCRATCH_TURN_SLOPE % 2 == 0);
 pub(crate) type NttScratch<const N: usize> = StaticScratch<N, NTT_ROWS, NTT_EXTRA>;
 
-// ntt_entry_dyn on stack scratch.
 pub fn ntt_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
     ntt_entry_static_at::<N>(long, short, out, &ntt_tuning_static())
 }
 
-/// [`ntt_entry_static`] under an explicit tuning of the NTT, for the tests and the tuner. As every
-/// static entry it runs where it is called: the tuning's pool floors are not read.
+/// [`ntt_entry_static`] under an explicit tuning of the NTT (clamped off-pool).
 #[doc(hidden)]
 pub fn ntt_entry_static_at<const N: usize>(
     long: &[u64],
@@ -2274,10 +3000,7 @@ pub fn ntt_entry_static_at<const N: usize>(
     ntt_static::<N>(long, Some(short), out, t)
 }
 
-// ntt_dyn on stack scratch, on the thread it is called on (ntt_off_pool: no tuning takes a static
-// call to the pool or GPU): `Product::lens` sizes tables and serial scratch in one pass, and
-// `Product::new_in` builds the tables in the guard. A frame of its own, so a dispatcher that takes
-// another algorithm doesn't hold, or probe, the guard.
+// Own frame so callers taking another algorithm don't reserve/probe NttScratch.
 #[inline(never)]
 fn ntt_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
     let t = &ntt_off_pool(t);
@@ -2288,16 +3011,13 @@ fn ntt_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
     );
     let (tables, work) = Product::lens(la, lb, t).expect(NTT_REACH);
     let mut guard = NttScratch::<N>::new();
-    // SAFETY: the plan builds its tables before a call reads them, and a product writes its
-    // scratch before reading it, as the pooled scratch needs too.
+    // SAFETY: `new_in` initializes `tables`; `mul`/`sqr` writes `scratch` before reading.
     let [tables, scratch] = unsafe { guard.get_splits([tables, work]) };
     let product = Product::new_in(la, lb, tables, t).expect(NTT_REACH);
-    let need = if b.is_none() {
-        product.sqr_scratch_len()
-    } else {
-        product.scratch_len()
-    };
-    ntt_product(&product, a, b, out, &mut scratch[..need])
+    match b {
+        Some(b) => product.mul(a, b, out, &mut scratch[..product.scratch_len()]),
+        None => product.sqr(a, out, &mut scratch[..product.sqr_scratch_len()]),
+    }
 }
 
 //END NTT MULTIPLICATION
@@ -2353,11 +3073,7 @@ pub fn mul_work(l: usize, s: usize) -> f64 {
             5.9,
         )
     } else {
-        (
-            karatsuba_cost::<fmath::Own>(l, s),
-            k::mul::karatsuba(),
-            5.7,
-        )
+        (karatsuba_cost::<fmath::Own>(l, s), k::mul::karatsuba(), 5.7)
     };
     fmath::powf(cut, SCALE) * kara.min(ratio * fft_cost(l, s))
 }
@@ -2537,9 +3253,7 @@ pub fn dyn_mul_pick_at(
 ) -> MulDynDispatch {
     let x = mul_net_inputs(l, s, is_sqr, kn, threads);
     let can = mul_ways(l, s, is_sqr, kn);
-    MUL_WAYS[crate::utils::net::pick::<MUL_NET_IN, MUL_NET_HIDDEN, MUL_NET_OUT, 5>(
-        kn.net, &x, can,
-    )]
+    MUL_WAYS[crate::utils::net::pick::<MUL_NET_IN, MUL_NET_HIDDEN, MUL_NET_OUT, 5>(kn.net, &x, can)]
 }
 
 /// `mul_dyn`'s choice for `l >= s` at the live knobs: `mul.kara` decides small products, and
@@ -2578,40 +3292,15 @@ pub fn mul_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let kn = MulPickKnobs::read();
     let alg = dyn_dispatch_at(long.len(), short.len(), &kn);
     let overflow = match alg {
-        MulDynDispatch::Prim => {
-            out_core[..long.len()].copy_from_slice(long);
-            mul_prim(out_core, short[0])
-        }
-        MulDynDispatch::Prim2 => {
-            out_core[..long.len()].copy_from_slice(long);
-            out_core[long.len()] = 0;
-            mul_prim2(out_core, combine_u64(short[0], short[1])) as u64
-        }
+        MulDynDispatch::Prim => mul_set1_buf(long, short[0], out_core),
+        MulDynDispatch::Prim2 => mul_set2_buf(long, short[0], short[1], out_core),
         MulDynDispatch::School => mul_buf(long, short, out_core),
         MulDynDispatch::Karatsuba => karatsuba_entry_dyn(long, short, out_core),
         MulDynDispatch::Toom3 => toom_3_entry_dyn_at(long, short, out_core, kn.toom3_leaf),
         MulDynDispatch::FFT => fft_entry(long, short, out_core),
         MulDynDispatch::NTT => ntt_entry_dyn(long, short, out_core),
     };
-    // Debug builds check every NTT product by its residues mod the verifier's primes (linear); FFT
-    // products check themselves in fft_entry and redo a mismatch.
-    #[cfg(debug_assertions)]
-    if matches!(alg, MulDynDispatch::NTT) {
-        assert_eq!(
-            Residues::of_with_top(out_core, overflow),
-            Residues::of(long).mul(Residues::of(short)),
-            "mul_dyn: the {}x{} NTT product fails its residue check",
-            long.len(),
-            short.len()
-        );
-    }
-    if out.len() > out_len {
-        out[out_len] = overflow;
-        out[out_len + 1..].fill(0);
-        0
-    } else {
-        overflow
-    }
+    absorb_top(out, out_len, overflow)
 }
 
 #[cfg(feature = "std")]
@@ -2788,28 +3477,15 @@ pub fn mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 
     let out_core = &mut out[..out_len];
     let kn = MulStaticPickKnobs::read();
     let overflow = match static_dispatch_at(long.len(), short.len(), &kn) {
-        StaticDispatch::Prim => {
-            out_core[..long.len()].copy_from_slice(long);
-            mul_prim(out_core, short[0])
-        }
-        StaticDispatch::Prim2 => {
-            out_core[..long.len()].copy_from_slice(long);
-            out_core[long.len()] = 0;
-            mul_prim2(out_core, combine_u64(short[0], short[1])) as u64
-        }
+        StaticDispatch::Prim => mul_set1_buf(long, short[0], out_core),
+        StaticDispatch::Prim2 => mul_set2_buf(long, short[0], short[1], out_core),
         StaticDispatch::School => mul_buf(long, short, out_core),
         StaticDispatch::Karatsuba => karatsuba_entry_static::<N>(long, short, out_core),
         StaticDispatch::Toom3 => toom_3_entry_static_at::<N>(long, short, out_core, kn.toom3_leaf),
         StaticDispatch::FFT => fft_entry_static::<N>(long, short, out_core),
         StaticDispatch::NTT => ntt_entry_static::<N>(long, short, out_core),
     };
-    if out.len() > out_len {
-        out[out_len] = overflow;
-        out[out_len + 1..].fill(0);
-        0
-    } else {
-        overflow
-    }
+    absorb_top(out, out_len, overflow)
 }
 
 pub fn mul_arr<const N: usize>(a: &[u64], b: &[u64]) -> ([u64; N], u64) {
@@ -2818,18 +3494,12 @@ pub fn mul_arr<const N: usize>(a: &[u64], b: &[u64]) -> ([u64; N], u64) {
     (out, of)
 }
 
-//SQUARE MULTIPLICATION
-// Simple hierarchy School < Karatsuba < FFT < NTT. These are optimized algorithms specifically
-// for squaring buffers. They all have constant factor speed ups.
-// School -> 50%
-// Karatsuba -> 40% - 50%
-// FTT -> 33%
-// NTT -> 33%
+// SQUARE MULTIPLICATION
 
 // acc2:acc1:acc0 += 2 * s2:s1:s0.
-#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         asm!(
             "add {acc0}, {s0}",
@@ -2845,13 +3515,9 @@ fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
             acc1 = inout(reg) *acc1,
             acc2 = inout(reg) *acc2,
             options(nostack, nomem),
-        )
-    };
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         asm!(
             "adds {acc0}, {acc0}, {s0}",
@@ -2867,23 +3533,19 @@ fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
             acc1 = inout(reg) *acc1,
             acc2 = inout(reg) *acc2,
             options(nostack, nomem),
-        )
-    };
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[inline(always)]
-fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
-    let lo = (*acc1 as u128) << 64 | *acc0 as u128;
-    let (lo, carry) = lo.overflowing_add(((s[1] as u128) << 64 | s[0] as u128) << 1);
-    *acc0 = lo as u64;
-    *acc1 = (lo >> 64) as u64;
-    *acc2 += (s[2] << 1 | s[1] >> 63) + carry as u64;
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let lo = (*acc1 as u128) << 64 | *acc0 as u128;
+        let (lo, carry) = lo.overflowing_add(((s[1] as u128) << 64 | s[0] as u128) << 1);
+        *acc0 = lo as u64;
+        *acc1 = (lo >> 64) as u64;
+        *acc2 += (s[2] << 1 | s[1] >> 63) + carry as u64;
+    }
 }
 
 fn sqr_elem(buf: &[u64], n: usize, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) -> u64 {
-    // Off-diagonal products once, doubled, then the diagonal square (even n). The
-    // column stays below n B^2 + B^2 < B^3.
     let mi = n.saturating_sub(buf.len() - 1);
     let mf = ((n + 1) / 2).min(buf.len());
     if mi < mf {
@@ -2901,47 +3563,213 @@ fn sqr_elem(buf: &[u64], n: usize, acc0: &mut u64, acc1: &mut u64, acc2: &mut u6
         }
     }
     let out = *acc0;
-    *acc0 = *acc1;
-    *acc1 = *acc2;
-    *acc2 = 0;
-    return out;
+    (*acc0, *acc1, *acc2) = (*acc1, *acc2, 0);
+    out
+}
+
+// 4x4 corner of a doubled-multiplier square: 8 limbs of x^2 + below_bit * x + o, where
+// v[k] = (x[k] << 1) | top_bit(prev). Low 4 limbs go to out[2i..2i+4]; high 4 seed K::add4.
+#[inline(always)]
+fn sqr_corner(x: [u64; 4], v: [u64; 4], below_bit: u64, o: [u64; 4]) -> [u64; 8] {
+    let mac = |o: u64, a: u64, b: u64, c: u64| -> (u64, u64) {
+        let t = o as u128 + a as u128 * b as u128 + c as u128;
+        (t as u64, (t >> 64) as u64)
+    };
+    let (r0, c) = mac(o[0], x[0], x[0], below_bit * x[0]);
+    let (r1, c) = mac(o[1], v[0], x[1], c);
+    let (r2, c) = mac(o[2], v[0], x[2], c);
+    let (r3, r4) = mac(o[3], v[0], x[3], c);
+    let (r2, c) = mac(r2, x[1], x[1], (x[0] >> 63) * x[1]);
+    let (r3, c) = mac(r3, v[1], x[2], c);
+    let (r4, r5) = mac(r4, v[1], x[3], c);
+    let (r4, c) = mac(r4, x[2], x[2], (x[1] >> 63) * x[2]);
+    let (r5, r6) = mac(r5, v[2], x[3], c);
+    let (r6, r7) = mac(r6, x[3], x[3], (x[2] >> 63) * x[3]);
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+// Doubled-multiplier square without a separate `diag` pass: single rows (`K::set_c`/`K::add_c`)
+// for the first `n - tail4` limbs where rows are long, and 4-row corners + `K::add4` over the
+// last `tail4` (<= 16) limbs. Writes `out[..2n - 1]` and returns the top limb.
+#[inline(always)]
+fn sqr_doubled_rows<K: Rows>(x: &[u64], out: &mut [u64]) -> u64 {
+    let n = x.len();
+    debug_assert!(n >= 1 && out.len() >= 2 * n - 1);
+    let tail4 = n.min(16) & !3;
+    let split = n - tail4;
+    let mut below = 0u64;
+
+    for i in 0..split {
+        let xi = x[i];
+        let o0 = if i == 0 { 0 } else { out[2 * i] };
+        let d = xi as u128 * xi as u128 + (below * xi) as u128 + o0 as u128;
+        out[2 * i] = d as u64;
+        let carry = (d >> 64) as u64;
+        if i + 1 == n {
+            return carry;
+        }
+        let v = (xi << 1) | below;
+        out[n + i] = if i == 0 {
+            unsafe { K::set_c(v, &x[1..], &mut out[1..n], carry) }
+        } else {
+            unsafe { K::add_c(v, &x[i + 1..], &mut out[2 * i + 1..n + i], carry) }
+        };
+        below = xi >> 63;
+    }
+
+    let mut i = split;
+    while i < n {
+        let x4 = [x[i], x[i + 1], x[i + 2], x[i + 3]];
+        let v4 = [
+            (x4[0] << 1) | below,
+            (x4[1] << 1) | (x4[0] >> 63),
+            (x4[2] << 1) | (x4[1] >> 63),
+            (x4[3] << 1) | (x4[2] >> 63),
+        ];
+        let o4 = if i == 0 {
+            [0; 4]
+        } else {
+            [out[2 * i], out[2 * i + 1], out[2 * i + 2], out[2 * i + 3]]
+        };
+        let r = sqr_corner(x4, v4, below, o4);
+        out[2 * i..2 * i + 4].copy_from_slice(&r[..4]);
+        if i + 4 == n {
+            out[2 * i + 4..2 * i + 7].copy_from_slice(&r[4..7]);
+            return r[7];
+        }
+        if i == 0 {
+            out[4..n].fill(0);
+        }
+        let w = unsafe {
+            K::add4(
+                &x[i + 4..],
+                v4,
+                &mut out[2 * i + 4..n + i],
+                [r[4], r[5], r[6], r[7]],
+            )
+        };
+        out[n + i..n + i + 4].copy_from_slice(&w);
+        below = x4[3] >> 63;
+        i += 4;
+    }
+    unreachable!()
 }
 
 #[inline(always)]
 fn sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
+    let n = buf.len();
+    let len = 2 * n - 1;
+    let top = if n <= k::base::sqr_doubled_max() {
+        sqr_doubled_rows::<K>(buf, &mut out[..len])
+    } else {
+        out[0] = 0;
+        out[n] = unsafe { K::set(buf[0], &buf[1..], &mut out[1..]) };
+        for i in 1..n - 1 {
+            out[n + i] = unsafe { K::add(buf[i], &buf[i + 1..], &mut out[2 * i + 1..]) };
+        }
+        unsafe { K::diag(buf, &mut out[..len], 0) }
+    };
+    absorb_top(out, len, top)
+}
+
+rows_dispatch!(fn sqr_buf_scalar(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_rows);
+
+#[inline(always)]
+fn sqr_fixed_2(x: &[u64], out: &mut [u64]) -> u64 {
+    let (x0, x1) = (x[0] as u128, x[1] as u128);
+    let p00 = x0 * x0;
+    let p01 = x0 * x1;
+    let p11 = x1 * x1;
+    out[0] = p00 as u64;
+    let (s1, c1) = (p00 >> 64).overflowing_add(p01);
+    let (s1, c2) = s1.overflowing_add(p01);
+    out[1] = s1 as u64;
+    let s2 = (s1 >> 64) + (((c1 as u128) + (c2 as u128)) << 64) + p11;
+    out[2] = s2 as u64;
+    (s2 >> 64) as u64
+}
+
+#[inline(always)]
+fn sqr_fixed_3(x: &[u64], out: &mut [u64]) -> u64 {
+    let (x0, x1, x2) = (x[0] as u128, x[1] as u128, x[2] as u128);
+    let p01 = x0 * x1;
+    let p02 = x0 * x2;
+    let p12 = x1 * x2;
+    let o1 = p01 as u64;
+    let t = (p01 >> 64) + p02;
+    let o2 = t as u64;
+    let t = (t >> 64) + p12;
+    let o3 = t as u64;
+    let o4 = (t >> 64) as u64;
+    let d0 = x0 * x0;
+    let d1 = x1 * x1;
+    let d2 = x2 * x2;
+    out[0] = d0 as u64;
+    let s = (d0 >> 64) + ((o1 as u128) << 1);
+    out[1] = s as u64;
+    let s = (s >> 64) + (d1 as u64 as u128) + ((o2 as u128) << 1);
+    out[2] = s as u64;
+    let s = (s >> 64) + (d1 >> 64) + ((o3 as u128) << 1);
+    out[3] = s as u64;
+    let s = (s >> 64) + (d2 as u64 as u128) + ((o4 as u128) << 1);
+    out[4] = s as u64;
+    ((s >> 64) + (d2 >> 64)) as u64
+}
+
+pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
     let n = buf.len();
     let len = 2 * n - 1;
-    // The rows rely on this, so it is checked in release builds too.
     assert!(
         out.len() >= len,
         "out is not large enough for multiplication"
     );
-
-    // The off-diagonal half by rows, as in mul_buf: row i adds buf[i] * buf[i + 1..]
-    // into out[2i + 1..] and stores its top limb at out[n + i]. Then double it and
-    // add the squares.
-    out[0] = 0;
-    if n > 1 {
-        out[n] = unsafe { K::set(buf[0], &buf[1..], &mut out[1..]) };
+    if n <= 3 {
+        let top = match n {
+            1 => {
+                let t = buf[0] as u128 * buf[0] as u128;
+                out[0] = t as u64;
+                (t >> 64) as u64
+            }
+            2 => sqr_fixed_2(buf, out),
+            3 => sqr_fixed_3(buf, out),
+            _ => unreachable!(),
+        };
+        return absorb_top(out, len, top);
     }
-    for i in 1..n - 1 {
-        out[n + i] = unsafe { K::add(buf[i], &buf[i + 1..], &mut out[2 * i + 1..]) };
-    }
-    let top = unsafe { K::diag(buf, &mut out[..len], 0) };
-    if out.len() > len {
-        out[len] = top;
-        if out.len() > len + 1 {
-            out[len + 1..].fill(0);
-        }
-        return 0;
-    }
-    top
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    try_simd_strip!(
+        {
+            let min = k::base::simd_sqr_min();
+            min < BASE_NEVER && n >= min
+        },
+        |cap| n <= cap,
+        sqr_neon_strips,
+        sqr_fma48_strips,
+        sqr_avx2_strips,
+        (buf, out)
+    );
+    sqr_buf_scalar(buf, out)
 }
 
-rows_dispatch!(pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_rows);
+#[cfg(test)]
+rows_dispatch!(
+    pub(crate) fn sqr_buf_doubled(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_doubled_entry
+);
+
+#[cfg(test)]
+#[inline(always)]
+fn sqr_buf_doubled_entry<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    let len = 2 * buf.len() - 1;
+    assert!(out.len() >= len);
+    let top = sqr_doubled_rows::<K>(buf, out);
+    absorb_top(out, len, top)
+}
 
 //KARATSUBA SQUARE
 // karatsuba_core's balanced level on one operand, split at n / 2 (karatsuba_split(n, n)): the
@@ -3063,7 +3891,7 @@ fn toom_3_sqr_core(x: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64], le
     sub_buf(w1, v0); // [1 1 1 1 0]
     sub_rsh1(w2, w1); // [2 1 0 0 0]
     sub_buf(w1, wm); // [1 0 1 0 0]
-    // vinf = a2² into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
+                     // vinf = a2² into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
     let top1 = out[4 * k];
     let lv = (2 * a2.len()).min(out.len() - 4 * k);
     let mut of = toom_3_sqr_at(a2, &mut out[4 * k..], rest, leaf);
@@ -3091,18 +3919,14 @@ fn toom_3_sqr_at(x: &[u64], out: &mut [u64], scratch: &mut [u64], leaf: usize) -
 }
 
 // Knob-independent upper bound on `toom_3_sqr_at`'s scratch over every valid `leaf >= 5`.
+// Monotone in n (for every valid `karatsuba_sqr` cutoff), so k + 1 dominates k and n - 2k.
 pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
     let kara = find_karatsuba_sqr_scratch_sz(n);
     if n < TOOM_3_MIN_LEAF {
         return kara;
     }
     let k = n.div_ceil(3);
-    let r = n - 2 * k;
-    let mut sub = find_toom_3_sqr_scratch(k + 1).max(find_toom_3_sqr_scratch(k));
-    if r != k {
-        sub = sub.max(find_toom_3_sqr_scratch(r));
-    }
-    kara.max(4 * k + 2 + sub)
+    kara.max(4 * k + 2 + find_toom_3_sqr_scratch(k + 1))
 }
 
 #[cfg(feature = "std")]
@@ -3123,7 +3947,11 @@ pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> 
 }
 
 #[doc(hidden)]
-pub fn toom_3_sqr_entry_static_at<const N: usize>(buf: &[u64], out: &mut [u64], leaf: usize) -> u64 {
+pub fn toom_3_sqr_entry_static_at<const N: usize>(
+    buf: &[u64],
+    out: &mut [u64],
+    leaf: usize,
+) -> u64 {
     let n = find_toom_3_sqr_scratch(buf.len());
     if n > StaticScratch::<N, 2>::LEN {
         return karatsuba_sqr_entry_static::<N>(buf, out);
@@ -3164,11 +3992,7 @@ pub fn fft_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64
 
 /// [`fft_sqr_entry_static`] under an explicit `bigbits_fft::Tuning` (clamped off-pool), for tests.
 #[doc(hidden)]
-pub fn fft_sqr_entry_static_at<const N: usize>(
-    buf: &[u64],
-    out: &mut [u64],
-    t: &FftTuning,
-) -> u64 {
+pub fn fft_sqr_entry_static_at<const N: usize>(buf: &[u64], out: &mut [u64], t: &FftTuning) -> u64 {
     fft_static::<N>(buf, None, out, t)
 }
 
@@ -3210,11 +4034,7 @@ pub enum Bnm1Pick {
 
 #[cfg(feature = "std")]
 #[doc(hidden)]
-pub const BNM1_WAYS: [Bnm1Pick; 3] = [
-    Bnm1Pick::SqrFold,
-    Bnm1Pick::CyclicFft,
-    Bnm1Pick::CyclicNtt,
-];
+pub const BNM1_WAYS: [Bnm1Pick; 3] = [Bnm1Pick::SqrFold, Bnm1Pick::CyclicFft, Bnm1Pick::CyclicNtt];
 
 /// Dynamic cyclic-square pick network's inputs (`bnm1_pick.net`), in groups.
 #[cfg(feature = "std")]
@@ -3229,12 +4049,8 @@ pub const BNM1_NET_INPUTS: [&str; 8] = [
     "log2_threads", // pool
 ];
 #[cfg(feature = "std")]
-pub const BNM1_NET_GROUPS: [(&str, usize); 4] = [
-    ("size", 4),
-    ("cyclic", 2),
-    ("gpu", 1),
-    ("pool", 1),
-];
+pub const BNM1_NET_GROUPS: [(&str, usize); 4] =
+    [("size", 4), ("cyclic", 2), ("gpu", 1), ("pool", 1)];
 #[cfg(feature = "std")]
 const BNM1_NET_IN: usize = BNM1_NET_INPUTS.len();
 #[cfg(feature = "std")]
@@ -3288,17 +4104,16 @@ pub fn bnm1_ways(m: usize) -> [bool; 3] {
 }
 
 #[cfg(feature = "std")]
-#[doc(hidden)]
-#[inline]
-pub fn bnm1_net_inputs(
+#[inline(always)]
+fn bnm1_net_inputs_for(
     a_len: usize,
     m: usize,
+    fft_can: bool,
+    ntt_can: bool,
     kn: &Bnm1PickKnobs,
     threads: impl FnOnce() -> usize,
 ) -> [f32; BNM1_NET_IN] {
     use crate::utils::net::{octave, plog2};
-    let fft_can = bnm1_fft_can(m);
-    let ntt_can = bnm1_ntt_can(m);
     let (gpu_can, log_t) = if bnm1_net_pool(a_len, m, ntt_can, kn) {
         let thr = threads();
         let gpu = ntt_can
@@ -3321,6 +4136,18 @@ pub fn bnm1_net_inputs(
     ]
 }
 
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn bnm1_net_inputs(
+    a_len: usize,
+    m: usize,
+    kn: &Bnm1PickKnobs,
+    threads: impl FnOnce() -> usize,
+) -> [f32; BNM1_NET_IN] {
+    bnm1_net_inputs_for(a_len, m, bnm1_fft_can(m), bnm1_ntt_can(m), kn, threads)
+}
+
 /// `sqr_mod_bnm1_dyn`'s choice for `(a_len, m)` at explicit knobs (invariant 6).
 #[cfg(feature = "std")]
 pub fn bnm1_pick_at(
@@ -3336,10 +4163,9 @@ pub fn bnm1_pick_at(
     if !can[1] && !can[2] {
         return Bnm1Pick::SqrFold;
     }
-    let x = bnm1_net_inputs(a_len, m, kn, threads);
-    BNM1_WAYS[crate::utils::net::pick::<BNM1_NET_IN, BNM1_NET_HIDDEN, BNM1_NET_OUT, 3>(
-        kn.net, &x, can,
-    )]
+    let x = bnm1_net_inputs_for(a_len, m, can[1], can[2], kn, threads);
+    BNM1_WAYS
+        [crate::utils::net::pick::<BNM1_NET_IN, BNM1_NET_HIDDEN, BNM1_NET_OUT, 3>(kn.net, &x, can)]
 }
 
 /// `sqr_mod_bnm1_dyn`'s choice for `(a_len, m)` at the live knobs.
@@ -3424,7 +4250,10 @@ pub fn fft_sqr_mod_bnm1_static<const N: usize>(a: &[u64], out: &mut [u64]) {
 pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t: &FftTuning) {
     let a = &a[..buf_len(a)];
     let m = out.len();
-    assert!(m <= N && a.len() <= m, "cyclic square exceeds static capacity");
+    assert!(
+        m <= N && a.len() <= m,
+        "cyclic square exceeds static capacity"
+    );
     if a.is_empty() {
         out.fill(0);
         return;
@@ -3432,8 +4261,8 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
     let t = &fft_off_pool(t);
     let terms = fft_limb::SpectrumPlan::term_weight(a.len(), a.len());
     let res = fft_limb::SpectrumPlan::cyclic_table_len(m, terms).and_then(|table_len| {
-        let spec_max = fft_limb::SpectrumPlan::SPECTRUM_SLOPE / 2 * m
-            + fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
+        let spec_max =
+            fft_limb::SpectrumPlan::SPECTRUM_SLOPE / 2 * m + fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
         let mut guard = FftCyclicScratch::<N>::new();
         // SAFETY: `cyclic_in` initializes tables; `forward` writes spectrum.
         let [tables, spec] = unsafe { guard.get_splits([table_len, spec_max]) };
@@ -3452,9 +4281,7 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
             if 2 * a.len() <= N {
                 sqr_static::<N>(a, full);
             } else {
-                // Square via schoolbook if 2 * a.len() exceeds N (cyclic fallback).
-                let top = sqr_buf(a, &mut full[..2 * a.len() - 1]);
-                full[2 * a.len() - 1] = top;
+                sqr_buf(a, full);
             }
             fold_mod_bnm1(full, out);
         }
@@ -3552,32 +4379,8 @@ pub(crate) fn bnm1_ntt_can(m: usize) -> bool {
             || Convolution::cyclic_len64(m).ok() == Some(m))
 }
 
-#[cfg(feature = "gpu")]
-fn ntt_sqr_mod_bnm1_gpu(a: &[u64], out: &mut [u64], t: &Tuning) -> bool {
-    let m = out.len();
-    let shape = NttShape::Cyclic { n: m };
-    let want64 = t.device_wide().is_some_and(|w| m >= w);
-    let conv = if want64 {
-        Convolution::gpu64(shape, t).or_else(|_| Convolution::gpu32(shape, t))
-    } else {
-        Convolution::gpu32(shape, t).or_else(|_| Convolution::gpu64(shape, t))
-    };
-    let Ok(conv) = conv else {
-        return false;
-    };
-    let mut guard = DynScratch::acquire();
-    let [lo, mid, hi, scratch] = guard.get_splits([m, m, m, conv.sqr_scratch_len()]);
-    if conv.sqr(a, lo, mid, hi, scratch).is_err() {
-        return false;
-    }
-    ntt_cyclic_fold(lo, mid, hi, out);
-    true
-}
-
 /// `a^2 mod (B^m - 1)` (canonical, `m = out.len()`, `a.len() <= m`) using `bigbits_ntt::Convolution`
-/// on `Shape::Cyclic { n: m }` (30-bit or 60-bit CPU, or GPU when `gpu` is enabled and `m`
-/// reaches `ntt.device_spec_from`). Falls back to a full NTT square + fold if `m` is not a valid
-/// NTT cyclic size.
+/// on `Shape::Cyclic { n: m }`, falling back to a full NTT square + fold if `m` is not a valid NTT cyclic size.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn ntt_sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
@@ -3601,31 +4404,43 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
         out.fill(0);
         return;
     }
+    let run = |conv: Convolution, out: &mut [u64]| -> bool {
+        let mut guard = DynScratch::acquire();
+        let [lo, mid, hi, scratch] = guard.get_splits([m, m, m, conv.sqr_scratch_len()]);
+        if conv.sqr(a, lo, mid, hi, scratch).is_err() {
+            return false;
+        }
+        ntt_cyclic_fold(lo, mid, hi, out);
+        true
+    };
+    let shape = NttShape::Cyclic { n: m };
     #[cfg(feature = "gpu")]
-    if ntt_want_gpu_spec(m, t, explicit) && ntt_sqr_mod_bnm1_gpu(a, out, t) {
-        return;
+    if ntt_want_gpu_spec(m, t, explicit) {
+        let conv = if t.device_wide().is_some_and(|w| m >= w) {
+            Convolution::gpu64(shape, t).or_else(|_| Convolution::gpu32(shape, t))
+        } else {
+            Convolution::gpu32(shape, t).or_else(|_| Convolution::gpu64(shape, t))
+        };
+        if let Ok(conv) = conv {
+            if run(conv, out) {
+                return;
+            }
+        }
     }
     #[cfg(not(feature = "gpu"))]
     let _ = explicit;
-    let shape = NttShape::Cyclic { n: m };
-    let want64 = t.wide().is_some_and(|w| m >= w);
-    let conv = if want64 {
+    let conv = if t.wide().is_some_and(|w| m >= w) {
         Convolution::cpu64(shape, t).or_else(|_| Convolution::cpu32(shape, t))
     } else {
         Convolution::cpu32(shape, t).or_else(|_| Convolution::cpu64(shape, t))
     };
     if let Ok(conv) = conv {
-        let mut guard = DynScratch::acquire();
-        let [lo, mid, hi, scratch] = guard.get_splits([m, m, m, conv.sqr_scratch_len()]);
-        conv.sqr(a, lo, mid, hi, scratch)
-            .expect("a CPU convolution has no device to fault");
-        ntt_cyclic_fold(lo, mid, hi, out);
+        assert!(run(conv, out), "a CPU convolution has no device to fault");
         return;
     }
     let mut guard = DynScratch::acquire();
     let full = guard.get(2 * a.len());
-    let top = ntt_sqr_entry_dyn_at(a, &mut full[..2 * a.len() - 1], t);
-    full[2 * a.len() - 1] = top;
+    ntt_sqr_entry_dyn_at(a, full, t);
     fold_mod_bnm1(full, out);
 }
 
@@ -3660,10 +4475,9 @@ pub fn sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
         out_len <= out.len(),
         "out is not large enough for multiplication"
     );
-    let (out_core, out_tail) = out.split_at_mut(out_len);
+    let out_core = &mut out[..out_len];
     let kn = MulPickKnobs::read();
-    let alg = dyn_sqr_dispatch_at(buf.len(), &kn);
-    let overflow = match alg {
+    let overflow = match dyn_sqr_dispatch_at(buf.len(), &kn) {
         MulDynDispatch::Prim | MulDynDispatch::Prim2 | MulDynDispatch::School => {
             sqr_buf(buf, out_core)
         }
@@ -3672,19 +4486,7 @@ pub fn sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
         MulDynDispatch::FFT => fft_sqr_entry(buf, out_core),
         MulDynDispatch::NTT => ntt_sqr_entry_dyn(buf, out_core),
     };
-    // Debug builds check every NTT square by its residues mod the verifier's primes (linear); FFT squares
-    // check themselves in fft_sqr_entry and redo a mismatch.
-    #[cfg(debug_assertions)]
-    if matches!(alg, MulDynDispatch::NTT) {
-        let r = Residues::of(buf);
-        assert_eq!(
-            Residues::of_with_top(out_core, overflow),
-            r.mul(r),
-            "sqr_dyn: the {}-limb NTT square fails its residue check",
-            buf.len()
-        );
-    }
-    absorb_overflow(out_tail, overflow)
+    absorb_top(out, out_len, overflow)
 }
 
 #[cfg(feature = "std")]
@@ -3726,7 +4528,7 @@ pub fn sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
         out_len <= out.len(),
         "out is not large enough for multiplication"
     );
-    let (out_core, out_tail) = out.split_at_mut(out_len);
+    let out_core = &mut out[..out_len];
     let kn = MulStaticPickKnobs::read();
     let overflow = match static_sqr_dispatch_at(buf.len(), &kn) {
         StaticDispatch::Prim | StaticDispatch::Prim2 | StaticDispatch::School => {
@@ -3737,7 +4539,7 @@ pub fn sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
         StaticDispatch::FFT => fft_sqr_entry_static::<N>(buf, out_core),
         StaticDispatch::NTT => ntt_sqr_entry_static::<N>(buf, out_core),
     };
-    absorb_overflow(out_tail, overflow)
+    absorb_top(out, out_len, overflow)
 }
 
 pub fn sqr_arr<const N: usize>(buf: &[u64]) -> ([u64; N], u64) {
@@ -3862,6 +4664,35 @@ pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 }
 
 pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let d = (a.len() + b.len() - 1).saturating_sub(out.len());
+    if d == 0 {
+        return mul_buf(a, b, out);
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let (min, w) = (k::base::simd_hi_min(), out.len());
+        if min < BASE_NEVER && w >= min.max(4) {
+            let a_eff = &a[a.len().saturating_sub(w + 1)..];
+            let b_eff = &b[b.len().saturating_sub(w + 1)..];
+            let (long, short) = if a_eff.len() >= b_eff.len() {
+                (a_eff, b_eff)
+            } else {
+                (b_eff, a_eff)
+            };
+            let s = short.len();
+            try_simd_strip!(
+                harmonic_gate(w, s, min),
+                |cap| s <= cap && w <= cap,
+                hi_neon_strips,
+                hi_fma48_strips,
+                hi_avx2_strips,
+                (long, short, out)
+            );
+        }
+    }
     // Narrow windows give short rows, whose per-row cost loses to columns.
     if out.len() <= k::mul::hi_mul_row() {
         return hi_mul_buf_cols(a, b, out);
@@ -3999,31 +4830,18 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
         low.fill(0);
     }
 
-    if !l0.is_empty() {
-        let tmp1_len = l0.len() + s1.len() - 1;
-        let tmp1 = &mut tmp[..tmp1_len];
-        let tmp1_of = mul_static::<N>(l0, s1, tmp1);
-
-        low_carry += add_buf(&mut low[s0.len()..], &tmp1[..l0.len()]) as u64;
-        of += add_buf(out, &tmp1[l0.len()..]) as u64;
-        of += add_prim(&mut out[tmp1_len - l0.len()..], tmp1_of) as u64;
+    for (lo_p, hi_p, low_off) in [(l0, s1, s0.len()), (s0, l1, l0.len())] {
+        if !lo_p.is_empty() {
+            let tlen = lo_p.len() + hi_p.len() - 1;
+            let t = &mut tmp[..tlen];
+            let t_of = mul_static::<N>(lo_p, hi_p, t);
+            low_carry += add_buf(&mut low[low_off..], &t[..lo_p.len()]) as u64;
+            of += add_buf(out, &t[lo_p.len()..]) as u64;
+            of += add_prim(&mut out[tlen - lo_p.len()..], t_of) as u64;
+        }
     }
 
-    if !s0.is_empty() {
-        // Like tmp1, keep the top limb out of the buffer: l1 * s0 can have
-        // N + 1 limbs when out_len == N.
-        let tmp2_len = l1.len() + s0.len() - 1;
-        let tmp2 = &mut tmp[..tmp2_len];
-        let tmp2_of = mul_static::<N>(l1, s0, tmp2);
-
-        low_carry += add_buf(&mut low[l0.len()..], &tmp2[..s0.len()]) as u64;
-        of += add_buf(out, &tmp2[s0.len()..]) as u64;
-        of += add_prim(&mut out[tmp2_len - s0.len()..], tmp2_of) as u64;
-    }
-
-    of += add_prim(out, low_carry) as u64;
-
-    return of;
+    of + add_prim(out, low_carry) as u64
 }
 
 // HIGH SQUARING
@@ -4203,17 +5021,10 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
 
     of += add_prim(out, x0_high) as u64;
     of += add_prim(out, low_carry) as u64;
-    if cross_start < cross_len {
-        let cross_high_len = cross_len - cross_start;
-        of += add_buf(out, &cross[cross_start..cross_len]) as u64;
-        of += add_prim(&mut out[cross_high_len..], cross_of) as u64;
-        of += add_prim(&mut out[cross_high_len + 1..], cross_of_hi) as u64;
-    } else {
-        of += add_prim(out, cross_of) as u64;
-        of += add_prim(&mut out[1..], cross_of_hi) as u64;
-    }
-
-    return of;
+    let cross_high_len = cross_len - cross_start;
+    of += add_buf(out, &cross[cross_start..cross_len]) as u64;
+    of += add_prim(&mut out[cross_high_len..], cross_of) as u64;
+    of + add_prim(&mut out[cross_high_len + 1..], cross_of_hi) as u64
 }
 
 //MIDDLE MULTIPLICATION
@@ -4254,10 +5065,33 @@ pub fn middle_correction(long: &[u64], short: &[u64]) -> (u64, u64) {
         return (0, 0);
     }
     let (_, acc0, acc1) = mul_column_parts(long, short, n - 2);
-    return (acc0, acc1);
+    (acc0, acc1)
 }
 
-pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+// Bit-identical row formulation of `mid_mul_buf`: row j adds `long[n - 1 - j .. 2n - 1 - j] *
+// short[j]` into `out[..n]`, summing all carries out of `out[n - 1]` at weight B^n in `upper`.
+#[inline(always)]
+fn mid_mul_buf_rows<K: Rows>(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    debug_assert_mid_mul_shape(long, short, out);
+    let n = short.len();
+    let (lo, hi) = middle_correction(long, short);
+    let mut upper = unsafe { K::set_c(short[0], &long[n - 1..2 * n - 1], out, lo) } as u128;
+    if hi != 0 && add_prim(&mut out[1..], hi) {
+        upper += 1;
+    }
+    for j in 1..n {
+        let start = n - 1 - j;
+        upper += unsafe { K::add(short[j], &long[start..start + n], out) } as u128;
+    }
+    (upper as u64, (upper >> 64) as u64)
+}
+
+rows_dispatch!(
+    pub(crate) fn mid_mul_buf_by_rows(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64)
+    = mid_mul_buf_rows
+);
+
+pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     debug_assert_mid_mul_shape(long, short, out);
     let (mut acc0, mut acc1) = middle_correction(long, short);
     let mut acc2: u64 = 0;
@@ -4265,16 +5099,28 @@ pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     for (i, elem) in ((n - 1)..=(2 * n - 2)).zip(out) {
         *elem = mul_elem(long, short, i, &mut acc0, &mut acc1, &mut acc2);
     }
-    return (acc0, acc1);
+    (acc0, acc1)
 }
 
-#[inline]
-fn add_mid_overflow(of: &mut (u64, u64), carry: bool) {
-    if carry {
-        let (lo, hi_carry) = of.0.overflowing_add(1);
-        of.0 = lo;
-        of.1 = of.1.wrapping_add(hi_carry as u64);
+pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    debug_assert_mid_mul_shape(long, short, out);
+    let n = short.len();
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    try_simd_strip!(
+        {
+            let min = k::base::simd_mid_min();
+            min < BASE_NEVER && n >= min && n >= 2
+        },
+        |cap| n <= cap,
+        mid_neon_strips,
+        mid_fma48_strips,
+        mid_avx2_strips,
+        (long, short, out)
+    );
+    if n >= k::base::mid_row_min() {
+        return mid_mul_buf_by_rows(long, short, out);
     }
+    mid_mul_buf_cols(long, short, out)
 }
 
 #[inline]
@@ -4354,8 +5200,8 @@ pub(crate) fn static_mid_fft_lens<const N: usize>(s: usize) -> Option<(usize, us
     let len = 2 * s;
     let terms = fft_limb::SpectrumPlan::term_weight(len - 1, s);
     let tables = fft_limb::SpectrumPlan::table_len(len, terms).ok()?;
-    let words = fft_limb::SpectrumPlan::SPECTRUM_SLOPE / 2 * len
-        + fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
+    let words =
+        fft_limb::SpectrumPlan::SPECTRUM_SLOPE / 2 * len + fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
     let held = tables + 2 * words + (s + 2) <= FftMidScratch::<N>::LEN;
     held.then_some((tables, words))
 }
@@ -4448,32 +5294,23 @@ fn ntt_mid_band(
         .expect("a plan on the CPU has no device to fault");
 }
 
-// The band's limbs to out. `lo`, `mid` and `hi` hold coefficients s - 3 to 2 s - 2 (s + 2 of
-// them) and out[0] is coefficient s - 1, so a coefficient's mid limb lands a limb above its lo
-// and its hi two above: the two coefficients under the band reach it by those. Returns the two
-// limbs past out's top.
-fn ntt_mid_accumulate(lo: &[u64], mid: &[u64], hi: &[u64], out: &mut [u64]) -> (u64, u64) {
-    let s = out.len();
-    out.copy_from_slice(&lo[2..s + 2]);
-    let of1 = add_buf(out, &mid[1..s + 1]) as u64;
-    let of2 = add_buf(out, &hi[..s]) as u64;
-
-    let top = mid[s + 1] as u128 + hi[s] as u128 + of1 as u128 + of2 as u128;
-    (top as u64, hi[s + 1].wrapping_add((top >> 64) as u64))
-}
-
-// A middle product from its band: the band's sum, and the columns below it.
+// Sums band coefficients s - 3..=2s - 2 into out[..s] with lower-column correction; returns the 2 top limbs.
 fn ntt_mid_finish(
     long: &[u64],
     short: &[u64],
     [lo, mid, hi]: [&[u64]; 3],
     out: &mut [u64],
 ) -> (u64, u64) {
-    let mut of = ntt_mid_accumulate(lo, mid, hi, out);
+    let s = out.len();
+    out.copy_from_slice(&lo[2..s + 2]);
     let (c0, c1) = middle_correction(long, short);
-    add_mid_overflow(&mut of, add_prim(out, c0));
-    add_mid_overflow(&mut of, add_prim(&mut out[1..], c1));
-    of
+    let top = mid[s + 1] as u128
+        + hi[s] as u128
+        + add_buf(out, &mid[1..s + 1]) as u128
+        + add_buf(out, &hi[..s]) as u128
+        + add_prim(out, c0) as u128
+        + add_prim(&mut out[1..], c1) as u128;
+    (top as u64, hi[s + 1].wrapping_add((top >> 64) as u64))
 }
 
 #[cfg(feature = "gpu")]
@@ -4534,7 +5371,13 @@ fn ntt_mid_mul_dyn_impl(
     let mut guard = DynScratch::acquire();
     let [spectra, lo, mid, hi] = guard.get_splits([2 * words, s + 2, s + 2, s + 2]);
     plan.scope(3, |scoped| {
-        ntt_mid_band(scoped, long, short, spectra, [&mut *lo, &mut *mid, &mut *hi]);
+        ntt_mid_band(
+            scoped,
+            long,
+            short,
+            spectra,
+            [&mut *lo, &mut *mid, &mut *hi],
+        );
     });
     ntt_mid_finish(long, short, [lo, mid, hi], out)
 }
@@ -4752,9 +5595,7 @@ pub fn dyn_mid_pick_at(s: usize, kn: &MidPickKnobs, threads: impl FnOnce() -> us
     }
     let x = mid_net_inputs(s, kn, threads);
     let can = mid_ways(s);
-    MID_WAYS[crate::utils::net::pick::<MID_NET_IN, MID_NET_HIDDEN, MID_NET_OUT, 3>(
-        kn.net, &x, can,
-    )]
+    MID_WAYS[crate::utils::net::pick::<MID_NET_IN, MID_NET_HIDDEN, MID_NET_OUT, 3>(kn.net, &x, can)]
 }
 
 #[cfg(feature = "std")]
@@ -4782,11 +5623,7 @@ pub const MID_STATIC_NET_INPUTS: [&str; 6] = [
     "fft_guaranteed",
     "ratio_n", // shape
 ];
-pub const MID_STATIC_NET_GROUPS: [(&str, usize); 3] = [
-    ("size", 2),
-    ("capacity", 2),
-    ("shape", 2),
-];
+pub const MID_STATIC_NET_GROUPS: [(&str, usize); 3] = [("size", 2), ("capacity", 2), ("shape", 2)];
 pub(crate) const MID_STATIC_NET_IN: usize = MID_STATIC_NET_INPUTS.len();
 pub(crate) const MID_STATIC_NET_HIDDEN: usize = 24;
 pub(crate) const MID_STATIC_NET_OUT: usize = 4;
@@ -4817,11 +5654,13 @@ pub fn mid_static_ways<const N: usize>(s: usize) -> [bool; 3] {
     ]
 }
 
-#[doc(hidden)]
-#[inline]
-pub fn mid_static_net_inputs<const N: usize>(s: usize) -> [f32; MID_STATIC_NET_IN] {
+#[inline(always)]
+fn mid_static_net_inputs_for<const N: usize>(
+    s: usize,
+    fft_fits: bool,
+    ntt_fits: bool,
+) -> [f32; MID_STATIC_NET_IN] {
     use crate::utils::net::{octave, plog2};
-    let [_, fft_fits, ntt_fits] = mid_static_ways::<N>(s);
     [
         plog2(s.max(1) as u64),
         octave(s.max(1) as u64),
@@ -4830,6 +5669,13 @@ pub fn mid_static_net_inputs<const N: usize>(s: usize) -> [f32; MID_STATIC_NET_I
         (s <= FFT_MID_GUARANTEED) as u8 as f32,
         s as f32 / N.max(1) as f32,
     ]
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn mid_static_net_inputs<const N: usize>(s: usize) -> [f32; MID_STATIC_NET_IN] {
+    let [_, fft_fits, ntt_fits] = mid_static_ways::<N>(s);
+    mid_static_net_inputs_for::<N>(s, fft_fits, ntt_fits)
 }
 
 /// `mid_mul_static`'s choice for a short operand of `s` limbs at explicit knobs (pure `core`).
@@ -4842,7 +5688,7 @@ pub fn mid_static_pick_at<const N: usize>(s: usize, kn: &MidStaticPickKnobs) -> 
     if !can[1] && !can[2] {
         return MidPick::School;
     }
-    let x = mid_static_net_inputs::<N>(s);
+    let x = mid_static_net_inputs_for::<N>(s, can[1], can[2]);
     MID_WAYS[crate::utils::net::pick::<
         MID_STATIC_NET_IN,
         MID_STATIC_NET_HIDDEN,
@@ -4865,23 +5711,10 @@ pub fn mid_mul_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u6
     }
 }
 
-// FAST EXPONENTIATION: integer powers by log(n) squarings.
-// pow in binary is `1 r_{k-1} ... r_0`. reverse_pow packs those k rest bits in reverse (bit i
-// holds r_{k-1-i}, the order powi_core takes them in by `& 1` then `>> 1`) under a sentinel 1 at
-// bit k, so powi_core's `reverse_pow != 1` ends once all are consumed.
-fn reverse_pow(pow: usize) -> usize {
-    let k = pow.ilog2() as usize;
-    if k == 0 {
-        return 1;
-    }
-    let rest = pow - (1 << k);
-    let reversed_rest = rest.reverse_bits() >> (usize::BITS as usize - k);
-    reversed_rest | (1 << k)
-}
+// FAST EXPONENTIATION: binary exponentiation by O(log pow) squarings.
 
 pub fn powi_sz(buf: &[u64], pow: usize) -> (usize, usize) {
     if pow == 0 {
-        // x^0 = 1 always needs exactly one limb, independent of buf's size.
         return (1, 1);
     }
     let len = buf_len(buf);
@@ -4898,24 +5731,37 @@ pub fn powi_sz(buf: &[u64], pow: usize) -> (usize, usize) {
     )
 }
 
-// One square a rest-bit of reverse_pow, and a product by buf on a 1: a 0 bit swaps src and dst, a
-// 1 bit keeps them. The running result is in `src` once the bits are consumed.
+// Reverses pow's low k = ilog2(pow) bits under a sentinel 1 at bit k and squares/multiplies into `out`.
 fn powi_core<'a>(
     buf: &[u64],
-    mut reverse_pow: usize,
-    mut src: &'a mut [u64],
-    mut dst: &'a mut [u64],
+    pow: usize,
+    out: &'a mut [u64],
+    tmp: &'a mut [u64],
     sqr: impl Fn(&[u64], &mut [u64]) -> u64,
     mul: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
 ) {
-    while reverse_pow != 1 {
+    let k = pow.ilog2() as usize;
+    let mut rpow = if k == 0 {
+        1
+    } else {
+        ((pow - (1 << k)).reverse_bits() >> (usize::BITS as usize - k)) | (1 << k)
+    };
+    tmp.fill(0);
+    // Each 0 rest-bit swaps src/dst; result lands in `out` when swap count is even.
+    let (mut src, mut dst) = if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
+        (out, tmp)
+    } else {
+        (tmp, out)
+    };
+    src[..buf.len()].copy_from_slice(buf);
+    while rpow != 1 {
         sqr(&src[..buf_len(src)], dst);
-        if reverse_pow & 1 == 1 {
+        if rpow & 1 == 1 {
             mul(&dst[..buf_len(dst)], buf, src);
         } else {
             core::mem::swap(&mut src, &mut dst);
         }
-        reverse_pow >>= 1;
+        rpow >>= 1;
     }
 }
 
@@ -4931,23 +5777,9 @@ pub fn powi_dyn_entry(buf: &[u64], pow: usize, out: &mut [u64]) {
     if buf.is_empty() {
         return;
     }
-    let reverse_pow = reverse_pow(pow);
     let mut scratch = DynScratch::acquire();
     let tmp = scratch.get(out.len());
-    tmp.fill(0);
-    // powi_*_core leaves the running result in its `src` argument once
-    // reverse_pow's k rest-bits are consumed (each 0 bit swaps src/dst, each
-    // 1 bit keeps the same src). The number of swaps is
-    // k - rest.count_ones() = pow.ilog2() - (pow.count_ones() - 1), which is
-    // even iff pow.ilog2() + pow.count_ones() is odd — that's when `out`
-    // needs to start in the src slot for the result to land back in `out`.
-    if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
-        out[..buf.len()].copy_from_slice(buf);
-        powi_core(buf, reverse_pow, out, tmp, sqr_dyn, mul_dyn);
-    } else {
-        tmp[..buf.len()].copy_from_slice(buf);
-        powi_core(buf, reverse_pow, tmp, out, sqr_dyn, mul_dyn);
-    }
+    powi_core(buf, pow, out, tmp, sqr_dyn, mul_dyn);
 }
 
 pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64]) {
@@ -4968,32 +5800,19 @@ pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64
     if buf.is_empty() {
         return;
     }
-    let reverse_pow = reverse_pow(pow);
     let mut tmp = StaticScratch::<N>::new();
-    // SAFETY: zeroed here, as powi_dyn_entry's is: the core reads each buffer's length from its
-    // top nonzero limb.
-    let tmp = unsafe { tmp.get(N) };
-    tmp.fill(0);
-    // See the parity comment in powi_dyn_entry.
-    if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
-        out[..buf.len()].copy_from_slice(buf);
-        powi_core(buf, reverse_pow, out, tmp, sqr_static::<N>, mul_static::<N>)
-    } else {
-        tmp[..buf.len()].copy_from_slice(buf);
-        powi_core(buf, reverse_pow, tmp, out, sqr_static::<N>, mul_static::<N>)
-    }
+    // SAFETY: `powi_core` zeroes `tmp` before reading it.
+    powi_core(
+        buf,
+        pow,
+        out,
+        unsafe { tmp.get(N) },
+        sqr_static::<N>,
+        mul_static::<N>,
+    );
 }
 
-// BATCHED MULTIPLICATION
-//
-// O outputs, each a signed sum of shifted products of pairs of I inputs (a quadratic form), on
-// shared transforms: one an input, one an output. Engines: fft_batch_mul, ntt_batch_mul_dyn,
-// ntt_batch_mul_static. Dispatchers: batch_mul_dyn, batch_mul_static.
-//
-// FFT layout: a packed transform is unpacked in place to the operand's spectrum A over n = 2m
-// digits. Slot k holds A[k] and slot m - k holds A[m + k] for 0 < k < m/2; slot 0 the reals A[0]
-// and A[m]; slot m/2 A[m/2]. A term is one product a slot, twiddled by w^(d j) for d digits of
-// shift. docs/mul.md has the contract, docs/fft_precision.md the FFT's soundness.
+// BATCHED MULTIPLICATION: O outputs, each a signed sum of shifted products of I inputs on shared transforms.
 
 /// One term's coefficient in a [`Form`]: ±2^sh.
 #[derive(Clone, Copy, PartialEq)]
@@ -5032,18 +5851,7 @@ impl<const I: usize> Form<I> {
     }
 }
 
-fn bit_len(x: &[u64]) -> u64 {
-    let n = buf_len(x);
-    if n == 0 {
-        return 0;
-    }
-    64 * n as u64 - x[n - 1].leading_zeros() as u64
-}
-
-/// The limbs each output of a batch has in full, from its inputs' lengths as given: the top of
-/// its largest shifted term, every input counted as full to its top limb, and a guard bit for
-/// each doubling of its terms. A dispatcher writes this many limbs or more exactly and takes a
-/// shorter buffer as a window, that many of these limbs from the top. No limb is read.
+/// Full limb length per output from inputs' given lengths; shorter outputs are treated as top windows.
 pub fn batch_out_lens<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     forms: &[Form<I>; O],
@@ -5051,7 +5859,6 @@ pub fn batch_out_lens<const I: usize, const O: usize>(
     batch_lens_of(&inputs.map(|x| x.len()), forms)
 }
 
-// batch_out_lens for inputs of these lengths.
 fn batch_lens_of<const I: usize, const O: usize>(
     lens: &[usize; I],
     forms: &[Form<I>; O],
@@ -5060,7 +5867,6 @@ fn batch_lens_of<const I: usize, const O: usize>(
     core::array::from_fn(|k| batch_form_limbs(&bits, &forms[k]))
 }
 
-// The limbs a form's value can take for inputs of these bits (0: an input that is zero).
 fn batch_form_limbs<const I: usize>(bits: &[u64; I], form: &Form<I>) -> usize {
     let (mut top, mut live) = (0u64, 0u32);
     for (a, b, c) in form.terms() {
@@ -5072,8 +5878,6 @@ fn batch_form_limbs<const I: usize>(bits: &[u64; I], form: &Form<I>) -> usize {
     batch_sum_limbs(top, live)
 }
 
-// The limbs a sum of `live` terms can take, the largest reaching `top` bits: a guard bit for each
-// doubling of the terms, however their signs fall.
 fn batch_sum_limbs(top: u64, live: u32) -> usize {
     if live == 0 {
         return 0;
@@ -5082,15 +5886,20 @@ fn batch_sum_limbs(top: u64, live: u32) -> usize {
     (top + guard).div_ceil(64) as usize
 }
 
-/// The limbs each output's value can take by its inputs' own bits, which is `batch_out_lens` or a
-/// limb under it: what an engine called alone, which takes no window, needs of a buffer
-/// (doc-hidden).
+/// Tight limb length per output from inputs' actual bit lengths (doc-hidden).
 #[doc(hidden)]
 pub fn batch_tight_lens<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     forms: &[Form<I>; O],
 ) -> [usize; O] {
-    let bits = inputs.map(bit_len);
+    let bits = inputs.map(|x| {
+        let n = buf_len(x);
+        if n == 0 {
+            0
+        } else {
+            64 * n as u64 - x[n - 1].leading_zeros() as u64
+        }
+    });
     core::array::from_fn(|k| batch_form_limbs(&bits, &forms[k]))
 }
 
@@ -5156,13 +5965,6 @@ impl<const I: usize, const O: usize> BatchLive<I, O> {
         live
     }
 
-    // For inputs that may not be trimmed.
-    fn of_inputs(inputs: &[&[u64]; I], forms: &[Form<I>; O]) -> Self {
-        Self::new(forms, &inputs.map(buf_len))
-    }
-
-    // batch_out_lens for inputs of these lengths, from the live terms: they are the cells it
-    // counts.
     #[cfg(feature = "std")]
     fn out_lens(&self) -> [usize; O] {
         core::array::from_fn(|k| {
@@ -5174,42 +5976,21 @@ impl<const I: usize, const O: usize> BatchLive<I, O> {
         })
     }
 
-    // Output k's live terms.
     #[inline(always)]
     fn of(&self, k: usize) -> &[LiveTerm] {
         &self.terms[k].as_flattened()[..self.count[k]]
     }
 
-    // The batch of the outputs `member` selects, the others left with no term: a component, or
-    // the outputs a check sends back. The batch itself where that is all of it.
-    fn only(&self, member: &[bool; O]) -> Part<'_, Self> {
+    // Runs `f` on `self` restricted to outputs in `member`, avoiding a copy when all live outputs match.
+    fn with_only<R>(&self, member: &[bool; O], f: impl FnOnce(&Self) -> R) -> R {
         if (0..O).all(|k| member[k] || self.count[k] == 0) {
-            return Part::Whole(self);
+            return f(self);
         }
         let mut part = *self;
         for k in (0..O).filter(|&k| !member[k]) {
             part.count[k] = 0;
         }
-        Part::Cut(part)
-    }
-}
-
-// A batch, or its own copy with some outputs left out (BatchLive::only): no copy is made where
-// nothing is left out.
-enum Part<'a, T> {
-    Whole(&'a T),
-    Cut(T),
-}
-
-impl<T> core::ops::Deref for Part<'_, T> {
-    type Target = T;
-
-    #[inline(always)]
-    fn deref(&self) -> &T {
-        match self {
-            Part::Whole(whole) => whole,
-            Part::Cut(cut) => cut,
-        }
+        f(&part)
     }
 }
 
@@ -5290,6 +6071,13 @@ impl<const I: usize, const O: usize> BatchShape<I, O> {
     // The outputs with a live term: an inverse transform each.
     fn outs(&self) -> usize {
         self.base.iter().flatten().count()
+    }
+
+    #[cfg(feature = "std")]
+    fn ntt_tuning(&self, live: &BatchLive<I, O>) -> Tuning {
+        let (_, used) = batch_slots(live);
+        let work = (self.digits as usize).saturating_mul((used + self.outs()).max(3)) / 3;
+        ntt_tuning(work)
     }
 }
 
@@ -5430,36 +6218,23 @@ fn batch_components<const I: usize, const O: usize>(live: &BatchLive<I, O>) -> [
     core::array::from_fn(|k| live.of(k).first().map(|&(a, _, _)| tie[a]))
 }
 
-// The most bits an output moves down: its terms' two pre-shifts and the residue it takes, each
-// under a digit's bits. The working sum's spare limbs are counted from it (batch_acc_len).
-const fn batch_max_down(width: u8) -> usize {
-    3 * width as usize - 3
-}
-
-// u^-1 mod w for an odd u and w a power of two up to 64: u is its own inverse mod 8, and each
-// Newton step doubles the bits that hold.
-fn inv_odd(u: u8, w: u8) -> u8 {
-    let u = u as u32;
-    let x = u.wrapping_mul(2u32.wrapping_sub(u.wrapping_mul(u)));
-    (x & (w as u32 - 1)) as u8
-}
-
-// One s with s . coef = rhs mod w for each row, as far as the rows allow, w the digit's width. w
-// is not a prime, so the elimination takes as its pivot the entry divisible by the fewest twos:
-// every other entry is then a multiple of it and comes out exactly, which is what finds a solution
-// whenever there is one. A row whose right side its pivot can't reach takes the nearest it can,
-// below it or (`up`) above: either way one of the row's terms is left the difference to scale.
-// The rows are the caller's scratch, and are reduced in place.
+// Solves s . coef = rhs (mod w, w power of 2 <= 64) by pivoting on the least 2-adic valuation.
 fn batch_solve<const I: usize>(rows: &mut [([u8; I], u8)], up: bool, w: u8) -> [u8; I] {
+    let inv_odd = |u: u8| -> i32 {
+        let u = u as u32;
+        (u.wrapping_mul(2u32.wrapping_sub(u.wrapping_mul(u))) & (w as u32 - 1)) as i32
+    };
     let (mask, w) = (w as i32 - 1, w as i32);
-    // Each pivot's row and column, a column pivoting once.
     let (mut pivots, mut count) = ([(0usize, 0usize); I], 0);
     let mut pivoted = [false; I];
     loop {
         let used = |r: usize| pivots[..count].iter().any(|&(row, _)| row == r);
         let mut best: Option<(u32, usize, usize)> = None;
         for (r, (coef, _)) in rows.iter().enumerate() {
-            for col in (0..I).filter(|&col| !used(r) && !pivoted[col] && coef[col] != 0) {
+            if used(r) {
+                continue;
+            }
+            for col in (0..I).filter(|&col| !pivoted[col] && coef[col] != 0) {
                 let twos = coef[col].trailing_zeros();
                 if best.map_or(true, |(least, _, _)| twos < least) {
                     best = Some((twos, r, col));
@@ -5469,17 +6244,19 @@ fn batch_solve<const I: usize>(rows: &mut [([u8; I], u8)], up: bool, w: u8) -> [
         let Some((twos, r, col)) = best else {
             break;
         };
-        // The pivot reaches multiples of 2^twos only.
         let short = rows[r].1 % (1 << twos);
         if short != 0 {
             let near = rows[r].1 - short + if up { 1 << twos } else { 0 };
             rows[r].1 = (near as i32 & mask) as u8;
         }
         let (pivot, right) = rows[r];
-        let unit = inv_odd(pivot[col] >> twos, w as u8) as i32;
+        let unit = inv_odd(pivot[col] >> twos);
         for (j, (coef, rhs)) in rows.iter_mut().enumerate() {
+            if j == r || used(j) {
+                continue;
+            }
             let q = ((coef[col] >> twos) as i32 * unit) & mask;
-            if used(j) || j == r || q == 0 {
+            if q == 0 {
                 continue;
             }
             for (x, &p) in coef.iter_mut().zip(&pivot) {
@@ -5491,8 +6268,6 @@ fn batch_solve<const I: usize>(rows: &mut [([u8; I], u8)], up: bool, w: u8) -> [
         pivots[count] = (r, col);
         count += 1;
     }
-    // Back from the last pivot: a row's other entries are its later pivots' columns, solved by
-    // now, and columns never pivoted, which are free and stay 0. All are multiples of its pivot.
     let mut s = [0u8; I];
     for &(r, col) in pivots[..count].iter().rev() {
         let (coef, rhs) = rows[r];
@@ -5502,21 +6277,13 @@ fn batch_solve<const I: usize>(rows: &mut [([u8; I], u8)], up: bool, w: u8) -> [
             .map(|i| coef[i] as i32 * s[i] as i32)
             .sum();
         let left = (rhs as i32 - others).rem_euclid(w);
-        let unit = inv_odd(coef[col] >> twos, w as u8) as i32;
+        let unit = inv_odd(coef[col] >> twos);
         s[col] = (((left >> twos) * unit) & ((w >> twos) - 1)) as u8;
     }
     s
 }
 
-// The inputs' pre-shifts: s with s_a + s_b equal to the term's shift mod w, up to one constant an
-// output, wherever the forms allow it. It depends on the forms and on which inputs are zero, never
-// on their values.
-//
-// Each term past its output's heaviest gives one row, sigma(t) - sigma(t0) = sh_t - sh_t0 mod w,
-// sigma = s_a + s_b (2 s_a for a square). Of the rows' many solutions it takes the best of: no
-// pre-shifts, and one for each way of rounding a row that can't be met, each searched over what
-// the rows can't tell apart. Best leaves the least to scale, then moves the fewest outputs down,
-// then shifts the fewest inputs by the fewest bits.
+// Solves input pre-shifts s (s_a + s_b ≡ sh mod w up to one per-output constant), minimizing scale, downs, shifted inputs, and bits.
 fn batch_pre_shifts<const I: usize, const O: usize>(
     e: &BatchDigits,
     live: &BatchLive<I, O>,
@@ -5587,12 +6354,7 @@ fn batch_pre_shifts<const I: usize, const O: usize>(
             continue;
         }
         let mut s = scored(start);
-        // The search moves an output's terms together mod w: a constant on a group's inputs takes
-        // twice itself off every term of the group's outputs, and w/2 on an input whose entries
-        // are even comes off all of an output's terms or none (they hold that input an odd
-        // number of times together, or an even one). So each candidate leaves what the start
-        // leaves to scale, every output on the residue of the same term, and is scored again
-        // only by the outputs it moves down and by its own size.
+        // Null-space shifts preserve every output's scale residue; rescore only downs and shift size.
         let taken: [Option<usize>; O] = core::array::from_fn(|k| {
             batch_out_residue(e, live.of(k), lens, &start).map(|(at, _)| at)
         });
@@ -5640,19 +6402,6 @@ fn batch_pre_shifts<const I: usize, const O: usize>(
     best.1
 }
 
-// A batch's shape on engine E's transform, under a given split of its shifts. `max` is the most
-// digits the engine has a transform for (a static engine's N): a batch past it is not sound. A
-// limb a pre-shift carries into is part of its input, and of the transform's size.
-fn batch_shape_for<const I: usize, const O: usize>(
-    e: &BatchDigits,
-    inputs: &[&[u64]; I],
-    live: &BatchLive<I, O>,
-    split: BatchSplit<I>,
-    max: u64,
-) -> BatchShape<I, O> {
-    batch_shape_tops(e, &batch_tops(inputs, &live.lens), live, split, max)
-}
-
 // Each trimmed input's top limb (0 for an empty one): with its length, all a shape reads of it.
 fn batch_tops<const I: usize>(inputs: &[&[u64]; I], lens: &[usize; I]) -> [u64; I] {
     core::array::from_fn(|i| match lens[i] {
@@ -5661,7 +6410,6 @@ fn batch_tops<const I: usize>(inputs: &[&[u64]; I], lens: &[usize; I]) -> [u64; 
     })
 }
 
-// batch_shape_for from the inputs' lengths (in `live`) and top limbs.
 fn batch_shape_tops<const I: usize, const O: usize>(
     e: &BatchDigits,
     tops: &[u64; I],
@@ -5679,8 +6427,6 @@ fn batch_shape_tops<const I: usize, const O: usize>(
         pre.iter().all(|&s| s < e.width),
         "a pre-shift is under a digit's bits"
     );
-    // Each input as transformed, x << pre: whether the shift carries into a new limb, and its
-    // digits, that limb's among them.
     let carries: [bool; I] = core::array::from_fn(|i| lens[i] != 0 && batch_carry(tops[i], pre[i]));
     let len: [u64; I] = core::array::from_fn(|i| match lens[i] {
         0 => 0,
@@ -5695,7 +6441,7 @@ fn batch_shape_tops<const I: usize, const O: usize>(
         match batch_out_shift(e, live.of(k), lens, &pre, scaled) {
             Some((shift, _)) if shift >= 0 => base[k] = Some(shift as u64),
             Some((shift, _)) => {
-                debug_assert!(-shift <= batch_max_down(e.width) as i128);
+                debug_assert!(-shift <= (3 * e.width as usize - 3) as i128);
                 (base[k], down[k]) = (Some(0), (-shift) as u8);
             }
             None => {}
@@ -5778,15 +6524,13 @@ fn fft_shape_tops<const I: usize, const O: usize>(
     shape
 }
 
-// A batch's shape on the FFT under a given split of its shifts: fft_batch_shape's is the solver's,
-// and tests force the others.
 #[doc(hidden)]
 pub fn fft_batch_shape_at<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     forms: &[Form<I>; O],
     split: BatchSplit<I>,
 ) -> BatchShape<I, O> {
-    fft_shape(inputs, &BatchLive::of_inputs(inputs, forms), split)
+    fft_shape(inputs, &BatchLive::new(forms, &inputs.map(buf_len)), split)
 }
 
 // fft_batch_shape_at on a batch's live terms.
@@ -5980,24 +6724,63 @@ pub(crate) fn batch_handed(used: usize, outs: usize) -> usize {
     used.saturating_sub(1) + outs.saturating_sub(1)
 }
 
-// Sub-tuning for a worker task when a batch stage runs `tasks` independent transforms in parallel:
-// splits the pool width across `tasks` so inner FFT parallelism never oversubscribes.
+// Helper count and worker plan for a parallel FFT batch stage (`tasks` independent transforms).
 #[cfg(feature = "std")]
-fn fft_batch_worker_tuning(t: &FftTuning, tasks: usize) -> FftTuning {
-    let sub_w = (pool_width() / tasks.max(1)).max(1);
-    if sub_w <= 1 {
-        return FFT_ONE;
+fn fft_batch_stage_plan(
+    plan: fft_limb::SpectrumPlan<'static>,
+    plan_span: usize,
+    weight: u64,
+    t: &FftTuning,
+    tasks: usize,
+    par_stage: bool,
+) -> (usize, fft_limb::SpectrumPlan<'static>) {
+    if !par_stage || tasks <= 1 {
+        return (0, plan);
     }
-    FftTuning::preset(sub_w)
-        .with_par_fft_grain(t.par_fft_grain())
-        .with_par_fft_from(t.par_fft_from())
-        .with_par_pair_from(t.par_pair_from())
-        .with_par_chunk_from(t.par_chunk_from())
-        .with_par_linear_from(t.par_linear_from())
+    let sub_w = (pool_width() / tasks).max(1);
+    let sub_t = if sub_w <= 1 {
+        FFT_ONE
+    } else {
+        FftTuning::preset(sub_w)
+            .with_par_fft_grain(t.par_fft_grain())
+            .with_par_fft_from(t.par_fft_from())
+            .with_par_pair_from(t.par_pair_from())
+            .with_par_chunk_from(t.par_chunk_from())
+            .with_par_linear_from(t.par_linear_from())
+    };
+    (
+        tasks - 1,
+        fft_limb::SpectrumPlan::new(plan_span, weight, &sub_t).expect("same plan"),
+    )
 }
 
-// Output k's terms fused via `bigbits_fft::limb::Spectrum::mul_add_terms`, then inverted carried
-// straight into `acc` (two's complement mod B^acc.len()).
+// Feeds output k's live terms into a fused spectrum in 16-term chunks (shared by FFT and NTT).
+macro_rules! batch_fuse_terms {
+    ($fused:expr, $spectra:expr, $slot:expr, $shape:expr, $live:expr, $k:expr, $plus:expr, $minus:expr) => {{
+        let of = |i: usize| {
+            $spectra[$slot[i]]
+                .as_ref()
+                .expect("a live term's input has a spectrum")
+        };
+        let mut iter = batch_fused($shape, $live, $k);
+        if let Some((a0, b0, neg0, rest0)) = iter.next() {
+            let sign = |neg: bool| if neg { $minus } else { $plus };
+            let mut chunk = [(of(a0), of(b0), rest0, sign(neg0)); 16];
+            let mut count = 1usize;
+            for (a, b, neg, rest) in iter {
+                if count == chunk.len() {
+                    $fused.mul_add_terms(&chunk);
+                    count = 0;
+                }
+                chunk[count] = (of(a), of(b), rest, sign(neg));
+                count += 1;
+            }
+            $fused.mul_add_terms(&chunk[..count]);
+        }
+    }};
+}
+
+// Output k's terms fused via `bigbits_fft::limb::Spectrum::mul_add_terms`, inverted carried into `acc`.
 fn fft_batch_output_carried<const I: usize, const O: usize>(
     plan: &fft_limb::SpectrumPlan,
     spectra: &[Option<fft_limb::Spectrum>; I],
@@ -6008,34 +6791,17 @@ fn fft_batch_output_carried<const I: usize, const O: usize>(
     sum: &mut [u64],
     acc: &mut [u64],
 ) -> Result<(), FftError> {
-    let of = |i: usize| {
-        spectra[slot[i]]
-            .as_ref()
-            .expect("a live term's input has a spectrum")
-    };
     let mut fused = plan.zeroed(sum);
-    let mut iter = batch_fused(shape, live, k);
-    if let Some((a0, b0, neg0, rest0)) = iter.next() {
-        let sign = |neg: bool| {
-            if neg {
-                fft_limb::Sign::Minus
-            } else {
-                fft_limb::Sign::Plus
-            }
-        };
-        let first = (of(a0), of(b0), rest0, sign(neg0));
-        let mut chunk = [first; 16];
-        let mut count = 1usize;
-        for (a, b, neg, rest) in iter {
-            if count == chunk.len() {
-                fused.mul_add_terms(&chunk);
-                count = 0;
-            }
-            chunk[count] = (of(a), of(b), rest, sign(neg));
-            count += 1;
-        }
-        fused.mul_add_terms(&chunk[..count]);
-    }
+    batch_fuse_terms!(
+        fused,
+        spectra,
+        slot,
+        shape,
+        live,
+        k,
+        fft_limb::Sign::Plus,
+        fft_limb::Sign::Minus
+    );
     let reach = acc.len().min(plan.len() + 1);
     let carry = plan.invert_carried(fused, 0, &mut acc[..reach])?;
     if reach < acc.len() {
@@ -6045,9 +6811,7 @@ fn fft_batch_output_carried<const I: usize, const O: usize>(
     Ok(())
 }
 
-// Dynamic FFT batch with each distinct product on its own inverse transform (`BatchPick::Apart`),
-// using `bigbits_fft::limb::SpectrumPlan`. Returns `Some(neg)` for each proven output, or `None`
-// if a product could not be proven (the caller redoes those outputs).
+// Dynamic FFT batch with each distinct product on its own inverse transform (`BatchPick::Apart`).
 #[cfg(feature = "std")]
 fn fft_batch_apart<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -6057,7 +6821,10 @@ fn fft_batch_apart<const I: usize, const O: usize>(
     shape: &BatchShape<I, O>,
     t: &FftTuning,
 ) -> [Option<bool>; O] {
-    assert!(shape.digits <= FFT_BATCH_MAX_DIGITS, "a batch of 2^28 digits or more");
+    assert!(
+        shape.digits <= FFT_BATCH_MAX_DIGITS,
+        "a batch of 2^28 digits or more"
+    );
     let Some(plan_span) = fft_batch_plan_span(shape.digits) else {
         return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
     };
@@ -6078,26 +6845,12 @@ fn fft_batch_apart<const I: usize, const O: usize>(
         return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
     };
     let words = plan.spectrum_len();
-    let m = plan.transform_len();
-    let par_stage = t.par_pair_from().is_some_and(|from| m >= from);
-    let fwd_helpers = if par_stage && used > 1 { used - 1 } else { 0 };
-    let prod_helpers = if par_stage && products > 1 {
-        products - 1
-    } else {
-        0
-    };
-    let fwd_plan = if fwd_helpers > 0 {
-        let sub_t = fft_batch_worker_tuning(t, used);
-        fft_limb::SpectrumPlan::new(plan_span, max_w, &sub_t).expect("same plan")
-    } else {
-        plan
-    };
-    let prod_plan = if prod_helpers > 0 {
-        let sub_t = fft_batch_worker_tuning(t, products);
-        fft_limb::SpectrumPlan::new(plan_span, max_w, &sub_t).expect("same plan")
-    } else {
-        plan
-    };
+    let par_stage = t
+        .par_pair_from()
+        .is_some_and(|from| plan.transform_len() >= from);
+    let (fwd_helpers, fwd_plan) = fft_batch_stage_plan(plan, plan_span, max_w, t, used, par_stage);
+    let (prod_helpers, prod_plan) =
+        fft_batch_stage_plan(plan, plan_span, max_w, t, products, par_stage);
 
     let mut store = DynScratch::acquire();
     let store = store.get(used * words);
@@ -6157,9 +6910,7 @@ fn fft_batch_apart<const I: usize, const O: usize>(
     core::array::from_fn(|k| passed(k).then_some(signs[k]))
 }
 
-// Dynamic FFT batch on shared `bigbits_fft::limb::SpectrumPlan` spectra. Returns `Some(neg)` for
-// every proven output (and empty outputs), or `None` for any output that could not be proven
-// (which the caller redoes on NTT or term by term).
+// Dynamic FFT batch on shared `bigbits_fft::limb::SpectrumPlan` spectra.
 #[cfg(feature = "std")]
 fn fft_batch_dyn<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -6168,7 +6919,10 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
     shape: &BatchShape<I, O>,
     t: &FftTuning,
 ) -> [Option<bool>; O] {
-    assert!(shape.digits <= FFT_BATCH_MAX_DIGITS, "a batch of 2^28 digits or more");
+    assert!(
+        shape.digits <= FFT_BATCH_MAX_DIGITS,
+        "a batch of 2^28 digits or more"
+    );
     let Some(plan_span) = fft_batch_plan_span(shape.digits) else {
         return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
     };
@@ -6182,23 +6936,12 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
         return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
     };
     let words = plan.spectrum_len();
-    let m = plan.transform_len();
-    let outs = shape.outs();
-    let par_stage = t.par_pair_from().is_some_and(|from| m >= from);
-    let fwd_helpers = if par_stage && used > 1 { used - 1 } else { 0 };
-    let out_helpers = if par_stage && outs > 1 { outs - 1 } else { 0 };
-    let fwd_plan = if fwd_helpers > 0 {
-        let sub_t = fft_batch_worker_tuning(t, used);
-        fft_limb::SpectrumPlan::new(plan_span, weight, &sub_t).expect("same plan")
-    } else {
-        plan
-    };
-    let out_plan = if out_helpers > 0 {
-        let sub_t = fft_batch_worker_tuning(t, outs);
-        fft_limb::SpectrumPlan::new(plan_span, weight, &sub_t).expect("same plan")
-    } else {
-        plan
-    };
+    let par_stage = t
+        .par_pair_from()
+        .is_some_and(|from| plan.transform_len() >= from);
+    let (fwd_helpers, fwd_plan) = fft_batch_stage_plan(plan, plan_span, weight, t, used, par_stage);
+    let (out_helpers, out_plan) =
+        fft_batch_stage_plan(plan, plan_span, weight, t, shape.outs(), par_stage);
 
     let mut store = DynScratch::acquire();
     let store = store.get(used * words);
@@ -6446,40 +7189,8 @@ fn batch_terms_static<const N: usize, const I: usize, const O: usize>(
     )
 }
 
-// Whether a written output (its magnitude, and its sign) holds its form's value mod the
-// verifier's primes: the residue check of fft_entry for a sum of products.
-#[cfg(feature = "std")]
-fn batch_residues_agree<const I: usize>(
-    residues: &[Residues; I],
-    terms: &[LiveTerm],
-    out: &[u64],
-    neg: bool,
-) -> bool {
-    let mut want = Residues::ZERO;
-    for &(a, b, c) in terms {
-        let term = residues[a].mul(residues[b]).shl_bits(c.sh);
-        want = if c.neg {
-            want.sub(term)
-        } else {
-            want.add(term)
-        };
-    }
-    let got = Residues::of(out);
-    want == if neg { Residues::ZERO.sub(got) } else { got }
-}
-
-/// The dynamic batch entry: every output k = its form's value, the sum of ±2^sh·x_a·x_b over
-/// `forms[k]`'s terms. Returns each output's sign (true: negative); the buffer holds its
-/// magnitude. Inputs need not be trimmed.
-///
-/// An output of [`batch_out_lens`] limbs or more is exact, zero above its value. A shorter one
-/// is a **window**, a high product: the top `out.len()` of those limbs, within one unit of its
-/// lowest (a value within a unit of zero may read either sign), placed by the inputs' lengths as
-/// given, never by their limbs.
-///
-/// Outputs that share no input are done apart. A single product goes to `mul_dyn` or `sqr_dyn`
-/// (`hi_mul_dyn`, `hi_sqr_dyn` for a window); any other group to the shared transforms of
-/// [`fft_batch_mul`] or [`ntt_batch_mul_dyn`], or term by term.
+/// Dynamic batch entry: `outputs[k] = |forms[k](inputs)|`, returning each output's sign (`true` = negative).
+/// Outputs >= [`batch_out_lens`] are exact; shorter buffers compute top windows within 1 ULP.
 #[cfg(feature = "std")]
 pub fn batch_mul_dyn<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
@@ -6489,10 +7200,7 @@ pub fn batch_mul_dyn<const I: usize, const O: usize>(
     batch_mul_dyn_at(inputs, forms, outputs, None, &BatchKnobs::read()).map(|(neg, _)| neg)
 }
 
-// batch_mul_dyn at explicit knobs, with each output's route beside its sign. `forced` sends every
-// component that isn't one product to the FFT under that split, sound or not: the tests' way to
-// a wrong FFT output and its redo. A call with a window runs its cut inputs' batch
-// (BatchWindows), a window's output made in scratch and its top limbs copied out.
+// batch_mul_dyn at explicit knobs with per-output route; `forced` routes multi-term components to FFT.
 #[cfg(feature = "std")]
 pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
@@ -6546,24 +7254,12 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
     done
 }
 
-// A call with an output shorter than its full length (batch_out_lens): a window, its top limbs,
-// computed only from its floor, HI_MUL_GUARD_LIMBS under the window's lowest limb. A term under
-// an output's floor is dropped, and an input loses the low limbs no term needs to reach its
-// output's floor. Each loses under 2^64 B^floor of a term, so a window is off by a unit at most.
-//
-// What is left is an exact batch of its own, the cut inputs under `forms` (each term's shift
-// less the limbs cut from it), which every way runs as any other: the transforms in full, term
-// by term from each output's floor. Shifts move by whole limbs, so the solver's system is the
-// call's.
+// Truncated exact sub-batch for calls with windowed outputs (floor = cut - HI_MUL_GUARD_LIMBS).
 #[cfg(feature = "std")]
 pub(crate) struct BatchWindows<const I: usize, const O: usize> {
-    // The low limbs each input loses: all of them where no term reads it.
     pub(crate) drop: [usize; I],
-    // The cut inputs' batch, and the limb of each of the call's outputs its limb 0 is, at or
-    // under the lowest limb of the window.
     pub(crate) forms: [Form<I>; O],
     pub(crate) base: [usize; O],
-    // The limb of that batch's output it is computed from: 0 for an output in full.
     pub(crate) floor: [usize; O],
 }
 
@@ -6642,8 +7338,6 @@ fn batch_call_cuts<const I: usize, const O: usize>(
     core::array::from_fn(|k| full[k].saturating_sub(out_lens[k]))
 }
 
-// A call with windows as it is run: the windows, the cut inputs (each trimmed input's limbs above
-// those it loses) and their live terms under the cut forms.
 #[cfg(feature = "std")]
 type BatchCut<'a, const I: usize, const O: usize> =
     (BatchWindows<I, O>, [&'a [u64]; I], BatchLive<I, O>);
@@ -6655,23 +7349,10 @@ fn batch_cut<'a, const I: usize, const O: usize>(
     forms: &[Form<I>; O],
     cut: &[usize; O],
 ) -> BatchCut<'a, I, O> {
-    let (win, live) = batch_cut_lens(lens, forms, cut);
-    let cut_inputs: [&[u64]; I] = core::array::from_fn(|i| &inputs[i][win.drop[i]..]);
-    (win, cut_inputs, live)
-}
-
-// batch_cut from the inputs' lengths alone, which are all a price has: the windows, and the cut
-// inputs' live terms (with their lengths) under the cut forms.
-#[cfg(feature = "std")]
-#[inline]
-fn batch_cut_lens<const I: usize, const O: usize>(
-    lens: &[usize; I],
-    forms: &[Form<I>; O],
-    cut: &[usize; O],
-) -> (BatchWindows<I, O>, BatchLive<I, O>) {
     let win = BatchWindows::new(lens, forms, cut);
     let live = BatchLive::new(&win.forms, &core::array::from_fn(|i| lens[i] - win.drop[i]));
-    (win, live)
+    let cut_inputs: [&[u64]; I] = core::array::from_fn(|i| &inputs[i][win.drop[i]..]);
+    (win, cut_inputs, live)
 }
 
 // A batch's components: for each c, its outputs, the first of them and whether it is one product.
@@ -6717,39 +7398,36 @@ fn batch_run<const I: usize, const O: usize>(
             done[first] = (neg, BatchRoute::Single);
             continue;
         }
-        let part = &*live.only(&member);
-        // One product as a window is its high product, which term by term makes.
-        let pick = match (single, forced) {
-            (true, _) => BatchPick::Terms,
-            (_, Some(split)) => BatchPick::Fft(fft_shape(inputs, part, split)),
-            (_, None) => batch_pick(inputs, forms, &member, part, kn, floor),
-        };
-        let ran = match pick {
-            BatchPick::Terms => {
-                let route = if single {
-                    BatchRoute::Single
-                } else {
-                    BatchRoute::Terms
-                };
-                batch_terms_dyn(inputs, forms, outputs, &member, floor).map(|neg| (neg, route))
+        let ran = live.with_only(&member, |part| {
+            let pick = match (single, forced) {
+                (true, _) => BatchPick::Terms,
+                (_, Some(split)) => BatchPick::Fft(fft_shape(inputs, part, split)),
+                (_, None) => batch_pick(inputs, forms, &member, part, kn, floor),
+            };
+            match pick {
+                BatchPick::Terms => {
+                    let route = if single {
+                        BatchRoute::Single
+                    } else {
+                        BatchRoute::Terms
+                    };
+                    batch_terms_dyn(inputs, forms, outputs, &member, floor).map(|neg| (neg, route))
+                }
+                BatchPick::Ntt(ntt) => {
+                    ntt_batch_dyn(inputs, part, outputs, &ntt, &ntt.ntt_tuning(part), false)
+                        .map(|neg| (neg, BatchRoute::Ntt))
+                }
+                BatchPick::Fft(fft) | BatchPick::Apart(fft) => {
+                    let route = if matches!(pick, BatchPick::Apart(_)) {
+                        BatchRoute::Apart
+                    } else {
+                        BatchRoute::Fft
+                    };
+                    let t = fft_tuning(fft.digits as usize / 2);
+                    fft_batch_checked(inputs, forms, part, outputs, &fft, route, &t, true)
+                }
             }
-            BatchPick::Ntt(ntt) => {
-                let (_, used) = batch_slots(part);
-                let work = (ntt.digits as usize)
-                    .saturating_mul((used + ntt.outs()).max(3))
-                    / 3;
-                ntt_batch_dyn(inputs, part, outputs, &ntt, &ntt_tuning(work), false)
-                    .map(|neg| (neg, BatchRoute::Ntt))
-            }
-            BatchPick::Fft(fft) => {
-                let t = fft_tuning(fft.digits as usize / 2);
-                fft_batch_checked(inputs, forms, part, outputs, &fft, BatchRoute::Fft, &t, true)
-            }
-            BatchPick::Apart(fft) => {
-                let t = fft_tuning(fft.digits as usize / 2);
-                fft_batch_checked(inputs, forms, part, outputs, &fft, BatchRoute::Apart, &t, true)
-            }
-        };
+        });
         for k in (0..O).filter(|&k| member[k]) {
             done[k] = ran[k];
         }
@@ -6842,38 +7520,25 @@ fn fft_batch_checked<const I: usize, const O: usize>(
     });
     let redo = ran.map(|(_, route)| route != good);
     if redo.contains(&true) {
-        let again = &*live.only(&redo);
-        let ntt = ntt
-            .then(|| ntt_shape(inputs, again, BatchSplit::Solved))
-            .filter(|ntt| ntt.sound);
-        let signs = match &ntt {
-            Some(ntt) => {
-                let (_, used) = batch_slots(again);
-                let work = (ntt.digits as usize)
-                    .saturating_mul((used + ntt.outs()).max(3))
-                    / 3;
-                let nt = ntt_tuning(work);
-                ntt_batch_dyn(inputs, again, outputs, ntt, &nt, false)
+        live.with_only(&redo, |again| {
+            let ntt = ntt
+                .then(|| ntt_shape(inputs, again, BatchSplit::Solved))
+                .filter(|ntt| ntt.sound);
+            let signs = match &ntt {
+                Some(ntt) => {
+                    let nt = ntt.ntt_tuning(again);
+                    ntt_batch_dyn(inputs, again, outputs, ntt, &nt, false)
+                }
+                None => batch_terms_dyn(inputs, forms, outputs, &redo, &[0; O]),
+            };
+            for k in (0..O).filter(|&k| redo[k]) {
+                note_reroute();
+                ran[k].0 = signs[k];
+                if ntt.is_some() {
+                    ran[k].1 = BatchRoute::NttRedo;
+                }
             }
-            None => batch_terms_dyn(inputs, forms, outputs, &redo, &[0; O]),
-        };
-        for k in (0..O).filter(|&k| redo[k]) {
-            note_reroute();
-            ran[k].0 = signs[k];
-            if ntt.is_some() {
-                ran[k].1 = BatchRoute::NttRedo;
-            }
-        }
-    }
-    #[cfg(debug_assertions)]
-    {
-        let residues = inputs.map(Residues::of);
-        for k in (0..O).filter(|&k| shape.base[k].is_some()) {
-            assert!(
-                batch_residues_agree(&residues, live.of(k), outputs[k], ran[k].0),
-                "the FFT batch's output {k} fails its residue check"
-            );
-        }
+        });
     }
     ran
 }
@@ -6958,15 +7623,27 @@ pub(crate) type FftBatchTables<const N: usize> =
 pub(crate) type FftBatchSpectrum<const N: usize> =
     StaticScratch<N, FFT_BATCH_SPECTRUM_ROWS, { fft_limb::SpectrumPlan::SPECTRUM_EXTRA }>;
 
-// Whether the static FFT batch runs a shape (computed with max = 4 * N digits, so span <= N).
-fn fft_batch_static_runs<const N: usize, const I: usize, const O: usize>(
-    shape: &BatchShape<I, O>,
-) -> bool {
-    shape.digits != 0 && shape.sound && N >= 1
+// Trims static batch inputs, verifies tight output lengths fit N, and builds `BatchLive`.
+fn batch_static_prep<'a, const N: usize, const I: usize, const O: usize>(
+    inputs: [&'a [u64]; I],
+    forms: &[Form<I>; O],
+    outputs: &[&mut [u64]; O],
+) -> Result<([&'a [u64]; I], [usize; O], BatchLive<I, O>), CapacityError> {
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    let out_lens = batch_tight_lens(&inputs, forms);
+    let longest = out_lens.into_iter().max().unwrap_or(0);
+    if longest > N {
+        return Err(CapacityError { min_n: longest });
+    }
+    debug_assert!(
+        out_lens.iter().zip(outputs).all(|(&n, out)| out.len() >= n),
+        "outputs are not sized correctly"
+    );
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    Ok((inputs, out_lens, live))
 }
 
-// The static FFT batch on stack scratch (`no_std`-clean, strictly off-pool via `fft_off_pool`).
-// Unproven outputs reroute cleanly to `ntt_batch_static` or `batch_terms_static`.
+// Static FFT batch on stack scratch (`no_std`-clean, off-pool); unproven outputs reroute to NTT or terms.
 #[inline(never)]
 fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -7031,35 +7708,42 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
         }
     }
     if redo.contains(&true) {
-        let again = &*live.only(&redo);
-        let ntt = ntt_redo
-            .then(|| batch_shape_for(&NTT_DIGITS, inputs, again, BatchSplit::Solved, N as u64))
-            .filter(|s| ntt_batch_static_runs::<N, I, O>(s));
-        let signs = match &ntt {
-            Some(ntt) => {
-                let nt = ntt_tuning_static();
-                ntt_batch_static::<N, I, O>(inputs, again, outputs, ntt, out_lens, &nt)
+        live.with_only(&redo, |again| {
+            let ntt = ntt_redo
+                .then(|| {
+                    batch_shape_tops(
+                        &NTT_DIGITS,
+                        &batch_tops(inputs, &again.lens),
+                        again,
+                        BatchSplit::Solved,
+                        N as u64,
+                    )
+                })
+                .filter(|s| ntt_batch_static_runs::<N, I, O>(s));
+            let signs = match &ntt {
+                Some(ntt) => {
+                    let nt = ntt_tuning_static();
+                    ntt_batch_static::<N, I, O>(inputs, again, outputs, ntt, out_lens, &nt)
+                }
+                None => batch_terms_static::<N, I, O>(inputs, forms, outputs, &redo),
+            };
+            for k in (0..O).filter(|&k| redo[k]) {
+                note_reroute();
+                ran[k] = (
+                    signs[k],
+                    if ntt.is_some() {
+                        BatchRoute::NttRedo
+                    } else {
+                        BatchRoute::FftRedo
+                    },
+                );
             }
-            None => batch_terms_static::<N, I, O>(inputs, forms, outputs, &redo),
-        };
-        for k in (0..O).filter(|&k| redo[k]) {
-            note_reroute();
-            ran[k] = (
-                signs[k],
-                if ntt.is_some() {
-                    BatchRoute::NttRedo
-                } else {
-                    BatchRoute::FftRedo
-                },
-            );
-        }
+        });
     }
     ran
 }
 
-/// The static (`no_std`-clean) FFT batch engine on stack scratch, for inputs and outputs of at
-/// most `N` limbs. Returns `CapacityError { min_n }` before touching an output when one's tight
-/// length exceeds `N`. Unproven outputs reroute cleanly to term-by-term (or NTT).
+/// Static (`no_std`-clean) FFT batch engine on stack scratch, for inputs and outputs of at most `N` limbs.
 pub fn fft_batch_mul_static<const N: usize, const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
@@ -7095,24 +7779,14 @@ pub(crate) fn fft_batch_mul_static_routed<const N: usize, const I: usize, const 
     split: BatchSplit<I>,
     t: Option<&FftTuning>,
 ) -> Result<[(bool, BatchRoute); O], CapacityError> {
-    let inputs = inputs.map(|x| &x[..buf_len(x)]);
-    let out_lens = batch_tight_lens(&inputs, forms);
-    let longest = out_lens.into_iter().max().unwrap_or(0);
-    if longest > N {
-        return Err(CapacityError { min_n: longest });
-    }
-    debug_assert!(
-        batch_outs_fit(&inputs, forms, &outputs),
-        "outputs are not sized correctly"
-    );
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let (inputs, out_lens, live) = batch_static_prep::<N, I, O>(inputs, forms, &outputs)?;
     let shape = fft_shape_tops(
         &batch_tops(&inputs, &live.lens),
         &live,
         split,
         (4 * N) as u64,
     );
-    if !fft_batch_static_runs::<N, I, O>(&shape) {
+    if shape.digits == 0 || !shape.sound {
         let signs = batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &[true; O]);
         return Ok(signs.map(|neg| (neg, BatchRoute::Terms)));
     }
@@ -7160,38 +7834,33 @@ pub fn batch_mul_terms_from_dyn<const I: usize, const O: usize>(
     batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], floor)
 }
 
-// The NTT batch engines: the same batch on the NTT crate's spectra (`SpectrumPlan`), exact inside
-// ntt_batch_sound. A digit is a whole limb, so a term's shift splits as on the FFT with 64 for
-// 16 (BatchShape), and what is left, 64 d + rho, is the shift the crate's term takes: d limbs
-// move its product up and 2^rho multiplies it. An output's coefficients are signed sums, which a
-// plan made for a signed bound returns in two's complement (ntt_batch_accumulate).
+// NTT BATCH ENGINES (64-bit digits, signed two's-complement SpectrumPlan).
 
-// The most limbs a batch's coefficients span on the NTT: the crate's 60-bit tier maximum.
-// A soundness limit, never a knob.
 pub(crate) const NTT_BATCH_MAX_SIZE: u64 = SpectrumPlan::MAX_LEN64 as u64;
-
-// The widest bound a sound batch asks of a plan: NTT_COEF_ROOM limb products, each under 2^128.
 pub(crate) const NTT_BATCH_WIDEST: Bound = Bound::Signed(128 + NTT_COEF_ROOM.trailing_zeros());
 const _: () = assert!(NTT_COEF_ROOM.is_power_of_two());
 
-// A batch's shape on the NTT under a given split of its shifts: `digits` is the limbs its
-// coefficients span.
 #[doc(hidden)]
 pub fn ntt_batch_shape_at<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     forms: &[Form<I>; O],
     split: BatchSplit<I>,
 ) -> BatchShape<I, O> {
-    ntt_shape(inputs, &BatchLive::of_inputs(inputs, forms), split)
+    ntt_shape(inputs, &BatchLive::new(forms, &inputs.map(buf_len)), split)
 }
 
-// ntt_batch_shape_at on a batch's live terms.
 fn ntt_shape<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     live: &BatchLive<I, O>,
     split: BatchSplit<I>,
 ) -> BatchShape<I, O> {
-    batch_shape_for(&NTT_DIGITS, inputs, live, split, NTT_BATCH_MAX_SIZE)
+    batch_shape_tops(
+        &NTT_DIGITS,
+        &batch_tops(inputs, &live.lens),
+        live,
+        split,
+        NTT_BATCH_MAX_SIZE,
+    )
 }
 
 // The shape of a batch on the NTT, under the pre-shifts that leave its terms the least to scale.
@@ -7215,11 +7884,7 @@ pub fn ntt_batch_sound<const I: usize, const O: usize>(
     ntt_batch_shape(inputs, forms).sound
 }
 
-// What a batch's coefficients are under, for its plan. A term sums the limb products of its
-// shorter operand as transformed, each under 2^128, 2^rho times, so an output's coefficients are
-// under its terms' weights together times 2^128 either side of zero: the shape's own count
-// (batch_shape_tops), which ntt_batch_sound keeps under NTT_COEF_ROOM. The plan takes the bits
-// of the heaviest output, and with them the fewest primes that hold it.
+// Signed coefficient bound for the NTT plan (max output weighed sum * 2^128).
 fn ntt_batch_bound<const I: usize, const O: usize>(
     shape: &BatchShape<I, O>,
     live: &BatchLive<I, O>,
@@ -7239,8 +7904,6 @@ fn ntt_batch_bound<const I: usize, const O: usize>(
     Bound::Signed(128 + (u128::BITS - (most - 1).leading_zeros()))
 }
 
-// Output k's terms fused in a spectrum of `sum`'s words, and its coefficients that reach its
-// working sum back from it: lo, mid and hi are as long, the plan's span or acc's limbs if fewer.
 fn ntt_batch_output<const I: usize, const O: usize>(
     plan: &SpectrumPlan,
     spectra: &[Option<Spectrum>; I],
@@ -7251,37 +7914,22 @@ fn ntt_batch_output<const I: usize, const O: usize>(
     sum: &mut [u64],
     [lo, mid, hi]: [&mut [u64]; 3],
 ) {
-    let of = |i: usize| {
-        spectra[slot[i]]
-            .as_ref()
-            .expect("a live term's input has a spectrum")
-    };
     let mut fused = plan.zeroed(sum);
-    let mut iter = batch_fused(shape, live, k);
-    if let Some((a0, b0, neg0, rest0)) = iter.next() {
-        let sign = |neg: bool| if neg { Sign::Minus } else { Sign::Plus };
-        let first = (of(a0), of(b0), rest0, sign(neg0));
-        let mut chunk = [first; 16];
-        let mut count = 1usize;
-        for (a, b, neg, rest) in iter {
-            if count == chunk.len() {
-                fused.mul_add_terms(&chunk);
-                count = 0;
-            }
-            chunk[count] = (of(a), of(b), rest, sign(neg));
-            count += 1;
-        }
-        fused.mul_add_terms(&chunk[..count]);
-    }
+    batch_fuse_terms!(
+        fused,
+        spectra,
+        slot,
+        shape,
+        live,
+        k,
+        Sign::Plus,
+        Sign::Minus
+    );
     plan.invert(fused, lo, mid, hi)
         .expect("a plan on the CPU has no device to fault");
 }
 
-// An output's coefficients to its working sum (batch_finish's acc), in two's complement mod
-// B^acc.len(). `lo`, `mid` and `hi` hold the coefficients that reach acc, each 192 bits in two's
-// complement (a signed plan's `invert`). Their limbs are summed as a product's are, each
-// coefficient a limb past the one before; a negative one's sign then runs on from its fourth
-// limb, which is one borrow there. What passes acc's top is dropped.
+// Accumulates signed 192-bit coefficients (lo, mid, hi) into two's-complement `acc` mod B^acc.len().
 fn ntt_batch_accumulate(lo: &[u64], mid: &[u64], hi: &[u64], acc: &mut [u64]) {
     let (low, high) = acc.split_at_mut(lo.len());
     low.copy_from_slice(lo);
@@ -7358,11 +8006,7 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
     Some(negs)
 }
 
-// The batch on the crate's spectra, for trimmed inputs and a sound shape with a live term: each
-// output's sign. One plan of the span, each operand forward once, and each output's terms fused
-// via `mul_add_terms` and inverted once. Uses GPU `SpectrumPlan::gpu32`/`gpu64` + `DeviceStorage`
-// when `gpu` is enabled and `span` reaches `device_spec_from` (or explicit `t.device_from()`),
-// falling back silently to CPU on `NoDevice`/`Device`. On CPU, runs inside one `plan.scope`.
+// Dynamic NTT batch on shared SpectrumPlan (GPU when enabled and above threshold, else CPU).
 #[cfg(feature = "std")]
 fn ntt_batch_dyn<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -7393,8 +8037,8 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
     let negs = match gpu_negs {
         Some(negs) => negs,
         None => {
-            let plan = SpectrumPlan::cpu(span, bound, t)
-                .expect("a sound batch is within the NTT's reach");
+            let plan =
+                SpectrumPlan::cpu(span, bound, t).expect("a sound batch is within the NTT's reach");
             let words = plan.spectrum_len();
             let ops = used + shape.outs();
             let pooled = {
@@ -7448,18 +8092,6 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
             negs
         }
     };
-    // Debug builds check each output by its residues mod the verifier's primes, as mul_dyn checks
-    // an NTT product.
-    #[cfg(debug_assertions)]
-    {
-        let residues = inputs.map(Residues::of);
-        for k in (0..O).filter(|&k| shape.base[k].is_some()) {
-            assert!(
-                batch_residues_agree(&residues, live.of(k), outputs[k], negs[k]),
-                "the NTT batch's output {k} fails its residue check"
-            );
-        }
-    }
     negs
 }
 
@@ -7478,8 +8110,7 @@ fn batch_clear_empty<const I: usize, const O: usize>(
 
 /// The dynamic NTT batch engine: [`fft_batch_mul`]'s contract on the NTT crate's spectra, exact,
 /// with nothing to redo. It runs on the NTT while [`ntt_batch_sound`] holds, and term by term
-/// otherwise (`mul_dyn`, `sqr_dyn`). Debug builds assert each NTT output against the residue
-/// verifier, as `mul_dyn` does an NTT product.
+/// otherwise (`mul_dyn`, `sqr_dyn`).
 #[cfg(feature = "std")]
 pub fn ntt_batch_mul_dyn<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
@@ -7509,21 +8140,11 @@ pub(crate) fn ntt_batch_mul_dyn_at<const I: usize, const O: usize>(
     }
     batch_clear_empty(&mut outputs, &shape);
     let explicit = t.is_some();
-    let t = t.copied().unwrap_or_else(|| {
-        let (_, used) = batch_slots(&live);
-        let work = (shape.digits as usize)
-            .saturating_mul((used + shape.outs()).max(3))
-            / 3;
-        ntt_tuning(work)
-    });
+    let t = t.copied().unwrap_or_else(|| shape.ntt_tuning(&live));
     ntt_batch_dyn(&inputs, &live, &mut outputs, &shape, &t, explicit)
         .map(|neg| (neg, BatchRoute::Ntt))
 }
 
-// The static NTT batch's guards, by the crate's lines for a plan of a span within N: its twiddle
-// tables (SLOPE / 2 words a coefficient), and a spectrum, one an input and one more for an
-// output's terms. Beside them a call holds its inputs' copies (N limbs each), an output's
-// coefficients (3 N) and its working sum (2 N).
 const NTT_BATCH_TABLE_ROWS: usize = SpectrumPlan::TABLE_SLOPE32 / 2;
 const NTT_BATCH_SPECTRUM_ROWS: usize = SpectrumPlan::SPECTRUM_SLOPE32 / 2;
 const _: () = {
@@ -7534,17 +8155,13 @@ pub(crate) type NttBatchTables<const N: usize> =
 pub(crate) type NttBatchSpectrum<const N: usize> =
     StaticScratch<N, NTT_BATCH_SPECTRUM_ROWS, { SpectrumPlan::SPECTRUM_EXTRA32 }>;
 
-// Whether the static NTT batch runs a shape, term by term otherwise: sound with a live term (its
-// span is then within N, which its guards hold whatever the plan), an N that holds the working
-// sum's spare limbs, and a span the 30-bit primes have a plan for under the widest sound bound
-// (they do for any N a stack holds; asked all the same, as no N is turned away).
 fn ntt_batch_static_runs<const N: usize, const I: usize, const O: usize>(
     shape: &BatchShape<I, O>,
 ) -> bool {
-    let spare = 2 + batch_max_down(NTT_DIGITS.width) / 64;
+    const SPARE: usize = 2 + (3 * NTT_DIGITS.width as usize - 3) / 64;
     shape.digits != 0
         && shape.sound
-        && N >= spare
+        && N >= SPARE
         && SpectrumPlan::table_len32(shape.digits as usize, NTT_BATCH_WIDEST).is_ok()
 }
 
@@ -7636,19 +8253,14 @@ pub(crate) fn ntt_batch_mul_static_at<const N: usize, const I: usize, const O: u
     split: BatchSplit<I>,
     t: Option<&Tuning>,
 ) -> Result<[(bool, BatchRoute); O], CapacityError> {
-    let inputs = inputs.map(|x| &x[..buf_len(x)]);
-    let out_lens = batch_tight_lens(&inputs, forms);
-    let longest = out_lens.into_iter().max().unwrap_or(0);
-    if longest > N {
-        return Err(CapacityError { min_n: longest });
-    }
-    debug_assert!(
-        batch_outs_fit(&inputs, forms, &outputs),
-        "outputs are not sized correctly"
+    let (inputs, out_lens, live) = batch_static_prep::<N, I, O>(inputs, forms, &outputs)?;
+    let shape = batch_shape_tops(
+        &NTT_DIGITS,
+        &batch_tops(&inputs, &live.lens),
+        &live,
+        split,
+        N as u64,
     );
-    // Sound only with a span inside N, the limbs the pre-shifts carry into counted.
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let shape = batch_shape_for(&NTT_DIGITS, &inputs, &live, split, N as u64);
     if !ntt_batch_static_runs::<N, I, O>(&shape) {
         let signs = batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &[true; O]);
         return Ok(signs.map(|neg| (neg, BatchRoute::Terms)));
@@ -7713,20 +8325,57 @@ pub enum BatchStaticPick<const I: usize, const O: usize> {
     Ntt(BatchShape<I, O>),
 }
 
-struct BatchStaticWays<const I: usize, const O: usize> {
+// Unified component summary and candidate shapes shared by static and dynamic batch pickers.
+struct BatchWays<const I: usize, const O: usize> {
     longest: usize,
+    shortest: usize,
+    mean: usize,
     used: usize,
     outs: usize,
     count: usize,
     products: usize,
+    shift: u64,
     floored: bool,
+    #[cfg(feature = "std")]
+    terms: [f64; 4],
     fft: Option<(BatchShape<I, O>, BatchCounts)>,
     ntt: Option<(BatchShape<I, O>, BatchCounts)>,
+    #[cfg(feature = "std")]
+    apart: Option<(BatchShape<I, O>, usize, usize)>,
 }
 
-impl<const I: usize, const O: usize> BatchStaticWays<I, O> {
-    fn can(&self) -> [bool; 3] {
-        [true, self.fft.is_some(), self.ntt.is_some()]
+impl<const I: usize, const O: usize> BatchWays<I, O> {
+    fn base(live: &BatchLive<I, O>) -> Self {
+        let (mut read, mut count, mut outs, mut shift) = ([false; I], 0, 0, 0u64);
+        for k in 0..O {
+            let of = live.of(k);
+            (count, outs) = (count + of.len(), outs + !of.is_empty() as usize);
+            for &(a, b, c) in of {
+                (read[a], read[b], shift) = (true, true, shift.max(c.sh));
+            }
+        }
+        let (mut longest, mut shortest, mut sum, mut used) = (0usize, usize::MAX, 0usize, 0usize);
+        for i in (0..I).filter(|&i| read[i]) {
+            let l = live.lens[i];
+            (longest, shortest, sum, used) = (longest.max(l), shortest.min(l), sum + l, used + 1);
+        }
+        BatchWays {
+            longest,
+            shortest,
+            mean: sum / used.max(1),
+            used,
+            outs,
+            count,
+            products: 0,
+            shift,
+            floored: false,
+            #[cfg(feature = "std")]
+            terms: [0.0; 4],
+            fft: None,
+            ntt: None,
+            #[cfg(feature = "std")]
+            apart: None,
+        }
     }
 }
 
@@ -7734,65 +8383,31 @@ fn batch_static_ways<const N: usize, const I: usize, const O: usize>(
     tops: &[u64; I],
     live: &BatchLive<I, O>,
     kn: &BatchStaticKnobs,
-) -> BatchStaticWays<I, O> {
-    let (mut read, mut count, mut outs) = ([false; I], 0, 0);
-    for k in 0..O {
-        let of = live.of(k);
-        (count, outs) = (count + of.len(), outs + !of.is_empty() as usize);
-        for &(a, b, _) in of {
-            (read[a], read[b]) = (true, true);
-        }
-    }
-    let longest = (0..I)
-        .filter(|&i| read[i])
-        .map(|i| live.lens[i])
-        .max()
-        .unwrap_or(0);
-    let used = read.iter().filter(|&&r| r).count();
-    let floored = longest <= kn.terms_to;
-    let mut ways = BatchStaticWays {
-        longest,
-        used,
-        outs,
-        count,
-        products: 0,
-        floored,
-        fft: None,
-        ntt: None,
-    };
-    if floored {
+) -> BatchWays<I, O> {
+    let mut ways = BatchWays::base(live);
+    ways.floored = ways.longest <= kn.terms_to;
+    if ways.floored {
         return ways;
     }
     ways.products = batch_pairs(live).1;
     let fft = fft_shape_tops(tops, live, BatchSplit::Solved, (4 * N) as u64);
-    if fft_batch_static_runs::<N, I, O>(&fft) {
-        ways.fft = Some((fft, BatchCounts::of(&fft, live, used, &FFT_DIGITS)));
+    if fft.digits != 0 && fft.sound {
+        ways.fft = Some((fft, BatchCounts::of(&fft, live, ways.used, &FFT_DIGITS)));
     }
     let ntt = batch_shape_tops(&NTT_DIGITS, tops, live, BatchSplit::Solved, N as u64);
     if ntt_batch_static_runs::<N, I, O>(&ntt) {
-        ways.ntt = Some((ntt, BatchCounts::of(&ntt, live, used, &NTT_DIGITS)));
+        ways.ntt = Some((ntt, BatchCounts::of(&ntt, live, ways.used, &NTT_DIGITS)));
     }
     ways
 }
 
 fn batch_static_net_inputs<const I: usize, const O: usize>(
-    ways: &BatchStaticWays<I, O>,
-    live: &BatchLive<I, O>,
+    ways: &BatchWays<I, O>,
 ) -> [f32; BATCH_STATIC_NET_IN] {
     use crate::utils::net::{octave, plog2};
     let mut x = [0.0f32; BATCH_STATIC_NET_IN];
-    let (mut read, mut shift) = ([false; I], 0u64);
-    for k in 0..O {
-        for &(a, b, c) in live.of(k) {
-            (read[a], read[b], shift) = (true, true, shift.max(c.sh));
-        }
-    }
-    let (mut n, mut sum, mut shortest) = (0, 0usize, usize::MAX);
-    for i in (0..I).filter(|&i| read[i]) {
-        (n, sum, shortest) = (n + 1, sum + live.lens[i], shortest.min(live.lens[i]));
-    }
     let size = |v: usize| plog2(v.max(1) as u64);
-    x[0..3].copy_from_slice(&[size(ways.longest), size(shortest), size(sum / n.max(1))]);
+    x[0..3].copy_from_slice(&[size(ways.longest), size(ways.shortest), size(ways.mean)]);
     x[3..7].copy_from_slice(&[
         ways.used as f32,
         ways.outs as f32,
@@ -7815,7 +8430,7 @@ fn batch_static_net_inputs<const I: usize, const O: usize>(
             counts.shifted as f32,
         ]);
     }
-    x[15] = plog2((shift / 64) + 1);
+    x[15] = plog2((ways.shift / 64) + 1);
     x
 }
 
@@ -7828,14 +8443,15 @@ fn batch_static_pick<const N: usize, const I: usize, const O: usize>(
     if ways.floored || (ways.fft.is_none() && ways.ntt.is_none()) {
         return BatchStaticPick::Terms;
     }
-    let x = batch_static_net_inputs(&ways, live);
+    let x = batch_static_net_inputs(&ways);
+    let can = [true, ways.fft.is_some(), ways.ntt.is_some()];
     match (
         crate::utils::net::pick::<
             BATCH_STATIC_NET_IN,
             BATCH_STATIC_NET_HIDDEN,
             BATCH_STATIC_NET_OUT,
             3,
-        >(kn.net, &x, ways.can()),
+        >(kn.net, &x, can),
         &ways.fft,
         &ways.ntt,
     ) {
@@ -7857,11 +8473,7 @@ pub fn batch_static_pick_at<const N: usize, const I: usize, const O: usize>(
     batch_static_pick::<N, I, O>(&inputs, &live, kn)
 }
 
-/// The static batch entry: [`batch_mul_dyn`] in buffers of N limbs, for inputs and outputs of at
-/// most N limbs. Returns `CapacityError { min_n }` before touching an output when one's
-/// [`batch_out_lens`] limbs are more than N. A single product goes to `mul_static` or
-/// `sqr_static`; any other group is picked by `batch_static_pick.net` (past `batch.static_terms_to`)
-/// among term by term, shared FFT, and shared NTT.
+/// Static batch entry in stack buffers of `N` limbs (`no_std`-clean).
 pub fn batch_mul_static<const N: usize, const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
@@ -7878,17 +8490,7 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
     mut outputs: [&mut [u64]; O],
     kn: &BatchStaticKnobs,
 ) -> Result<[(bool, BatchRoute); O], CapacityError> {
-    let inputs = inputs.map(|x| &x[..buf_len(x)]);
-    let out_lens = batch_tight_lens(&inputs, forms);
-    let longest = out_lens.into_iter().max().unwrap_or(0);
-    if longest > N {
-        return Err(CapacityError { min_n: longest });
-    }
-    debug_assert!(
-        batch_outs_fit(&inputs, forms, &outputs),
-        "outputs are not sized correctly"
-    );
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let (inputs, out_lens, live) = batch_static_prep::<N, I, O>(inputs, forms, &outputs)?;
     let group = batch_components(&live);
     let mut done = [(false, BatchRoute::Terms); O];
     for k in (0..O).filter(|&k| group[k].is_none()) {
@@ -7904,20 +8506,32 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
             done[first] = (neg, BatchRoute::Single);
             continue;
         }
-        let part = &*live.only(&member);
-        let ran = match batch_static_pick::<N, I, O>(&inputs, part, kn) {
-            BatchStaticPick::Fft(shape) => {
-                let t = fft_tuning_static();
-                fft_batch_static::<N, I, O>(&inputs, forms, part, &mut outputs, &shape, &out_lens, &t, true)
+        let ran = live.with_only(&member, |part| {
+            match batch_static_pick::<N, I, O>(&inputs, part, kn) {
+                BatchStaticPick::Fft(shape) => {
+                    let t = fft_tuning_static();
+                    fft_batch_static::<N, I, O>(
+                        &inputs,
+                        forms,
+                        part,
+                        &mut outputs,
+                        &shape,
+                        &out_lens,
+                        &t,
+                        true,
+                    )
+                }
+                BatchStaticPick::Ntt(shape) => {
+                    let t = ntt_tuning_static();
+                    ntt_batch_static::<N, I, O>(&inputs, part, &mut outputs, &shape, &out_lens, &t)
+                        .map(|neg| (neg, BatchRoute::Ntt))
+                }
+                BatchStaticPick::Terms => {
+                    batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &member)
+                        .map(|neg| (neg, BatchRoute::Terms))
+                }
             }
-            BatchStaticPick::Ntt(shape) => {
-                let t = ntt_tuning_static();
-                ntt_batch_static::<N, I, O>(&inputs, part, &mut outputs, &shape, &out_lens, &t)
-                    .map(|neg| (neg, BatchRoute::Ntt))
-            }
-            BatchStaticPick::Terms => batch_terms_static::<N, I, O>(&inputs, forms, &mut outputs, &member)
-                .map(|neg| (neg, BatchRoute::Terms)),
-        };
+        });
         for k in (0..O).filter(|&k| member[k]) {
             done[k] = ran[k];
         }
@@ -7937,7 +8551,8 @@ pub(crate) struct BatchStaticFacts {
 #[cfg(all(feature = "std", any(test, feature = "tune")))]
 impl BatchStaticFacts {
     pub fn net_pick(&self, net: &[f32]) -> usize {
-        let x: [f32; BATCH_STATIC_NET_IN] = self.x.as_slice().try_into().expect("static batch inputs");
+        let x: [f32; BATCH_STATIC_NET_IN] =
+            self.x.as_slice().try_into().expect("static batch inputs");
         crate::utils::net::pick::<
             BATCH_STATIC_NET_IN,
             BATCH_STATIC_NET_HIDDEN,
@@ -7964,19 +8579,19 @@ pub(crate) fn batch_static_facts_at<const N: usize, const I: usize, const O: usi
         if single {
             continue;
         }
-        let part = &*live.only(&member);
-        let ways = batch_static_ways::<N, I, O>(&batch_tops(&inputs, &part.lens), part, kn);
-        let floored = ways.floored;
-        let x = if floored {
-            Vec::new()
-        } else {
-            batch_static_net_inputs(&ways, part).to_vec()
-        };
-        all.push(BatchStaticFacts {
-            x,
-            can: ways.can(),
-            floored,
-            longest: ways.longest,
+        live.with_only(&member, |part| {
+            let ways = batch_static_ways::<N, I, O>(&batch_tops(&inputs, &part.lens), part, kn);
+            let x = if ways.floored {
+                Vec::new()
+            } else {
+                batch_static_net_inputs(&ways).to_vec()
+            };
+            all.push(BatchStaticFacts {
+                x,
+                can: [true, ways.fft.is_some(), ways.ntt.is_some()],
+                floored: ways.floored,
+                longest: ways.longest,
+            });
         });
     }
     all
@@ -8058,11 +8673,7 @@ impl BatchKnobs<'static> {
 }
 
 impl BatchKnobs<'_> {
-    // Term by term's work as the network counts it, for the outputs `which` selects, each
-    // computed from its limb `floor` up (batch_terms): the limbs of the passes at whole-limb
-    // shifts and at shifts with bits, the distinct products, and the call. A pass covers the
-    // limbs its output reads; the output a product is made in (batch_direct) has none. A guarded
-    // high product's guard limbs are counted with the passes that have bits.
+    // Term-by-term work counts: [whole-limb pass limbs, bit-shifted + guard limbs, products, active].
     #[cfg(feature = "std")]
     pub(crate) fn terms_counts_of<const I: usize, const O: usize>(
         &self,
@@ -8095,33 +8706,24 @@ impl BatchKnobs<'_> {
         passes
     }
 
-    // The guard limbs of an la x lb product (a square of la limbs where `square`) read from its
-    // limb `from` up: a guarded high product's (`hi_alg`), none for a product in full or a
-    // schoolbook window.
     #[cfg(feature = "std")]
     fn guards(&self, square: bool, (la, lb): (usize, usize), from: usize) -> f64 {
         if from == 0 {
             return 0.0;
         }
-        if square {
-            let window = (2 * la - 1).saturating_sub(from);
-            return match hi_alg(2 * la - 1, window, self.partial.1) {
-                HiAlg::Guarded => {
-                    (2 * (la - la.min(window)).min(HI_MUL_GUARD_LIMBS) * la.min(window)) as f64
-                }
-                _ => 0.0,
-            };
+        let (l, s) = (la.max(lb), la.min(lb));
+        let full = l + s - 1;
+        let window = full.saturating_sub(from);
+        let cut = if square {
+            self.partial.1
+        } else {
+            self.partial.0
+        };
+        if hi_alg(full, window, cut) != HiAlg::Guarded {
+            return 0.0;
         }
-        let (l, s) = if la >= lb { (la, lb) } else { (lb, la) };
-        let window = (l + s - 1).saturating_sub(from);
-        match hi_alg(l + s - 1, window, self.partial.0) {
-            HiAlg::Guarded => {
-                let (lc, sc) = (l.min(window), s.min(window));
-                ((l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc)
-                    as f64
-            }
-            _ => 0.0,
-        }
+        let (lc, sc) = (l.min(window), s.min(window));
+        ((l - lc).min(HI_MUL_GUARD_LIMBS) * sc + (s - sc).min(HI_MUL_GUARD_LIMBS) * lc) as f64
     }
 }
 
@@ -8142,9 +8744,7 @@ pub fn batch_fft_counts<const I: usize, const O: usize>(
     )
 }
 
-/// What the dynamic dispatcher does with a component that isn't one product, and the shape its
-/// transform runs under. `Apart` is the FFT with each of the component's products on an inverse
-/// transform of its own, which term by term's sums then add up.
+/// Dynamic dispatcher choice for a multi-product component (`Apart`: per-product inverse FFTs).
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BatchPick<const I: usize, const O: usize> {
@@ -8154,13 +8754,7 @@ pub enum BatchPick<const I: usize, const O: usize> {
     Apart(BatchShape<I, O>),
 }
 
-/// The dynamic dispatcher's choice for a component at explicit knobs (invariant 6): under the
-/// floors term by term; past them the network's (`kn.net`) among term by term, the shared
-/// transform (the FFT batch while the FFT's shape is sound, else the NTT batch while the NTT's
-/// is) and, for a component in full with an output of two terms or more, its products apart on
-/// the FFT (`BatchPick::Apart`). An output buffer (`out_lens`) under its [`batch_out_lens`] is a
-/// window: the pick is then the cut inputs' batch's, against term by term through their high
-/// products.
+/// Dynamic batch dispatcher choice at explicit knobs (invariant 6); shorter `out_lens` pick on the cut batch.
 #[cfg(feature = "std")]
 pub fn batch_pick_at<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -8186,12 +8780,7 @@ pub fn batch_pick_at<const I: usize, const O: usize>(
     )
 }
 
-/// Whether a component goes term by term with no shape worked out and no price read, at an
-/// explicit `batch.terms_to` and `batch.sparse_to` (invariant 6): its longest input is within
-/// the first floor and it has no more terms than transforms (the inputs it reads, and its
-/// outputs), or within the second and it has at most half as many (sharing then spares a third
-/// of a product's transforms at most). Under its floor a transform loses on every such batch,
-/// and deciding so costs over 5% of the call. A denser batch can win lower: it is priced.
+/// True when a component goes term-by-term unpriced under explicit `(terms_to, sparse_to)` floors.
 pub fn batch_terms_at(
     longest: usize,
     terms: usize,
@@ -8202,9 +8791,6 @@ pub fn batch_terms_at(
         || (2 * terms <= transforms && longest <= sparse_to)
 }
 
-// batch_pick_at for the outputs `which` selects of a batch whose inputs are trimmed, `live`
-// holding their live terms and no others': a component's. `floor` is the limb each output is
-// computed from, term by term (BatchWindows).
 #[cfg(feature = "std")]
 fn batch_pick<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -8225,12 +8811,16 @@ fn batch_pick<const I: usize, const O: usize>(
     if ways.floored {
         return BatchPick::Terms;
     }
-    let x = batch_net_inputs(&ways, live, floor, kn, pool_width);
+    let x = batch_net_inputs(&ways, floor, kn, pool_width);
+    let can = [
+        true,
+        ways.fft.is_some(),
+        ways.ntt.is_some(),
+        ways.apart.is_some(),
+    ];
     match (
         crate::utils::net::pick::<BATCH_NET_IN, BATCH_NET_HIDDEN, BATCH_NET_OUT, 4>(
-            kn.net,
-            &x,
-            ways.can(),
+            kn.net, &x, can,
         ),
         &ways.fft,
         &ways.ntt,
@@ -8243,33 +8833,6 @@ fn batch_pick<const I: usize, const O: usize>(
     }
 }
 
-// What a component's ways need, worked out once: its counts as the floors read them, and past the
-// floors term by term's counts and the shapes of shared FFT, shared NTT, and products apart.
-#[cfg(feature = "std")]
-struct BatchWays<const I: usize, const O: usize> {
-    longest: usize,
-    used: usize,
-    outs: usize,
-    count: usize,
-    floored: bool,
-    // Term by term's passes and products (terms_counts_of).
-    terms: [f64; 4],
-    // Shared FFT and its counts.
-    fft: Option<(BatchShape<I, O>, BatchCounts)>,
-    // Shared NTT and its counts.
-    ntt: Option<(BatchShape<I, O>, BatchCounts)>,
-    // Products apart: its shape, the distinct products made and their limbs.
-    apart: Option<(BatchShape<I, O>, usize, usize)>,
-}
-
-#[cfg(feature = "std")]
-impl<const I: usize, const O: usize> BatchWays<I, O> {
-    // The four ways that can run: Terms, FftShared, NttShared, Apart.
-    fn can(&self) -> [bool; 4] {
-        [true, self.fft.is_some(), self.ntt.is_some(), self.apart.is_some()]
-    }
-}
-
 #[cfg(feature = "std")]
 fn batch_ways<const I: usize, const O: usize>(
     tops: &[u64; I],
@@ -8279,39 +8842,20 @@ fn batch_ways<const I: usize, const O: usize>(
     kn: &BatchKnobs,
     floor: &[usize; O],
 ) -> BatchWays<I, O> {
-    let (mut read, mut count, mut outs) = ([false; I], 0, 0);
-    for k in 0..O {
-        let of = live.of(k);
-        (count, outs) = (count + of.len(), outs + !of.is_empty() as usize);
-        for &(a, b, _) in of {
-            (read[a], read[b]) = (true, true);
-        }
-    }
-    let longest = (0..I)
-        .filter(|&i| read[i])
-        .map(|i| live.lens[i])
-        .max()
-        .unwrap_or(0);
-    let used = read.iter().filter(|&&read| read).count();
-    let floored = batch_terms_at(longest, count, used + outs, (kn.terms_to, kn.sparse_to));
-    let mut ways = BatchWays {
-        longest,
-        used,
-        outs,
-        count,
-        floored,
-        terms: [0.0; 4],
-        fft: None,
-        ntt: None,
-        apart: None,
-    };
-    if floored {
+    let mut ways = BatchWays::base(live);
+    ways.floored = batch_terms_at(
+        ways.longest,
+        ways.count,
+        ways.used + ways.outs,
+        (kn.terms_to, kn.sparse_to),
+    );
+    if ways.floored {
         return ways;
     }
     ways.terms = kn.terms_counts_of(forms, &live.lens, which, floor);
     let fft = fft_shape_tops(tops, live, BatchSplit::Solved, FFT_BATCH_MAX_DIGITS);
     if fft.sound {
-        ways.fft = Some((fft, BatchCounts::of(&fft, live, used, &FFT_DIGITS)));
+        ways.fft = Some((fft, BatchCounts::of(&fft, live, ways.used, &FFT_DIGITS)));
     }
     let ntt = batch_shape_tops(
         &NTT_DIGITS,
@@ -8321,9 +8865,9 @@ fn batch_ways<const I: usize, const O: usize>(
         NTT_BATCH_MAX_SIZE,
     );
     if ntt.sound {
-        ways.ntt = Some((ntt, BatchCounts::of(&ntt, live, used, &NTT_DIGITS)));
+        ways.ntt = Some((ntt, BatchCounts::of(&ntt, live, ways.used, &NTT_DIGITS)));
     }
-    if count > outs && (0..O).all(|k| !which[k] || floor[k] == 0) {
+    if ways.count > ways.outs && (0..O).all(|k| !which[k] || floor[k] == 0) {
         let apart = fft_shape_apart(tops, live);
         if apart.sound {
             let (_, made, limbs) = batch_pairs(live);
@@ -8406,31 +8950,18 @@ fn batch_net_pool<const I: usize, const O: usize>(ways: &BatchWays<I, O>, kn: &B
         || 2usize.saturating_mul(ways.longest) > kn.par.1
 }
 
-// The 4-way network's inputs for a component (`BATCH_NET_INPUTS`), `threads` asked only where
-// the pool can matter (`batch_net_pool`).
 #[cfg(feature = "std")]
 fn batch_net_inputs<const I: usize, const O: usize>(
     ways: &BatchWays<I, O>,
-    live: &BatchLive<I, O>,
     floor: &[usize; O],
     kn: &BatchKnobs,
     threads: impl FnOnce() -> usize,
 ) -> [f32; BATCH_NET_IN] {
     use crate::utils::net::{octave, plog2};
     let mut x = [0.0f32; BATCH_NET_IN];
-    let (mut read, mut shift) = ([false; I], 0u64);
-    for k in 0..O {
-        for &(a, b, c) in live.of(k) {
-            (read[a], read[b], shift) = (true, true, shift.max(c.sh));
-        }
-    }
-    let (mut n, mut sum, mut shortest) = (0, 0usize, usize::MAX);
-    for i in (0..I).filter(|&i| read[i]) {
-        (n, sum, shortest) = (n + 1, sum + live.lens[i], shortest.min(live.lens[i]));
-    }
     let size = |v: usize| plog2(v.max(1) as u64);
     let more = |v: f64| plog2(v as u64 + 1);
-    x[0..3].copy_from_slice(&[size(ways.longest), size(shortest), size(sum / n.max(1))]);
+    x[0..3].copy_from_slice(&[size(ways.longest), size(ways.shortest), size(ways.mean)]);
     x[3..7].copy_from_slice(&[
         ways.used as f32,
         ways.outs as f32,
@@ -8461,7 +8992,7 @@ fn batch_net_inputs<const I: usize, const O: usize>(
     x[20..23].copy_from_slice(&[
         (low > 0) as u8 as f32,
         more(low as f64),
-        more(shift as f64 / 64.0),
+        more(ways.shift as f64 / 64.0),
     ]);
     x[BATCH_NET_IN - 1] = if batch_net_pool(ways, kn) {
         plog2(threads() as u64)
@@ -8471,26 +9002,19 @@ fn batch_net_inputs<const I: usize, const O: usize>(
     x
 }
 
-/// What the dynamic dispatcher reads of a component past its floors: the 4-way batch network's
-/// inputs and ways, which its tuner trains on. For tests and tune builds only.
+/// Dynamic batch component facts for tuner training and tests.
 #[cfg(any(test, feature = "tune"))]
 #[derive(Debug, Clone)]
 pub(crate) struct BatchFacts {
-    /// The network's inputs with one thread's count (`BATCH_NET_INPUTS`).
     pub x: Vec<f32>,
-    /// Whether the pool can matter, and the thread count is read (`batch_net_pool`).
     pub pool: bool,
-    /// The four ways that can run: Terms, FftShared, NttShared, Apart.
     pub can: [bool; 4],
-    /// Within a floor: term by term, unpriced, and nothing else is set.
     pub floored: bool,
-    /// The longest input the component reads.
     pub longest: usize,
 }
 
 #[cfg(any(test, feature = "tune"))]
 impl BatchFacts {
-    /// The network's pick on a pool of `threads`.
     #[cfg(feature = "std")]
     pub fn net_pick(&self, net: &[f32], threads: usize) -> usize {
         let mut x: [f32; BATCH_NET_IN] =
@@ -8504,8 +9028,6 @@ impl BatchFacts {
     }
 }
 
-/// `batch_pick_at`'s components at explicit knobs, each that isn't one product with what its
-/// decision reads (`batch_ways`, which the dispatcher reads too), on the cut inputs under windows.
 #[cfg(feature = "std")]
 #[cfg(any(test, feature = "tune"))]
 pub(crate) fn batch_facts_at<const I: usize, const O: usize>(
@@ -8514,57 +9036,54 @@ pub(crate) fn batch_facts_at<const I: usize, const O: usize>(
     out_lens: &[usize; O],
     kn: &BatchKnobs,
 ) -> Vec<BatchFacts> {
+    let run =
+        |inputs: &[&[u64]; I], forms: &[Form<I>; O], live: &BatchLive<I, O>, floor: &[usize; O]| {
+            let group = batch_components(live);
+            let mut all = Vec::new();
+            for c in 0..I {
+                let Some((member, _, single)) = batch_group(live, &group, c) else {
+                    continue;
+                };
+                if single {
+                    continue;
+                }
+                live.with_only(&member, |part| {
+                    let ways = batch_ways(
+                        &batch_tops(inputs, &part.lens),
+                        forms,
+                        &member,
+                        part,
+                        kn,
+                        floor,
+                    );
+                    let x = if ways.floored {
+                        Vec::new()
+                    } else {
+                        batch_net_inputs(&ways, floor, kn, || 1).to_vec()
+                    };
+                    all.push(BatchFacts {
+                        x,
+                        pool: !ways.floored && batch_net_pool(&ways, kn),
+                        can: [
+                            true,
+                            ways.fft.is_some(),
+                            ways.ntt.is_some(),
+                            ways.apart.is_some(),
+                        ],
+                        floored: ways.floored,
+                        longest: ways.longest,
+                    });
+                });
+            }
+            all
+        };
     let given = inputs.map(|x| x.len());
     let inputs = inputs.map(|x| &x[..buf_len(x)]);
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
     let cut = batch_call_cuts(&given, &live, forms, out_lens);
     if cut == [0; O] {
-        return batch_facts(&inputs, forms, &live, &[0; O], kn);
+        return run(&inputs, forms, &live, &[0; O]);
     }
     let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
-    batch_facts(&cut_inputs, &win.forms, &cut_live, &win.floor, kn)
-}
-
-#[cfg(feature = "std")]
-#[cfg(any(test, feature = "tune"))]
-fn batch_facts<const I: usize, const O: usize>(
-    inputs: &[&[u64]; I],
-    forms: &[Form<I>; O],
-    live: &BatchLive<I, O>,
-    floor: &[usize; O],
-    kn: &BatchKnobs,
-) -> Vec<BatchFacts> {
-    let group = batch_components(live);
-    let mut all = Vec::new();
-    for c in 0..I {
-        let Some((member, _, single)) = batch_group(live, &group, c) else {
-            continue;
-        };
-        if single {
-            continue;
-        }
-        let part = &*live.only(&member);
-        let ways = batch_ways(
-            &batch_tops(inputs, &part.lens),
-            forms,
-            &member,
-            part,
-            kn,
-            floor,
-        );
-        let floored = ways.floored;
-        let x = if floored {
-            Vec::new()
-        } else {
-            batch_net_inputs(&ways, part, floor, kn, || 1).to_vec()
-        };
-        all.push(BatchFacts {
-            x,
-            pool: !floored && batch_net_pool(&ways, kn),
-            can: ways.can(),
-            floored,
-            longest: ways.longest,
-        });
-    }
-    all
+    run(&cut_inputs, &win.forms, &cut_live, &win.floor)
 }

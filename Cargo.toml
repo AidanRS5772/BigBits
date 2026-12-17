@@ -104,6 +104,11 @@ harness = false
 required-features = ["std"]
 
 [[bench]]
+name = "schoolbook_profile"
+harness = false
+required-features = ["std"]
+
+[[bench]]
 name = "tuning_bias"
 harness = false
 required-features = ["std"]

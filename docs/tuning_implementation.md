@@ -839,32 +839,47 @@ user's decisions, in their words"); an item they did not take up is marked *unad
 ## The x86 handoff
 
 Checked on this machine under Rosetta (`x86_64-apple-darwin`, which resolves the schema's defaults
-as an x86 machine with no preset does): the tune build compiles with no warning; `cargo tune
-status`, `list`, `tune base` (no ADX under Rosetta: it tunes nothing) and `tune sqrt --level quick`
-run; 596 tests pass, 610 with `tune`. Nothing was timed there. `tuner/sections/base.rs` (x86-64
-only, first in `sections::sections()`) has never run for real: two cutoff sweeps,
-`base.prim_adx` through `mul_add_prim` and `base.limb_adx` through `add_mul_limb`, over 1–96 limbs.
+as an x86 machine with no preset does): the tune build compiles with no warnings (including under
+`RUSTFLAGS="-C force-frame-pointers=yes" cargo rustc --target x86_64-apple-darwin --release
+--features tune --lib -- --emit=asm`, proving real LLVM register allocation of all ADX 8-limb,
+4-limb `set2`/`add4`, 4-limb `Base`, AVX2 28-bit, and AVX2+FMA 48-bit kernels); the unit suite
+passes both with default Rosetta (`Base` 4-limb asm) and with `ROSETTA_ADVERTISE_AVX=1` (exercising
+`avx2_28` and `fma48` output strips under all 4 IEEE 754 FP rounding modes). All five ADX inline
+assembly kernels (`adx_add_row`, `adx_sub_row`, `adx_set_row`, `adx_set2_row`, `adx_add4_row`) were
+also instruction-level model-checked across 4-bit, 8-bit, and 64-bit word sizes since Rosetta does
+not advertise ADX (`adx = false`).
+
+`tuner/sections/base.rs` (section `base` v5, first in `sections::sections()`, runs on all
+architectures) now sweeps:
+- x86-64 ADX linear cutoffs (`base.prim_adx`, `base.limb_adx`, only when `adx_available()`),
+- scalar basecase crossovers (`base.mid_row_min`, `base.four_row_max`, `base.sqr_doubled_max`),
+- x86-64 FMA vs integer strip selection (`base.x86_fma_strips`, when `avx2_fma_available()`), and
+- output-strip SIMD thresholds (`base.simd_mul_min`, `base.simd_sqr_min`, `base.simd_mid_min`,
+  `base.simd_hi_min`, mapping any ineffective strip to `BASE_NEVER = 1 << 30`).
 
 Before it is tuned, an x86 machine prints two expected things: a tune of some sections alone ends
 with "dispatch: series_eval_dyn ... PAST the rule's 5%", and `cargo tune dispatch` exits non-zero,
 because the default `series.small` names nothing until the series section is tuned.
 
-On the i7-8750H, on mains power at full charge with nothing else running:
+On a real x86-64 ADX+AVX2+FMA CPU (e.g., i7-8750H), on mains power at full charge with nothing
+else running:
 
 ```bash
-cargo test --lib && cargo test --lib --features tune        # debug; both must pass first
-# 1. The FFT's odd-part factors (hard-coded per architecture). Build line in the header of
-#    benches/probes/fft_sizes.rs; its `sizes` mode prints ns per point by size class. The medians
-#    relative to 2^k for odd parts 3, 5, 7, 9 become x86-64's FFT_ODD_COST.
-# 2. A first look, into this machine's own file (presets/local.toml):
+cargo test --lib && cargo test --lib --features tune        # debug; both must pass first (tests real ADX + AVX2/FMA)
+scripts/no_std.sh                                           # verify no_std static family on x86-64
+cargo bench --bench schoolbook_profile -- check             # verify all 319 cases against 32-bit oracle
+# 1. Measure baseline schoolbook timings before tuning [base]:
+cargo bench --bench schoolbook_profile -- time > /tmp/x86_schoolbook_before.tsv
+# 2. Tune section `base` v5 into presets/local.toml first and inspect all 10 knobs:
+cargo tune tune base --level thorough
+cargo bench --bench schoolbook_profile -- check             # re-check all 319 cases with strips + ADX active
+cargo bench --bench schoolbook_profile -- time > /tmp/x86_schoolbook_after.tsv
+# 3. Full machine tune into presets/local.toml (and optionally --write-preset):
 cargo tune tune --level normal
 cargo tune status                                           # which layer supplies each section
-# 3. The preset:
 cargo tune tune --level thorough --write-preset             # writes presets/x86_64-<os>.toml
 rm presets/local.toml                                       # so builds use the preset
 cargo tune check --file presets/x86_64-<os>.toml            # the preset against the defaults
-cargo tune equations --level normal                         # products: time lost by mul_dyn's picks
-cargo tune division --level normal                          # the same for div_dyn, div_rem_dyn
 cargo test --lib && cargo test --lib --features tune        # again, under the preset
 ```
 
@@ -887,7 +902,10 @@ What to look at, in order:
 2. The likeliest rejected fit is the FFT's until step 1's factors are in: `FFT_ODD_COST` is 1.0 for
    every odd part on x86. Whether `find_fft_size`'s set {1, 3, 5, 7, 9} is right there is the same
    measurement.
-3. `base.prim_adx` and `base.limb_adx`: their evidence lines (defaults 20 and 10).
+3. `base` v5 knobs: verify `prim_adx`, `limb_adx`, `mid_row_min`, `four_row_max`,
+   `sqr_doubled_max`, `x86_fma_strips`, and `simd_{mul,sqr,mid,hi}_min` evidence lines (expect
+   `x86_fma_strips = true` on Haswell–Golden Cove / Zen 3–4, and `BASE_NEVER` on any strip that
+   does not win on the host core).
 4. `cargo tune check`'s per-section ratios: each at or below 1, no item slower without a reason.
 
 ## History in brief

@@ -68,16 +68,21 @@ each remainder of the asm kernels' blocks (8 limbs on x86-64, 4 on AArch64) with
 `sub_twice` against a limb loop and `sub_mul(x, y, 2)` at every length to 40 (each head of the
 asm's blocks, 4 limbs on AArch64 and 8 on x86-64), x up to three limbs longer, with guards (`test_sub_twice`); `inc_buf` and `dec_buf` stopping at each limb to 9, and carrying out), and
 the residues mod B^m − 1 against division by the all-ones divisor. `test_plog2_and_octave`: a
-network's two input functions (`utils/net.rs`) at known values, never falling, and within 0.0861
+network's two input functions (`utils::net` in `utils/mod.rs`) at known values, never falling, and within 0.0861
 of log2. `test_net_logits_and_pick`: the run-time network against b2 + W2 relu(b1 + W1 x)
 computed by hand from its flat weights; its pick the greatest logit among the allowed, under
 every mask; a bias alone picks its algorithm where that may run and never where it may not; and
-weights whose logits overflow still pick one that may run. `test_adx_is_found_as_std_finds_it`
-(x86-64): `utils::adx_available` and its CPUID probe (`adx_on_cpu`) against
-`is_x86_feature_detected!` for `bmi2` and `adx`, which static code cannot name.
+weights whose logits overflow still pick one that may run. `test_decode_x86_features_gates` tests the pure `#![no_std]` CPUID + XGETBV(0) decoder across
+missing XSAVE/OSXSAVE, SGX-cleared XCR0, missing AVX2/FMA/AVX-512/IFMA/AVX-IFMA bits, and
+leaf 7.1 `eax` gating. `test_adx_is_found_as_std_finds_it` (x86-64): verifies
+`utils::adx_available`, `avx2_available`, `avx2_fma_available`, and `x86_features_on_cpu`
+against `is_x86_feature_detected!`, which static code cannot name.
+`test_rows_linear_kernels_against_u128_oracle`: tests `Rows::add_c`, `set_c`, `set2`, `sub`,
+and `add4` (on `Base`, and `Adx` where supported) at lengths `1..=33`, `48`, `64`, `96`, `129`
+on structured, all-ones, and random inputs with boundary guard limbs against a `u128` oracle.
 
 **`test_fmath.rs`** — the float functions static code uses in place of `std`'s
-(`utils/fmath.rs`), each against `std`'s: `trunc`, `floor`, `ceil` and `round` give its value
+(`utils::utils::fmath` in `utils/utils.rs`), each against `std`'s: `trunc`, `floor`, `ceil` and `round` give its value
 at halves, whole numbers, 2^52 and past it; `sqrt` its bits (it is correctly rounded) over
 random mantissas, exact squares, the neighbours of squares and subnormals; `log2` a power of
 two's exponent exactly, for every k from −1074 to 1023; **`log2` and `ln` under `std`'s by at
@@ -197,7 +202,7 @@ zeros, each shape on all four.
   (`test_static_batches_ignore_scratch_contents`): its dispatcher sent to the NTT batch from any
   span and term by term, and the engine alone, at N = 600, 256, 23 and 407.
 
-**`test_verify.rs`** — `Residues::of`/`of_with_top` against u128 Horner (every length to 40, and
+**`test_verify.rs`** (`tests/verify.rs`) — `Residues::of`/`of_with_top` against u128 Horner (every length to 40, and
 around the four-lane path's 128-limb threshold with every leftover count); that
 `verify_mul`/`verify_sqr` accept correct products and reject every single-bit flip of a small
 product, ±2^(16k) coefficient errors alone, in pairs (including pairs one limb apart, which cancel
@@ -405,7 +410,22 @@ boundary finders for algorithm transitions.
   - **Guards:** limbs past out must not change.
   - **Faults it caught when planted in the ADX kernel:** the final OF fold dropped, and an `add`
     in place of the tail's `adcx`.
-  - On AArch64 it is the asm's only test of its own; it has not run there yet.
+- *Schoolbook basecase extensions:*
+  - `test_copy_free_thin_products_s1_s2`: copy-free `s = 1, 2` thin paths (`mul_dyn`, `mul_static`,
+    `karatsuba_entry_dyn`) at lengths `1..=65`, `128`, `256` on all-ones, structured, and random
+    operands into exact and wider dirty outputs against `mul_buf`.
+  - `test_mid_mul_buf_rows_matches_cols_bit_identically`: `mid_mul_buf_by_rows` vs `mid_mul_buf_cols`
+    at `n = 2..=40, 48, 64, 96` on all-ones, powers-of-two, structured, and random operands (must
+    be bit-identical).
+  - `test_four_row_mul_and_doubled_sqr_exhaustive`: `mul_buf_by_four_rows` (`al = 1..=25`,
+    `bl = 4..=17`, plus `64×16`) and `sqr_buf_doubled` (`n = 1..=64`), plus `mul_buf` (`N = 1..=4`)
+    and `sqr_buf` (`N = 1..=3`) tiny fixed paths, into exact and dirty wider outputs.
+  - `test_simd_output_strips_exhaustive`: tests `mul::strips` directly against an independent 32-bit
+    schoolbook oracle — AArch64 NEON 28-bit (`mul`, `sqr`, `mid`, `hi`) on ARM64, and x86-64 AVX2
+    28-bit + AVX2+FMA 48-bit on x86-64 (exercised locally via `ROSETTA_ADVERTISE_AVX=1`), covering
+    all-`u64::MAX` headroom and panel boundaries up to `231×112` / `199×96`, exact & dirty wide
+    outputs, strict `<= 1` unit error bounds for `mid`/`hi`, and all 4 IEEE 754 FP rounding modes
+    (via `stmxcsr`/`ldmxcsr`) on FMA 48-bit strips.
 - *Karatsuba's split* (`test_karatsuba_split_boundary_shapes`): every short length from two under
   half of the long side to three past it, on both parities, as the product itself and as what
   halving a longer one lands on, with all-ones and structured operands, into an exact output

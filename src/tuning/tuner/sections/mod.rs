@@ -2,7 +2,6 @@
 //! tables, and what it fits again once those are in force.
 
 pub mod agm;
-#[cfg(target_arch = "x86_64")]
 pub mod base;
 pub mod batch;
 pub mod batch_net;
@@ -39,14 +38,16 @@ pub struct SectionTuner {
 }
 
 const fn plain(name: &'static str, tune: Tune) -> SectionTuner {
-    SectionTuner { name, tune, tables: &[], late: None }
+    SectionTuner {
+        name,
+        tune,
+        tables: &[],
+        late: None,
+    }
 }
 
-// `base` holds only the x86-64 ADX crossovers, so it is tuned only there.
-#[cfg(target_arch = "x86_64")]
+// `base` holds schoolbook basecase crossovers on every architecture (plus ADX/FMA on x86-64).
 const BASE: &[SectionTuner] = &[plain("base", base::tune)];
-#[cfg(not(target_arch = "x86_64"))]
-const BASE: &[SectionTuner] = &[];
 
 /// Every section's tuner, in dependency order.
 pub fn sections() -> Vec<&'static SectionTuner> {
@@ -58,7 +59,12 @@ pub const SECTIONS: &[SectionTuner] = &[
     plain("fft", fft::tune),
     plain("ntt", ntt::tune),
     // mul: kara_sqr, mul.kara table, then Toom-3 leaves, high products, and pre-NN floors.
-    SectionTuner { name: "mul", tune: mul::tune, tables: &[("kara", mul::kara_table)], late: Some(mul::tune_late) },
+    SectionTuner {
+        name: "mul",
+        tune: mul::tune,
+        tables: &[("kara", mul::kara_table)],
+        late: Some(mul::tune_late),
+    },
     // Multiplication-stack pick networks (dynamic and static).
     plain("mul_pick", mul_net::tune),
     plain("mul_static_pick", mul_net::tune_static),
@@ -70,7 +76,15 @@ pub const SECTIONS: &[SectionTuner] = &[
     plain("batch_pick", batch_net::tune),
     plain("batch_static_pick", batch_net::tune_static),
     // div's sweeps and tables, then BZ's top-block network and division's pick network.
-    SectionTuner { name: "div", tune: div::tune, tables: &[("dyn_small", |l| div::small_table(l, false)), ("dyn_rem_small", |l| div::small_table(l, true))], late: None },
+    SectionTuner {
+        name: "div",
+        tune: div::tune,
+        tables: &[
+            ("dyn_small", |l| div::small_table(l, false)),
+            ("dyn_rem_small", |l| div::small_table(l, true)),
+        ],
+        late: None,
+    },
     plain("bz_top_pick", bz_top_net::tune),
     plain("div_pick", div_net::tune),
     plain("sqrt", sqrt::tune),
@@ -79,7 +93,12 @@ pub const SECTIONS: &[SectionTuner] = &[
     // series, whose table and network time rect at its lengths.
     plain("rect_len", rect_len::tune),
     // The series' table, then its network (its last step), each under rect_len's lengths.
-    SectionTuner { name: "series", tune: |_| Vec::new(), tables: &[("small", series::small_table)], late: Some(series_net::tune) },
+    SectionTuner {
+        name: "series",
+        tune: |_| Vec::new(),
+        tables: &[("small", series::small_table)],
+        late: Some(series_net::tune),
+    },
     plain("theta", trans::tune_theta),
     plain("agm", agm::tune),
     plain("exp", trans::tune_exp),

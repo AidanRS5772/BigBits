@@ -12,8 +12,24 @@ use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads
 // Karatsuba needs s >= 4: on 3 x 3 a level's cross product is 3 x 3 again.
 // series.small's picks, in `utils::series::SMALL_PICKS`' order: the last hands the range to the
 // equations.
-const SERIES_SMALL_ALGS: &[Alg] =
-    &[Alg { name: "horner", min: 0 }, Alg { name: "rect", min: 0 }, Alg { name: "bin_split", min: 0 }, Alg { name: "model", min: 0 }];
+const SERIES_SMALL_ALGS: &[Alg] = &[
+    Alg {
+        name: "horner",
+        min: 0,
+    },
+    Alg {
+        name: "rect",
+        min: 0,
+    },
+    Alg {
+        name: "bin_split",
+        min: 0,
+    },
+    Alg {
+        name: "model",
+        min: 0,
+    },
+];
 
 /// The dynamic product/square pick network's widths: its inputs (`utils::mul::MUL_NET_INPUTS`),
 /// its hidden units, and its logits (School, Karatsuba, Toom-3, FFT, NTT and three unused, so
@@ -79,38 +95,65 @@ const DIV_PICK_NET: &[f32] = &include!("div_pick_net.in");
 pub const RECT_LEN_NET: (u16, u16, u16) = (26, 32, 20);
 const RECT_LEN_NET_DEFAULT: &[f32] = &include!("rect_len_net.in");
 
-const KARA_ALGS: &[Alg] = &[Alg { name: "school", min: 1 }, Alg { name: "karatsuba", min: 4 }];
+const KARA_ALGS: &[Alg] = &[
+    Alg {
+        name: "school",
+        min: 1,
+    },
+    Alg {
+        name: "karatsuba",
+        min: 4,
+    },
+];
 
 // div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
 // last ("model") hands the division to its network (div_pick.net).
-const DIV_SMALL_ALGS: &[Alg] =
-    &[Alg { name: "knuth", min: 0 }, Alg { name: "bz", min: 0 }, Alg { name: "nr", min: 0 }, Alg { name: "model", min: 0 }];
+const DIV_SMALL_ALGS: &[Alg] = &[
+    Alg {
+        name: "knuth",
+        min: 0,
+    },
+    Alg { name: "bz", min: 0 },
+    Alg { name: "nr", min: 0 },
+    Alg {
+        name: "model",
+        min: 0,
+    },
+];
 
 // mul.kara's default: today's is_school_at(l, s, 63, 52.0) exactly, as change points over (s, l)
 // (rows s = 1..64; every row from 64 on is Karatsuba). test_kara_default_is_todays_boundary checks it
 // at every shape.
 const KARA_DEFAULT: &[u32] = &[
-    1, 1, 0, 2, 2, 0, 3, 3, 0, 4, 4, 0, 5, 5, 0, 6, 6, 0, 7, 7, 0, 8, 8, 0,
-    9, 9, 0, 10, 10, 0, 11, 11, 0, 12, 12, 0, 13, 13, 0, 14, 14, 0, 15, 15, 0, 16, 16, 0,
-    17, 17, 0, 18, 18, 0, 19, 19, 0, 20, 20, 0, 21, 21, 0, 22, 22, 0, 23, 23, 0, 24, 24, 0,
-    25, 25, 0, 26, 26, 0, 27, 27, 0, 28, 28, 0, 29, 29, 0, 30, 30, 0, 31, 31, 0, 32, 32, 0,
-    33, 33, 0, 34, 34, 0, 35, 35, 0, 36, 36, 0, 37, 37, 0, 38, 38, 0, 39, 39, 0, 40, 40, 0,
-    41, 41, 0, 42, 42, 0, 43, 43, 0, 44, 44, 0, 45, 45, 0, 46, 46, 0, 47, 47, 0, 48, 48, 0,
-    49, 49, 0, 50, 50, 0, 51, 51, 0, 52, 52, 0, 53, 53, 0, 53, 104, 1, 53, 105, 0, 54, 54, 1,
-    54, 55, 0, 54, 102, 1, 54, 107, 0, 55, 55, 1, 55, 57, 0, 55, 100, 1, 55, 109, 0, 56, 56, 1,
-    56, 59, 0, 56, 98, 1, 56, 111, 0, 57, 57, 1, 57, 62, 0, 57, 95, 1, 57, 113, 0, 58, 58, 1,
-    58, 66, 0, 58, 91, 1, 58, 115, 0, 59, 59, 1, 59, 71, 0, 59, 86, 1, 59, 117, 0, 60, 60, 1,
-    60, 119, 0, 61, 61, 1, 61, 121, 0, 62, 62, 1, 62, 123, 0, 63, 63, 1, 63, 125, 0, 64, 64, 1,
+    1, 1, 0, 2, 2, 0, 3, 3, 0, 4, 4, 0, 5, 5, 0, 6, 6, 0, 7, 7, 0, 8, 8, 0, 9, 9, 0, 10, 10, 0, 11,
+    11, 0, 12, 12, 0, 13, 13, 0, 14, 14, 0, 15, 15, 0, 16, 16, 0, 17, 17, 0, 18, 18, 0, 19, 19, 0,
+    20, 20, 0, 21, 21, 0, 22, 22, 0, 23, 23, 0, 24, 24, 0, 25, 25, 0, 26, 26, 0, 27, 27, 0, 28, 28,
+    0, 29, 29, 0, 30, 30, 0, 31, 31, 0, 32, 32, 0, 33, 33, 0, 34, 34, 0, 35, 35, 0, 36, 36, 0, 37,
+    37, 0, 38, 38, 0, 39, 39, 0, 40, 40, 0, 41, 41, 0, 42, 42, 0, 43, 43, 0, 44, 44, 0, 45, 45, 0,
+    46, 46, 0, 47, 47, 0, 48, 48, 0, 49, 49, 0, 50, 50, 0, 51, 51, 0, 52, 52, 0, 53, 53, 0, 53,
+    104, 1, 53, 105, 0, 54, 54, 1, 54, 55, 0, 54, 102, 1, 54, 107, 0, 55, 55, 1, 55, 57, 0, 55,
+    100, 1, 55, 109, 0, 56, 56, 1, 56, 59, 0, 56, 98, 1, 56, 111, 0, 57, 57, 1, 57, 62, 0, 57, 95,
+    1, 57, 113, 0, 58, 58, 1, 58, 66, 0, 58, 91, 1, 58, 115, 0, 59, 59, 1, 59, 71, 0, 59, 86, 1,
+    59, 117, 0, 60, 60, 1, 60, 119, 0, 61, 61, 1, 61, 121, 0, 62, 62, 1, 62, 123, 0, 63, 63, 1, 63,
+    125, 0, 64, 64, 1,
 ];
+
+/// Sentinel threshold at or above which an optional `base` SIMD strip threshold knob disables the
+/// strip engine ("never"). Defaults for SIMD strip thresholds use this so unmeasured targets
+/// (e.g., Neoverse AArch64 or untimed x86-64 CPUs) stay on scalar rows until tuned.
+pub const BASE_NEVER: usize = 1 << 30;
 
 pub const SCHEMA: &[Section] = &[
     Section {
         name: "base",
-        version: 4,
+        // 5: added cross-arch schoolbook basecase knobs (mid_row_min, four_row_max,
+        // sqr_doubled_max, simd_*_min) and x86_fma_strips.
+        version: 5,
         derive: 1,
         after: &[],
-        doc: "The x86 ADX loops' crossovers. (Its cost units, pass, call, fill and the rest, were \
-              removed 2026-11-10: nothing a dispatcher depends on read them.)",
+        doc: "Schoolbook basecase crossovers: x86 ADX linear loops, row-based middle product, \
+              four-row and doubled-multiplier small basecases, and output-strip SIMD engines \
+              (disabled by default until tuned for the host microarchitecture).",
         knobs: &[
             Knob::usize("prim_adx", "MUL_PRIM_ADX_CUTOFF", 20).arch("x86_64").kind(Kind::Sweep).doc(
                 "Limbs from which mul_add_prim takes its mulx/adcx loop rather than the plain \
@@ -119,6 +162,38 @@ pub const SCHEMA: &[Section] = &[
             Knob::usize("limb_adx", "MUL_LIMB_ADX_CUTOFF", 10).arch("x86_64").kind(Kind::Sweep).doc(
                 "Limbs from which add_mul_limb and sub_mul_limb take the ADX rows rather than \
                  their one-limb loops (x86_64).",
+            ),
+            Knob::usize("mid_row_min", "", 16).min(1).kind(Kind::Sweep).doc(
+                "Short-operand limbs from which scalar mid_mul_buf uses row accumulation instead \
+                 of columns (bit-identical; values >= BASE_NEVER stay on columns).",
+            ),
+            Knob::usize("four_row_max", "", 0).kind(Kind::Sweep).doc(
+                "Maximum long-operand limbs for which mul_buf uses the four-row scalar pass \
+                 (0 disables the four-row pass).",
+            ),
+            Knob::usize("sqr_doubled_max", "", 0).kind(Kind::Sweep).doc(
+                "Maximum limbs for which sqr_buf uses the doubled-multiplier square without a \
+                 separate diagonal pass (0 disables it).",
+            ),
+            Knob::usize("simd_mul_min", "", BASE_NEVER).min(4).kind(Kind::Sweep).doc(
+                "Harmonic-mean threshold 2*l*s/(l+s) (with s >= 4) from which mul_buf uses \
+                 output-strip SIMD (values >= BASE_NEVER disable SIMD strips).",
+            ),
+            Knob::usize("simd_sqr_min", "", BASE_NEVER).min(4).kind(Kind::Sweep).doc(
+                "Limbs from which sqr_buf uses output-strip SIMD (values >= BASE_NEVER disable \
+                 SIMD strips).",
+            ),
+            Knob::usize("simd_mid_min", "", BASE_NEVER).min(4).kind(Kind::Sweep).doc(
+                "Short-operand limbs from which mid_mul_buf uses output-strip SIMD \
+                 (values >= BASE_NEVER disable SIMD strips).",
+            ),
+            Knob::usize("simd_hi_min", "", BASE_NEVER).min(4).kind(Kind::Sweep).doc(
+                "Window limbs from which hi_mul_buf uses output-strip SIMD (values >= BASE_NEVER \
+                 disable SIMD strips).",
+            ),
+            Knob::bool("x86_fma_strips", "", true).arch("x86_64").kind(Kind::Sweep).doc(
+                "On x86-64 CPUs with both AVX2 and FMA, true selects 48-bit FMA split strips and \
+                 false selects 28-bit AVX2 integer strips.",
             ),
         ],
     },

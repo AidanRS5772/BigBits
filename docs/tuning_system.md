@@ -40,7 +40,7 @@ approximate contracts (different tunings pick different algorithms, which agree 
 - **Knob.** A value that affects only speed: a cutoff, an equation's constant, a parallel gate, an
   algorithm parameter, a dispatcher's table. Written `section.name`.
 - **Section.** Knobs tuned together that go stale together. The unit of the tuner, the file and
-  versioning: `base` (x86 only), `fft`, `ntt`, `mul`, `mul_pick`, `mul_static_pick`, `mid_pick`,
+  versioning: `base`, `fft`, `ntt`, `mul`, `mul_pick`, `mul_static_pick`, `mid_pick`,
   `mid_static_pick`, `bnm1_pick`, `batch`, `batch_pick`, `batch_static_pick`, `div`, `div_pick`,
   `bz_top_pick`, `sqrt`, `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`, `exp`, `ln`.
 - **Fixed constant.** A soundness limit, guard, capacity or policy: a plain `const`, never tuned.
@@ -656,7 +656,7 @@ base, fft, ntt ─► mul ─► mul_pick, mul_static_pick, mid_pick, mid_static
                                       batch, mul ──────► theta ─► ln
 ```
 
-The tuner runs all 23 registered sections in dependency order: `base` (x86 only), `fft`, `ntt`,
+The tuner runs all 23 registered sections in dependency order: `base`, `fft`, `ntt`,
 `mul`, `mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch`,
 `batch_pick`, `batch_static_pick`, `div`, `div_pick`, `bz_top_pick`, `sqrt`, `bin_split`,
 `rect_len`, `series`, `theta`, `agm`, `exp`, `ln`. (`consts` has no tuner.) `fft` and `ntt` come
