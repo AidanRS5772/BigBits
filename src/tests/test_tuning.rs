@@ -129,7 +129,7 @@ fn test_sqrt_wrapped_rem_default() {
     .unwrap();
     let v = |p: &str| r.values[tuning::index(p).unwrap()].clone();
     assert_eq!(v("sqrt.dyn_wrapped_rem"), Value::Int(341));
-    assert_eq!(v("mul.bnm1_floor"), Value::Int(128));
+    assert_eq!(v("mul_floors.bnm1_floor"), Value::Int(128));
 }
 
 // mul.kara's default is the old is_school boundary exactly, at every shape the recursion and the
@@ -265,8 +265,7 @@ fn test_ntt_knobs_cover_the_crates_fields() {
             let pool = width > 1 && same_w;
             for name in &names {
                 let want = match NTT_SET.iter().find(|(n, _)| n == name) {
-                    Some(&("load_top_from", v)) => Some(Some(v)),
-                    Some(&("chunk_from" | "wide", v)) if same_w => Some(Some(v)),
+                    Some(&("load_top_from" | "chunk_from" | "wide", v)) => Some(Some(v)),
                     Some(&(
                         "pool_from" | "pool_from64" | "split_from" | "cut_light.least"
                         | "cut_light.count" | "trip",
@@ -2155,6 +2154,12 @@ fn test_network_knob_values() {
     let (i, h, o) = crate::tuning::schema::SERIES_NET;
     assert_eq!(live.len(), net_len(i, h, o));
     assert_eq!(crate::tuning::k::series::pick_net(), &live[..]);
+    let Some(Value::Net(ln_live)) = tuning::get("ln_pick.net") else {
+        panic!("ln_pick.net is a network")
+    };
+    let (li, lh, lo) = crate::tuning::schema::LN_NET;
+    assert_eq!(ln_live.len(), net_len(li, lh, lo));
+    assert_eq!(crate::tuning::k::ln_pick::net(), &ln_live[..]);
 }
 
 #[test]
@@ -2670,6 +2675,416 @@ fn test_fft_section_write_and_resolve_roundtrip() {
 }
 
 #[cfg(feature = "tune")]
+#[test]
+fn test_sweep_settle_unstable_preserves_evidence_on_equal_prev() {
+    use crate::tuning::tuner::out::Tuned;
+    use crate::tuning::tuner::sweep::{settle, stability_counts};
+    let _ = stability_counts();
+    let picked = Tuned {
+        key: "k",
+        value: Value::Int(42),
+        evidence: "sweep 8-64: mean 0.1%".to_string(),
+    };
+    let out = settle(picked.clone(), false, Some(Value::Int(42)));
+    assert_eq!(out.value, Value::Int(42));
+    assert!(
+        out.evidence.contains("sweep 8-64: mean 0.1%")
+            && out
+                .evidence
+                .contains("; UNSTABLE: two measurements disagreed"),
+        "unexpected evidence: {}",
+        out.evidence
+    );
+    assert!(stability_counts().1 >= 1);
+
+    let out_diff = settle(picked, false, Some(Value::Int(10)));
+    assert_eq!(out_diff.value, Value::Int(10));
+    assert!(out_diff.evidence.contains("UNSTABLE:"));
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_whole_sweep_stability_allows_tie_band_headroom_and_catches_conflict() {
+    use crate::tuning::tuner::measure::Level;
+    use crate::tuning::tuner::sweep::{cutoff_stable, param_stable, stability_eps};
+
+    for level in [Level::Quick, Level::Normal, Level::Thorough] {
+        assert!((stability_eps(level) - 2.0 * level.eps()).abs() < 1e-12);
+    }
+
+    let tol = stability_eps(Level::Thorough); // 1.0% vs 0.5% selection tie band
+                                              // Flat curve: candidate 1 (chosen at +0.4% tie-band edge on least) reads +0.7% on pass 0
+                                              // and +0.6% on pass 1 -> stable at 2*eps (would have tripped UNSTABLE at 1*eps).
+    let flat_runs = [
+        vec![100.0, 100.7, 100.0, 100.7],
+        vec![100.0, 100.6, 100.0, 100.6],
+    ];
+    assert!(param_stable(2, 2, &flat_runs, 1, tol));
+    assert!(!param_stable(2, 2, &flat_runs, 1, Level::Thorough.eps()));
+
+    // Conflicting passes: pass 0 strongly favors candidate 0, pass 1 strongly favors candidate 1.
+    let conflict_runs = [
+        vec![100.0, 105.0, 100.0, 105.0],
+        vec![105.0, 100.0, 105.0, 100.0],
+    ];
+    assert!(!param_stable(2, 2, &conflict_runs, 0, tol));
+    assert!(!param_stable(2, 2, &conflict_runs, 1, tol));
+
+    // Whole-algorithm cutoff stability: mild single-pass jitter (+0.7%) passes; 4% reversal fails.
+    let sizes = [10usize, 20];
+    let mild_cut = [
+        vec![100.0, 100.0, 101.4, 100.0],
+        vec![100.0, 100.0, 101.2, 100.0],
+    ];
+    // value = 21 keeps both sizes on lower side -> loses 0.7% mean on pass 0, 0.6% on pass 1.
+    assert!(cutoff_stable(&sizes, &mild_cut, 1, 21, tol));
+    assert!(!cutoff_stable(
+        &sizes,
+        &mild_cut,
+        1,
+        21,
+        Level::Thorough.eps()
+    ));
+
+    let bad_cut = [
+        vec![100.0, 110.0, 100.0, 110.0],
+        vec![110.0, 100.0, 110.0, 100.0],
+    ];
+    assert!(!cutoff_stable(&sizes, &bad_cut, 1, 21, tol));
+    assert!(!cutoff_stable(&sizes, &bad_cut, 1, 10, tol));
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_council_settle_step_cap_and_reanchor() {
+    use crate::tuning::tuner::council::settle_step;
+    // 1. Two full 60 s settles stabilizing within 2% in (1.05, 1.25] re-anchor baseline.
+    let (mut first, mut drift, mut waited, mut prev, mut warned) = (100.0, 1.0, 0.0, None, false);
+    settle_step(
+        &mut first,
+        &mut drift,
+        &mut waited,
+        &mut prev,
+        &mut warned,
+        180.0,
+        || 115.0,
+        |_, _| (60.0, 1.15),
+    );
+    assert_eq!(first, 100.0);
+    assert_eq!(prev, Some(1.15));
+    settle_step(
+        &mut first,
+        &mut drift,
+        &mut waited,
+        &mut prev,
+        &mut warned,
+        180.0,
+        || 116.0,
+        |_, _| (60.0, 1.16),
+    );
+    assert!((first - 116.0).abs() < 1e-9, "first={first}");
+    assert_eq!(prev, None);
+    assert_eq!(waited, 120.0);
+
+    // 2. Spike past 1.25x refuses to re-anchor and clears prev_warm.
+    let (mut first, mut drift, mut waited, mut prev, mut warned) =
+        (100.0, 1.0, 0.0, Some(1.15), false);
+    settle_step(
+        &mut first,
+        &mut drift,
+        &mut waited,
+        &mut prev,
+        &mut warned,
+        180.0,
+        || 180.0,
+        |_, _| (60.0, 1.80),
+    );
+    assert_eq!(first, 100.0);
+    assert_eq!(prev, None);
+    assert!(drift >= 1.80);
+
+    // 3. Cumulative wait cap prevents further waiting once reached.
+    let (mut first, mut drift, mut waited, mut prev, mut warned) = (100.0, 1.0, 120.0, None, false);
+    settle_step(
+        &mut first,
+        &mut drift,
+        &mut waited,
+        &mut prev,
+        &mut warned,
+        120.0,
+        || 120.0,
+        |_, _| panic!("must not wait past cap"),
+    );
+    assert!(warned);
+    assert_eq!(waited, 120.0);
+    assert!((drift - 1.20).abs() < 1e-9);
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_tables_row_from_min_end() {
+    use crate::tuning::tuner::tables::{row_from, Cell, SHARE};
+    let cell = |size: u32, pick: u32, cost: f64, decide: f64| {
+        Cell::one(size, vec![(pick, cost)], Some(decide))
+    };
+    // q = 2..7: slow Knuth (decide <= 5% -> past SHARE) must NOT terminate row below min_end = 8;
+    // q = 8..9: NR activates and is fast (decide > 5% -> stays in table as NR=2);
+    // q = 10: NR grows slow enough that decide <= 5% -> closes row to MODEL=3.
+    let cells = vec![
+        cell(2, 0, 5000.0, 50.0),
+        cell(4, 0, 5000.0, 50.0),
+        cell(7, 0, 5000.0, 50.0),
+        cell(8, 2, 400.0, 50.0),
+        cell(9, 2, 500.0, 50.0),
+        cell(10, 2, 2000.0, 50.0),
+    ];
+    let pts = row_from(&cells, Some(3), 0.03, SHARE, 8);
+    assert_eq!(pts, vec![(2, 3), (8, 2), (10, 3)]);
+}
+
+#[test]
+fn test_fft_and_ntt_calm_floors() {
+    use crate::utils::{FftKnobs, NttKnobs};
+    // Untuned FftKnobs must NOT quarter par_fft_from/par_pair_from/par_chunk_from.
+    let untuned_fft = FftKnobs {
+        enabled: false,
+        par_fft_grain: 8192,
+        par_fft_from: 24576,
+        par_pair_from: 24576,
+        par_chunk_from: 6144,
+        par_linear_from: 32768,
+    };
+    assert!(
+        untuned_fft.calm_points() >= 8192,
+        "untuned fft calm_points {} too small (must not quarter non-linear floors)",
+        untuned_fft.calm_points()
+    );
+
+    // NttKnobs::calm() incorporates pool_from64 when wide enables the 60-bit tier below calm32.
+    let base_ntt = NttKnobs {
+        threads: 8,
+        pool_from: 60_000,
+        pool_from64: 1000,
+        split_from: 4096,
+        cut_light: (4096, 4),
+        load_top_from: 512,
+        chunk_from: 16384,
+        wide: 1 << 40,
+        trip: 1 << 40,
+        device_from: 1 << 40,
+        device_group: 128,
+        device_wide: 1 << 40,
+        device_native64: 0,
+        device_spec_from: 1 << 40,
+    };
+    let calm32 = base_ntt.calm();
+    assert!(calm32 > 500, "calm32={calm32}");
+    let ntt_wide = NttKnobs {
+        wide: 500,
+        ..base_ntt
+    };
+    assert_eq!(ntt_wide.calm(), 499);
+
+    // Static NN input arrays match schema widths (checked in std tests so static code holds no cfg(std)).
+    assert_eq!(
+        crate::utils::mul::MUL_STATIC_NET_INPUTS.len(),
+        crate::tuning::schema::MUL_STATIC_NET.0 as usize
+    );
+    assert_eq!(
+        crate::utils::mul::MID_STATIC_NET_INPUTS.len(),
+        crate::tuning::schema::MID_STATIC_NET.0 as usize
+    );
+    assert_eq!(
+        crate::utils::mul::BATCH_STATIC_NET_INPUTS.len(),
+        crate::tuning::schema::BATCH_STATIC_NET.0 as usize
+    );
+}
+
+#[test]
+fn test_sqr_small_table_dispatch() {
+    use crate::utils::mul::{
+        dyn_sqr_dispatch_at, static_sqr_dispatch_at, MulDynDispatch, MulPickKnobs,
+        MulStaticPickKnobs, StaticDispatch,
+    };
+    let make_prefer_toom = |in_w: usize, h: usize, o: usize| -> Vec<f32> {
+        let mut w = vec![0.0f32; crate::utils::net::len(in_w, h, o)];
+        let b = in_w * h + h + h * o;
+        w[b..b + 5].copy_from_slice(&[0.0, 0.5, 5.0, 1.0, 1.0]);
+        w
+    };
+    let tbl: [u32; 8] = [1, 0, 48, 1, 64, 2, 96, 3];
+    let (mi, mh, mo) = crate::tuning::schema::MUL_NET;
+    let dnet = make_prefer_toom(mi as usize, mh as usize, mo as usize);
+    let dkn = MulPickKnobs {
+        sqr_small: &tbl,
+        toom3_sqr_leaf: 59,
+        net: &dnet,
+        ..MulPickKnobs::read()
+    };
+    assert_eq!(dyn_sqr_dispatch_at(47, &dkn), MulDynDispatch::School);
+    assert_eq!(dyn_sqr_dispatch_at(48, &dkn), MulDynDispatch::Karatsuba);
+    assert_eq!(dyn_sqr_dispatch_at(64, &dkn), MulDynDispatch::Toom3);
+    assert_eq!(dyn_sqr_dispatch_at(96, &dkn), MulDynDispatch::Toom3);
+
+    let (si, sh, so) = crate::tuning::schema::MUL_STATIC_NET;
+    let snet = make_prefer_toom(si as usize, sh as usize, so as usize);
+    let skn = MulStaticPickKnobs {
+        sqr_small: &tbl,
+        toom3_sqr_leaf: 59,
+        net: &snet,
+        ..MulStaticPickKnobs::read()
+    };
+    assert_eq!(static_sqr_dispatch_at(47, &skn), StaticDispatch::School);
+    assert_eq!(static_sqr_dispatch_at(48, &skn), StaticDispatch::Karatsuba);
+    assert_eq!(static_sqr_dispatch_at(64, &skn), StaticDispatch::Toom3);
+    assert_eq!(static_sqr_dispatch_at(96, &skn), StaticDispatch::Toom3);
+}
+
+#[test]
+fn test_mul_net_inputs_use_product_transform_len() {
+    use crate::utils::mul::{mul_net_inputs, MulPickKnobs, MUL_NET_INPUTS};
+    use crate::utils::FFT_ONE;
+    let kn = MulPickKnobs {
+        fft_calm: 64,
+        ..MulPickKnobs::read()
+    };
+    let pad_i = MUL_NET_INPUTS.iter().position(|&n| n == "fft_pad").unwrap();
+    let odd_i = MUL_NET_INPUTS.iter().position(|&n| n == "fft_odd").unwrap();
+    for (l, s) in [(512usize, 512), (2049, 2048), (4000, 1000)] {
+        let x = mul_net_inputs(l, s, l == s, &kn, || 4);
+        let pts = bigbits_fft::Product::new(l, s, &FFT_ONE)
+            .unwrap()
+            .transform_len();
+        let want_pad = (pts as f32 / (2 * (l + s)) as f32) - 1.0;
+        let odd = pts >> pts.trailing_zeros();
+        let want_odd = crate::utils::net::plog2(odd as u64);
+        assert!(
+            (x[pad_i] - want_pad).abs() < 1e-6,
+            "{l}x{s}: got fft_pad {}, want {want_pad}",
+            x[pad_i]
+        );
+        assert!(
+            (x[odd_i] - want_odd).abs() < 1e-6,
+            "{l}x{s}: got fft_odd {}, want {want_odd}",
+            x[odd_i]
+        );
+    }
+}
+
+#[test]
+fn test_gpu_can_zeroed_on_one_thread_and_mul_net_pool_aligned() {
+    use crate::utils::mul::{
+        bnm1_net_inputs, mid_net_inputs, mul_net_inputs, mul_net_pool, Bnm1PickKnobs, MidPickKnobs,
+        MulPickKnobs, BNM1_NET_INPUTS, MID_NET_INPUTS, MUL_NET_INPUTS,
+    };
+    let kn = MulPickKnobs {
+        fft_calm: 16_384,
+        ntt_calm: 30_000,
+        ntt_threads: 8,
+        gpu_from: Some(10_000),
+        ..MulPickKnobs::read()
+    };
+    // Aligned 2 * sum check: 2 * 8191 = 16382 < 16384 (false); 2 * 8192 = 16384 (true).
+    assert!(!mul_net_pool(4096, 4095, &kn));
+    assert!(mul_net_pool(4096, 4096, &kn));
+
+    let gpu_i = MUL_NET_INPUTS.iter().position(|&n| n == "gpu_can").unwrap();
+    let x8 = mul_net_inputs(6000, 6000, false, &kn, || 8);
+    let x1 = mul_net_inputs(6000, 6000, false, &kn, || 1);
+    assert_eq!(x8[gpu_i], 1.0);
+    assert_eq!(x1[gpu_i], 0.0, "1-thread call must have gpu_can = 0");
+    // Exact 1-limb GPU boundary: sum - 1 >= gpu_from (`sum == 10000` has `sum - 1 = 9999 < 10000`).
+    assert_eq!(mul_net_inputs(5000, 5000, false, &kn, || 8)[gpu_i], 0.0);
+    assert_eq!(mul_net_inputs(5001, 5000, false, &kn, || 8)[gpu_i], 1.0);
+
+    let mkn = MidPickKnobs {
+        fft_calm: 16_384,
+        ntt_calm: 30_000,
+        ntt_threads: 8,
+        gpu_spec_from: Some(10_000),
+        ..MidPickKnobs::read()
+    };
+    let mgpu_i = MID_NET_INPUTS.iter().position(|&n| n == "gpu_can").unwrap();
+    assert_eq!(mid_net_inputs(5000, &mkn, || 8)[mgpu_i], 1.0);
+    assert_eq!(mid_net_inputs(5000, &mkn, || 1)[mgpu_i], 0.0);
+    // Exact 1-limb mid GPU boundary: `2*s + 1 >= gpu_spec_from` (`s = 4999` -> `9999 < 10000`, `s = 5000` -> `10001`).
+    assert_eq!(mid_net_inputs(4999, &mkn, || 8)[mgpu_i], 0.0);
+
+    let bkn = Bnm1PickKnobs {
+        fft_calm: 16_384,
+        ntt_calm: 30_000,
+        ntt_threads: 8,
+        gpu_spec_from: Some(10_000),
+        ..Bnm1PickKnobs::read()
+    };
+    let bgpu_i = BNM1_NET_INPUTS
+        .iter()
+        .position(|&n| n == "gpu_can")
+        .unwrap();
+    assert_eq!(bnm1_net_inputs(10_000, 12_288, &bkn, || 8)[bgpu_i], 1.0);
+    assert_eq!(bnm1_net_inputs(10_000, 12_288, &bkn, || 1)[bgpu_i], 0.0);
+
+    // `div_net_pool` gates `threads()` so small divisions never touch rayon's pool.
+    let dkn = crate::utils::div::DivKnobs {
+        fft_calm: 16_384,
+        ntt_calm: 30_000,
+        ..crate::utils::div::DivKnobs::read()
+    };
+    assert!(!crate::utils::div::div_net_pool(100, 100, &dkn));
+    let small_div = crate::utils::div::div_net_inputs(100, 100, false, &dkn, || {
+        panic!("small division must not query pool_width")
+    });
+    assert_eq!(small_div[12], 0.0);
+    assert!(crate::utils::div::div_net_pool(5000, 5000, &dkn));
+    let big_div = crate::utils::div::div_net_inputs(5000, 5000, false, &dkn, || 8);
+    assert!(big_div[12] > 0.0);
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_schema_and_tuner_dag_acyclic_and_ordered() {
+    let schema = tuning::schema();
+    // Every `after` edge must point to a strictly earlier section in `SCHEMA` (implies acyclic).
+    let pos: std::collections::HashMap<&str, usize> = schema
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name, i))
+        .collect();
+    for (i, s) in schema.iter().enumerate() {
+        for &dep in s.after {
+            let j = *pos
+                .get(dep)
+                .unwrap_or_else(|| panic!("unknown dep `{dep}` in `{}`", s.name));
+            assert!(
+                j < i,
+                "DAG cycle or misordered dep: `{}` ({i}) depends on `{dep}` ({j})",
+                s.name
+            );
+        }
+    }
+    // Registered tuner sections must also respect topological order of `SCHEMA`.
+    let tuner_pos: std::collections::HashMap<&str, usize> =
+        crate::tuning::tuner::sections::sections()
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (s.name, i))
+            .collect();
+    for s in schema {
+        if let Some(&ti) = tuner_pos.get(s.name) {
+            for &dep in s.after {
+                if let Some(&tj) = tuner_pos.get(dep) {
+                    assert!(
+                        tj < ti,
+                        "tuner section `{}` ({ti}) runs before dependency `{dep}` ({tj})",
+                        s.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tune")]
 pub(super) mod random {
     //! The random-knob test (docs/tuning_system.md, "Validation" 1): invariant 1 as a test. Every
     //! value in a knob's valid range must give correct results, so for each knob vector the
@@ -2697,7 +3112,7 @@ pub(super) mod random {
             crate::tests::test_bin_split::consts_random_knob_check,
         ),
         (
-            "exp, ln, agm, theta",
+            "exp, ln, ln_pick, agm, theta",
             crate::tests::test_trans::random_knob_check,
         ),
     ];
@@ -2716,8 +3131,9 @@ pub(super) mod random {
         ("base.simd_hi_min", 96),
         ("mul.chunking_karatsuba", 300),
         ("mul.kara", 200),
-        ("div.dyn_small", 300),
-        ("div.dyn_rem_small", 300),
+        ("mul.sqr_small", 200),
+        ("div_small.dyn_small", 300),
+        ("div_small.dyn_rem_small", 300),
         ("batch.terms_to", 300),
         ("batch.sparse_to", 300),
         ("batch.static_terms_to", 300),
@@ -2739,15 +3155,15 @@ pub(super) mod random {
         ("mul.karatsuba_sqr", 300),
         ("mul.toom3_leaf", 300),
         ("mul.toom3_sqr_leaf", 300),
-        ("mul.dyn_partial_mul", 600),
-        ("mul.static_partial_mul", 600),
-        ("mul.dyn_partial_sqr", 600),
-        ("mul.static_partial_sqr", 600),
+        ("mul_floors.dyn_partial_mul", 600),
+        ("mul_floors.static_partial_mul", 600),
+        ("mul_floors.dyn_partial_sqr", 600),
+        ("mul_floors.static_partial_sqr", 600),
         ("mul.hi_mul_row", 300),
         ("mul.hi_sqr_row", 300),
         ("mul.mid_floor", 300),
         ("mul.mid_static_floor", 300),
-        ("mul.bnm1_floor", 300),
+        ("mul_floors.bnm1_floor", 300),
         ("div.knuth", 300),
         ("div.bz", 300),
         ("div.static_div_karatsuba_ntt_nr_bz", 600),
@@ -2787,9 +3203,7 @@ pub(super) mod random {
         ("ln.dyn_chunk_min_bits", 64),
         ("ln.static_chunk_min_bits", 64),
         ("ln.dyn_chunk_par_work", 4096),
-        ("ln.dyn_agm_limbs", 64),
         ("ln.static_agm_limbs", 64),
-        ("ln.dyn_agm_par_until", 4096),
     ];
     const DEFAULT_CAP: u64 = 1024;
 
@@ -2985,6 +3399,12 @@ pub(super) mod random {
                 vec[i] = v;
                 out.push((format!("{p} {what}"), vec));
             }
+        }
+        // Exercise School -> Kara -> Toom3 -> Model transitions inside recursive small squares.
+        if let Some(i) = tuning::index("mul.sqr_small") {
+            let mut vec = default.clone();
+            vec[i] = Value::Table(vec![1, 0, 12, 1, 24, 2, 100, 3]);
+            out.push(("mul.sqr_small multi-tier".to_string(), vec));
         }
         let mut rng = StdRng::seed_from_u64(seed);
         for r in 0..n {

@@ -1,9 +1,9 @@
 use super::{rand_nonzero_vec, to_u128, verify_divmod};
+use crate::tuning::{k, resolved};
 use crate::utils::div::*;
 use crate::utils::mul::mul_dyn;
 use crate::utils::utils::{add_buf, cmp_buf, dec_buf, inc_buf, shl_buf, shr_buf, sub_buf, trim_lz};
-use crate::tuning::{k, resolved};
-use crate::utils::{DynScratch};
+use crate::utils::DynScratch;
 
 fn knuth_div_dyn(n: &[u64], d: &[u64], q: &mut [u64]) {
     if let Some(request) = division_preflight(n, d, q) {
@@ -890,7 +890,12 @@ fn test_public_division_dispatch_split_cutoffs() {
             160,
             13_100,
         ),
-        ("last Knuth leaf width", k::div::bz(), 16 * k::div::bz(), 13_200),
+        (
+            "last Knuth leaf width",
+            k::div::bz(),
+            16 * k::div::bz(),
+            13_200,
+        ),
         (
             "first recursive BZ width",
             k::div::bz() + 1,
@@ -898,7 +903,12 @@ fn test_public_division_dispatch_split_cutoffs() {
             13_210,
         ),
         ("NR fallback below BZ recursion", k::div::bz(), 7, 13_220),
-        ("NR fallback above BZ recursion", k::div::bz() + 1, 7, 13_230),
+        (
+            "NR fallback above BZ recursion",
+            k::div::bz() + 1,
+            7,
+            13_230,
+        ),
     ];
 
     for (name, d_len, q_len, seed) in cases {
@@ -2004,7 +2014,10 @@ fn test_explicit_reciprocal_entry_contract_errors() {
             let mut out = [0u64; 1];
             algorithm(&[3, 3], &mut out);
         }));
-        assert!(result.is_err(), "static reciprocal accepted a divisor past N");
+        assert!(
+            result.is_err(),
+            "static reciprocal accepted a divisor past N"
+        );
     }
 }
 
@@ -2214,7 +2227,15 @@ fn test_nr_quotient_floor_when_estimate_rounds_up() {
     use crate::utils::mul::mul_buf;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(0x4e52_464c_4f4f52);
-    for &(dl, ql) in &[(128usize, 128usize), (200, 200), (256, 256), (400, 400), (512, 512), (1024, 512), (2000, 300)] {
+    for &(dl, ql) in &[
+        (128usize, 128usize),
+        (200, 200),
+        (256, 256),
+        (400, 400),
+        (512, 512),
+        (1024, 512),
+        (2000, 300),
+    ] {
         let qlog = ql + 1;
         let l = qlog - (qlog / 2 + 1);
         for _ in 0..16 {
@@ -2268,11 +2289,25 @@ fn test_nr_rem_scaled_multiple_of_sparse_divisor() {
     use crate::utils::{mul::mul_buf, utils::add_prim};
     use rand::{rngs::StdRng, Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(0x4e52_5245_4d);
-    for &(dl, ql) in &[(136usize, 140usize), (308, 94), (400, 200), (1283, 41), (800, 800)] {
+    for &(dl, ql) in &[
+        (136usize, 140usize),
+        (308, 94),
+        (400, 200),
+        (1283, 41),
+        (800, 800),
+    ] {
         let qlog = ql + 1;
         let l = qlog - (qlog / 2 + 1);
         for t in 0..64u64 {
-            let mut d: Vec<u64> = (0..dl).map(|_| if rng.gen::<u64>() % 8 == 0 { rng.gen() } else { 0 }).collect();
+            let mut d: Vec<u64> = (0..dl)
+                .map(|_| {
+                    if rng.gen::<u64>() % 8 == 0 {
+                        rng.gen()
+                    } else {
+                        0
+                    }
+                })
+                .collect();
             d[dl - 1] |= 1 << 63;
             let mut q: Vec<u64> = (0..ql).map(|_| rng.gen()).collect();
             q[ql - 1] |= 1;
@@ -2291,7 +2326,10 @@ fn test_nr_rem_scaled_multiple_of_sparse_divisor() {
             div_rem_prepared_dyn(&mut r, &d, &mut got, req, DivAlg::NR);
             assert_eq!(&got[..ql], &q[..], "forced NR q {dl}x{ql} t={t}");
             assert_eq!(r[0], delta, "forced NR r {dl}x{ql} t={t}");
-            assert!(r[1..].iter().all(|&x| x == 0), "forced NR r {dl}x{ql} t={t}");
+            assert!(
+                r[1..].iter().all(|&x| x == 0),
+                "forced NR r {dl}x{ql} t={t}"
+            );
             let (mut got, mut r) = (vec![0u64; qlen], n.clone());
             div_rem_dyn(&mut r, &d, &mut got);
             assert_eq!(&got[..ql], &q[..], "div_rem_dyn q {dl}x{ql} t={t}");
@@ -2311,15 +2349,39 @@ fn test_nr_rem_scaled_multiple_of_sparse_divisor() {
 fn test_div_2_1_short_quotients() {
     use crate::utils::mul::mul_buf;
     let leaf = k::div::bz();
-    for d_len in [leaf + 1, leaf + 2, 2 * leaf + 1, 4 * leaf + 3, 601.max(leaf + 5)] {
+    for d_len in [
+        leaf + 1,
+        leaf + 2,
+        2 * leaf + 1,
+        4 * leaf + 3,
+        601.max(leaf + 5),
+    ] {
         let mut d = rand_nonzero_vec(d_len, 71_000 + d_len as u64);
         d[d_len - 1] |= 1 << 63;
         let half = d_len / 2;
-        for top in [0, 1, 2, half / 2, half - 1, half, half + 1, d_len - 1, d_len] {
+        for top in [
+            0,
+            1,
+            2,
+            half / 2,
+            half - 1,
+            half,
+            half + 1,
+            d_len - 1,
+            d_len,
+        ] {
             for small_rem in [false, true] {
                 // n = q0 d + r0 with q0 of `top` limbs and r0 < d: built by schoolbook.
-                let q0: Vec<u64> = if top == 0 { Vec::new() } else { rand_nonzero_vec(top, 72_000 + (d_len * 31 + top) as u64) };
-                let mut r0 = if small_rem { vec![0u64; d_len] } else { rand_nonzero_vec(d_len, 73_000 + (d_len * 17 + top) as u64) };
+                let q0: Vec<u64> = if top == 0 {
+                    Vec::new()
+                } else {
+                    rand_nonzero_vec(top, 72_000 + (d_len * 31 + top) as u64)
+                };
+                let mut r0 = if small_rem {
+                    vec![0u64; d_len]
+                } else {
+                    rand_nonzero_vec(d_len, 73_000 + (d_len * 17 + top) as u64)
+                };
                 if small_rem {
                     r0[0] = 5;
                 } else {
@@ -2336,9 +2398,20 @@ fn test_div_2_1_short_quotients() {
                     mul_dyn(a, b, o);
                 };
                 div_2_1(&mut n, &d, &mut q, &mut scratch, &mut mul);
-                assert_eq!(&q[..top], &q0[..], "quotient, d {d_len} top {top} small_rem {small_rem}");
-                assert!(q[top..].iter().all(|&x| x == 0), "zero upper quotient, d {d_len} top {top}");
-                assert_eq!(&n[..d_len], &r0[..], "remainder, d {d_len} top {top} small_rem {small_rem}");
+                assert_eq!(
+                    &q[..top],
+                    &q0[..],
+                    "quotient, d {d_len} top {top} small_rem {small_rem}"
+                );
+                assert!(
+                    q[top..].iter().all(|&x| x == 0),
+                    "zero upper quotient, d {d_len} top {top}"
+                );
+                assert_eq!(
+                    &n[..d_len],
+                    &r0[..],
+                    "remainder, d {d_len} top {top} small_rem {small_rem}"
+                );
             }
         }
     }
@@ -2349,7 +2422,11 @@ fn test_div_2_1_short_quotients() {
 #[test]
 fn test_bz_top_pick_network() {
     use crate::utils::net::{octave, plog2};
-    const LEN: usize = crate::utils::net::len(8, 24, 4);
+    const LEN: usize = crate::utils::net::len(
+        crate::tuning::schema::BZ_TOP_NET.0 as usize,
+        crate::tuning::schema::BZ_TOP_NET.1 as usize,
+        crate::tuning::schema::BZ_TOP_NET.2 as usize,
+    );
     let make_net = |prefer: [f32; 2]| -> &'static [f32] {
         let mut w = vec![0f32; LEN];
         w[LEN - 4..LEN - 2].copy_from_slice(&prefer);
@@ -2367,20 +2444,11 @@ fn test_bz_top_pick_network() {
     });
     assert_eq!(
         x,
-        [
-            plog2(300),
-            plog2(120),
-            120.0 / 300.0,
-            2.0,
-            plog2(100),
-            octave(300),
-            crate::utils::fft_product_allowed(150, 150) as u8 as f32,
-            0.0,
-        ]
+        [plog2(300), plog2(120), 120.0 / 300.0, 2.0, octave(300), 0.0,]
     );
     // Above calm threshold, threads closure IS queried.
     let x_big = bz_top_net_inputs(4000, 1200, &kn_with(make_net([0.0, 0.0])), || 8);
-    assert_eq!(x_big[7], plog2(8));
+    assert_eq!(x_big[5], plog2(8));
 
     // Forced padded: pads past bz_leaf, never at or below bz_leaf or when top == 0.
     let always_pad = kn_with(make_net([0.0, 5.0]));
@@ -2401,8 +2469,8 @@ fn test_bz_top_pick_network() {
     assert!(bz_top_pick_at(2000, 1200, &def, || 1));
 }
 
-// A small division reads a measured table in place of the network (`div.dyn_small`,
-// `div.dyn_rem_small`, change points over (d, q)): a lookup at a table made by hand, a pick that
+// A small division reads a measured table in place of the network (`div_small.dyn_small`,
+// `div_small.dyn_rem_small`, change points over (d, q)): a lookup at a table made by hand, a pick that
 // can't take the shape handed on to the network, and the default tables, which keep Knuth at
 // narrow divisors as the guards before them did.
 #[test]
@@ -2412,29 +2480,73 @@ fn test_dyn_div_small_table() {
     // Divisors of 8 to 39 limbs: Knuth for quotients to 19 limbs, NR to 99, the network from
     // 100. From 40: BZ, which a divisor under the leaf can't take. From 60: the network.
     let t: &'static [u32] = Box::leak(Box::new([8, 2, 0, 8, 20, 2, 8, 100, 3, 40, 2, 1, 60, 1, 3]));
-    let table = Table2 { t, rows: Box::leak(row_index(t).into_boxed_slice()) };
+    let table = Table2 {
+        t,
+        rows: Box::leak(row_index(t).into_boxed_slice()),
+    };
     let leaf = 99;
     assert_eq!(dyn_div_small(&table, 5, 8, leaf), Some(DivAlg::Knuth));
     assert_eq!(dyn_div_small(&table, 19, 39, leaf), Some(DivAlg::Knuth));
     assert_eq!(dyn_div_small(&table, 20, 8, leaf), Some(DivAlg::NR));
     assert_eq!(dyn_div_small(&table, 99, 30, leaf), Some(DivAlg::NR));
-    assert_eq!(dyn_div_small(&table, 100, 8, leaf), None, "past the row's extent");
-    assert_eq!(dyn_div_small(&table, 30, 45, leaf), None, "BZ under its leaf is handed on");
+    assert_eq!(
+        dyn_div_small(&table, 100, 8, leaf),
+        None,
+        "past the row's extent"
+    );
+    assert_eq!(
+        dyn_div_small(&table, 30, 45, leaf),
+        None,
+        "BZ under its leaf is handed on"
+    );
     assert_eq!(dyn_div_small(&table, 30, 45, 40), Some(DivAlg::BZ));
     assert_eq!(dyn_div_small(&table, 30, 70, leaf), None);
-    assert_eq!(dyn_div_small(&table, 30, 5000, leaf), None, "a divisor past the last row reads it");
-    assert_eq!(dyn_div_small(&table, 9, 3, leaf), Some(DivAlg::Knuth), "below the first row: its first pick");
+    assert_eq!(
+        dyn_div_small(&table, 30, 5000, leaf),
+        None,
+        "a divisor past the last row reads it"
+    );
+    assert_eq!(
+        dyn_div_small(&table, 9, 3, leaf),
+        Some(DivAlg::Knuth),
+        "below the first row: its first pick"
+    );
     // What can take a shape: NR from a quotient of 8 limbs, BZ past its leaf, Knuth always.
-    assert!(dyn_div_can(DivAlg::Knuth, 1, 1, leaf) && !dyn_div_can(DivAlg::NR, 7, 50, leaf) && dyn_div_can(DivAlg::NR, 8, 50, leaf));
-    assert!(!dyn_div_can(DivAlg::BZ, 50, 99, leaf) && dyn_div_can(DivAlg::BZ, 50, 100, leaf) && !dyn_div_can(DivAlg::BZ, 1, 100, leaf));
-    assert!(!dyn_div_has_choice(7, 99, leaf) && dyn_div_has_choice(8, 4, leaf) && dyn_div_has_choice(2, 100, leaf) && !dyn_div_has_choice(1, 5000, leaf));
+    assert!(
+        dyn_div_can(DivAlg::Knuth, 1, 1, leaf)
+            && !dyn_div_can(DivAlg::NR, 7, 50, leaf)
+            && dyn_div_can(DivAlg::NR, 8, 50, leaf)
+    );
+    assert!(
+        !dyn_div_can(DivAlg::BZ, 50, 99, leaf)
+            && dyn_div_can(DivAlg::BZ, 50, 100, leaf)
+            && !dyn_div_can(DivAlg::BZ, 1, 100, leaf)
+    );
+    assert!(
+        !dyn_div_has_choice(7, 99, leaf)
+            && dyn_div_has_choice(8, 4, leaf)
+            && dyn_div_has_choice(2, 100, leaf)
+            && !dyn_div_has_choice(1, 5000, leaf)
+    );
     // The defaults: Knuth at divisors to 32 limbs (64 with the remainder), the network past.
     use crate::tuning::schema_types::DefaultValue;
-    for (path, guard) in [("div.dyn_small", 32usize), ("div.dyn_rem_small", 64)] {
-        let DefaultValue::Table(t) = crate::tuning::knob(path).unwrap().default else { panic!("{path} is a table") };
-        let table = Table2 { t, rows: Box::leak(row_index(t).into_boxed_slice()) };
+    for (path, guard) in [
+        ("div_small.dyn_small", 32usize),
+        ("div_small.dyn_rem_small", 64),
+    ] {
+        let DefaultValue::Table(t) = crate::tuning::knob(path).unwrap().default else {
+            panic!("{path} is a table")
+        };
+        let table = Table2 {
+            t,
+            rows: Box::leak(row_index(t).into_boxed_slice()),
+        };
         for q in [8usize, 100, 20000] {
-            assert_eq!(dyn_div_small(&table, q, guard, leaf), Some(DivAlg::Knuth), "{path}");
+            assert_eq!(
+                dyn_div_small(&table, q, guard, leaf),
+                Some(DivAlg::Knuth),
+                "{path}"
+            );
             assert_eq!(dyn_div_small(&table, q, guard + 1, leaf), None, "{path}");
         }
     }
@@ -2445,23 +2557,65 @@ fn test_dyn_div_small_table() {
 #[test]
 fn test_dyn_div_pick_network() {
     use crate::utils::net::{octave, plog2};
-    const LEN: usize = crate::utils::net::len(12, 32, 4);
+    const IN: usize = crate::tuning::schema::DIV_NET.0 as usize;
+    const HIDDEN: usize = crate::tuning::schema::DIV_NET.1 as usize;
+    const OUT: usize = crate::tuning::schema::DIV_NET.2 as usize;
+    const LEN: usize = crate::utils::net::len(IN, HIDDEN, OUT);
     let net = |set: &dyn Fn(&mut [f32])| -> &'static [f32] {
         let mut w = vec![0f32; LEN];
         set(&mut w);
         Box::leak(w.into_boxed_slice())
     };
-    let kn = |net: &'static [f32]| DivKnobs { net, bz_leaf: 100, mid_floor: 109, partial_mul: 312 };
+    let kn = |net: &'static [f32]| DivKnobs {
+        net,
+        bz_leaf: 100,
+        mid_floor: 109,
+        partial_mul: 312,
+        fft_calm: 16_384,
+        ntt_calm: 16_384,
+    };
     // q 700 over d 300: 2 whole 2/1 blocks and a top block of 100 limbs, two levels to the leaf
-    // (300, 150, 75); NR's reciprocal to h + 2 = 353 limbs.
-    let x = div_net_inputs(700, 300, true, &kn(net(&|_| {})));
+    // (300, 150, 75); NR's reciprocal to h + 2 = 353 limbs. Small division never wakes rayon!
+    let x = div_net_inputs(700, 300, true, &kn(net(&|_| {})), || {
+        panic!("small division must not query pool width")
+    });
     let p = plog2(353);
-    let want = [plog2(700), plog2(300), plog2(999), plog2(700) - plog2(300), 1.0, plog2(3), 100.0 / 300.0, 2.0, p - plog2(109), p - plog2(312), octave(700), octave(300)];
+    let want = [
+        plog2(700),
+        plog2(300),
+        plog2(999),
+        plog2(700) - plog2(300),
+        1.0,
+        plog2(3),
+        100.0 / 300.0,
+        2.0,
+        p - plog2(109),
+        p - plog2(312),
+        octave(700),
+        octave(300),
+        0.0,
+    ];
     assert_eq!(x, want);
-    assert_eq!(div_net_inputs(8, 50, false, &kn(net(&|_| {})))[5..8], [0.0, 8.0 / 50.0, 0.0], "no whole block (a top block of 8 limbs), at the leaf");
+    assert_eq!(
+        div_net_inputs(8, 50, false, &kn(net(&|_| {})), || 1)[5..8],
+        [0.0, 8.0 / 50.0, 0.0],
+        "no whole block (a top block of 8 limbs), at the leaf"
+    );
+    // Large division past calm thresholds DOES query pool width and populates log2_threads.
+    let x_pool = div_net_inputs(8000, 4000, false, &kn(net(&|_| {})), || 8);
+    assert_eq!(x_pool[IN - 1], plog2(8));
     // The last layer's biases alone: NR over BZ over Knuth, each where it can take the shape.
-    let order = kn(net(&|w| w[LEN - 4..LEN - 1].copy_from_slice(&[0.0, 1.0, 2.0])));
-    for (q, d) in [(8, 4), (3000, 200), (200, 3000), (7, 101), (2, 5000), (7, 99)] {
+    let order = kn(net(&|w| {
+        w[LEN - 4..LEN - 1].copy_from_slice(&[0.0, 1.0, 2.0])
+    }));
+    for (q, d) in [
+        (8, 4),
+        (3000, 200),
+        (200, 3000),
+        (7, 101),
+        (2, 5000),
+        (7, 99),
+    ] {
         let want = if dyn_div_can(DivAlg::NR, q, d, 100) {
             DivAlg::NR
         } else if dyn_div_can(DivAlg::BZ, q, d, 100) {
@@ -2470,17 +2624,25 @@ fn test_dyn_div_pick_network() {
             DivAlg::Knuth
         };
         for rem in [false, true] {
-            assert_eq!(dyn_div_pick_at(q, d, rem, &order), want, "q {q} d {d} rem {rem}");
+            assert_eq!(
+                dyn_div_pick_at(q, d, rem, &order, || 1),
+                want,
+                "q {q} d {d} rem {rem}"
+            );
         }
     }
-    assert_eq!(dyn_div_pick_at(7, 101, false, &order), DivAlg::BZ);
+    assert_eq!(dyn_div_pick_at(7, 101, false, &order, || 1), DivAlg::BZ);
     // A network that reads the remainder: a hidden unit of it, and NR's logit of that unit.
     let rem_nr = kn(net(&|w| {
-        w[4 * 32] = 1.0;
-        w[12 * 32 + 32 + 2] = 5.0;
+        w[4 * HIDDEN] = 1.0;
+        w[IN * HIDDEN + HIDDEN + 2] = 5.0;
     }));
-    assert_eq!(dyn_div_pick_at(500, 400, true, &rem_nr), DivAlg::NR);
-    assert_eq!(dyn_div_pick_at(500, 400, false, &rem_nr), DivAlg::Knuth, "logits that tie: the first allowed");
+    assert_eq!(dyn_div_pick_at(500, 400, true, &rem_nr, || 1), DivAlg::NR);
+    assert_eq!(
+        dyn_div_pick_at(500, 400, false, &rem_nr, || 1),
+        DivAlg::Knuth,
+        "logits that tie: the first allowed"
+    );
 }
 
 // The live dispatcher: Knuth where nothing else can run, the table's algorithm where it names
@@ -2489,10 +2651,16 @@ fn test_dyn_div_pick_network() {
 #[test]
 fn test_dyn_div_table_and_entries() {
     let leaf = k::div::bz();
-    for (rem, table) in [(false, k::div::dyn_small()), (true, k::div::dyn_rem_small())] {
+    for (rem, table) in [
+        (false, k::div_small::dyn_small()),
+        (true, k::div_small::dyn_rem_small()),
+    ] {
         for d_len in [1usize, 2, 20, 33, 40, 70, 110] {
             for q_len in [1usize, 7, 8, 40, 300] {
-                let (n, d) = (rand_nonzero_vec(q_len + d_len, 61_000 + (q_len * 7 + d_len) as u64), rand_nonzero_vec(d_len, 62_000 + d_len as u64));
+                let (n, d) = (
+                    rand_nonzero_vec(q_len + d_len, 61_000 + (q_len * 7 + d_len) as u64),
+                    rand_nonzero_vec(d_len, 62_000 + d_len as u64),
+                );
                 let mut q = vec![0u64; q_len];
                 let r = division_preflight(&n, &d, &mut q).expect("a nonempty request");
                 let alg = dyn_div_alg(&r, rem);
@@ -2501,14 +2669,32 @@ fn test_dyn_div_table_and_entries() {
                 } else if let Some(want) = dyn_div_small(table, q_len + 1, d_len, leaf) {
                     assert_eq!(alg, want, "d {d_len} q {q_len} rem {rem}");
                 } else {
-                    assert_eq!(alg, dyn_div_pick_at(q_len + 1, d_len, rem, &DivKnobs::read()), "d {d_len} q {q_len} rem {rem}");
+                    assert_eq!(
+                        alg,
+                        dyn_div_pick_at(
+                            q_len + 1,
+                            d_len,
+                            rem,
+                            &DivKnobs::read(),
+                            crate::utils::pool_width
+                        ),
+                        "d {d_len} q {q_len} rem {rem}"
+                    );
                 }
                 // Whatever it picks, the entry agrees with forced Knuth.
                 let (mut want_q, mut want_n) = (vec![0u64; q_len], n.clone());
                 let want_top = div_rem_prepared_dyn(&mut want_n, &d, &mut want_q, r, DivAlg::Knuth);
                 let mut got_n = n.clone();
-                let top = if rem { div_rem_dyn(&mut got_n, &d, &mut q) } else { div_dyn(&n, &d, &mut q) };
-                assert_eq!((top, &q), (want_top, &want_q), "d {d_len} q {q_len} rem {rem}");
+                let top = if rem {
+                    div_rem_dyn(&mut got_n, &d, &mut q)
+                } else {
+                    div_dyn(&n, &d, &mut q)
+                };
+                assert_eq!(
+                    (top, &q),
+                    (want_top, &want_q),
+                    "d {d_len} q {q_len} rem {rem}"
+                );
                 if rem {
                     assert_eq!(got_n, want_n, "remainder, d {d_len} q {q_len}");
                 }
@@ -2526,7 +2712,10 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
     for _ in 0..3 {
         let dl = rng.gen_range(1..=300);
         let nl = dl + rng.gen_range(0..=300);
-        let (n, d) = (rand_nonzero_vec(nl, rng.gen()), rand_nonzero_vec(dl, rng.gen()));
+        let (n, d) = (
+            rand_nonzero_vec(nl, rng.gen()),
+            rand_nonzero_vec(dl, rng.gen()),
+        );
         let m = nl - dl;
         let what = format!("{nl}/{dl}");
         let mut q = vec![0; m + 1];
@@ -2545,10 +2734,18 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
             let kk = rng.gen_range(1..m);
             let mut hq = vec![0; kk];
             let of = hi_div_dyn(&n, &d, &mut hq);
-            assert_eq!((&hq[..], of), (&q[m - kk..m], q[m]), "hi_div_dyn {kk} limbs at {what}");
+            assert_eq!(
+                (&hq[..], of),
+                (&q[m - kk..m], q[m]),
+                "hi_div_dyn {kk} limbs at {what}"
+            );
             hq.fill(0);
             let of = hi_div_static::<1024>(&n, &d, &mut hq);
-            assert_eq!((&hq[..], of), (&q[m - kk..m], q[m]), "hi_div_static {kk} limbs at {what}");
+            assert_eq!(
+                (&hq[..], of),
+                (&q[m - kk..m], q[m]),
+                "hi_div_static {kk} limbs at {what}"
+            );
         }
     }
     let (dl, rl) = (rng.gen_range(1..=200), rng.gen_range(1..=300));

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 const R: usize = RECT_LADDER.len();
-const F: usize = Shape::INPUTS.len();
+const F: usize = Shape::RECT_INPUTS.len();
 // The thorough range's frames (the series' network's).
 const TOP: f64 = 4096.0;
 // A frame of this many limbs may run its products on the pool: the shape is timed on one thread
@@ -39,9 +39,14 @@ struct Cands {
 
 impl Visit for Cands {
     fn series<C: Series + 'static>(&mut self, id: Id, name: String, ctx: C, w: usize) {
-        let Some((zeros, len, (a, b))) = framed(&ctx, w) else { return };
+        let Some((zeros, len, (a, b))) = framed(&ctx, w) else {
+            return;
+        };
         let node = ctx.dyn_ctx();
-        if !(<C::Dyn as SeriesNode>::RECT && <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros).rect) || !self.seen.insert(name.clone()) {
+        if !(<C::Dyn as SeriesNode>::RECT
+            && <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros).rect)
+            || !self.seen.insert(name.clone())
+        {
             return;
         }
         let shape = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
@@ -49,7 +54,7 @@ impl Visit for Cands {
         self.list.push(Cand {
             id,
             name,
-            x: shape.inputs(1).to_vec(),
+            x: shape.inputs(1)[3..].to_vec(),
             can: (0..R).map(|i| i < n).collect(),
             size: w as f64,
             inside: w as f64 <= self.reach.0 && w as u64 * (b - a) <= self.reach.1,
@@ -65,7 +70,13 @@ impl Visit for Look {
     fn series<C: Series + 'static>(&mut self, _: Id, _: String, ctx: C, w: usize) {
         let (zeros, len, (a, b)) = framed(&ctx, w).expect("a candidate has a frame");
         let shape = <C::Dyn as SeriesNode>::shape(&ctx.dyn_ctx(), a, b, len, zeros);
-        *self = Look(b - a, shape.rect_rung_at(crate::tuning::k::rect_len::net(), rayon::current_num_threads()));
+        *self = Look(
+            b - a,
+            shape.rect_rung_at(
+                crate::tuning::k::rect_len::net(),
+                rayon::current_num_threads(),
+            ),
+        );
     }
 }
 
@@ -82,7 +93,14 @@ impl Visit for Build<'_> {
         for &m in self.ms {
             let (ctx, mut out) = (ctx.clone(), vec![0u64; len]);
             self.probes.push(Probe::new("rect", move || {
-                black_box(<C::Dyn as SeriesNode>::rect(&ctx.dyn_ctx(), a, b, zeros, &mut out, Some(m)));
+                black_box(<C::Dyn as SeriesNode>::rect(
+                    &ctx.dyn_ctx(),
+                    a,
+                    b,
+                    zeros,
+                    &mut out,
+                    Some(m),
+                ));
             }));
         }
     }
@@ -90,7 +108,15 @@ impl Visit for Build<'_> {
 
 fn probes(id: Id, ms: &[usize]) -> Vec<Probe<'static>> {
     let mut probes = Vec::new();
-    walk(0, 0, Some(id), &mut Build { ms, probes: &mut probes });
+    walk(
+        0,
+        0,
+        Some(id),
+        &mut Build {
+            ms,
+            probes: &mut probes,
+        },
+    );
     probes
 }
 
@@ -115,7 +141,9 @@ fn walk_rungs(id: Id, terms: u64, start: usize, n: usize) -> [f64; R] {
             over = if ns[i] > BAND * best { over + 1 } else { 0 };
         }
     }
-    let first = (0..n).find(|&i| ns[i].is_finite()).expect("the start is read");
+    let first = (0..n)
+        .find(|&i| ns[i].is_finite())
+        .expect("the start is read");
     for i in 0..n {
         if ns[i].is_nan() {
             ns[i] = ns[if i < first { first } else { i - 1 }];
@@ -133,8 +161,10 @@ impl Stack for RectStack {
     const TAG: &'static str = "rect block length network";
     const DUMP: &'static str = "rect_len";
     // Rect at each rung of RECT_LADDER: the dump's columns.
-    const WAYS: &'static [&'static str] =
-        &["m1", "m2", "m3", "m4", "m6", "m8", "m11", "m16", "m23", "m32", "m45", "m64", "m91", "m128", "m181", "m256", "m362", "m512", "m724", "m1024"];
+    const WAYS: &'static [&'static str] = &[
+        "m1", "m2", "m3", "m4", "m6", "m8", "m11", "m16", "m23", "m32", "m45", "m64", "m91",
+        "m128", "m181", "m256", "m362", "m512", "m724", "m1024",
+    ];
     // Neighbouring rungs are near ties by nature: the stop does not count them as a split.
     const NEAR: usize = 1;
     const LIVE: &'static str = "the live network's lengths";
@@ -142,26 +172,43 @@ impl Stack for RectStack {
     const SPAN: (f64, f64) = (4.0, TOP);
     const SHAPES: &'static str = "synthetic series rect can sum";
     const OUTPUTS: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
+    // Per 2026-12-01 ruling (docs/nn_dispatch.md): shape-only 20-rung classifier keeps time-weighted
+    // loss under 1.0% while unseen mean plateaus around 1.1%-1.4% due to per-rung fill steps.
+    const ACCEPT_MEAN: f64 = 0.015;
     const THREADS: Option<usize> = Some(F - 1);
 
     fn inputs() -> &'static [&'static str] {
-        &Shape::INPUTS
+        &Shape::RECT_INPUTS
     }
 
     fn groups() -> &'static [(&'static str, usize)] {
-        &Shape::INPUT_GROUPS
+        &Shape::RECT_INPUT_GROUPS
     }
 
     fn reach(level: Level) -> (String, f64) {
         let (frames, work) = range(level);
-        (format!("frames to {frames} limbs, a probe's work to 2^{}", work.ilog2()), frames)
+        (
+            format!(
+                "frames to {frames} limbs, a probe's work to 2^{}",
+                work.ilog2()
+            ),
+            frames,
+        )
     }
 
     // The series' network's shapes (the same names, so one stack's collection names the other's)
     // that rect can sum.
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<Id>> {
-        let (from, per) = if unseen { (UNSEEN, PER_UNIT / 6) } else { (0, PER_UNIT) };
-        let mut c = Cands { reach: range(level), list: Vec::new(), seen: HashSet::new() };
+        let (from, per) = if unseen {
+            (UNSEEN, PER_UNIT / 6)
+        } else {
+            (0, PER_UNIT)
+        };
+        let mut c = Cands {
+            reach: range(level),
+            list: Vec::new(),
+            seen: HashSet::new(),
+        };
         walk(from, per, None, &mut c);
         c.list
     }
@@ -170,14 +217,26 @@ impl Stack for RectStack {
     // and those within `BAND` of the fastest through `time_fit`. Nothing is the entry's: a rung's
     // time is rect forced there.
     fn time_here(&self, level: Level, shapes: &[(Id, Vec<bool>)], _: bool) -> Vec<Run> {
-        let (mut runs, mut bands) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let (mut runs, mut bands) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         for (id, can) in shapes {
             let mut look = Look(0, 0);
             walk(0, 0, Some(*id), &mut look);
             let n = can.iter().filter(|&&c| c).count();
             let ns = walk_rungs(*id, look.0, look.1.min(n - 1), n);
-            let best = ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
-            bands.push((look.0, (0..n).filter(|&i| ns[i] <= BAND * best).collect::<Vec<usize>>()));
+            let best = ns
+                .iter()
+                .copied()
+                .filter(|t| t.is_finite())
+                .fold(f64::INFINITY, f64::min);
+            bands.push((
+                look.0,
+                (0..n)
+                    .filter(|&i| ns[i] <= BAND * best)
+                    .collect::<Vec<usize>>(),
+            ));
             let mut run = Run::new(R);
             run.live = look.1;
             for i in 0..n {
@@ -196,7 +255,8 @@ impl Stack for RectStack {
         let mut at = 0;
         for (run, (_, band)) in runs.iter_mut().zip(&bands) {
             for &i in band {
-                (run.ns[i], run.pass[0][i], run.pass[1][i]) = (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
+                (run.ns[i], run.pass[0][i], run.pass[1][i]) =
+                    (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
                 at += 1;
             }
         }
@@ -218,7 +278,15 @@ impl Stack for RectStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("rect_len", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "rect_len",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("rect's block length network: {e}"),
     }
     out

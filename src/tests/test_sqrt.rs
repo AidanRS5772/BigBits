@@ -1,4 +1,5 @@
 use super::{mul_ref, rand_vec};
+use crate::tuning::{k, resolved};
 use crate::utils::sqrt::{
     binom_sqrt, sqrt_approx_dyn, sqrt_approx_dyn_at, sqrt_approx_static, sqrt_dyn, sqrt_dyn_at,
     sqrt_only_dyn, sqrt_only_dyn_at, sqrt_only_static, sqrt_static, zimmerman_sqrt_approx_dyn,
@@ -6,7 +7,6 @@ use crate::utils::sqrt::{
     zimmerman_sqrt_only_static, zimmerman_sqrt_static,
 };
 use crate::utils::utils::{add_buf, cmp_buf, dec_buf, eq_buf, inc_buf, sub_buf};
-use crate::tuning::{k, resolved};
 #[cfg(feature = "tune")]
 use rand::{rngs::StdRng, Rng};
 
@@ -449,6 +449,8 @@ fn test_sqrt_only_square_boundaries_and_saturation() {
 
 #[test]
 fn test_sqrt_only_correction_and_one_unit_overestimate() {
+    use crate::utils::sqrt::{sqrt_alg, SqrtAlg};
+    let (mut zimm_dyn_seen, mut zimm_static_seen) = (false, false);
     for root_len in [17, 18, 33, 34, 65] {
         let lo = (root_len - 1) / 2;
         let mut candidate = vec![0; root_len];
@@ -468,17 +470,31 @@ fn test_sqrt_only_correction_and_one_unit_overestimate() {
         assert_eq!(root, expected);
         sqrt_only_static::<256>(&mut x.clone(), &mut root);
         assert_eq!(root, expected);
-        // The uncorrected outer stage must actually return the candidate,
-        // including when the exact correction borrows across many limbs.
+        // Past the binomial approx cutoff, the uncorrected outer Zimmermann stage must return the
+        // 1-unit overestimate `candidate`, including when exact correction borrows across many
+        // limbs; below it, binomial returns the exact root `expected`.
+        let dyn_want = if sqrt_alg(root_len, k::sqrt::dyn_approx()) == SqrtAlg::Zimmermann {
+            zimm_dyn_seen = true;
+            &candidate
+        } else {
+            &expected
+        };
+        let static_want = if sqrt_alg(root_len, k::sqrt::static_approx()) == SqrtAlg::Zimmermann {
+            zimm_static_seen = true;
+            &candidate
+        } else {
+            &expected
+        };
         zimmerman_sqrt_approx_dyn(&mut x.clone(), &mut root);
-        assert_eq!(root, candidate);
+        assert_eq!(&root, dyn_want);
         zimmerman_sqrt_approx_static::<256>(&mut x.clone(), &mut root);
-        assert_eq!(root, candidate);
+        assert_eq!(&root, static_want);
         sqrt_approx_dyn(&mut x.clone(), &mut root);
-        assert_eq!(root, candidate);
+        assert_eq!(&root, dyn_want);
         sqrt_approx_static::<256>(&mut x.clone(), &mut root);
-        assert_eq!(root, candidate);
+        assert_eq!(&root, static_want);
     }
+    assert!(zimm_dyn_seen && zimm_static_seen);
 }
 
 #[test]
@@ -621,7 +637,9 @@ fn assert_one_limb_roots<const N: usize>() {
         let big_x = (x as u128) << 64;
         let want = big_x.isqrt();
         assert!(want * want <= big_x);
-        assert!((want + 1).checked_mul(want + 1).map_or(true, |sq| sq > big_x));
+        assert!((want + 1)
+            .checked_mul(want + 1)
+            .map_or(true, |sq| sq > big_x));
         for (name, entry, approximate) in entries {
             let mut root = [u64::MAX];
             entry(&mut [x], &mut root);

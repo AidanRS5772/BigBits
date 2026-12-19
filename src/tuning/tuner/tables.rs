@@ -44,7 +44,10 @@ pub struct Timed {
 
 impl Timed {
     pub fn best(&self) -> Option<f64> {
-        self.ns.iter().map(|x| x.1).min_by(|a, b| a.partial_cmp(b).unwrap())
+        self.ns
+            .iter()
+            .map(|x| x.1)
+            .min_by(|a, b| a.partial_cmp(b).unwrap())
     }
 
     // Its time under `pick` over its fastest algorithm's. A pick that can't run it leaves the call
@@ -72,7 +75,15 @@ pub struct Cell {
 impl Cell {
     /// An index where one call was timed.
     pub fn one(size: u32, ns: Vec<(u32, f64)>, decide: Option<f64>) -> Cell {
-        Cell { size, of: vec![Timed { ns, decide, note: Vec::new() }], least: 1.0 }
+        Cell {
+            size,
+            of: vec![Timed {
+                ns,
+                decide,
+                note: Vec::new(),
+            }],
+            least: 1.0,
+        }
     }
 
     /// Whether nothing was timed at the index.
@@ -107,15 +118,25 @@ impl Cell {
 
     /// The algorithm that costs least at the index, and its cost.
     pub fn fastest(&self) -> Option<(u32, f64)> {
-        let mut picks: Vec<u32> = self.of.iter().flat_map(|t| t.ns.iter().map(|x| x.0)).collect();
+        let mut picks: Vec<u32> = self
+            .of
+            .iter()
+            .flat_map(|t| t.ns.iter().map(|x| x.0))
+            .collect();
         picks.sort_unstable();
         picks.dedup();
-        picks.into_iter().filter_map(|p| Some((p, self.cost(p)?))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        picks
+            .into_iter()
+            .filter_map(|p| Some((p, self.cost(p)?)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
     }
 
     /// The decision's share of the shortest call the index stands for: the largest among its calls.
     pub fn share(&self) -> Option<f64> {
-        self.of.iter().filter_map(|t| Some(t.decide? / (t.best()? * self.least))).max_by(|a, b| a.partial_cmp(b).unwrap())
+        self.of
+            .iter()
+            .filter_map(|t| Some(t.decide? / (t.best()? * self.least)))
+            .max_by(|a, b| a.partial_cmp(b).unwrap())
     }
 
     /// Whether the index is the equations': the decision within `share` of every call timed there.
@@ -131,6 +152,20 @@ impl Cell {
 /// within the share, or where nothing was timed; and reading the equations is itself a pick, at
 /// its own cost (`Cell::read`), where no one algorithm serves the calls an index stands for.
 pub fn row(cells: &[Cell], equations: Option<u32>, eps: f64, share: f64) -> Vec<(u32, u32)> {
+    row_from(cells, equations, eps, share, 0)
+}
+
+/// [`row`] with a lower bound `min_end` on the size at which a row may close to `equations`.
+/// Cells below `min_end` with `c.past(share)` emit `equations` without terminating the row, so a
+/// faster algorithm that activates at `min_end` (such as NR at `q = 8` for quotient-only division)
+/// still enters the table when its decision share rises back above `share`.
+pub fn row_from(
+    cells: &[Cell],
+    equations: Option<u32>,
+    eps: f64,
+    share: f64,
+    min_end: u32,
+) -> Vec<(u32, u32)> {
     let mut line: Vec<(u32, u32)> = Vec::new();
     let mut held: Option<u32> = None;
     // Whether the last entry of `line` is the index the row ends on.
@@ -142,15 +177,29 @@ pub fn row(cells: &[Cell], equations: Option<u32>, eps: f64, share: f64) -> Vec<
             break;
         };
         if let Some(e) = equations.filter(|_| c.past(share)) {
+            if c.size >= min_end {
+                line.push((c.size, e));
+                ended = true;
+                break;
+            }
+            held = Some(e);
             line.push((c.size, e));
-            ended = true;
-            break;
+            ended = false;
+            continue;
         }
         // The equations as a pick: taken where they cost less than any algorithm.
         let read = equations.and_then(|e| Some((e, c.read()?)));
         let (fast, cost) = read.filter(|r| r.1 < cost).unwrap_or((fast, cost));
-        let cost_of = |pick: u32| if Some(pick) == equations { read.map(|r| r.1) } else { c.cost(pick) };
-        let pick = held.filter(|&h| cost_of(h).is_some_and(|t| t <= cost * (1.0 + eps))).unwrap_or(fast);
+        let cost_of = |pick: u32| {
+            if Some(pick) == equations {
+                read.map(|r| r.1)
+            } else {
+                c.cost(pick)
+            }
+        };
+        let pick = held
+            .filter(|&h| cost_of(h).is_some_and(|t| t <= cost * (1.0 + eps)))
+            .unwrap_or(fast);
         held = Some(pick);
         line.push((c.size, pick));
         ended = false;
@@ -192,7 +241,13 @@ pub struct Plan {
 
 impl Default for Plan {
     fn default() -> Self {
-        Plan { harness: false, picks: Vec::new(), decide: false, least: 1.0, note: Vec::new() }
+        Plan {
+            harness: false,
+            picks: Vec::new(),
+            decide: false,
+            least: 1.0,
+            note: Vec::new(),
+        }
     }
 }
 
@@ -201,12 +256,25 @@ pub trait Spec {
     /// The pick that hands an index to the equations; None for a table that decides at every size.
     fn equations(&self) -> Option<u32>;
 
+    /// Least size at which a row may close to `equations`. Default 0 (first cell within `share`
+    /// closes the row). Nonzero when a faster algorithm activates at `min_end` and can push the
+    /// decision share back above `share`.
+    fn min_end(&self) -> u32 {
+        0
+    }
+
     /// The next rows to measure together, each a key and its ascending grid; None when done. A
     /// group's rows don't depend on each other, and every group before it is settled.
     fn group(&mut self) -> Option<Vec<(u32, Vec<u32>)>>;
 
     /// Pushes the probes of one index and returns a plan for each call timed there, in order.
-    fn probes(&self, key: u32, size: u32, pass: usize, probes: &mut Vec<Probe<'static>>) -> Vec<Plan>;
+    fn probes(
+        &self,
+        key: u32,
+        size: u32,
+        pass: usize,
+        probes: &mut Vec<Probe<'static>>,
+    ) -> Vec<Plan>;
 
     /// A group's rows as measured: for the spec to keep, and to make live where later rows need them.
     fn settled(&mut self, rows: Vec<Row>);
@@ -269,7 +337,12 @@ impl Tally {
                 100.0 * self.worst_handed
             )
         };
-        format!("{} indices timed, {} of them the table's{ends}{handed}; passes differ {:.1}%", self.cells, self.kept, 100.0 * self.noise)
+        format!(
+            "{} indices timed, {} of them the table's{ends}{handed}; passes differ {:.1}%",
+            self.cells,
+            self.kept,
+            100.0 * self.noise
+        )
     }
 }
 
@@ -282,26 +355,36 @@ const PER_WAVE: usize = 3;
 pub fn measure<S: Spec>(level: Level, spec: &mut S, eps: f64) -> Tally {
     let share = share();
     let equations = spec.equations();
-    let ends = |c: &Cell| equations.is_some() && (c.past(share) || c.bare());
+    let min_end = spec.min_end();
+    let ends = |c: &Cell| equations.is_some() && ((c.past(share) && c.size >= min_end) || c.bare());
     let mut tally = Tally::default();
     let (mut noise2, mut probes_timed) = (0.0, 0usize);
     while let Some(group) = spec.group() {
         let mut cells: Vec<Vec<Cell>> = vec![Vec::new(); group.len()];
-        let mut open: Vec<usize> = (0..group.len()).filter(|&r| !group[r].1.is_empty()).collect();
+        let mut open: Vec<usize> = (0..group.len())
+            .filter(|&r| !group[r].1.is_empty())
+            .collect();
         while !open.is_empty() {
             // This wave's indices, (row, size).
             let wave: Vec<(usize, u32)> = open
                 .iter()
                 .flat_map(|&r| {
                     let (from, sizes) = (cells[r].len(), &group[r].1);
-                    let to = if equations.is_some() { (from + PER_WAVE).min(sizes.len()) } else { sizes.len() };
+                    let to = if equations.is_some() {
+                        (from + PER_WAVE).min(sizes.len())
+                    } else {
+                        sizes.len()
+                    };
                     sizes[from..to].iter().map(move |&size| (r, size))
                 })
                 .collect();
             let mut plans: Vec<Vec<Plan>> = Vec::new();
             let timed = time_fit(level, |pass| {
                 let mut probes = Vec::new();
-                plans = wave.iter().map(|&(r, size)| spec.probes(group[r].0, size, pass, &mut probes)).collect();
+                plans = wave
+                    .iter()
+                    .map(|&(r, size)| spec.probes(group[r].0, size, pass, &mut probes))
+                    .collect();
                 probes
             });
             noise2 += timed.ns.len() as f64 * timed.noise * timed.noise;
@@ -312,13 +395,26 @@ pub fn measure<S: Spec>(level: Level, spec: &mut S, eps: f64) -> Tally {
                 for plan in plans {
                     let harness = if plan.harness { timed.ns[at] } else { 0.0 };
                     at += plan.harness as usize;
-                    let ns = plan.picks.iter().enumerate().map(|(i, &p)| (p, less_harness(timed.ns[at + i], harness))).collect();
+                    let ns = plan
+                        .picks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| (p, less_harness(timed.ns[at + i], harness)))
+                        .collect();
                     at += plan.picks.len();
                     let decide = plan.decide.then(|| timed.ns[at]);
                     at += plan.decide as usize;
-                    of.push(Timed { ns, decide, note: plan.note.clone() });
+                    of.push(Timed {
+                        ns,
+                        decide,
+                        note: plan.note.clone(),
+                    });
                 }
-                cells[r].push(Cell { size, of, least: plans.first().map_or(1.0, |p| p.least) });
+                cells[r].push(Cell {
+                    size,
+                    of,
+                    least: plans.first().map_or(1.0, |p| p.least),
+                });
             }
             open.retain(|&r| !cells[r].iter().any(ends) && cells[r].len() < group[r].1.len());
         }
@@ -330,38 +426,55 @@ pub fn measure<S: Spec>(level: Level, spec: &mut S, eps: f64) -> Tally {
                 if let Some(end) = cells.iter().position(ends) {
                     cells.truncate(end + 1);
                 }
-                let points = points_of(&cells, sizes, equations, eps, share);
+                let points = points_of(&cells, sizes, equations, eps, share, min_end);
                 tally.cells += cells.len();
-                // The table's own indices handed to the equations as a pick.
+                // The table's own indices handed to the equations as a pick (not cells below
+                // `min_end` that are already within `share`).
                 for c in cells.iter().filter(|c| !ends(c)) {
                     let pick = pick_at(&points, c.size);
-                    if pick.is_some() && pick == equations {
+                    if !c.past(share) && pick.is_some() && pick == equations {
                         tally.handed += 1;
                         tally.worst_handed = tally.worst_handed.max(c.share().unwrap_or(0.0));
                     }
                 }
-                match cells.last().filter(|c| ends(c)) {
-                    Some(last) => {
-                        tally.kept += cells.len() - 1;
-                        tally.ended += 1;
-                        let end = last.share().unwrap_or(0.0);
-                        tally.end_share += end;
-                        tally.worst_end = tally.worst_end.max(end);
-                    }
-                    None => tally.kept += cells.len(),
+                tally.kept += cells
+                    .iter()
+                    .filter(|c| !ends(c) && !(equations.is_some() && c.past(share)))
+                    .count();
+                if let Some(last) = cells.last().filter(|c| ends(c)) {
+                    tally.ended += 1;
+                    let end = last.share().unwrap_or(0.0);
+                    tally.end_share += end;
+                    tally.worst_end = tally.worst_end.max(end);
                 }
-                Row { key: *key, sizes: sizes.clone(), points, cells }
+                Row {
+                    key: *key,
+                    sizes: sizes.clone(),
+                    points,
+                    cells,
+                }
             })
             .collect();
         spec.settled(rows);
     }
-    tally.noise = if probes_timed == 0 { 0.0 } else { (noise2 / probes_timed as f64).sqrt() };
+    tally.noise = if probes_timed == 0 {
+        0.0
+    } else {
+        (noise2 / probes_timed as f64).sqrt()
+    };
     tally
 }
 
 // A row's change points at `share`; where its grid ended inside the table, the equations past it.
-fn points_of(cells: &[Cell], sizes: &[u32], equations: Option<u32>, eps: f64, share: f64) -> Vec<(u32, u32)> {
-    let mut points = row(cells, equations, eps, share);
+fn points_of(
+    cells: &[Cell],
+    sizes: &[u32],
+    equations: Option<u32>,
+    eps: f64,
+    share: f64,
+    min_end: u32,
+) -> Vec<(u32, u32)> {
+    let mut points = row_from(cells, equations, eps, share, min_end);
     if let (Some(e), Some(last)) = (equations, sizes.last()) {
         if points.last().is_none_or(|p| p.1 != e) {
             points.push((last + 1, e));
@@ -372,13 +485,50 @@ fn points_of(cells: &[Cell], sizes: &[u32], equations: Option<u32>, eps: f64, sh
 
 /// The rows as they would be at a larger `share`, from the same cells.
 pub fn rows_at(rows: &[Row], equations: Option<u32>, eps: f64, share: f64) -> Vec<Row> {
-    rows.iter().map(|r| Row { points: points_of(&r.cells, &r.sizes, equations, eps, share), ..r.clone() }).collect()
+    rows_at_from(rows, equations, eps, share, 0)
+}
+
+/// [`rows_at`] with a row-closing lower bound `min_end`.
+pub fn rows_at_from(
+    rows: &[Row],
+    equations: Option<u32>,
+    eps: f64,
+    share: f64,
+    min_end: u32,
+) -> Vec<Row> {
+    rows.iter()
+        .map(|r| Row {
+            points: points_of(&r.cells, &r.sizes, equations, eps, share, min_end),
+            ..r.clone()
+        })
+        .collect()
 }
 
 /// "N at 10%, M at 20%": the table's change points at each of `OTHER_SHARES` above the run's share.
-pub fn sizes_above(rows: &[Row], equations: Option<u32>, eps: f64, same: impl Fn(u32, u32) -> bool) -> String {
-    let size = |at: f64| assemble(&rows_at(rows, equations, eps, at), &same).len() / 3;
-    let v: Vec<String> = OTHER_SHARES.iter().filter(|&&s| s > share() * 1.001).map(|&s| format!("{} at {:.0}%", size(s), 100.0 * s)).collect();
+pub fn sizes_above(
+    rows: &[Row],
+    equations: Option<u32>,
+    eps: f64,
+    same: impl Fn(u32, u32) -> bool,
+) -> String {
+    sizes_above_from(rows, equations, eps, 0, same)
+}
+
+/// [`sizes_above`] with a row-closing lower bound `min_end`.
+pub fn sizes_above_from(
+    rows: &[Row],
+    equations: Option<u32>,
+    eps: f64,
+    min_end: u32,
+    same: impl Fn(u32, u32) -> bool,
+) -> String {
+    let size =
+        |at: f64| assemble(&rows_at_from(rows, equations, eps, at, min_end), &same).len() / 3;
+    let v: Vec<String> = OTHER_SHARES
+        .iter()
+        .filter(|&&s| s > share() * 1.001)
+        .map(|&s| format!("{} at {:.0}%", size(s), 100.0 * s))
+        .collect();
     v.join(", ")
 }
 
@@ -388,7 +538,8 @@ pub fn assemble(rows: &[Row], same: impl Fn(u32, u32) -> bool) -> Vec<u32> {
     let mut t = Vec::new();
     let mut before: Option<&Row> = None;
     for r in rows {
-        if r.points.is_empty() || before.is_some_and(|b| b.points == r.points && same(b.key, r.key)) {
+        if r.points.is_empty() || before.is_some_and(|b| b.points == r.points && same(b.key, r.key))
+        {
             continue;
         }
         for &(size, pick) in &r.points {

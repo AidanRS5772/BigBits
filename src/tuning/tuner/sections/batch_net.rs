@@ -48,12 +48,17 @@ fn range(level: Level) -> f64 {
 /// ratio of the others, and the windows (`batch::case`).
 type Point = (usize, f64, f64, usize);
 
-// A point's batch and its one component's facts at the live knobs, on the pool the call is on;
-// None where the dispatcher has no choice to make there (one product, several components, under a
-// floor, or no transform that can run).
+// A point's batch and its one component's facts with floors zeroed (so `batch_pick` trains over
+// the full `[64, TOP]` span before `batch` sweeps its pre-NN floors); None where the dispatcher
+// has no choice to make there (one product, several components, or no transform that can run).
 fn build(at: Point) -> (Shape, Option<BatchFacts>) {
     let shape = case(at.0, at.1, at.2, at.3);
-    let mut facts = shape.facts(&BatchKnobs::read());
+    let kn = BatchKnobs {
+        terms_to: 0,
+        sparse_to: 0,
+        ..BatchKnobs::read()
+    };
+    let mut facts = shape.facts(&kn);
     let one = facts.len() == 1
         && !facts[0].floored
         && (facts[0].can[1] || facts[0].can[2] || facts[0].can[3]);
@@ -64,12 +69,18 @@ fn build(at: Point) -> (Shape, Option<BatchFacts>) {
 // sets in full, a quarter under its windows, the rest its callers' own.
 fn points(start: usize, n: usize) -> Vec<Point> {
     let sizes = (64.0, TOP);
-    let full = scatter(start, 2 * n / 5, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| (FAMILY[i % FAMILY.len()], l, r, FULL));
+    let full = scatter(start, 2 * n / 5, sizes, (0.25, 1.0))
+        .into_iter()
+        .enumerate()
+        .map(|(i, (l, r))| (FAMILY[i % FAMILY.len()], l, r, FULL));
     let windows = scatter3(start + 50_000, n / 4, sizes, (0.25, 1.0), TOPS)
         .into_iter()
         .enumerate()
         .map(|(i, (l, r, t))| (WINDOW_SETS[i % WINDOW_SETS.len()], l, r, t.round() as usize));
-    let callers = scatter(start + 100_000, n - 2 * n / 5 - n / 4, sizes, (0.25, 1.0)).into_iter().enumerate().map(|(i, (l, r))| (CALLERS[i % CALLERS.len()], l, r, FULL));
+    let callers = scatter(start + 100_000, n - 2 * n / 5 - n / 4, sizes, (0.25, 1.0))
+        .into_iter()
+        .enumerate()
+        .map(|(i, (l, r))| (CALLERS[i % CALLERS.len()], l, r, FULL));
     full.chain(windows).chain(callers).collect()
 }
 
@@ -115,35 +126,63 @@ impl Stack for BatchStack {
 
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<Point>> {
         let top = range(level);
-        let (start, n) = if unseen { (UNSEEN, DRAWN.1) } else { (0, DRAWN.0) };
+        let (start, n) = if unseen {
+            (UNSEEN, DRAWN.1)
+        } else {
+            (0, DRAWN.0)
+        };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for at in points(start, n) {
-            let (shape, Some(facts)) = build(at) else { continue };
+            let (shape, Some(facts)) = build(at) else {
+                continue;
+            };
             let name = shape.label();
             if !seen.insert(name.clone()) {
                 continue;
             }
             let size = facts.longest as f64;
-            out.push(Cand { id: at, name, x: facts.x, can: facts.can.to_vec(), size, inside: size <= top, pool: facts.pool });
+            out.push(Cand {
+                id: at,
+                name,
+                x: facts.x,
+                can: facts.can.to_vec(),
+                size,
+                inside: size <= top,
+                pool: facts.pool,
+            });
         }
         out
     }
 
     // Each way of a shape once (twice where it reads hopeless), and those within `HOPELESS` of
-    // the fastest, with the dispatcher, through `time_fit`. `live` is the live network's pick on
-    // the pool the call is on.
-    fn time_here(&self, level: Level, shapes: &[(Point, Vec<bool>)], entry: bool) -> Vec<Run> {
-        let built: Vec<(Shape, BatchFacts)> = shapes.iter().map(|(at, _)| build(*at)).map(|(s, f)| (s, f.expect("a candidate has a choice"))).collect();
-        let (mut runs, mut keep) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+    // the fastest, through `time_fit`. `live` is the live network's pick on the pool the call is
+    // on. `own(t, _) -> t` never reads `run.entry`, so the dispatcher itself is not timed here.
+    fn time_here(&self, level: Level, shapes: &[(Point, Vec<bool>)], _entry: bool) -> Vec<Run> {
+        let built: Vec<(Shape, BatchFacts)> = shapes
+            .iter()
+            .map(|(at, _)| build(*at))
+            .map(|(s, f)| (s, f.expect("a candidate has a choice")))
+            .collect();
+        let (mut runs, mut keep) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         let net = BatchKnobs::read().net;
         for (shape, facts) in &built {
             let mut ns = [f64::NAN; K];
-            let mut probes: Vec<(usize, Probe)> = (0..K).filter_map(|k| way(shape, facts, k, 0).map(|p| (k, p))).collect();
+            let mut probes: Vec<(usize, Probe)> = (0..K)
+                .filter_map(|k| way(shape, facts, k, 0).map(|p| (k, p)))
+                .collect();
             for (k, p) in probes.iter_mut() {
                 ns[*k] = once(p);
             }
-            let least = |ns: &[f64; K]| ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+            let least = |ns: &[f64; K]| {
+                ns.iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .fold(f64::INFINITY, f64::min)
+            };
             let first = least(&ns);
             for (k, p) in probes.iter_mut() {
                 if ns[*k] > HOPELESS * first {
@@ -152,26 +191,29 @@ impl Stack for BatchStack {
             }
             let best = least(&ns);
             keep.push([0, 1, 2, 3].map(|k| ns[k] <= HOPELESS * best));
-            runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: f64::NAN, live: facts.net_pick(net, rayon::current_num_threads()) });
+            runs.push(Run {
+                ns: ns.to_vec(),
+                pass: [ns.to_vec(), ns.to_vec()],
+                entry: f64::NAN,
+                live: facts.net_pick(net, rayon::current_num_threads()),
+            });
         }
         let timed = time_fit(level, |pass| {
             let mut probes = Vec::new();
             for ((shape, facts), want) in built.iter().zip(&keep) {
-                probes.extend((0..K).filter(|&k| want[k]).filter_map(|k| way(shape, facts, k, pass)));
-                if entry {
-                    probes.push(shape.dispatch_probe("entry", BatchKnobs::read(), pass));
-                }
+                probes.extend(
+                    (0..K)
+                        .filter(|&k| want[k])
+                        .filter_map(|k| way(shape, facts, k, pass)),
+                );
             }
             probes
         });
         let mut at = 0;
         for (run, want) in runs.iter_mut().zip(&keep) {
             for k in (0..K).filter(|&k| want[k]) {
-                (run.ns[k], run.pass[0][k], run.pass[1][k]) = (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
-                at += 1;
-            }
-            if entry {
-                run.entry = timed.ns[at];
+                (run.ns[k], run.pass[0][k], run.pass[1][k]) =
+                    (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
                 at += 1;
             }
         }
@@ -204,7 +246,15 @@ impl Stack for BatchStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("batch_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "batch_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("the batch's pick network: {e}"),
     }
     out
@@ -251,35 +301,52 @@ fn static_build(at @ (set, lens): StaticPoint, kn: &BatchStaticKnobs) -> Option<
     let mut facts = batch_static_facts_at::<STATIC_N, 4, 3>(&ins, &forms, kn);
     let one = facts.len() == 1 && !facts[0].floored && (facts[0].can[1] || facts[0].can[2]);
     let _ = at;
-    if one { facts.pop() } else { None }
+    if one {
+        facts.pop()
+    } else {
+        None
+    }
 }
 
 fn static_way((set, lens): StaticPoint, k: usize, pass: usize) -> Probe<'static> {
     let forms: [Form<4>; 3] = family(set);
     let ins_v: [PadBuf; 4] =
         std::array::from_fn(|i| pad(lens[i], 31 * (i as u64 + 1) + lens[i] as u64, pass));
-    let out_lens = batch_out_lens(
-        &[&ins_v[0][..], &ins_v[1], &ins_v[2], &ins_v[3]],
-        &forms,
-    )
-    .map(|l| l.max(1));
+    let out_lens =
+        batch_out_lens(&[&ins_v[0][..], &ins_v[1], &ins_v[2], &ins_v[3]], &forms).map(|l| l.max(1));
     let mut outs: [PadBuf; 3] = std::array::from_fn(|j| pad(out_lens[j], 7 + j as u64, pass));
-    let terms_kn = BatchStaticKnobs { terms_to: usize::MAX, ..BatchStaticKnobs::read() };
+    let terms_kn = BatchStaticKnobs {
+        terms_to: usize::MAX,
+        ..BatchStaticKnobs::read()
+    };
     Probe::new("batch_static", move || {
         let ins = black_box([&ins_v[0][..], &ins_v[1], &ins_v[2], &ins_v[3]]);
         let [o0, o1, o2] = &mut outs;
         match k {
             0 => {
-                black_box(batch_mul_static_at::<STATIC_N, 4, 3>(ins, &forms, [o0, o1, o2], &terms_kn))
-                    .unwrap();
+                black_box(batch_mul_static_at::<STATIC_N, 4, 3>(
+                    ins,
+                    &forms,
+                    [o0, o1, o2],
+                    &terms_kn,
+                ))
+                .unwrap();
             }
             1 => {
-                black_box(fft_batch_mul_static::<STATIC_N, 4, 3>(ins, &forms, [o0, o1, o2]))
-                    .unwrap();
+                black_box(fft_batch_mul_static::<STATIC_N, 4, 3>(
+                    ins,
+                    &forms,
+                    [o0, o1, o2],
+                ))
+                .unwrap();
             }
             _ => {
-                black_box(ntt_batch_mul_static::<STATIC_N, 4, 3>(ins, &forms, [o0, o1, o2]))
-                    .unwrap();
+                black_box(ntt_batch_mul_static::<STATIC_N, 4, 3>(
+                    ins,
+                    &forms,
+                    [o0, o1, o2],
+                ))
+                .unwrap();
             }
         }
     })
@@ -315,7 +382,11 @@ impl Stack for BatchStaticStack {
     }
 
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<StaticPoint>> {
-        let (top, kn) = (static_range(level), BatchStaticKnobs::read());
+        let top = static_range(level);
+        let kn = BatchStaticKnobs {
+            terms_to: 0,
+            ..BatchStaticKnobs::read()
+        };
         let gen = |start: usize, n: usize| -> Vec<StaticPoint> {
             scatter(start, n, (64.0, STATIC_TOP), (0.25, 1.0))
                 .into_iter()
@@ -352,67 +423,74 @@ impl Stack for BatchStaticStack {
         out
     }
 
-    fn time_here(&self, level: Level, shapes: &[(StaticPoint, Vec<bool>)], _entry: bool) -> Vec<Run> {
+    fn time_here(
+        &self,
+        level: Level,
+        shapes: &[(StaticPoint, Vec<bool>)],
+        _entry: bool,
+    ) -> Vec<Run> {
         let owned: Vec<(StaticPoint, Vec<bool>)> = shapes.to_vec();
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(move || {
-                let kn = BatchStaticKnobs::read();
-                let (mut runs, mut keep_w) =
-                    (Vec::with_capacity(owned.len()), Vec::with_capacity(owned.len()));
-                for &(at, ref can) in &owned {
-                    let mut ns = [f64::NAN; STATIC_K];
-                    let mut probes: Vec<(usize, Probe)> = (0..STATIC_K)
-                        .filter(|&k| can[k])
-                        .map(|k| (k, static_way(at, k, 0)))
-                        .collect();
-                    for (k, p) in probes.iter_mut() {
-                        ns[*k] = once(p);
-                    }
-                    let least = |ns: &[f64; STATIC_K]| {
-                        ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min)
-                    };
-                    let first = least(&ns);
-                    for (k, p) in probes.iter_mut() {
-                        if ns[*k] > HOPELESS * first {
-                            ns[*k] = ns[*k].min(once(p));
-                        }
-                    }
-                    let best = least(&ns);
-                    keep_w.push([0, 1, 2].map(|k| can[k] && ns[k] <= HOPELESS * best));
-                    let live = static_build(at, &kn)
-                        .map_or(0, |f| f.net_pick(kn.net));
-                    runs.push(Run {
-                        ns: ns.to_vec(),
-                        pass: [ns.to_vec(), ns.to_vec()],
-                        entry: 0.0,
-                        live,
-                    });
+        crate::tuning::tuner::measure::on_big_stack("static-batch-tuner", move || {
+            let kn = BatchStaticKnobs {
+                terms_to: 0,
+                ..BatchStaticKnobs::read()
+            };
+            let (mut runs, mut keep_w) = (
+                Vec::with_capacity(owned.len()),
+                Vec::with_capacity(owned.len()),
+            );
+            for &(at, ref can) in &owned {
+                let mut ns = [f64::NAN; STATIC_K];
+                let mut probes: Vec<(usize, Probe)> = (0..STATIC_K)
+                    .filter(|&k| can[k])
+                    .map(|k| (k, static_way(at, k, 0)))
+                    .collect();
+                for (k, p) in probes.iter_mut() {
+                    ns[*k] = once(p);
                 }
-                let timed = time_fit(level, |pass| {
-                    let mut probes = Vec::new();
-                    for (&(at, _), want) in owned.iter().zip(&keep_w) {
-                        probes.extend(
-                            (0..STATIC_K)
-                                .filter(|&k| want[k])
-                                .map(|k| static_way(at, k, pass)),
-                        );
+                let least = |ns: &[f64; STATIC_K]| {
+                    ns.iter()
+                        .copied()
+                        .filter(|t| t.is_finite())
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let first = least(&ns);
+                for (k, p) in probes.iter_mut() {
+                    if ns[*k] > HOPELESS * first {
+                        ns[*k] = ns[*k].min(once(p));
                     }
-                    probes
+                }
+                let best = least(&ns);
+                keep_w.push([0, 1, 2].map(|k| can[k] && ns[k] <= HOPELESS * best));
+                let live = static_build(at, &kn).map_or(0, |f| f.net_pick(kn.net));
+                runs.push(Run {
+                    ns: ns.to_vec(),
+                    pass: [ns.to_vec(), ns.to_vec()],
+                    entry: 0.0,
+                    live,
                 });
-                let mut i = 0;
-                for (run, want) in runs.iter_mut().zip(&keep_w) {
-                    for k in (0..STATIC_K).filter(|&k| want[k]) {
-                        (run.ns[k], run.pass[0][k], run.pass[1][k]) =
-                            (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
-                        i += 1;
-                    }
+            }
+            let timed = time_fit(level, |pass| {
+                let mut probes = Vec::new();
+                for (&(at, _), want) in owned.iter().zip(&keep_w) {
+                    probes.extend(
+                        (0..STATIC_K)
+                            .filter(|&k| want[k])
+                            .map(|k| static_way(at, k, pass)),
+                    );
                 }
-                runs
-            })
-            .expect("spawn static batch tuner thread")
-            .join()
-            .expect("static batch tuner thread")
+                probes
+            });
+            let mut i = 0;
+            for (run, want) in runs.iter_mut().zip(&keep_w) {
+                for k in (0..STATIC_K).filter(|&k| want[k]) {
+                    (run.ns[k], run.pass[0][k], run.pass[1][k]) =
+                        (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
+                    i += 1;
+                }
+            }
+            runs
+        })
     }
 
     fn reference(&self) -> f64 {
@@ -427,13 +505,25 @@ impl Stack for BatchStaticStack {
 pub fn tune_static(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report_static(level, false, None) {
-        Ok(t) => keep("batch_static_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "batch_static_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("batch_static_pick network: {e}"),
     }
     out
 }
 
-pub fn report_static(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
+pub fn report_static(
+    level: Level,
+    analyze: bool,
+    timings: Option<&Path>,
+) -> Result<Trained, String> {
     council::report(&BatchStaticStack, level, analyze, timings)
 }
 

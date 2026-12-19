@@ -11,6 +11,7 @@ pub mod bz_top_net;
 pub mod div;
 pub mod div_net;
 pub mod fft;
+pub mod ln_net;
 pub mod mid_net;
 pub mod mul;
 pub mod mul_net;
@@ -58,35 +59,41 @@ pub const SECTIONS: &[SectionTuner] = &[
     // The FFT and NTT crates' tunings, which every transform call under the sections below reads.
     plain("fft", fft::tune),
     plain("ntt", ntt::tune),
-    // mul: kara_sqr, mul.kara table, then Toom-3 leaves, high products, and pre-NN floors.
+    // mul: kara_sqr & toom3_sqr_leaf, then mul.kara & mul.sqr_small tables, then Toom-3 product
+    // leaf, high-product row cutoffs, and middle-product pre-NN floors.
     SectionTuner {
         name: "mul",
         tune: mul::tune,
-        tables: &[("kara", mul::kara_table)],
+        tables: &[
+            ("kara", mul::kara_table),
+            ("sqr_small", mul::sqr_small_table),
+        ],
         late: Some(mul::tune_late),
     },
-    // Multiplication-stack pick networks (dynamic and static).
+    // Multiplication-stack pick networks (dynamic and static) and post-NN floors.
     plain("mul_pick", mul_net::tune),
     plain("mul_static_pick", mul_net::tune_static),
+    plain("mul_floors", mul::tune_floors),
     plain("mid_pick", mid_net::tune),
     plain("mid_static_pick", mid_net::tune_static),
     plain("bnm1_pick", bnm1_net::tune),
-    // Batch pre-NN floors and 4-way dyn / 3-way static batch pick networks.
-    plain("batch", batch::tune),
+    // 4-way dyn / 3-way static batch pick networks, then batch pre-NN floors swept against them.
     plain("batch_pick", batch_net::tune),
     plain("batch_static_pick", batch_net::tune_static),
-    // div's sweeps and tables, then BZ's top-block network and division's pick network.
+    plain("batch", batch::tune),
+    // div's sweeps, BZ's top-block network, division's pick network, and small-division tables.
+    plain("div", div::tune),
+    plain("bz_top_pick", bz_top_net::tune),
+    plain("div_pick", div_net::tune),
     SectionTuner {
-        name: "div",
-        tune: div::tune,
+        name: "div_small",
+        tune: |_| Vec::new(),
         tables: &[
             ("dyn_small", |l| div::small_table(l, false)),
             ("dyn_rem_small", |l| div::small_table(l, true)),
         ],
         late: None,
     },
-    plain("bz_top_pick", bz_top_net::tune),
-    plain("div_pick", div_net::tune),
     plain("sqrt", sqrt::tune),
     plain("bin_split", bin_split::tune),
     // Rect's block length network, timed under the batch's floors, engines and network; before the
@@ -103,4 +110,5 @@ pub const SECTIONS: &[SectionTuner] = &[
     plain("agm", agm::tune),
     plain("exp", trans::tune_exp),
     plain("ln", trans::tune_ln),
+    plain("ln_pick", ln_net::tune),
 ];

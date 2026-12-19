@@ -7,11 +7,12 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::time::Instant;
 
+use crate::tuning::resolve::Value;
 use crate::tuning::tuner::council::once;
 use crate::tuning::tuner::design::{scatter, scatter3};
-use crate::tuning::tuner::measure::{pad, rest, Level, PadBuf, Probe};
+use crate::tuning::tuner::measure::{on_one_thread, pad, rest, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{cutoff_sweep, floor_sweep_whole, keep, key_of};
+use crate::tuning::tuner::sweep::{floor_sweep_whole, keep, key_of, lost, measure_twice, pairs};
 use crate::utils::mul::*;
 use crate::utils::series::{bbp_forms, hyper_forms, rect_forms};
 use crate::utils::trans::{AGM_FIRST, PAIR};
@@ -24,11 +25,26 @@ pub(super) fn family(which: usize) -> [Form<4>; 3] {
     let z = Form::<4>::zero;
     match which {
         // a^2, a b, b^2.
-        0 => [z().with::<0, 0>(one), z().with::<0, 1>(one), z().with::<1, 1>(one)],
+        0 => [
+            z().with::<0, 0>(one),
+            z().with::<0, 1>(one),
+            z().with::<1, 1>(one),
+        ],
         // (a + i b)(c + i d).
-        1 => [z().with::<0, 2>(one).with::<1, 3>(neg), z().with::<0, 3>(one).with::<1, 2>(one), z()],
+        1 => [
+            z().with::<0, 2>(one).with::<1, 3>(neg),
+            z().with::<0, 3>(one).with::<1, 2>(one),
+            z(),
+        ],
         // a^2 + b^2 + c^2 + d^2.
-        2 => [z().with::<0, 0>(one).with::<1, 1>(one).with::<2, 2>(one).with::<3, 3>(one), z(), z()],
+        2 => [
+            z().with::<0, 0>(one)
+                .with::<1, 1>(one)
+                .with::<2, 2>(one)
+                .with::<3, 3>(one),
+            z(),
+            z(),
+        ],
         // Limb shifts, across three outputs.
         3 => [
             z().with::<0, 0>(one).with::<0, 1>(c(64, false)),
@@ -38,17 +54,33 @@ pub(super) fn family(which: usize) -> [Form<4>; 3] {
         // One product.
         4 => [z().with::<0, 1>(one), z(), z()],
         // Shifts with bits, a limb apart within an output.
-        5 => [z().with::<0, 1>(c(7, false)).with::<2, 3>(c(71, true)), z().with::<0, 2>(c(3, false)), z().with::<1, 1>(one)],
+        5 => [
+            z().with::<0, 1>(c(7, false)).with::<2, 3>(c(71, true)),
+            z().with::<0, 2>(c(3, false)),
+            z().with::<1, 1>(one),
+        ],
         // Past FAMILIES, for the floor's sweep alone: as many terms as transforms, the densest
         // batches `batch.terms_to` decides for. a^2 + a b + b^2.
-        6 => [z().with::<0, 0>(one).with::<0, 1>(one).with::<1, 1>(one), z(), z()],
+        6 => [
+            z().with::<0, 0>(one).with::<0, 1>(one).with::<1, 1>(one),
+            z(),
+            z(),
+        ],
         // Six products of four inputs in two outputs.
-        7 => [z().with::<0, 0>(one).with::<1, 1>(one).with::<0, 1>(one), z().with::<2, 2>(one).with::<3, 3>(one).with::<1, 2>(one), z()],
+        7 => [
+            z().with::<0, 0>(one).with::<1, 1>(one).with::<0, 1>(one),
+            z().with::<2, 2>(one).with::<3, 3>(one).with::<1, 2>(one),
+            z(),
+        ],
         // And for the sparse floor's sweep alone (`batch.sparse_to`), at most half as many terms
         // as transforms. Two products with an operand in common: a b, a c.
         8 => [z().with::<0, 1>(one), z().with::<0, 2>(one), z()],
         // Three in a chain: a d, b c, b d.
-        9 => [z().with::<0, 3>(one), z().with::<1, 2>(one), z().with::<1, 3>(one)],
+        9 => [
+            z().with::<0, 3>(one),
+            z().with::<1, 2>(one),
+            z().with::<1, 3>(one),
+        ],
         // Two that share no operand, in one output: a b + c d.
         _ => [z().with::<0, 1>(one).with::<2, 3>(one), z(), z()],
     }
@@ -68,14 +100,32 @@ const THETA_GROUP: usize = 16;
 // ln's chain pair as `ln_dyn` hands it over: a short multiplier (a 128th to a half of the others)
 // by two long operands, each output a window above the multiplier's limbs.
 pub(super) const CHAIN_SHORT: usize = 17;
-pub(super) const CALLERS: [usize; 7] = [MERGE4, MERGE6, CHAIN_PAIR, AGM_STEP, RECT_ROUND, THETA_GROUP, CHAIN_SHORT];
+pub(super) const CALLERS: [usize; 7] = [
+    MERGE4,
+    MERGE6,
+    CHAIN_PAIR,
+    AGM_STEP,
+    RECT_ROUND,
+    THETA_GROUP,
+    CHAIN_SHORT,
+];
 
 // The form sets the floor's sweep takes: every one that isn't one product and has more than
 // half as many terms as transforms.
 const FLOOR_SETS: [usize; 8] = [0, 1, 2, 3, 5, 6, 7, AGM_STEP];
 
 // The sparse floor's: those with at most half as many.
-const SPARSE_SETS: [usize; 9] = [8, 9, 10, MERGE4, MERGE6, CHAIN_PAIR, RECT_ROUND, THETA_GROUP, CHAIN_SHORT];
+const SPARSE_SETS: [usize; 9] = [
+    8,
+    9,
+    10,
+    MERGE4,
+    MERGE6,
+    CHAIN_PAIR,
+    RECT_ROUND,
+    THETA_GROUP,
+    CHAIN_SHORT,
+];
 
 // The form sets the pick network's candidates take with a window: every one of the family's but
 // the one product, whose window is its high product and nothing to pick.
@@ -109,8 +159,9 @@ pub(super) trait Case {
     // from each output's floor). What the dispatcher does around the engine for a window is the
     // same whichever it picks, so it is in no way's time.
     fn probe(&self, engine: Engine, pass: usize) -> Probe<'static>;
-    // The dispatcher at explicit knobs, on the batch's own buffers.
-    fn dispatch_probe(&self, name: &str, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static>;
+    // The full dynamic batch dispatcher entry at explicit `BatchKnobs` (including decision overhead
+    // and windowing, so floor sweeps compare forced term-by-term directly against tuned `batch_pick.net`).
+    fn entry_probe(&self, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static>;
     // What the dispatcher reads of each component it would pick for (batch_facts_at), on inputs
     // full to their top limbs.
     fn facts(&self, kn: &BatchKnobs) -> Vec<BatchFacts>;
@@ -139,27 +190,53 @@ impl<const I: usize, const O: usize> Batch<I, O> {
     // A family's batch: buffers of all of each output's limbs (one limb where it has none), or
     // of the top thousandths of them.
     fn top(set: usize, lens: [usize; I], forms: [Form<I>; O], top: usize) -> Shape {
-        let outs = Self::full(&lens, &forms).map(|l| if top == FULL { l.max(1) } else { (l * top / FULL).clamp(1, l.max(1)) });
-        Rc::new(Batch { set, lens, forms, outs, top })
+        let outs = Self::full(&lens, &forms).map(|l| {
+            if top == FULL {
+                l.max(1)
+            } else {
+                (l * top / FULL).clamp(1, l.max(1))
+            }
+        });
+        Rc::new(Batch {
+            set,
+            lens,
+            forms,
+            outs,
+            top,
+        })
     }
 
     // A caller's batch: buffers of `outs` limbs, none longer than its output (None: in full).
     fn of(set: usize, lens: [usize; I], forms: [Form<I>; O], outs: Option<[usize; O]>) -> Shape {
         let full = Self::full(&lens, &forms).map(|l| l.max(1));
         let outs = outs.map_or(full, |o| std::array::from_fn(|k| o[k].clamp(1, full[k])));
-        Rc::new(Batch { set, lens, forms, outs, top: if outs == full { FULL } else { 0 } })
+        Rc::new(Batch {
+            set,
+            lens,
+            forms,
+            outs,
+            top: if outs == full { FULL } else { 0 },
+        })
     }
 
     // Its inputs as the shapes read them: only the lengths matter.
     fn with_inputs<R>(&self, f: impl FnOnce(&[&[u64]; I], &[Form<I>; O], &[usize; I]) -> R) -> R {
         let ins = self.lens.map(|l| vec![u64::MAX; l]);
-        f(&std::array::from_fn(|i| &ins[i][..]), &self.forms, &self.lens)
+        f(
+            &std::array::from_fn(|i| &ins[i][..]),
+            &self.forms,
+            &self.lens,
+        )
     }
 
     // What the dispatcher makes of its windows: the limbs each input loses, the cut inputs'
     // forms, and each output's floor in their batch (0 for a batch in full).
     fn windows(&self) -> BatchWindows<I, O> {
-        BatchWindows::new(&self.lens, &self.forms, &batch_cuts(&self.lens, &self.forms, &self.outs))
+        BatchWindows::new(
+            &self.lens,
+            &self.forms,
+            &batch_cuts(&self.lens, &self.forms, &self.outs),
+        )
     }
 
     // The batch as it is run: its own in full, and under windows the cut inputs', which is the
@@ -189,7 +266,9 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
     }
 
     fn probe(&self, engine: Engine, pass: usize) -> Probe<'static> {
-        let (forms, lens, outs) = self.with_cut(|ins, forms, lens| (*forms, *lens, batch_out_lens(ins, forms).map(|l| l.max(1))));
+        let (forms, lens, outs) = self.with_cut(|ins, forms, lens| {
+            (*forms, *lens, batch_out_lens(ins, forms).map(|l| l.max(1)))
+        });
         let floor = self.windows().floor;
         let name = |engine: &str| format!("{engine} {}", self.label());
         match engine {
@@ -209,11 +288,17 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
         }
     }
 
-    fn dispatch_probe(&self, name: &str, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static> {
+    fn entry_probe(&self, kn: BatchKnobs<'static>, pass: usize) -> Probe<'static> {
         let forms = self.forms;
-        buffers_probe(format!("{name} {}", self.label()), self.lens, self.outs, pass, move |ins, outs| {
-            black_box(batch_mul_dyn_at(ins, &forms, outs, None, &kn));
-        })
+        buffers_probe(
+            format!("entry {}", self.label()),
+            self.lens,
+            self.outs,
+            pass,
+            move |ins, outs| {
+                black_box(batch_mul_dyn_at(ins, &forms, outs, None, &kn));
+            },
+        )
     }
 
     fn facts(&self, kn: &BatchKnobs) -> Vec<BatchFacts> {
@@ -223,12 +308,20 @@ impl<const I: usize, const O: usize> Case for Batch<I, O> {
 
 // A probe on buffers of these limbs, seeded by their place and size: `call` on the inputs and
 // the outputs.
-fn buffers_probe<const I: usize, const O: usize>(name: String, lens: [usize; I], outs: [usize; O], pass: usize, mut call: impl FnMut([&[u64]; I], [&mut [u64]; O]) + 'static) -> Probe<'static> {
-    let ins: [PadBuf; I] = std::array::from_fn(|i| pad(lens[i], 31 * (i as u64 + 1) + lens[i] as u64, pass));
+fn buffers_probe<const I: usize, const O: usize>(
+    name: String,
+    lens: [usize; I],
+    outs: [usize; O],
+    pass: usize,
+    mut call: impl FnMut([&[u64]; I], [&mut [u64]; O]) + 'static,
+) -> Probe<'static> {
+    let ins: [PadBuf; I] =
+        std::array::from_fn(|i| pad(lens[i], 31 * (i as u64 + 1) + lens[i] as u64, pass));
     let mut outs: [PadBuf; O] = std::array::from_fn(|k| pad(outs[k], 7 + k as u64, pass));
     Probe::new(name, move || {
         let mut bufs = outs.iter_mut();
-        let outs: [&mut [u64]; O] = std::array::from_fn(|_| &mut bufs.next().expect("a buffer an output")[..]);
+        let outs: [&mut [u64]; O] =
+            std::array::from_fn(|_| &mut bufs.next().expect("a buffer an output")[..]);
         call(black_box(std::array::from_fn(|i| &ins[i][..])), outs);
     })
 }
@@ -252,16 +345,28 @@ pub(super) fn case(set: usize, l: f64, r: f64, top: usize) -> Shape {
     let lens @ [a, b, ..] = lens_of(l, r);
     let one = Coef::ONE;
     match set {
-        MERGE4 => Batch::of(set, lens, bbp_forms(64 * (a - b) as u64 + 21, (a % 2 == 1, false)), None),
+        MERGE4 => Batch::of(
+            set,
+            lens,
+            bbp_forms(64 * (a - b) as u64 + 21, (a % 2 == 1, false)),
+            None,
+        ),
         MERGE6 => {
             let c = (a + b) / 2;
-            Batch::of(set, [a, b, c, a, b, c], hyper_forms(64 * (a - b) as u64 + 37, (a % 2 == 1, false)), None)
+            Batch::of(
+                set,
+                [a, b, c, a, b, c],
+                hyper_forms(64 * (a - b) as u64 + 37, (a % 2 == 1, false)),
+                None,
+            )
         }
         CHAIN_PAIR => Batch::of(set, [a, b, (4 * b / 5).max(1)], PAIR, Some([a + 1; 2])),
         CHAIN_SHORT => {
             // r of 0.25 to 1 puts the multiplier at 2^-7 to 2^-1 of a, a power of two apart per
             // eighth of the range: ln's chunks double.
-            let x = ((a as f64) * (-7.0 + 8.0 * (r - 0.25)).exp2()).round().max(1.0) as usize;
+            let x = ((a as f64) * (-7.0 + 8.0 * (r - 0.25)).exp2())
+                .round()
+                .max(1.0) as usize;
             let c = (9 * a / 10).max(1);
             Batch::of(set, [x, a, c], PAIR, Some([a, c]))
         }
@@ -271,11 +376,20 @@ pub(super) fn case(set: usize, l: f64, r: f64, top: usize) -> Shape {
         }
         RECT_ROUND => {
             let x = (b / 4).max(1);
-            Batch::of(set, [a, x, (2 * x).min(a), (3 * x).min(a), (4 * x).min(a)], rect_forms::<5, 4>(5), Some([a + 1; 4]))
+            Batch::of(
+                set,
+                [a, x, (2 * x).min(a), (3 * x).min(a), (4 * x).min(a)],
+                rect_forms::<5, 4>(5),
+                Some([a + 1; 4]),
+            )
         }
         THETA_GROUP => {
             let c = (a + b) / 2;
-            let forms = [Form::<6>::zero().with::<0, 0>(one), Form::zero().with::<0, 1>(one), Form::zero().with::<0, 2>(one)];
+            let forms = [
+                Form::<6>::zero().with::<0, 0>(one),
+                Form::zero().with::<0, 1>(one),
+                Form::zero().with::<0, 2>(one),
+            ];
             Batch::of(set, [a, c, b, 0, 0, 0], forms, Some([a, c, b]))
         }
         _ => Batch::top(set, lens, family(set), top),
@@ -290,16 +404,18 @@ fn spread(mut of: Vec<(usize, Shape)>, most: usize) -> Vec<(usize, Shape)> {
     of.into_iter().step_by(every.max(1)).collect()
 }
 
-// The section's reference probe: term by term on a complex form of 512 limbs, on one thread.
-// The section rests on it before each sweep after the first, and the pick network's council
-// before each round.
+// The section's reference probe: term by term on a complex form of 512 limbs, on the dedicated
+// fast-core single-thread pool so it stays serial and migrates promptly off efficiency cores
+// after a sleep. Used by `batch`, `bin_split`, and the non-series NN councils.
 pub(super) fn reference() -> f64 {
-    let mut p = case(1, 512.0, 1.0, FULL).probe(Engine::Terms, 0);
-    let t = Instant::now();
-    while t.elapsed().as_millis() < 30 {
-        (p.run)();
-    }
-    (0..5).map(|_| once(&mut p)).fold(f64::INFINITY, f64::min)
+    on_one_thread(|| {
+        let mut p = case(1, 512.0, 1.0, FULL).probe(Engine::Terms, 0);
+        let t = Instant::now();
+        while t.elapsed().as_millis() < 60 {
+            (p.run)();
+        }
+        (0..5).map(|_| once(&mut p)).fold(f64::INFINITY, f64::min)
+    })
 }
 
 pub fn tune(level: Level) -> Vec<Tuned> {
@@ -310,19 +426,37 @@ pub fn tune(level: Level) -> Vec<Tuned> {
     // it, so each sweep after the first waits for the reference to read within `WARM` of this
     // (the user's word, 2026-12-01; docs/tuning_implementation.md, "What is left", 16).
     let first = reference();
-    let most = if matches!(level, Level::Thorough) { 300.0 } else { 60.0 };
+    let most = if matches!(level, Level::Thorough) {
+        300.0
+    } else {
+        60.0
+    };
     let rested = |what: &str| {
         let (waited, now) = rest(&reference, first, most);
         if waited >= 1.0 {
-            eprintln!("  rested {waited:.0} s before {what}: the reference {:.1}% over its first", 100.0 * (now - 1.0));
+            eprintln!(
+                "  rested {waited:.0} s before {what}: the reference {:.1}% over its first",
+                100.0 * (now - 1.0)
+            );
         }
     };
 
     rested("the floors");
-    // The floors under which a sparse batch goes term by term unasked: the dispatcher with a
-    // floor past every size against the dispatcher with none, by the longest input.
-    let kn = BatchKnobs::read();
-    let mut sweep_floor = |path: &'static str, sets: &[usize], each: usize, to: f64, at: &dyn Fn(usize) -> BatchKnobs<'static>| {
+    // The floors under which a batch goes term by term unasked: a two-pass floor sweep comparing
+    // forced term-by-term (`terms_to = sparse_to = MAX`) directly against the live tuned
+    // `batch_pick.net` (`terms_to = sparse_to = 0`, including its decision overhead).
+    let live = BatchKnobs::read();
+    let terms_kn = BatchKnobs {
+        terms_to: usize::MAX,
+        sparse_to: usize::MAX,
+        ..live
+    };
+    let net_kn = BatchKnobs {
+        terms_to: 0,
+        sparse_to: 0,
+        ..live
+    };
+    let mut sweep_floor = |path: &'static str, sets: &[usize], each: usize, to: f64| {
         let whole = each * sets.len();
         let sized = |s: Shape| (s.cut_longest(), s);
         let in_full = scatter(3000, 3 * whole, (24.0, to), (0.5, 1.0))
@@ -340,37 +474,100 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         let mut floored = spread(in_full, whole);
         floored.extend(spread(cut, whole / 2));
         let floored = spread(floored, usize::MAX);
-        let longest: Vec<usize> = floored.iter().map(|f| f.0).collect();
-        let floor = floor_sweep_whole(level, path, &longest, &|l, pass| {
-            let s = &floored[longest.binary_search(&l).expect("one of the sweep's own sizes")].1;
-            [usize::MAX, 0].map(|floor| s.dispatch_probe(key_of(path), at(floor), pass))
+        // Keep only shapes where at least one non-Terms engine is eligible.
+        let plan: Vec<(usize, Shape)> = floored
+            .into_iter()
+            .filter(|(_, s)| {
+                let facts = s.facts(&net_kn);
+                !facts.is_empty() && facts.iter().any(|f| f.can[1] || f.can[2] || f.can[3])
+            })
+            .collect();
+        let longest: Vec<usize> = plan.iter().map(|p| p.0).collect();
+        let (runs, least) = measure_twice(level, &|pass| {
+            plan.iter()
+                .flat_map(|(_, s)| [s.entry_probe(terms_kn, pass), s.entry_probe(net_kn, pass)])
+                .collect()
         });
-        keep("batch", &mut out, floor);
+        let under = |t: &[f64]| match pairs(t)
+            .iter()
+            .position(|&(lower, upper)| lower > (1.0 + level.eps()) * upper)
+        {
+            Some(0) => longest[0].saturating_sub(1),
+            Some(first) => longest[first - 1],
+            None => longest[longest.len() - 1],
+        };
+        let value = under(&least);
+        let lp = pairs(&least);
+        let (mean, worst) = lost(&lp, |i| longest[i] <= value);
+        let evidence = format!(
+            "floor sweep {}-{}, {} sizes: the largest size up to which terms is never more than {:.1}% slower than tuned batch_pick.net, on the least of two measurements ({} and {} on each alone); measured time lost mean {:.2}%, worst {:.1}%",
+            longest[0],
+            longest[longest.len() - 1],
+            longest.len(),
+            100.0 * level.eps(),
+            under(&runs[0]),
+            under(&runs[1]),
+            100.0 * mean,
+            100.0 * worst
+        );
+        keep(
+            "batch",
+            &mut out,
+            Tuned {
+                key: key_of(path),
+                value: Value::Int(value as u64),
+                evidence,
+            },
+        );
     };
-    sweep_floor("batch.terms_to", &FLOOR_SETS, 2 * n / 7, 320.0, &|terms_to| BatchKnobs { terms_to, sparse_to: 0, ..kn });
-    sweep_floor("batch.sparse_to", &SPARSE_SETS, 2 * n / 3, 1200.0, &|sparse_to| BatchKnobs { terms_to: 0, sparse_to, ..kn });
+    sweep_floor("batch.terms_to", &FLOOR_SETS, 2 * n / 7, 320.0);
+    sweep_floor("batch.sparse_to", &SPARSE_SETS, 2 * n / 3, 1200.0);
 
     rested("the static floor");
-    // Static pre-NN floor (`batch.static_terms_to`): a^2, a b, b^2 at N = 4096, term by term
-    // against static FFT batch, over operand length l.
+    // Static pre-NN floor (`batch.static_terms_to`): a^2, a b, b^2 at N = 4096, forced term-by-term
+    // directly against the live tuned `batch_static_pick.net` (`terms_to = 0`).
     const N: usize = 4096;
-    let lens: Vec<usize> = (3..=9).flat_map(|e| [1usize << e, 3 << (e - 1)]).filter(|&l| l >= 16 && l <= 512).collect();
-    let static_floor = cutoff_sweep(level, "batch.static_terms_to", &lens, None, 0, &|l, pass| {
+    let lens: Vec<usize> = (3..=9)
+        .flat_map(|e| [1usize << e, 3 << (e - 1)])
+        .filter(|&l| l >= 16 && l <= 512)
+        .collect();
+    let static_floor = floor_sweep_whole(level, "batch.static_terms_to", &lens, &|l, pass| {
         let forms = [
             Form::<2>::zero().with::<0, 0>(Coef::ONE),
             Form::zero().with::<0, 1>(Coef::ONE),
             Form::zero().with::<1, 1>(Coef::ONE),
         ];
         let skn = BatchStaticKnobs::read();
-        [usize::MAX, 0].map(|terms_to| {
-            let (a, b) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
-            let mut outs: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
-            let kn = BatchStaticKnobs { terms_to, ..skn };
-            Probe::new(format!("static_batch {l}"), move || {
-                let [x, y, z] = &mut outs;
-                black_box(batch_mul_static_at::<N, 2, 3>(black_box([&a, &b]), &forms, [x, y, z], &kn)).unwrap();
-            })
-        })
+        let (a0, b0) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
+        let mut outs0: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
+        let terms_kn = BatchStaticKnobs {
+            terms_to: usize::MAX,
+            ..skn
+        };
+        let p_terms = Probe::new(format!("static_terms {l}"), move || {
+            let [x, y, z] = &mut outs0;
+            black_box(batch_mul_static_at::<N, 2, 3>(
+                black_box([&a0, &b0]),
+                &forms,
+                [x, y, z],
+                &terms_kn,
+            ))
+            .unwrap();
+        });
+        let (a1, b1) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
+        let mut outs1: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
+        let net_kn = BatchStaticKnobs { terms_to: 0, ..skn };
+        let p_net = Probe::new(format!("static_net {l}"), move || {
+            let [x, y, z] = &mut outs1;
+            black_box(batch_mul_static_at::<N, 2, 3>(
+                black_box([&a1, &b1]),
+                &forms,
+                [x, y, z],
+                &net_kn,
+            ))
+            .unwrap();
+        });
+        [p_terms, p_net]
     });
     out.push(static_floor);
 

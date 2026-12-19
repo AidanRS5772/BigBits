@@ -17,25 +17,42 @@ use std::time::Instant;
 pub const ITEM_SECTIONS: [(&str, &[&str]); 10] = [
     ("fft", &["fft"]),
     ("ntt", &["ntt"]),
-    ("mul", &["mul", "mul_pick", "mul_static_pick", "mid_pick", "mid_static_pick", "bnm1_pick"]),
+    (
+        "mul",
+        &[
+            "mul",
+            "mul_pick",
+            "mul_static_pick",
+            "mul_floors",
+            "mid_pick",
+            "mid_static_pick",
+            "bnm1_pick",
+        ],
+    ),
     ("batch", &["batch", "batch_pick", "batch_static_pick"]),
-    ("div", &["div", "bz_top_pick", "div_pick"]),
-    ("divgrid", &["div", "bz_top_pick", "div_pick"]),
+    ("div", &["div", "bz_top_pick", "div_pick", "div_small"]),
+    ("divgrid", &["div", "bz_top_pick", "div_pick", "div_small"]),
     ("sqrt", &["sqrt"]),
     ("series", &["bin_split", "series", "rect_len"]),
     ("consts", &["bin_split", "consts"]),
-    ("trans", &["theta", "agm", "exp", "ln"]),
+    ("trans", &["theta", "agm", "exp", "ln", "ln_pick"]),
 ];
 
 // Whether `section` is `into` or upstream of it, through the schema's `after` lists.
 fn feeds(schema: &[Section], section: &str, into: &str) -> bool {
-    section == into || schema.iter().find(|s| s.name == into).is_some_and(|s| s.after.iter().any(|a| feeds(schema, section, a)))
+    section == into
+        || schema
+            .iter()
+            .find(|s| s.name == into)
+            .is_some_and(|s| s.after.iter().any(|a| feeds(schema, section, a)))
 }
 
 /// Whether an item section belongs to the gate of the schema section `tuned`: its calls read
 /// `tuned`'s knobs, directly or through a section built on it.
 pub fn in_gate(schema: &[Section], tuned: &str, item_section: &str) -> bool {
-    ITEM_SECTIONS.iter().any(|s| s.0 == item_section && s.1.iter().any(|o| feeds(schema, tuned, o)))
+    ITEM_SECTIONS
+        .iter()
+        .any(|s| s.0 == item_section && s.1.iter().any(|o| feeds(schema, tuned, o)))
 }
 
 /// Whether an item's outputs are the same under any valid knob values: full products, squares,
@@ -66,8 +83,8 @@ pub fn exact(name: &str) -> bool {
         "toom_3_entry_dyn",
         "toom_3_sqr_entry_dyn",
     ]
-        .iter()
-        .any(|p| name.starts_with(p) && name[p.len()..].starts_with([' ', '<']))
+    .iter()
+    .any(|p| name.starts_with(p) && name[p.len()..].starts_with([' ', '<']))
 }
 
 /// One item's paired rounds: ln(time after / time before) per round, and whether its outputs
@@ -81,7 +98,12 @@ pub struct Rounds {
 }
 
 /// Times every item `pick` selects under `before` and under `after`. Leaves `after` live.
-pub fn compare(before: &Snapshot, after: &Snapshot, level: Level, pick: &dyn Fn(&Item) -> bool) -> Vec<Rounds> {
+pub fn compare(
+    before: &Snapshot,
+    after: &Snapshot,
+    level: Level,
+    pick: &dyn Fn(&Item) -> bool,
+) -> Vec<Rounds> {
     let mut its: Vec<Item> = items().into_iter().filter(|i| pick(i)).collect();
     // One warm call under each set gives the outputs' hashes and a first time; a batch then lasts
     // about the level's batch time under the slower of the two.
@@ -99,11 +121,20 @@ pub fn compare(before: &Snapshot, after: &Snapshot, level: Level, pick: &dyn Fn(
     let first = once(&mut its);
     restore(after);
     let second = once(&mut its);
-    let batch: Vec<u32> = first.iter().zip(&second).map(|(a, b)| (level.batch_ns() / a.1.max(b.1)).clamp(1.0, 1e6) as u32).collect();
+    let batch: Vec<u32> = first
+        .iter()
+        .zip(&second)
+        .map(|(a, b)| (level.batch_ns() / a.1.max(b.1)).clamp(1.0, 1e6) as u32)
+        .collect();
     let mut out: Vec<Rounds> = its
         .iter()
         .zip(first.iter().zip(&second))
-        .map(|(it, (a, b))| Rounds { section: it.section, name: it.name.clone(), logs: Vec::new(), same: a.0 == b.0 })
+        .map(|(it, (a, b))| Rounds {
+            section: it.section,
+            name: it.name.clone(),
+            logs: Vec::new(),
+            same: a.0 == b.0,
+        })
         .collect();
     let mut ns = [vec![0.0f64; its.len()], vec![0.0f64; its.len()]];
     for round in 0..level.rounds() {
@@ -168,15 +199,36 @@ pub struct Verdict {
 pub fn verdict(rounds: &[Rounds], eps: f64) -> Verdict {
     let stat = |name: &str, logs: &[f64]| {
         let (mean, half) = mean_interval(logs);
-        Stat { name: name.to_string(), ratio: mean.exp(), lo: (mean - half).exp(), hi: (mean + half).exp() }
+        Stat {
+            name: name.to_string(),
+            ratio: mean.exp(),
+            lo: (mean - half).exp(),
+            hi: (mean + half).exp(),
+        }
     };
     let n = rounds.first().map_or(0, |r| r.logs.len());
-    let per_round: Vec<f64> = (0..n).map(|k| rounds.iter().map(|r| r.logs[k]).sum::<f64>() / rounds.len() as f64).collect();
+    let per_round: Vec<f64> = (0..n)
+        .map(|k| rounds.iter().map(|r| r.logs[k]).sum::<f64>() / rounds.len() as f64)
+        .collect();
     let all = stat("all", &per_round);
-    let slower: Vec<Stat> = rounds.iter().map(|r| stat(&r.name, &r.logs)).filter(|s| s.ratio > 1.02 && s.lo > 1.0).collect();
-    let differ: Vec<String> = rounds.iter().filter(|r| !r.same && exact(&r.name)).map(|r| r.name.clone()).collect();
+    let slower: Vec<Stat> = rounds
+        .iter()
+        .map(|r| stat(&r.name, &r.logs))
+        .filter(|s| s.ratio > 1.02 && s.lo > 1.0)
+        .collect();
+    let differ: Vec<String> = rounds
+        .iter()
+        .filter(|r| !r.same && exact(&r.name))
+        .map(|r| r.name.clone())
+        .collect();
     let dropped = !differ.is_empty() || (all.ratio > 1.0 + eps && all.lo > 1.0);
-    Verdict { items: rounds.len(), all, slower, differ, dropped }
+    Verdict {
+        items: rounds.len(),
+        all,
+        slower,
+        differ,
+        dropped,
+    }
 }
 
 pub fn report(what: &str, v: &Verdict) {
@@ -184,9 +236,15 @@ pub fn report(what: &str, v: &Verdict) {
         eprintln!("  check {what}: no workloads");
         return;
     }
-    eprintln!("  check {what}: after / before {:.4} [{:.4}, {:.4}] over {} workloads", v.all.ratio, v.all.lo, v.all.hi, v.items);
+    eprintln!(
+        "  check {what}: after / before {:.4} [{:.4}, {:.4}] over {} workloads",
+        v.all.ratio, v.all.lo, v.all.hi, v.items
+    );
     for s in &v.slower {
-        eprintln!("    slower: {:<34} {:.3} [{:.3}, {:.3}]", s.name, s.ratio, s.lo, s.hi);
+        eprintln!(
+            "    slower: {:<34} {:.3} [{:.3}, {:.3}]",
+            s.name, s.ratio, s.lo, s.hi
+        );
     }
     for name in &v.differ {
         eprintln!("    OUTPUT DIFFERS: {name}");

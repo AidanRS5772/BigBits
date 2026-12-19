@@ -1,9 +1,9 @@
 use core::arch::asm;
 
 use crate::tuning::k;
-use crate::utils::{mul::*, rows_dispatch, utils::*, Rows, StaticScratch};
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
+use crate::utils::{mul::*, rows_dispatch, utils::*, Rows, StaticScratch};
 
 /// Algorithm selected by dispatch or supplied to a prepared division driver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,18 +78,16 @@ pub(crate) fn div_alg_dispatch(r: &DivisionRequest, c: DivCutoffs) -> DivAlg {
 
 /// Dynamic Burnikel-Ziegler's top-block pick network's inputs (`bz_top_pick.net`), in groups.
 #[cfg(feature = "std")]
-pub const BZ_TOP_NET_INPUTS: [&str; 8] = [
+pub const BZ_TOP_NET_INPUTS: [&str; 6] = [
     "log2_d",
     "log2_top",
     "fill",
-    "depth", // shape
-    "log2_bz_leaf",
-    "octave_d",
-    "fft_can",      // tiers
+    "depth",        // shape
+    "octave_d",     // tiers
     "log2_threads", // pool
 ];
 #[cfg(feature = "std")]
-pub const BZ_TOP_NET_GROUPS: [(&str, usize); 3] = [("shape", 4), ("tiers", 3), ("pool", 1)];
+pub const BZ_TOP_NET_GROUPS: [(&str, usize); 3] = [("shape", 4), ("tiers", 1), ("pool", 1)];
 #[cfg(feature = "std")]
 const BZ_TOP_NET_IN: usize = BZ_TOP_NET_INPUTS.len();
 #[cfg(feature = "std")]
@@ -144,7 +142,6 @@ pub fn bz_top_net_inputs(
         n = n.div_ceil(2);
         depth += 1;
     }
-    let half = (d / 2).max(1);
     let log_t = if bz_top_net_pool(d, kn) {
         plog2(threads() as u64)
     } else {
@@ -155,9 +152,7 @@ pub fn bz_top_net_inputs(
         plog2(top.max(1) as u64),
         top as f32 / d.max(1) as f32,
         depth as f32,
-        plog2(kn.bz_leaf.max(2) as u64),
         octave(d.max(1) as u64),
-        crate::utils::fft_product_allowed(half, half) as u8 as f32,
         log_t,
     ]
 }
@@ -225,18 +220,27 @@ fn dyn_div_choice(q: usize, d: usize, rem: bool) -> DivAlg {
     }
     // A division so small that the network's decision would be past the tuning system's share
     // of it reads the measured table (as mul.kara's spares small products the comparison).
-    let table = if rem { k::div::dyn_rem_small() } else { k::div::dyn_small() };
+    let table = if rem {
+        k::div_small::dyn_rem_small()
+    } else {
+        k::div_small::dyn_small()
+    };
     match dyn_div_small(table, q, d, leaf) {
         Some(alg) => alg,
-        None => dyn_div_pick_at(q, d, rem, &DivKnobs::read()),
+        None => dyn_div_pick_at(q, d, rem, &DivKnobs::read(), crate::utils::pool_width),
     }
 }
 
-/// The picks of `div.dyn_small` and `div.dyn_rem_small`, in order: the last hands the division
-/// to the network (`div_pick.net`).
+/// The picks of `div_small.dyn_small` and `div_small.dyn_rem_small`, in order: the last hands the
+/// division to the network (`div_pick.net`).
 #[cfg(feature = "std")]
 #[doc(hidden)]
-pub const DIV_SMALL_PICKS: [Option<DivAlg>; 4] = [Some(DivAlg::Knuth), Some(DivAlg::BZ), Some(DivAlg::NR), None];
+pub const DIV_SMALL_PICKS: [Option<DivAlg>; 4] = [
+    Some(DivAlg::Knuth),
+    Some(DivAlg::BZ),
+    Some(DivAlg::NR),
+    None,
+];
 
 /// A small-division table's pick for a logical quotient width q over a divisor of d limbs
 /// (change points over (d, q)), at an explicit table and BZ leaf (invariant 6): None where it
@@ -244,7 +248,12 @@ pub const DIV_SMALL_PICKS: [Option<DivAlg>; 4] = [Some(DivAlg::Knuth), Some(DivA
 /// needs nr_split's room, BZ a divisor past its leaf), so any valid table is correct.
 #[cfg(feature = "std")]
 #[doc(hidden)]
-pub fn dyn_div_small(table: &crate::tuning::table::Table2, q: usize, d: usize, bz_leaf: usize) -> Option<DivAlg> {
+pub fn dyn_div_small(
+    table: &crate::tuning::table::Table2,
+    q: usize,
+    d: usize,
+    bz_leaf: usize,
+) -> Option<DivAlg> {
     let alg = DIV_SMALL_PICKS.get(table.pick(d, q)).copied().flatten()?;
     dyn_div_can(alg, q, d, bz_leaf).then_some(alg)
 }
@@ -283,20 +292,34 @@ pub const DIV_WAYS: [DivAlg; 3] = [DivAlg::Knuth, DivAlg::BZ, DivAlg::NR];
 
 /// The division's pick network's inputs (`div_pick.net`, docs/nn_dispatch.md, "Division"), in
 /// groups: sizes as `plog2`, the remainder 0 or 1, BZ's blocks and NR's products as the drivers
-/// lay them out, and where the quotient and the divisor sit in their octaves. No thread count:
-/// a division's products are the FFT's to 131,066 output limbs, and nothing under them reads the
-/// pool.
+/// lay them out, where the quotient and the divisor sit in their octaves, and the pool thread
+/// count (gated by `div_net_pool`, so small divisions never start rayon).
 #[cfg(feature = "std")]
-pub const DIV_NET_INPUTS: [&str; 12] = [
-    "q", "d", "n", // size
+pub const DIV_NET_INPUTS: [&str; 13] = [
+    "q",
+    "d",
+    "n",     // size
     "ratio", // ratio
-    "rem", // remainder
-    "blocks", "top", "depth", // bz
-    "nr_mid", "nr_hi", // nr
-    "q_octave", "d_octave", // transform position
+    "rem",   // remainder
+    "blocks",
+    "top",
+    "depth", // bz
+    "nr_mid",
+    "nr_hi", // nr
+    "q_octave",
+    "d_octave",     // transform position
+    "log2_threads", // pool
 ];
 #[cfg(feature = "std")]
-pub const DIV_NET_GROUPS: [(&str, usize); 6] = [("size", 3), ("ratio", 1), ("remainder", 1), ("bz", 3), ("nr", 2), ("transform position", 2)];
+pub const DIV_NET_GROUPS: [(&str, usize); 7] = [
+    ("size", 3),
+    ("ratio", 1),
+    ("remainder", 1),
+    ("bz", 3),
+    ("nr", 2),
+    ("transform position", 2),
+    ("pool", 1),
+];
 #[cfg(feature = "std")]
 const DIV_NET_IN: usize = DIV_NET_INPUTS.len();
 #[cfg(feature = "std")]
@@ -308,31 +331,60 @@ const _: () = assert!(DIV_NET_IN == crate::tuning::schema::DIV_NET.0 as usize);
 
 /// What the division's pick reads besides the shape: the network and the knobs its inputs are
 /// placed against. Read once per call.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct DivKnobs {
     pub net: &'static [f32],
     /// div.bz: BZ's leaf, at or under which a 2/1 block is Knuth.
     pub bz_leaf: usize,
-    /// mul.mid_floor and mul.dyn_partial_mul: where NR's middle and high products leave schoolbook.
+    /// mul.mid_floor and mul_floors.dyn_partial_mul: where NR's middle and high products leave schoolbook.
     pub mid_floor: usize,
     pub partial_mul: usize,
+    pub fft_calm: usize,
+    pub ntt_calm: usize,
 }
 
+#[cfg(feature = "std")]
 impl DivKnobs {
     pub fn read() -> Self {
-        DivKnobs { net: k::div_pick::net(), bz_leaf: k::div::bz(), mid_floor: k::mul::mid_floor(), partial_mul: k::mul::dyn_partial_mul() }
+        DivKnobs {
+            net: k::div_pick::net(),
+            bz_leaf: k::div::bz(),
+            mid_floor: k::mul::mid_floor(),
+            partial_mul: k::mul_floors::dyn_partial_mul(),
+            fft_calm: crate::utils::fft_calm_points(),
+            ntt_calm: crate::utils::ntt_calm(),
+        }
     }
+}
+
+/// Whether a dynamic division of logical quotient width `q` by `d` limbs can reach rayon's pool
+/// through its internal products (BZ blocks, NR reciprocal/middle/high products, remainder
+/// multiply). Only then is `pool_width()` queried, so small divisions never start rayon.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn div_net_pool(q: usize, d: usize, kn: &DivKnobs) -> bool {
+    let span = q.saturating_add(d).max(2usize.saturating_mul(q / 2 + 3));
+    2usize.saturating_mul(span) >= kn.fft_calm || span.saturating_sub(1) > kn.ntt_calm
 }
 
 /// The network's inputs for a division of logical quotient width q by d limbs (DIV_NET_INPUTS):
 /// BZ's whole 2/1 blocks, its top block's share of the divisor and the levels from d to the leaf
 /// (`bz_div_core_dyn`'s layout); NR's reciprocal precision h + 2 (h = q / 2 + 1) against where
-/// its middle and high products leave schoolbook (`mid_floor`, `hi_alg`).
+/// its middle and high products leave schoolbook (`mid_floor`, `hi_alg`); and pool-gated
+/// `log2_threads` (`threads` is called only when `div_net_pool(q, d, kn)` is true).
 #[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
-pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV_NET_IN] {
+pub fn div_net_inputs(
+    q: usize,
+    d: usize,
+    rem: bool,
+    kn: &DivKnobs,
+    threads: impl FnOnce() -> usize,
+) -> [f32; DIV_NET_IN] {
     use crate::utils::net::{octave, plog2};
     let (lq, ld) = (plog2(q as u64), plog2(d as u64));
     let (blocks, top) = ((q - 1) / d, (q - 1) % d + 1);
@@ -342,6 +394,11 @@ pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV
         depth += 1;
     }
     let p = plog2((q / 2 + 3) as u64);
+    let log_t = if div_net_pool(q, d, kn) {
+        plog2(threads() as u64)
+    } else {
+        0.0
+    };
     [
         lq,
         ld,
@@ -355,6 +412,7 @@ pub fn div_net_inputs(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> [f32; DIV
         p - plog2(kn.partial_mul.max(1) as u64),
         octave(q as u64),
         octave(d as u64),
+        log_t,
     ]
 }
 
@@ -371,9 +429,19 @@ pub fn dyn_div_ways(q: usize, d: usize, bz_leaf: usize) -> [bool; 3] {
 #[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
-pub fn dyn_div_pick_at(q: usize, d: usize, rem: bool, kn: &DivKnobs) -> DivAlg {
+pub fn dyn_div_pick_at(
+    q: usize,
+    d: usize,
+    rem: bool,
+    kn: &DivKnobs,
+    threads: impl FnOnce() -> usize,
+) -> DivAlg {
     let can = dyn_div_ways(q, d, kn.bz_leaf);
-    DIV_WAYS[crate::utils::net::pick::<DIV_NET_IN, DIV_NET_HIDDEN, DIV_NET_OUT, 3>(kn.net, &div_net_inputs(q, d, rem, kn), can)]
+    DIV_WAYS[crate::utils::net::pick::<DIV_NET_IN, DIV_NET_HIDDEN, DIV_NET_OUT, 3>(
+        kn.net,
+        &div_net_inputs(q, d, rem, kn, threads),
+        can,
+    )]
 }
 
 /// The live dispatch's choice for a division of logical quotient width q by d limbs (`rem`: with
@@ -429,7 +497,13 @@ pub fn div_rem_static<const N: usize>(n: &mut [u64], d: &[u64], q: &mut [u64]) -
     let Some(r) = division_preflight(n, d, q) else {
         return 0;
     };
-    div_rem_prepared_static::<N>(n, d, q, r, div_alg_dispatch(&r, DivCutoffs::static_div_rem()))
+    div_rem_prepared_static::<N>(
+        n,
+        d,
+        q,
+        r,
+        div_alg_dispatch(&r, DivCutoffs::static_div_rem()),
+    )
 }
 
 /// Computes the highest `q.len()` limbs of the quotient body and returns the
@@ -1511,9 +1585,8 @@ fn bz_div_core_on<const N: usize, const K: usize>(
     let mut scratch = StaticScratch::<N, K>::new();
     // SAFETY: bz_div_core copies the top block into top_n and zeroes the rest of it, and the 2/1
     // steps write the scratch they read, as the pooled scratch needs too.
-    let [top_n, s] = unsafe {
-        scratch.get_splits(if top { [2 * dlen, 2 * dlen] } else { [0, dlen] })
-    };
+    let [top_n, s] =
+        unsafe { scratch.get_splits(if top { [2 * dlen, 2 * dlen] } else { [0, dlen] }) };
     bz_div_core(n, d, out, shift, mode, top.then_some(top_n), s, mul)
 }
 

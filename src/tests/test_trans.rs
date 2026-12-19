@@ -3,9 +3,11 @@ use crate::utils::consts::consts::ln2_dyn;
 use crate::utils::div::div_prim;
 use crate::utils::mul::{mul_buf, mul_prim};
 use crate::utils::trans::{
-    agm_wins, exp_dyn, exp_dyn_at, exp_dyn_entry, exp_static, exp_static_at, exp_static_entry,
-    ln_agm_dyn_at, ln_agm_static_at, ln_dyn, ln_dyn_at, ln_dyn_entry,
-    ln_agm_serial, ln_static, ln_static_at, ln_static_entry, ln_takes_agm, ExpError, LnError,
+    agm_wins, dyn_ln_dispatch_at, dyn_ln_pick_at, exp_dyn, exp_dyn_at, exp_dyn_entry, exp_static,
+    exp_static_at, exp_static_entry, ln_agm_dyn_at, ln_agm_serial, ln_agm_static_at,
+    ln_agm_uses_par_terms, ln_dyn, ln_dyn_at, ln_dyn_entry, ln_net_inputs, ln_net_pool,
+    ln_norm_lead_cancels, ln_static, ln_static_at, ln_static_entry, ln_ways, ExpError, LnAlg,
+    LnError, LnPickKnobs, LN_NET_INPUTS,
 };
 use crate::utils::CapacityError;
 use crate::tuning::{k, resolved};
@@ -1432,31 +1434,102 @@ fn test_agm_wins_shape() {
     assert!(agm_wins(4096, Some(8), false, a, c) && !agm_wins(4096, Some(9), false, a, c));
 }
 
-// The serial/parallel pair: ln_takes_agm takes the AGM from the serial cutoff on one thread,
-// and on more threads only from there up to the parallel bound. ln_agm_serial, ln_static's rule,
-// is the one-thread half whatever the machine.
-#[test]
-fn test_ln_takes_agm_reads_the_bound_for_its_threads() {
-    let a = k::ln::dyn_sqrt_a();
-    let (o, x) = (200, rand_vec(201, 27_090));
-    for (cut, until) in [(64, 0), (64, 200), (64, 201), (64, 1 << 20), (201, 1 << 20), (200, 201)] {
-        assert_eq!(ln_takes_agm(&x, 2, o, (a, cut, until), 1), o >= cut, "cut {cut}, 1 thread");
-        assert_eq!(ln_agm_serial(&x, 2, o, (a, cut)), o >= cut, "cut {cut}, the static rule");
-        for threads in [2, 4, 64] {
-            assert_eq!(ln_takes_agm(&x, 2, o, (a, cut, until), threads), o >= cut && o < until, "{cut}..{until}, {threads} threads");
-        }
-    }
+// Build a `ln_pick.net` weight slice whose output logits are biased to pick way `win` (0 or 1).
+fn biased_ln_net(win: usize) -> Vec<f32> {
+    let (i, h, o) = crate::tuning::schema::LN_NET;
+    let mut w = vec![0.0f32; crate::tuning::schema_types::net_len(i, h, o)];
+    let (i, h, o) = (i as usize, h as usize, o as usize);
+    let b2 = i * h + h + h * o;
+    w[b2 + win] = 1.0;
+    w
 }
 
-// ln_dyn reads the pool's threads: a generic X just past the serial cutoff takes the AGM on one
-// thread, and on more only below the parallel bound; the results agree within 1 ulp.
+// `ln_pick.net` eligibility, calm thread guard, theta parallel-term gate, and `ln_static`'s
+// single-thread `ln_agm_serial` rule.
+#[test]
+fn test_ln_pick_dispatch_and_invariants() {
+    let a = k::ln::static_sqrt_a();
+    let (o, x) = (200, rand_vec(201, 27_090));
+    for cut in [64, 200, 201] {
+        assert_eq!(ln_agm_serial(&x, 2, o, (a, cut)), o >= cut, "cut {cut}, static rule");
+    }
+
+    // Hard eligibility: exact powers of two and `lead >= P / 3` stay on Series whatever the net.
+    let series_net = biased_ln_net(0);
+    let agm_net = biased_ln_net(1);
+    let kn_series = LnPickKnobs {
+        net: &series_net,
+        ..LnPickKnobs::read()
+    };
+    let kn_agm = LnPickKnobs {
+        net: &agm_net,
+        ..LnPickKnobs::read()
+    };
+    for o in [1, 32, 1024] {
+        let third = 64 * o as u64 / 3;
+        assert_eq!(ln_ways(o, None), [true, false]);
+        assert_eq!(ln_ways(o, Some(third)), [true, false]);
+        assert_eq!(ln_ways(o, Some(0)), [true, true]);
+        assert_eq!(ln_ways(o, Some(third - 1)), [true, true]);
+        assert_eq!(dyn_ln_pick_at(o, None, false, &kn_agm, || 4), LnAlg::Series);
+        assert_eq!(dyn_ln_pick_at(o, Some(third), true, &kn_agm, || 4), LnAlg::Series);
+        assert_eq!(dyn_ln_pick_at(o, Some(0), false, &kn_series, || 4), LnAlg::Series);
+        assert_eq!(dyn_ln_pick_at(o, Some(0), false, &kn_agm, || 4), LnAlg::Agm);
+    }
+
+    // Exact power of two through `dyn_ln_dispatch_at` stays on Series even under an AGM-biased net.
+    assert_eq!(dyn_ln_dispatch_at(&[1], 2, 128, &kn_agm, || 4), LnAlg::Series);
+    assert_eq!(ln_norm_lead_cancels(&[1], 2), Some((None, false)));
+    // X = 1 + 2^-100: cancels = true, lead = 100.
+    let mut near = vec![0u64; 4];
+    near[3] = 1;
+    near[1] = 1u64 << 27;
+    assert_eq!(ln_norm_lead_cancels(&near, 0), Some((Some(100), true)));
+    assert_eq!(ln_norm_lead_cancels(&near, 2), Some((Some(100), false)));
+
+    // Calm guard: below every pool floor, `threads` is never queried.
+    let kn_calm = LnPickKnobs {
+        chunk_par_work: 100_000,
+        theta_par_limbs: 100_000,
+        fft_calm: 100_000,
+        ntt_calm: 100_000,
+        ..kn_agm
+    };
+    assert!(!ln_net_pool(4, 0, false, &kn_calm));
+    let queried = Cell::new(false);
+    let _ = dyn_ln_pick_at(4, Some(0), false, &kn_calm, || {
+        queried.set(true);
+        8
+    });
+    assert!(!queried.get(), "calm shape must not query pool_width");
+    // Above `theta_par_limbs`, `ln_net_pool` opens and queries `threads`.
+    let kn_par = LnPickKnobs {
+        theta_par_limbs: 16,
+        ..kn_calm
+    };
+    assert!(ln_net_pool(64, 0, false, &kn_par));
+    let _ = dyn_ln_pick_at(64, Some(0), false, &kn_par, || {
+        queried.set(true);
+        8
+    });
+    assert!(queried.get(), "pool-eligible shape should query pool_width");
+
+    // `ln_agm_uses_par_terms` tracks `threads > 1` and `theta_par_limbs`.
+    assert!(!ln_agm_uses_par_terms(64, 0, false, &kn_par, 1));
+    assert!(ln_agm_uses_par_terms(64, 0, false, &kn_par, 2));
+    assert!(!ln_agm_uses_par_terms(64, 0, false, &kn_calm, 8));
+
+    // Input vector width matches `LN_NET_INPUTS` and `LN_NET.0`.
+    let feats = ln_net_inputs(64, 0, false, &kn_par, || 4);
+    assert_eq!(feats.len(), LN_NET_INPUTS.len());
+    assert!(feats.iter().all(|f| f.is_finite()));
+}
+
+// `ln_dyn` agrees across 1 and 2 threads (within 1 ulp) and matches forced Series and AGM.
 #[test]
 fn test_ln_dyn_dispatch_by_threads() {
-    let o = k::ln::dyn_agm_limbs() + 8;
+    let o = k::theta::dyn_par_limbs().clamp(64, 512) + 8;
     let x = rand_vec(o + 1, 27_100);
-    let knobs = (k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs(), k::ln::dyn_agm_par_until());
-    assert!(ln_takes_agm(&x, 2, o, knobs, 1));
-    assert_eq!(ln_takes_agm(&x, 2, o, knobs, 2), o < k::ln::dyn_agm_par_until());
     // ln_static's rule reads no thread count: the AGM from its cutoff.
     let so = k::ln::static_agm_limbs() + 8;
     let sx = rand_vec(so + 1, 27_101);
@@ -1472,7 +1545,8 @@ fn test_ln_dyn_dispatch_by_threads() {
     };
     let (one, two) = (run(1), run(2));
     assert_ln_close((&one.0, one.1, one.2), (&two.0, two.1, two.2), "1 thread vs 2");
-    check_ln_vs_series(&x, 2, o, &|x, m, out| ln_dyn_at(x, m, out, k::ln::dyn_sqrt_a()));
+    check_ln_vs_series(&x, 2, o, &|x, m, out| ln_dyn(x, m, out));
+    check_ln_vs_agm(&x, 2, o, &|x, m, out| ln_dyn(x, m, out));
 }
 
 // ln against the forced theta–AGM logarithm, within 1 ulp.
@@ -1484,16 +1558,17 @@ fn check_ln_vs_agm(x: &[u64], m: i64, l: usize, ln: LnFn) {
     assert_ln_close((&got, k, neg), (&want, kw, nw), &what);
 }
 
-// Above the cutoff the dispatchers take the AGM for a generic X, checked against the series, and
-// the series for X = 1 + δ with δ's lead at 100 bits, checked against the AGM.
+// Above `ln.static_agm_limbs`, `ln_static` takes the AGM for a generic X (checked against the
+// series) and the series for X = 1 + δ with δ's lead at 100 bits (checked against the AGM);
+// `ln_dyn` matches both to within 1 ulp.
 #[test]
 fn test_ln_dispatch_past_agm_cutoff() {
-    let o = k::ln::dyn_agm_limbs().max(k::ln::static_agm_limbs()) + 8;
+    let o = k::ln::static_agm_limbs() + 8;
     let x = rand_vec(o + 1, 27_000);
     let mut near = rand_vec(o + 1, 27_001);
     (near[o], near[o - 1]) = (1, near[o - 1] >> 36);
-    assert!(agm_wins(o, Some(0), false, k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs()));
-    assert!(!agm_wins(o, Some(100), true, k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs()));
+    assert!(agm_wins(o, Some(0), false, k::ln::static_sqrt_a(), k::ln::static_agm_limbs()));
+    assert!(!agm_wins(o, Some(100), true, k::ln::static_sqrt_a(), k::ln::static_agm_limbs()));
     let ln: LnFn = &|x, m, out| ln_dyn(x, m, out);
     check_ln_vs_series(&x, 2, o, ln);
     check_ln_vs_agm(&near, 0, o, ln);

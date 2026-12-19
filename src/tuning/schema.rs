@@ -2,9 +2,9 @@
 // this file to generate the accessors, the `resolved::` constants and the live store; the crate
 // reads it at run time for `tuning::get`/`set` and the tuner. Uses only `super::schema_types`.
 // `Interim` knobs are old `mod.rs` constants under their own names. Keep sections in dependency
-// order (base, fft, ntt, mul, mul_pick, mul_static_pick, mid_pick, mid_static_pick, bnm1_pick,
-// batch, batch_pick, batch_static_pick, div, bz_top_pick, div_pick, sqrt, bin_split, rect_len,
-// series, consts, theta, agm, exp, ln).
+// order (base, fft, ntt, mul, mul_pick, mul_static_pick, mul_floors, mid_pick, mid_static_pick,
+// bnm1_pick, batch_pick, batch_static_pick, batch, div, bz_top_pick, div_pick, div_small, sqrt,
+// bin_split, rect_len, series, consts, theta, agm, exp, ln, ln_pick).
 
 use super::schema_types::{Alg, DefaultValue, Kind, Knob, Range, Section, Threads, Ty};
 
@@ -34,13 +34,13 @@ const SERIES_SMALL_ALGS: &[Alg] = &[
 /// The dynamic product/square pick network's widths: its inputs (`utils::mul::MUL_NET_INPUTS`),
 /// its hidden units, and its logits (School, Karatsuba, Toom-3, FFT, NTT and three unused, so
 /// the last layer is two 4-wide vectors).
-pub const MUL_NET: (u16, u16, u16) = (12, 32, 8);
+pub const MUL_NET: (u16, u16, u16) = (15, 32, 8);
 const MUL_PICK_NET: &[f32] = &include!("mul_pick_net.in");
 
 /// The static (`no_std`) product/square pick network's widths: its inputs
 /// (`utils::mul::MUL_STATIC_NET_INPUTS`), its hidden units, and its logits (School, Karatsuba,
 /// Toom-3, FFT, NTT and three unused).
-pub const MUL_STATIC_NET: (u16, u16, u16) = (10, 32, 8);
+pub const MUL_STATIC_NET: (u16, u16, u16) = (8, 32, 8);
 const MUL_STATIC_PICK_NET: &[f32] = &include!("mul_static_pick_net.in");
 
 /// The dynamic middle-product pick network's widths: its inputs (`utils::mul::MID_NET_INPUTS`),
@@ -51,13 +51,13 @@ const MID_PICK_NET: &[f32] = &include!("mid_pick_net.in");
 /// The static (`no_std`) middle-product pick network's widths: its inputs
 /// (`utils::mul::MID_STATIC_NET_INPUTS`), its hidden units, and its logits (School, FFT, NTT and
 /// one unused).
-pub const MID_STATIC_NET: (u16, u16, u16) = (6, 24, 4);
+pub const MID_STATIC_NET: (u16, u16, u16) = (4, 24, 4);
 const MID_STATIC_PICK_NET: &[f32] = &include!("mid_static_pick_net.in");
 
 /// The dynamic cyclic-square (mod B^m - 1) pick network's widths: its inputs
 /// (`utils::mul::BNM1_NET_INPUTS`), its hidden units, and its logits (SqrFold, CyclicFft,
 /// CyclicNtt and one unused).
-pub const BNM1_NET: (u16, u16, u16) = (8, 24, 4);
+pub const BNM1_NET: (u16, u16, u16) = (7, 24, 4);
 const BNM1_PICK_NET: &[f32] = &include!("bnm1_pick_net.in");
 
 /// The series' pick network's widths: its inputs (`utils::series::Shape::INPUTS`, which asserts
@@ -69,31 +69,37 @@ const SERIES_PICK_NET: &[f32] = &include!("series_pick_net.in");
 /// The dynamic batch's pick network's widths: its inputs (`utils::mul::BATCH_NET_INPUTS`, which
 /// asserts it), its hidden units, and its logits (term by term, shared FFT, shared NTT, products
 /// apart).
-pub const BATCH_NET: (u16, u16, u16) = (24, 32, 4);
+pub const BATCH_NET: (u16, u16, u16) = (23, 32, 4);
 const BATCH_PICK_NET: &[f32] = &include!("batch_pick_net.in");
 
 /// The static (`no_std`) batch's pick network's widths: its inputs
 /// (`utils::mul::BATCH_STATIC_NET_INPUTS`), its hidden units, and its logits (term by term,
 /// shared FFT, shared NTT and one unused).
-pub const BATCH_STATIC_NET: (u16, u16, u16) = (16, 32, 4);
+pub const BATCH_STATIC_NET: (u16, u16, u16) = (14, 32, 4);
 const BATCH_STATIC_PICK_NET: &[f32] = &include!("batch_static_pick_net.in");
 
 /// Dynamic BZ's top-block pick network's widths: its inputs (`utils::div::BZ_TOP_NET_INPUTS`),
 /// its hidden units, and its logits (Knuth, Padded, and two unused).
-pub const BZ_TOP_NET: (u16, u16, u16) = (8, 24, 4);
+pub const BZ_TOP_NET: (u16, u16, u16) = (6, 24, 4);
 const BZ_TOP_PICK_NET: &[f32] = &include!("bz_top_pick_net.in");
 
 /// The division's pick network's widths: its inputs (`utils::div::DIV_NET_INPUTS`, which asserts
 /// it), its hidden units, and its logits (Knuth, BZ, NR and one unused, so the last layer is a
 /// whole vector).
-pub const DIV_NET: (u16, u16, u16) = (12, 32, 4);
+pub const DIV_NET: (u16, u16, u16) = (13, 32, 4);
 const DIV_PICK_NET: &[f32] = &include!("div_pick_net.in");
 
-/// Rect's block length network's widths: its inputs (the series' pick network's,
-/// `utils::series::Shape::INPUTS`), its hidden units, and its logits (a rung of
+/// Rect's block length network's widths: its inputs (`utils::series::Shape::RECT_INPUTS`,
+/// dropping the three constant family flags), its hidden units, and its logits (a rung of
 /// `utils::series::RECT_LADDER` each, which asserts it).
-pub const RECT_LEN_NET: (u16, u16, u16) = (26, 32, 20);
+pub const RECT_LEN_NET: (u16, u16, u16) = (23, 32, 20);
 const RECT_LEN_NET_DEFAULT: &[f32] = &include!("rect_len_net.in");
+
+/// Dynamic `ln_dyn`'s pick network's widths: its inputs (`utils::trans::LN_NET_INPUTS`),
+/// its hidden units, and its logits (Series, AGM, and two unused, so the last layer is one
+/// 4-wide vector).
+pub const LN_NET: (u16, u16, u16) = (10, 24, 4);
+const LN_PICK_NET: &[f32] = &include!("ln_pick_net.in");
 
 const KARA_ALGS: &[Alg] = &[
     Alg {
@@ -106,8 +112,31 @@ const KARA_ALGS: &[Alg] = &[
     },
 ];
 
-// div.dyn_small's and div.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`' order: the
-// last ("model") hands the division to its network (div_pick.net).
+// mul.sqr_small's picks: schoolbook, Karatsuba, Toom-3, or model (mul_pick / mul_static_pick).
+const SQR_SMALL_ALGS: &[Alg] = &[
+    Alg {
+        name: "school",
+        min: 1,
+    },
+    Alg {
+        name: "kara",
+        min: 6,
+    },
+    Alg {
+        name: "toom3",
+        min: 5,
+    },
+    Alg {
+        name: "model",
+        min: 6,
+    },
+];
+
+// mul.sqr_small's default: schoolbook through 71 limbs, mul_pick.net / mul_static_pick.net above.
+const SQR_SMALL_DEFAULT: &[u32] = &[1, 0, 72, 3];
+
+// div_small.dyn_small's and div_small.dyn_rem_small's picks, in `utils::div::DIV_SMALL_PICKS`'
+// order: the last ("model") hands the division to its network (div_pick.net).
 const DIV_SMALL_ALGS: &[Alg] = &[
     Alg {
         name: "knuth",
@@ -307,15 +336,16 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "mul",
-        // 21: purged MulEq equations and fixed transform cutoffs (replaced by mul_pick,
-        // mul_static_pick, mid_pick, mid_static_pick, bnm1_pick networks); added Toom-3 leaves and
-        // mid/bnm1 pre-NN floors.
-        version: 21,
-        derive: 11,
+        // 23: added mul.sqr_small measured 1D dispatch table for small squares and recursive
+        // Karatsuba/Toom-3 squares.
+        version: 23,
+        derive: 12,
         after: &["base", "fft", "ntt"],
-        doc: "Multiplication leaves, tables, high-product sweeps, and pre-NN floors. Past these \
-              floors and mul.kara, dispatch is by neural networks (mul_pick, mul_static_pick, \
-              mid_pick, mid_static_pick, bnm1_pick).",
+        doc: "Multiplication leaves, tables (`mul.kara` and `mul.sqr_small`), high-product row \
+              cutoffs, and middle-product pre-NN floors. Past `mul.kara`, `mul.sqr_small`, and \
+              these floors, dispatch is by neural networks (mul_pick, mul_static_pick, mid_pick, \
+              mid_static_pick, bnm1_pick); cutoffs that time mul_dyn / sqr_dyn live downstream in \
+              mul_floors.",
         knobs: &[
             // Karatsuba's schoolbook boundary, measured an index at a time.
             Knob::new(
@@ -333,6 +363,21 @@ pub const SCHEMA: &[Section] = &[
                  kara_table). The default is the old is_school boundary (chunking_karatsuba 63, \
                  karatsuba 52.0).",
             ),
+            // Small-square dispatch table, measured bottom-up so Karatsuba/Toom-3 recursion reads it.
+            Knob::new(
+                "sqr_small",
+                "",
+                Ty::Table { algs: SQR_SMALL_ALGS, measure: "limbs n", inputs: 1 },
+                DefaultValue::Table(SQR_SMALL_DEFAULT),
+            )
+            .kind(Kind::Table)
+            .doc(
+                "Schoolbook, Karatsuba, Toom-3, or model (mul_pick / mul_static_pick) for an \
+                 n-limb square, by change points over n: sqr_dyn, sqr_static, karatsuba_sqr_mul, \
+                 and toom_3_sqr's recursive sub-squares all read it. Measured bottom-up \
+                 (tuner/sections/mul.rs, sqr_small_table) until mul_pick's decision is within the \
+                 dispatch share.",
+            ),
             Knob::usize("chunking_karatsuba", "CHUNKING_KARATSUBA_CUTOFF", 63).doc(
                 "The old is_school's short length for s <= half. Dispatch reads mul.kara now; this \
                  only scales mul_work's chunking tier (the static series cost model).",
@@ -346,9 +391,9 @@ pub const SCHEMA: &[Section] = &[
                 .min(5)
                 .kind(Kind::Sweep)
                 .doc(
-                    "sqr_buf up to this many limbs, a Karatsuba square level above (a one-input \
-                     table with one change point, and the pre-NN floor for sqr_dyn/sqr_static). \
-                     At least 5: a Karatsuba square level needs 6 limbs.",
+                    "sqr_buf leaf cutoff used by karatsuba_sqr_mul for sizes past mul.sqr_small's \
+                     explicit entries (model tier). At least 5: a Karatsuba square level needs 6 \
+                     limbs.",
                 ),
             Knob::usize("toom3_leaf", "", 20)
                 .min(5)
@@ -364,18 +409,6 @@ pub const SCHEMA: &[Section] = &[
                     "Operand width below which toom_3_sqr drops to karatsuba_sqr_mul (shared by \
                      dyn and static Toom-3 squares). At least 5.",
                 ),
-            Knob::usize("dyn_partial_mul", "DYN_PARTIAL_MUL_CUTOFF", 312)
-                .kind(Kind::Sweep)
-                .doc("hi_mul_dyn takes hi_mul_buf for windows up to this many limbs, the guarded product above."),
-            Knob::usize("static_partial_mul", "STATIC_PARTIAL_MUL_CUTOFF", 408)
-                .kind(Kind::Sweep)
-                .doc("hi_mul_static's counterpart of dyn_partial_mul."),
-            Knob::usize("dyn_partial_sqr", "DYN_PARTIAL_SQR_CUTOFF", 464)
-                .kind(Kind::Sweep)
-                .doc("hi_sqr_dyn's counterpart of dyn_partial_mul."),
-            Knob::usize("static_partial_sqr", "STATIC_PARTIAL_SQR_CUTOFF", 640)
-                .kind(Kind::Sweep)
-                .doc("hi_sqr_static's counterpart of dyn_partial_mul."),
             Knob::usize("hi_mul_row", "HI_MUL_ROW_CUTOFF", 24)
                 .kind(Kind::Sweep)
                 .doc("hi_mul_buf uses columns for windows up to this many limbs, rows above."),
@@ -396,21 +429,15 @@ pub const SCHEMA: &[Section] = &[
                     "Short operand width below which mid_mul_static goes straight to mid_mul_buf \
                      without reading mid_static_pick.net.",
                 ),
-            Knob::usize("bnm1_floor", "", 128)
-                .min(4)
-                .kind(Kind::Sweep)
-                .doc(
-                    "Operand width below which sqr_mod_bnm1_dyn goes straight to sqr_dyn + fold \
-                     without reading bnm1_pick.net.",
-                ),
         ],
     },
     Section {
         name: "mul_pick",
         version: 1,
-        derive: 1,
+        // 3: fft_pad/fft_odd read bigbits_fft::Product::transform_len() instead of SpectrumPlan::cyclic_len.
+        derive: 3,
         after: &["mul"],
-        doc: "mul_dyn's and sqr_dyn's pick past mul.kara / mul.karatsuba_sqr: a small network \
+        doc: "mul_dyn's and sqr_dyn's pick past mul.kara / mul.sqr_small: a small network \
               among School, Karatsuba, Toom-3, FFT, and NTT, trained on measured times.",
         knobs: &[Knob::new(
             "net",
@@ -421,7 +448,7 @@ pub const SCHEMA: &[Section] = &[
         .kind(Kind::Net)
         .doc(
             "The network that picks mul_dyn's and sqr_dyn's engine past mul.kara / \
-             mul.karatsuba_sqr (`utils::mul::MUL_NET_INPUTS`). Five active logits (School, \
+             mul.sqr_small (`utils::mul::MUL_NET_INPUTS`). Five active logits (School, \
              Karatsuba, Toom-3, FFT, NTT) masked to eligible engines, so any finite weights are \
              valid.",
         )],
@@ -429,9 +456,10 @@ pub const SCHEMA: &[Section] = &[
     Section {
         name: "mul_static_pick",
         version: 1,
-        derive: 1,
+        // 2: pruned constant fft_can and fft_verify inputs (10 -> 8 inputs).
+        derive: 2,
         after: &["mul"],
-        doc: "mul_static's and sqr_static's (`no_std`) pick past mul.kara / mul.karatsuba_sqr: a \
+        doc: "mul_static's and sqr_static's (`no_std`) pick past mul.kara / mul.sqr_small: a \
               small network among School, Karatsuba, Toom-3, FFT, and NTT, trained on measured \
               single-thread static times.",
         knobs: &[Knob::new(
@@ -443,8 +471,38 @@ pub const SCHEMA: &[Section] = &[
         .kind(Kind::Net)
         .doc(
             "The network that picks mul_static's and sqr_static's engine past mul.kara / \
-             mul.karatsuba_sqr (`utils::mul::MUL_STATIC_NET_INPUTS`). Pure core, zero threads.",
+             mul.sqr_small (`utils::mul::MUL_STATIC_NET_INPUTS`). Pure core, zero threads.",
         )],
+    },
+    Section {
+        name: "mul_floors",
+        version: 1,
+        derive: 1,
+        after: &["mul", "mul_pick", "mul_static_pick"],
+        doc: "High-product guarded cutoffs and cyclic-square pre-NN floor, swept after `mul_pick` \
+              and `mul_static_pick` are tuned so their guarded-product and full-square probes use \
+              the tuned product dispatchers.",
+        knobs: &[
+            Knob::usize("dyn_partial_mul", "DYN_PARTIAL_MUL_CUTOFF", 312)
+                .kind(Kind::Sweep)
+                .doc("hi_mul_dyn takes hi_mul_buf for windows up to this many limbs, the guarded product above."),
+            Knob::usize("static_partial_mul", "STATIC_PARTIAL_MUL_CUTOFF", 408)
+                .kind(Kind::Sweep)
+                .doc("hi_mul_static's counterpart of dyn_partial_mul."),
+            Knob::usize("dyn_partial_sqr", "DYN_PARTIAL_SQR_CUTOFF", 464)
+                .kind(Kind::Sweep)
+                .doc("hi_sqr_dyn's counterpart of dyn_partial_mul."),
+            Knob::usize("static_partial_sqr", "STATIC_PARTIAL_SQR_CUTOFF", 640)
+                .kind(Kind::Sweep)
+                .doc("hi_sqr_static's counterpart of dyn_partial_mul."),
+            Knob::usize("bnm1_floor", "", 128)
+                .min(4)
+                .kind(Kind::Sweep)
+                .doc(
+                    "Operand width below which sqr_mod_bnm1_dyn goes straight to sqr_dyn + fold \
+                     without reading bnm1_pick.net.",
+                ),
+        ],
     },
     Section {
         name: "mid_pick",
@@ -468,7 +526,8 @@ pub const SCHEMA: &[Section] = &[
     Section {
         name: "mid_static_pick",
         version: 1,
-        derive: 1,
+        // 2: pruned always-1 fft_fits and ntt_fits inputs (6 -> 4 inputs).
+        derive: 2,
         after: &["mul"],
         doc: "mid_mul_static's (`no_std`) pick from mul.mid_static_floor: a small network among \
               School, FFT, and NTT, trained on measured single-thread static times.",
@@ -487,10 +546,11 @@ pub const SCHEMA: &[Section] = &[
     Section {
         name: "bnm1_pick",
         version: 1,
-        derive: 1,
-        after: &["mul"],
-        doc: "sqr_mod_bnm1_dyn's pick from mul.bnm1_floor: a small network among full square + \
-              fold, cyclic FFT, and cyclic NTT, trained on measured times.",
+        // 2: pruned constant ntt_can input (8 -> 7 inputs; gpu_can kept).
+        derive: 2,
+        after: &["mul", "mul_pick", "mul_floors"],
+        doc: "sqr_mod_bnm1_dyn's pick from mul_floors.bnm1_floor: a small network among full \
+              square + fold, cyclic FFT, and cyclic NTT, trained on measured times.",
         knobs: &[Knob::new(
             "net",
             "",
@@ -499,19 +559,63 @@ pub const SCHEMA: &[Section] = &[
         )
         .kind(Kind::Net)
         .doc(
-            "The network that picks sqr_mod_bnm1_dyn's engine from mul.bnm1_floor \
+            "The network that picks sqr_mod_bnm1_dyn's engine from mul_floors.bnm1_floor \
              (`utils::mul::BNM1_NET_INPUTS`). Three active logits (SqrFold, CyclicFft, CyclicNtt).",
+        )],
+    },
+    Section {
+        name: "batch_pick",
+        version: 1,
+        // 4: pruned constant ntt_can input (24 -> 23 inputs).
+        derive: 4,
+        after: &["mul", "mul_pick", "mul_floors"],
+        doc: "batch_mul_dyn's pick for a component past batch's floors: a small 4-way network \
+              among term by term, shared FFT, shared NTT, and products apart, trained on measured \
+              times (with floors zeroed during training).",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BATCH_NET.0, hidden: BATCH_NET.1, outputs: BATCH_NET.2 },
+            DefaultValue::Net(BATCH_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The 4-way network that picks a component's way past batch.terms_to and \
+             batch.sparse_to (`utils::mul::BATCH_NET_INPUTS`). Four logits (Terms, FftShared, \
+             NttShared, Apart) masked to sound ways, so any finite weights are valid.",
+        )],
+    },
+    Section {
+        name: "batch_static_pick",
+        version: 1,
+        // 2: pruned constant fft_can and ntt_can inputs (16 -> 14 inputs).
+        derive: 2,
+        after: &["mul", "mul_static_pick", "mul_floors"],
+        doc: "batch_mul_static's (`no_std`) pick for a component past batch.static_terms_to: a \
+              small 3-way network among term by term, shared FFT, and shared NTT, trained on \
+              measured static times (with floor zeroed during training).",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BATCH_STATIC_NET.0, hidden: BATCH_STATIC_NET.1, outputs: BATCH_STATIC_NET.2 },
+            DefaultValue::Net(BATCH_STATIC_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The 3-way network that picks a static component's way past batch.static_terms_to \
+             (`utils::mul::BATCH_STATIC_NET_INPUTS`). Pure core, zero threads.",
         )],
     },
     Section {
         name: "batch",
         // 11: purged fft_par (owned by `fft` crate tuning) and static_ntt (replaced by
-        // batch_static_pick); added static_terms_to floor.
+        // batch_static_pick); added static_terms_to floor. Moved downstream of batch_pick and
+        // batch_static_pick so floors sweep and gate against the tuned pick networks.
         version: 11,
-        derive: 1,
-        after: &["mul", "mul_pick", "mul_static_pick"],
+        derive: 2,
+        after: &["mul", "mul_pick", "mul_static_pick", "mul_floors", "batch_pick", "batch_static_pick"],
         doc: "The batch dispatchers' pre-NN floors under which a component goes term by term \
-              undecided. Past the floors batch_pick and batch_static_pick pick.",
+              undecided. Swept after batch_pick and batch_static_pick against the tuned networks.",
         knobs: &[
             Knob::usize("terms_to", "", 91).kind(Kind::Sweep).threads(Threads::One).doc(
                 "batch_mul_dyn sends a component that isn't one product term by term, with no \
@@ -531,56 +635,16 @@ pub const SCHEMA: &[Section] = &[
         ],
     },
     Section {
-        name: "batch_pick",
-        version: 1,
-        // 3: 4-way logits (Terms, FftShared, NttShared, Apart) over 24 inputs.
-        derive: 3,
-        after: &["mul", "mul_pick", "batch"],
-        doc: "batch_mul_dyn's pick for a component past batch's floors: a small 4-way network \
-              among term by term, shared FFT, shared NTT, and products apart, trained on measured \
-              times.",
-        knobs: &[Knob::new(
-            "net",
-            "",
-            Ty::Net { inputs: BATCH_NET.0, hidden: BATCH_NET.1, outputs: BATCH_NET.2 },
-            DefaultValue::Net(BATCH_PICK_NET),
-        )
-        .kind(Kind::Net)
-        .doc(
-            "The 4-way network that picks a component's way past batch.terms_to and \
-             batch.sparse_to (`utils::mul::BATCH_NET_INPUTS`). Four logits (Terms, FftShared, \
-             NttShared, Apart) masked to sound ways, so any finite weights are valid.",
-        )],
-    },
-    Section {
-        name: "batch_static_pick",
-        version: 1,
-        derive: 1,
-        after: &["mul", "mul_static_pick", "batch"],
-        doc: "batch_mul_static's (`no_std`) pick for a component past batch.static_terms_to: a \
-              small 3-way network among term by term, shared FFT, and shared NTT, trained on \
-              measured static times.",
-        knobs: &[Knob::new(
-            "net",
-            "",
-            Ty::Net { inputs: BATCH_STATIC_NET.0, hidden: BATCH_STATIC_NET.1, outputs: BATCH_STATIC_NET.2 },
-            DefaultValue::Net(BATCH_STATIC_PICK_NET),
-        )
-        .kind(Kind::Net)
-        .doc(
-            "The 3-way network that picks a static component's way past batch.static_terms_to \
-             (`utils::mul::BATCH_STATIC_NET_INPUTS`). Pure core, zero threads.",
-        )],
-    },
-    Section {
         name: "div",
-        // 11: purged DivEq (knuth_ns_* and bz_ns_*); dynamic BZ top block is now bz_top_pick.net.
-        version: 11,
+        // 12: split dyn_small and dyn_rem_small tables into section `div_small` (after
+        // `bz_top_pick` and `div_pick`) so the small-division tables measure tuned networks.
+        version: 12,
         derive: 1,
-        after: &["base", "mul", "mul_pick", "mid_pick"],
-        doc: "Division and reciprocals: Knuth, Burnikel-Ziegler and Newton-Raphson. The dynamic \
-              pick's tables (its network is div_pick's, BZ's top block is bz_top_pick's), the \
-              static BZ-vs-NR cost models for div and div_rem, and BZ's leaf.",
+        after: &["base", "mul", "mul_pick", "mul_floors", "mid_pick"],
+        doc: "Division and reciprocals: Knuth, Burnikel-Ziegler and Newton-Raphson. BZ's leaf, \
+              static BZ top-block scale, reciprocal crossover, and the static BZ-vs-NR cost \
+              models. Dynamic BZ's top block is bz_top_pick, dynamic dispatch is div_pick, and \
+              the small-division tables live downstream in div_small.",
         knobs: &[
             Knob::usize("knuth", "DIV_KNUTH_CUTOFF", 68).doc(
                 "Divisor width up to which every division (and every one-limb quotient) is Knuth; \
@@ -595,13 +659,81 @@ pub const SCHEMA: &[Section] = &[
             Knob::f64("bz_top_padded_cost_scale", "BZ_TOP_PADDED_COST_SCALE", 1.80).kind(Kind::Sweep).doc(
                 "Static BZ's top block runs the padded 2/1 block when this times bz_2_1_cost is at \
                  most the Knuth top block's work (use_bz_for_top_block). Dynamic BZ uses \
-                 bz_top_pick.net instead; this and bz_2_1_cost's two scales are the static rule's, \
-                 approximate: swept on dynamic BZ's forced top-block timings.",
+                 bz_top_pick.net instead; this is swept directly on static BZ forced top-block timings.",
             ),
             Knob::f64("bz_2_1_school_to_karatsuba", "BZ_2_1_SCHOOL_TO_KARATSUBA", 3.394147384)
                 .doc("bz_2_1_cost's scale on d^log2(3) where the block's products are Karatsuba."),
             Knob::f64("bz_2_1_karatsuba_to_fft", "BZ_2_1_KARATSUBA_TO_FFT", 2.733850808)
                 .doc("bz_2_1_cost's scale on d log2^2 d where the block's products are transforms."),
+            Knob::usize("dyn_rcp_knuth_nr", "DYN_RCP_KNUTH_NR_CUTOFF", 36).kind(Kind::Sweep)
+                .doc("rcp_dyn is Knuth up to this precision and NR above."),
+            Knob::usize("static_div_karatsuba_ntt_nr_bz", "STATIC_DIV_KARATSUBA_NTT_NR_BZ_CUTOFF", 842)
+                .doc("div_static's BZ-vs-NR rule (static entries keep the cutoff rule; approximate): max(q, d) from which it uses the transform ratio (NTT products)."),
+            Knob::f64("static_div_karatsuba_nr_bz", "STATIC_DIV_KARATSUBA_NR_BZ_CUTOFF", 0.75)
+                .doc("div_static: BZ when q times this exceeds d (Karatsuba-sized products)."),
+            Knob::f64("static_div_ntt_nr_bz", "STATIC_DIV_NTT_NR_BZ_CUTOFF", 11.66)
+                .doc("div_static: BZ when log2 q times this exceeds log2^2 d (transform-sized products)."),
+            Knob::usize("static_div_rem_karatsuba_ntt_nr_bz", "STATIC_DIV_REM_KARATSUBA_NTT_NR_BZ_CUTOFF", 112)
+                .doc("div_rem_static's counterpart of static_div_karatsuba_ntt_nr_bz."),
+            Knob::f64("static_div_rem_karatsuba_nr_bz", "STATIC_DIV_REM_KARATSUBA_NR_BZ_CUTOFF", 4.4)
+                .doc("div_rem_static's counterpart of static_div_karatsuba_nr_bz."),
+            Knob::f64("static_div_rem_ntt_nr_bz", "STATIC_DIV_REM_NTT_NR_BZ_CUTOFF", 11.66)
+                .doc("div_rem_static's counterpart of static_div_ntt_nr_bz."),
+            Knob::usize("static_rcp_knuth_nr", "STATIC_RCP_KNUTH_NR_CUTOFF", 36)
+                .doc("rcp_static is Knuth up to this precision and NR above."),
+        ],
+    },
+    Section {
+        name: "bz_top_pick",
+        version: 1,
+        // 2: pruned constant log2_bz_leaf and fft_can inputs (8 -> 6 inputs).
+        derive: 2,
+        after: &["mul", "mul_pick", "div"],
+        doc: "Dynamic Burnikel-Ziegler's top-block choice past div.bz: a small 2-way network \
+              between Knuth and a padded 2/1 block, trained on forced BZ timings.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: BZ_TOP_NET.0, hidden: BZ_TOP_NET.1, outputs: BZ_TOP_NET.2 },
+            DefaultValue::Net(BZ_TOP_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The network that picks whether dynamic BZ runs its top block via Knuth (0) or as a \
+             padded 2/1 block (1) (`utils::div::BZ_TOP_NET_INPUTS`).",
+        )],
+    },
+    Section {
+        name: "div_pick",
+        version: 1,
+        // 2: added pool-gated log2_threads input (12 -> 13 inputs).
+        derive: 2,
+        after: &["mul", "mul_pick", "mul_floors", "mid_pick", "div", "bz_top_pick"],
+        doc: "div_dyn's and div_rem_dyn's pick past their tables: a small network among Knuth, \
+              Burnikel-Ziegler and Newton-Raphson, trained on measured times.",
+        knobs: &[Knob::new("net", "", Ty::Net { inputs: DIV_NET.0, hidden: DIV_NET.1, outputs: DIV_NET.2 }, DefaultValue::Net(DIV_PICK_NET))
+            .kind(Kind::Net)
+            .doc(
+                "The network that picks a dynamic division's algorithm past div_small.dyn_small \
+                 and div_small.dyn_rem_small. The shape (the quotient's and the divisor's widths, \
+                 the remainder, BZ's blocks, NR's products against mul's tiers, where the widths \
+                 sit in their octaves: utils::div::DIV_NET_INPUTS) goes to 32 ReLU units and those \
+                 to a logit an algorithm; the pick is the greatest logit among the algorithms that \
+                 can take the shape, so any finite weights are valid. Trained by the tuner on \
+                 forced divisions' measured times: a council of networks from fixed seeds, the \
+                 timed set grown where they pick differently, and this one trained to copy their \
+                 vote (tuner/sections/div_net.rs).",
+            )],
+    },
+    Section {
+        name: "div_small",
+        version: 1,
+        derive: 1,
+        after: &["div", "bz_top_pick", "div_pick"],
+        doc: "Small-division dispatch tables for div_dyn and div_rem_dyn, measured after \
+              `bz_top_pick` and `div_pick` are tuned so BZ and decision-overhead timings reflect \
+              the tuned networks.",
+        knobs: &[
             Knob::new(
                 "dyn_small",
                 "",
@@ -625,71 +757,13 @@ pub const SCHEMA: &[Section] = &[
             )
             .kind(Kind::Table)
             .doc("div_rem_dyn's counterpart of dyn_small (the default: Knuth at divisors to 64 limbs)."),
-            Knob::usize("dyn_rcp_knuth_nr", "DYN_RCP_KNUTH_NR_CUTOFF", 36).kind(Kind::Sweep)
-                .doc("rcp_dyn is Knuth up to this precision and NR above."),
-            Knob::usize("static_div_karatsuba_ntt_nr_bz", "STATIC_DIV_KARATSUBA_NTT_NR_BZ_CUTOFF", 842)
-                .doc("div_static's BZ-vs-NR rule (static entries keep the cutoff rule; approximate): max(q, d) from which it uses the transform ratio (NTT products)."),
-            Knob::f64("static_div_karatsuba_nr_bz", "STATIC_DIV_KARATSUBA_NR_BZ_CUTOFF", 0.75)
-                .doc("div_static: BZ when q times this exceeds d (Karatsuba-sized products)."),
-            Knob::f64("static_div_ntt_nr_bz", "STATIC_DIV_NTT_NR_BZ_CUTOFF", 11.66)
-                .doc("div_static: BZ when log2 q times this exceeds log2^2 d (transform-sized products)."),
-            Knob::usize("static_div_rem_karatsuba_ntt_nr_bz", "STATIC_DIV_REM_KARATSUBA_NTT_NR_BZ_CUTOFF", 112)
-                .doc("div_rem_static's counterpart of static_div_karatsuba_ntt_nr_bz."),
-            Knob::f64("static_div_rem_karatsuba_nr_bz", "STATIC_DIV_REM_KARATSUBA_NR_BZ_CUTOFF", 4.4)
-                .doc("div_rem_static's counterpart of static_div_karatsuba_nr_bz."),
-            Knob::f64("static_div_rem_ntt_nr_bz", "STATIC_DIV_REM_NTT_NR_BZ_CUTOFF", 11.66)
-                .doc("div_rem_static's counterpart of static_div_ntt_nr_bz."),
-            Knob::usize("static_rcp_knuth_nr", "STATIC_RCP_KNUTH_NR_CUTOFF", 36)
-                .doc("rcp_static is Knuth up to this precision and NR above."),
         ],
-    },
-    Section {
-        name: "bz_top_pick",
-        version: 1,
-        derive: 1,
-        after: &["mul", "mul_pick", "div"],
-        doc: "Dynamic Burnikel-Ziegler's top-block choice past div.bz: a small 2-way network \
-              between Knuth and a padded 2/1 block, trained on forced BZ timings.",
-        knobs: &[Knob::new(
-            "net",
-            "",
-            Ty::Net { inputs: BZ_TOP_NET.0, hidden: BZ_TOP_NET.1, outputs: BZ_TOP_NET.2 },
-            DefaultValue::Net(BZ_TOP_PICK_NET),
-        )
-        .kind(Kind::Net)
-        .doc(
-            "The network that picks whether dynamic BZ runs its top block via Knuth (0) or as a \
-             padded 2/1 block (1) (`utils::div::BZ_TOP_NET_INPUTS`).",
-        )],
-    },
-    Section {
-        name: "div_pick",
-        version: 1,
-        // 1: the network's inputs (utils::div::DIV_NET_INPUTS) and widths. A network of other
-        // inputs would be misread, so it falls through.
-        derive: 1,
-        after: &["mul", "mul_pick", "mid_pick", "div", "bz_top_pick"],
-        doc: "div_dyn's and div_rem_dyn's pick past their tables: a small network among Knuth, \
-              Burnikel-Ziegler and Newton-Raphson, trained on measured times.",
-        knobs: &[Knob::new("net", "", Ty::Net { inputs: DIV_NET.0, hidden: DIV_NET.1, outputs: DIV_NET.2 }, DefaultValue::Net(DIV_PICK_NET))
-            .kind(Kind::Net)
-            .doc(
-                "The network that picks a dynamic division's algorithm past div.dyn_small and \
-                 div.dyn_rem_small. The shape (the quotient's and the divisor's widths, the \
-                 remainder, BZ's blocks, NR's products against mul's tiers, where the widths sit \
-                 in their octaves: utils::div::DIV_NET_INPUTS) goes to 32 ReLU units and those to \
-                 a logit an algorithm; the pick is the greatest logit among the algorithms that \
-                 can take the shape, so any finite weights are valid. Trained by the tuner on \
-                 forced divisions' measured times: a council of networks from fixed seeds, the \
-                 timed set grown where they pick differently, and this one trained to copy their \
-                 vote (tuner/sections/div_net.rs).",
-            )],
     },
     Section {
         name: "sqrt",
         version: 2,
         derive: 1,
-        after: &["base", "mul", "div"],
+        after: &["base", "mul", "div", "div_small"],
         doc: "Square roots: the binomial root or Zimmermann's recursion per output mode, the \
               recursion's leaf, the wrapped remainder and the carried reciprocal.",
         knobs: &[
@@ -738,7 +812,7 @@ pub const SCHEMA: &[Section] = &[
         // 5: dyn_wake_ns gone (2026-11-30), read by nothing since binary splitting's equation.
         version: 5,
         derive: 1,
-        after: &["base", "mul", "batch", "div"],
+        after: &["base", "mul", "batch", "div", "div_small"],
         doc: "Binary splitting: where a tree stops splitting into leaves (per node kind, dyn and \
               static), and when a dynamic tree builds its halves and a merge its products in \
               parallel.",
@@ -776,9 +850,8 @@ pub const SCHEMA: &[Section] = &[
     Section {
         name: "rect_len",
         version: 1,
-        // 1: the network's inputs (utils::series::Shape::INPUTS), widths and ladder
-        // (utils::series::RECT_LADDER). A network of others would be misread, so it falls through.
-        derive: 1,
+        // 2: pruned constant bbp/engel/hyper family flags (26 -> 23 inputs, Shape::RECT_INPUTS).
+        derive: 2,
         // Rect's products and its powers' rounds on the batch. Apart from `series`, as the other
         // networks are from their sections, and like them upstream of none.
         after: &["base", "mul", "batch"],
@@ -815,7 +888,7 @@ pub const SCHEMA: &[Section] = &[
         derive: 5,
         // The table and the network time the dynamic kernels on mul's products and the batch;
         // the static model's mul_work follows mul's dispatch, and the finalize divides.
-        after: &["base", "mul", "batch", "div", "bin_split"],
+        after: &["base", "mul", "batch", "div", "div_small", "bin_split"],
         doc: "series_eval's dispatch among reverse Horner, rectangular splitting and binary \
               splitting. A dynamic node reads a measured table for the series short enough that \
               a decision is past the tuning system's share of the call (series.small), and past \
@@ -921,7 +994,7 @@ pub const SCHEMA: &[Section] = &[
         name: "agm",
         version: 2,
         derive: 1,
-        after: &["base", "mul", "div", "sqrt"],
+        after: &["base", "mul", "div", "div_small", "sqrt"],
         doc: "The AGM: how many terms of its closed-form tail may replace its last steps.",
         knobs: &[
             Knob::usize("dyn_tail_terms", "DYN_AGM_TAIL_TERMS", 10).kind(Kind::Sweep)
@@ -936,7 +1009,7 @@ pub const SCHEMA: &[Section] = &[
         name: "exp",
         version: 4,
         derive: 1,
-        after: &["base", "mul", "batch", "div", "series", "consts"],
+        after: &["base", "mul", "batch", "div", "div_small", "series", "consts"],
         doc: "exp: its bit-burst chunks (the first's width, when the dynamic ones run in \
               parallel) and the squares that shorten the series.",
         knobs: &[
@@ -956,11 +1029,14 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "ln",
-        version: 7,
+        // 8: replaced dyn_agm_limbs and dyn_agm_par_until with section `ln_pick` (`ln_pick.net`);
+        // dyn_agm_par_terms is now selected whenever `theta_dyn` runs parallel on a pool.
+        version: 8,
         derive: 1,
-        after: &["base", "mul", "batch", "div", "sqrt", "series", "consts", "theta", "agm"],
-        doc: "ln: the square roots before the series, its chunks, and the series-vs-AGM choice \
-              (agm_wins' one-thread cutoff and its bound on a pool, theta's term count).",
+        after: &["base", "mul", "batch", "div", "div_small", "sqrt", "series", "consts", "theta", "agm"],
+        doc: "ln: the square roots before the series, its chunk parallel gate, theta's AGM term \
+              counts, and static ln's serial AGM cutoff. Dynamic series-vs-AGM dispatch lives \
+              downstream in `ln_pick`.",
         knobs: &[
             Knob::f64("dyn_sqrt_a", "DYN_LN_SQRT_A", 0.25).float_range(0.0, 3.0).doc(
                 "ln_dyn takes floor(A log2(64 out.len())) square roots before the series. At most \
@@ -974,34 +1050,41 @@ pub const SCHEMA: &[Section] = &[
                 .doc("ln_static_entry's counterpart of dyn_chunk_min_bits. GUESS."),
             Knob::usize("dyn_chunk_par_work", "DYN_LN_CHUNK_PAR_WORK", 512).threads(Threads::Pool).kind(Kind::Sweep)
                 .doc("ln_dyn_entry sums its chunks in parallel from chunks * working limbs this large. GUESS."),
-            Knob::usize("dyn_agm_limbs", "DYN_LN_AGM_LIMBS", 1024).kind(Kind::Sweep)
-                .doc("agm_wins' anchor: ln_dyn never takes the AGM below this many output limbs."),
             Knob::usize("static_agm_limbs", "STATIC_LN_AGM_LIMBS", 1024)
-                .doc("ln_static's counterpart of dyn_agm_limbs, and its whole rule: static code is one thread's."),
-            Knob::usize("dyn_agm_par_until", "", 0)
-                .threads(Threads::Pool)
-                .kind(Kind::Sweep)
-                .doc(
-                    "On a pool of two or more threads ln_dyn takes the AGM only below this many \
-                     output limbs (and from dyn_agm_limbs): the series' chunks split across threads \
-                     from some size and win from there. The parallel half of the serial/parallel \
-                     pair, swept on the tune's pool; it replaced the series' Amdahl fraction \
-                     (DYN_LN_SERIES_PAR_FRACTION, 0.85), which scaled the serial cutoff. Default 0: \
-                     the series on every pool, as before.",
-                ),
+                .doc("ln_static's serial AGM anchor (agm_wins): static code is one thread's."),
             Knob::usize("dyn_agm_terms", "DYN_LN_AGM_TERMS", 5).kind(Kind::Sweep).int_range(0, 16).doc(
-                "Theta's term count T in ln_dyn's AGM on one thread (a const generic): 0..=16, \
-                 THETA_MAX_TERMS.",
+                "Theta's term count T in ln_dyn's AGM when theta runs serial (1 thread or below \
+                 theta.dyn_par_limbs): 0..=16, THETA_MAX_TERMS.",
             ),
-            Knob::usize("dyn_agm_par_terms", "", 5).kind(Kind::Sweep).threads(Threads::Pool).int_range(0, 16).doc(
-                "Theta's term count T in ln_dyn's AGM on a pool of two or more threads: the \
-                 parallel half of the pair with dyn_agm_terms, swept on the tune's pool at the \
-                 sizes ln_dyn takes the AGM at there. 0..=16.",
+            Knob::usize("dyn_agm_par_terms", "", 10).kind(Kind::Sweep).threads(Threads::Pool).int_range(0, 16).doc(
+                "Theta's term count T in ln_dyn's AGM when theta runs parallel on a pool of two or \
+                 more threads (from theta.dyn_par_limbs): 0..=16.",
             ),
             Knob::usize("static_agm_terms", "STATIC_LN_AGM_TERMS", 6).int_range(0, 9).doc(
                 "Theta's term count T in ln_static's AGM: 0..=9, the T whose least-work plan fits \
                  THETA_STATIC_SLOTS.",
             ),
         ],
+    },
+    Section {
+        name: "ln_pick",
+        version: 1,
+        derive: 1,
+        after: &["ln"],
+        doc: "ln_dyn's pick between the argument-reduced series and the theta-AGM logarithm: a \
+              small 2-way network trained on measured times over output precision, distance from a \
+              power of two, cancellation, and thread count.",
+        knobs: &[Knob::new(
+            "net",
+            "",
+            Ty::Net { inputs: LN_NET.0, hidden: LN_NET.1, outputs: LN_NET.2 },
+            DefaultValue::Net(LN_PICK_NET),
+        )
+        .kind(Kind::Net)
+        .doc(
+            "The 2-way network that picks ln_dyn's algorithm (`utils::trans::LN_NET_INPUTS`). Two \
+             active logits (Series, AGM) masked to eligible algorithms (exact powers of two and \
+             lead >= P/3 stay on Series), so any finite weights are valid.",
+        )],
     },
 ];

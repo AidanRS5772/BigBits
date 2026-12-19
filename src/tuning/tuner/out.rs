@@ -18,13 +18,18 @@ pub struct Tuned {
 impl Tuned {
     /// Makes the value live, as `section`'s knob.
     pub fn set_live(&self, section: &str) -> Result<(), String> {
-        crate::tuning::set(&format!("{section}.{}", self.key), self.value.clone()).map_err(|e| e.to_string())
+        crate::tuning::set(&format!("{section}.{}", self.key), self.value.clone())
+            .map_err(|e| e.to_string())
     }
 }
 
 fn today() -> String {
     // Days since the epoch to a civil date, without a date crate.
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86400;
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        / 86400;
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -42,7 +47,11 @@ fn today() -> String {
 pub fn push_fit(out: &mut Vec<Tuned>, keys: &[&'static str], fit: &Fit, evidence: String) {
     let evidence = evidence + &fit.dropped_text(keys);
     for (key, v) in keys.iter().zip(&fit.beta) {
-        out.push(Tuned { key, value: Value::Float(*v), evidence: evidence.clone() });
+        out.push(Tuned {
+            key,
+            value: Value::Float(*v),
+            evidence: evidence.clone(),
+        });
     }
 }
 
@@ -50,7 +59,8 @@ pub fn push_fit(out: &mut Vec<Tuned>, keys: &[&'static str], fit: &Fit, evidence
 fn open(path: &Path) -> std::io::Result<(File, Option<String>)> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let f = file::parse(&text).map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+            let f = file::parse(&text)
+                .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
             Ok((f, Some(text)))
         }
         Err(_) => Ok((File::default(), None)),
@@ -78,14 +88,26 @@ fn set_tuned(fs: &mut FileSection, tuned: &[Tuned]) {
 
 /// A file section for `section`'s tuned values, with the upstream hash of `values` (every knob's
 /// resolved value, in schema order).
-pub fn section(section: &'static Section, tuned: &[Tuned], level: &str, values: &[Value]) -> FileSection {
+pub fn section(
+    section: &'static Section,
+    tuned: &[Tuned],
+    level: &str,
+    values: &[Value],
+) -> FileSection {
     let flat = resolve::flat(crate::tuning::schema());
-    let mut fs = FileSection { name: section.name.to_string(), entries: Vec::new() };
+    let mut fs = FileSection {
+        name: section.name.to_string(),
+        entries: Vec::new(),
+    };
     fs.set("version", Raw::Int(section.version as i128), None);
     fs.set("derive", Raw::Int(section.derive as i128), None);
     fs.set("tuned", Raw::Str(today()), None);
     fs.set("level", Raw::Str(level.to_string()), None);
-    fs.set("upstream", Raw::Str(resolve::upstream_text(&flat, values, section)), None);
+    fs.set(
+        "upstream",
+        Raw::Str(resolve::upstream_text(&flat, values, section)),
+        None,
+    );
     set_tuned(&mut fs, tuned);
     fs
 }
@@ -118,8 +140,15 @@ pub fn merge_into(path: &Path, section: FileSection, threads: usize) -> std::io:
     meta.set("crate", Raw::Str(env!("CARGO_PKG_VERSION").into()), None);
     meta.set("target", Raw::Str(super::HOST.name()), None);
     meta.set("features", Raw::Str(current_features()), None);
-    meta.set("threads", Raw::Int(threads as i128), Some("the most threads checks went up to".into()));
-    f.merge(&File { sections: vec![section], ..File::default() });
+    meta.set(
+        "threads",
+        Raw::Int(threads as i128),
+        Some("the most threads checks went up to".into()),
+    );
+    f.merge(&File {
+        sections: vec![section],
+        ..File::default()
+    });
     // Keep [meta] first.
     f.sections.sort_by_key(|s| s.name != "meta");
     save(path, &f, read)
@@ -127,7 +156,11 @@ pub fn merge_into(path: &Path, section: FileSection, threads: usize) -> std::io:
 
 /// Sets more values in a section of the file at `path` (a table, a second phase), recording the
 /// section's `derive` number, its tables' layout.
-pub fn set_in_section(path: &Path, section: &'static Section, tuned: &[Tuned]) -> std::io::Result<()> {
+pub fn set_in_section(
+    path: &Path,
+    section: &'static Section,
+    tuned: &[Tuned],
+) -> std::io::Result<()> {
     let (mut f, read) = open(path)?;
     let fs = f.section_mut(section.name);
     if fs.get("version").is_none() {

@@ -52,7 +52,12 @@ impl FileSection {
                 e.value = value;
                 e.comment = comment;
             }
-            None => self.entries.push(Entry { key: key.to_string(), value, comment, line: 0 }),
+            None => self.entries.push(Entry {
+                key: key.to_string(),
+                value,
+                comment,
+                line: 0,
+            }),
         }
     }
 }
@@ -72,7 +77,10 @@ impl File {
         if let Some(i) = self.sections.iter().position(|s| s.name == name) {
             return &mut self.sections[i];
         }
-        self.sections.push(FileSection { name: name.to_string(), entries: Vec::new() });
+        self.sections.push(FileSection {
+            name: name.to_string(),
+            entries: Vec::new(),
+        });
         self.sections.last_mut().unwrap()
     }
     /// Replaces (or adds) each of `other`'s sections whole, keeping the rest of `self`: how the
@@ -138,7 +146,11 @@ fn parse_num(t: &str) -> Option<Num> {
             return None;
         }
     }
-    clean.parse::<f64>().ok().filter(|v| !v.is_nan()).map(Num::Float)
+    clean
+        .parse::<f64>()
+        .ok()
+        .filter(|v| !v.is_nan())
+        .map(Num::Float)
 }
 
 fn parse_scalar(t: &str, line: usize) -> Result<Raw, ParseError> {
@@ -151,9 +163,13 @@ fn parse_scalar(t: &str, line: usize) -> Result<Raw, ParseError> {
         return Ok(Raw::Bool(false));
     }
     if let Some(rest) = t.strip_prefix('"') {
-        let body = rest.strip_suffix('"').ok_or_else(|| err(format!("unterminated string `{t}`")))?;
+        let body = rest
+            .strip_suffix('"')
+            .ok_or_else(|| err(format!("unterminated string `{t}`")))?;
         if body.contains(['"', '\\']) {
-            return Err(err(format!("strings may not contain quotes or escapes: `{t}`")));
+            return Err(err(format!(
+                "strings may not contain quotes or escapes: `{t}`"
+            )));
         }
         return Ok(Raw::Str(body.to_string()));
     }
@@ -172,7 +188,10 @@ fn parse_array(body: &str, line: usize) -> Result<Raw, ParseError> {
             continue; // a trailing comma, or a line break
         }
         if p.starts_with('[') {
-            return Err(ParseError { line, msg: "nested arrays are not allowed".into() });
+            return Err(ParseError {
+                line,
+                msg: "nested arrays are not allowed".into(),
+            });
         }
         out.push(parse_num(p).ok_or_else(|| ParseError {
             line,
@@ -183,7 +202,9 @@ fn parse_array(body: &str, line: usize) -> Result<Raw, ParseError> {
 }
 
 fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn parse(text: &str) -> Result<File, ParseError> {
@@ -205,26 +226,42 @@ pub fn parse(text: &str) -> Result<File, ParseError> {
                 .strip_suffix(']')
                 .map(str::trim)
                 .filter(|s| valid_name(s))
-                .ok_or(ParseError { line: n, msg: format!("bad section header `{content}`") })?;
+                .ok_or(ParseError {
+                    line: n,
+                    msg: format!("bad section header `{content}`"),
+                })?;
             if file.section(name).is_some() {
-                return Err(ParseError { line: n, msg: format!("section [{name}] appears twice") });
+                return Err(ParseError {
+                    line: n,
+                    msg: format!("section [{name}] appears twice"),
+                });
             }
-            file.sections.push(FileSection { name: name.to_string(), entries: Vec::new() });
+            file.sections.push(FileSection {
+                name: name.to_string(),
+                entries: Vec::new(),
+            });
             continue;
         }
-        let (key, value) = content
-            .split_once('=')
-            .ok_or(ParseError { line: n, msg: format!("expected `key = value`: `{content}`") })?;
+        let (key, value) = content.split_once('=').ok_or(ParseError {
+            line: n,
+            msg: format!("expected `key = value`: `{content}`"),
+        })?;
         let key = key.trim();
         if !valid_name(key) {
-            return Err(ParseError { line: n, msg: format!("bad key `{key}`") });
+            return Err(ParseError {
+                line: n,
+                msg: format!("bad key `{key}`"),
+            });
         }
-        let section = file
-            .sections
-            .last_mut()
-            .ok_or(ParseError { line: n, msg: format!("`{key}` comes before any [section]") })?;
+        let section = file.sections.last_mut().ok_or(ParseError {
+            line: n,
+            msg: format!("`{key}` comes before any [section]"),
+        })?;
         if section.get(key).is_some() {
-            return Err(ParseError { line: n, msg: format!("`{key}` appears twice in [{}]", section.name) });
+            return Err(ParseError {
+                line: n,
+                msg: format!("`{key}` appears twice in [{}]", section.name),
+            });
         }
         let value = value.trim();
         let mut comment = comment.map(|c| c.trim().to_string());
@@ -232,9 +269,10 @@ pub fn parse(text: &str) -> Result<File, ParseError> {
             // A flat array, possibly over several lines; the comment of its last line is kept.
             let mut body = rest.to_string();
             while !body.contains(']') {
-                let (_, next) = lines
-                    .next()
-                    .ok_or(ParseError { line: n, msg: format!("unterminated array for `{key}`") })?;
+                let (_, next) = lines.next().ok_or(ParseError {
+                    line: n,
+                    msg: format!("unterminated array for `{key}`"),
+                })?;
                 let (c, cm) = split_comment(next);
                 body.push(',');
                 body.push_str(c);
@@ -244,13 +282,21 @@ pub fn parse(text: &str) -> Result<File, ParseError> {
             }
             let (inner, after) = body.split_once(']').unwrap();
             if !after.trim().is_empty() {
-                return Err(ParseError { line: n, msg: format!("text after the array for `{key}`") });
+                return Err(ParseError {
+                    line: n,
+                    msg: format!("text after the array for `{key}`"),
+                });
             }
             parse_array(inner, n)?
         } else {
             parse_scalar(value, n)?
         };
-        section.entries.push(Entry { key: key.to_string(), value: parsed, comment, line: n });
+        section.entries.push(Entry {
+            key: key.to_string(),
+            value: parsed,
+            comment,
+            line: n,
+        });
     }
     Ok(file)
 }
@@ -298,7 +344,11 @@ pub fn write(file: &File) -> String {
             out.push('\n');
         }
         let _ = writeln!(out, "[{}]", s.name);
-        let lines: Vec<String> = s.entries.iter().map(|e| format!("{} = {}", e.key, raw_text(&e.value))).collect();
+        let lines: Vec<String> = s
+            .entries
+            .iter()
+            .map(|e| format!("{} = {}", e.key, raw_text(&e.value)))
+            .collect();
         let width = lines.iter().map(|l| l.len()).max().unwrap_or(0).min(40);
         for (l, e) in lines.iter().zip(&s.entries) {
             match &e.comment {

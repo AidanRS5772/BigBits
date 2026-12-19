@@ -1221,44 +1221,308 @@ fn ln2_combine(
 }
 
 // Whether the AGM takes X at o limbs on one thread: agm_wins from the cutoff
-// `ln.<dyn|static>_agm_limbs`, measured on one thread. ln_static's whole rule, as static code is
+// `ln.static_agm_limbs`, measured on one thread. ln_static's whole rule, as static code is
 // one thread's.
 pub(crate) fn ln_agm_serial(x: &[u64], m: i64, o: usize, (sqrt_a, cut): (f64, usize)) -> bool {
     o >= cut && LnNorm::new(x, m).is_some_and(|n| agm_wins(o, n.lead(), n.cancels(), sqrt_a, cut))
 }
 
-// Whether ln_dyn takes the AGM for X at o limbs on a pool of `threads`: ln_agm_serial, and on two
-// or more threads only below `ln.dyn_agm_par_until`, measured on the pool. The series' chunks
-// split across threads and the AGM's steps don't, so there the series takes over again once it
-// is large enough to split: the serial/parallel pair.
+/// `ln_dyn`'s two algorithms, in `ln_pick.net`'s logits' order.
 #[cfg(feature = "std")]
-pub(crate) fn ln_takes_agm(
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LnAlg {
+    Series,
+    Agm,
+}
+
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub const LN_WAYS: [LnAlg; 2] = [LnAlg::Series, LnAlg::Agm];
+
+/// Dynamic `ln_dyn`'s pick network's inputs (`ln_pick.net`), in groups.
+#[cfg(feature = "std")]
+pub const LN_NET_INPUTS: [&str; 10] = [
+    "log2_o",        // size
+    "octave_o",      // transform position
+    "log2_lead",     // shape
+    "lead_frac",     // shape
+    "cancels",       // shape
+    "series_rounds", // algorithm work
+    "log2_agm_g",    // algorithm work
+    "series_par",    // pool
+    "theta_par",     // pool
+    "log2_threads",  // pool
+];
+
+#[cfg(feature = "std")]
+pub const LN_NET_GROUPS: [(&str, usize); 5] = [
+    ("size", 1),
+    ("transform position", 1),
+    ("shape", 3),
+    ("algorithm work", 2),
+    ("pool", 3),
+];
+
+#[cfg(feature = "std")]
+const LN_NET_IN: usize = LN_NET_INPUTS.len();
+#[cfg(feature = "std")]
+const LN_NET_HIDDEN: usize = crate::tuning::schema::LN_NET.1 as usize;
+#[cfg(feature = "std")]
+const LN_NET_OUT: usize = crate::tuning::schema::LN_NET.2 as usize;
+#[cfg(feature = "std")]
+const _: () = assert!(LN_NET_IN == crate::tuning::schema::LN_NET.0 as usize);
+
+/// Everything `ln_dyn`'s dispatcher reads, once per call (invariant 6).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct LnPickKnobs<'a> {
+    pub sqrt_a: f64,
+    pub chunk_min_bits: u64,
+    pub chunk_par_work: usize,
+    pub agm_terms: usize,
+    pub agm_par_terms: usize,
+    pub theta_par_limbs: usize,
+    pub fft_calm: usize,
+    pub ntt_calm: usize,
+    pub net: &'a [f32],
+}
+
+#[cfg(feature = "std")]
+impl LnPickKnobs<'static> {
+    pub fn read() -> Self {
+        let ntt = crate::utils::NttKnobs::read();
+        LnPickKnobs {
+            sqrt_a: k::ln::dyn_sqrt_a(),
+            chunk_min_bits: k::ln::dyn_chunk_min_bits(),
+            chunk_par_work: k::ln::dyn_chunk_par_work(),
+            agm_terms: k::ln::dyn_agm_terms(),
+            agm_par_terms: k::ln::dyn_agm_par_terms(),
+            theta_par_limbs: k::theta::dyn_par_limbs(),
+            fft_calm: crate::utils::fft_calm_points(),
+            ntt_calm: ntt.calm(),
+            net: k::ln_pick::net(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn ln_agm_f(o: usize, lead: u64, cancels: bool) -> usize {
+    o.saturating_add(1).saturating_add(if cancels {
+        lead.saturating_add(2).div_ceil(64) as usize
+    } else {
+        0
+    })
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn ln_agm_g(f: usize, terms: usize) -> usize {
+    let n1 = (terms as u64).saturating_add(1);
+    let l = (64u64.saturating_mul(f as u64 + 1).saturating_add(3))
+        .div_ceil(n1.saturating_mul(n1).saturating_mul(4))
+        .max(2);
+    f.saturating_add(2).saturating_add(l.div_ceil(64) as usize)
+}
+
+/// Whether `ln_dyn` at `(o, lead, cancels)` can reach rayon's pool (series chunk parallelism,
+/// parallel theta, or underlying FFT/NTT pool floors). Only then is `pool_width()` queried.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn ln_net_pool(o: usize, lead: u64, cancels: bool, kn: &LnPickKnobs) -> bool {
+    let f = ln_agm_f(o, lead, cancels);
+    let g = ln_agm_g(f, kn.agm_terms).max(ln_agm_g(f, kn.agm_par_terms));
+    let w = o.saturating_add(4);
+    16usize.saturating_mul(w) >= kn.chunk_par_work
+        || g.saturating_add(1) >= kn.theta_par_limbs
+        || 4usize.saturating_mul(g) >= kn.fft_calm
+        || 2usize.saturating_mul(g) > kn.ntt_calm
+}
+
+/// Whether `theta_dyn` runs its parallel plan (and therefore uses `ln.dyn_agm_par_terms`)
+/// for an AGM frame at `(o, lead, cancels)` on `threads`.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn ln_agm_uses_par_terms(
+    o: usize,
+    lead: u64,
+    cancels: bool,
+    kn: &LnPickKnobs,
+    threads: usize,
+) -> bool {
+    if threads <= 1 {
+        return false;
+    }
+    let f = ln_agm_f(o, lead, cancels);
+    ln_agm_g(f, kn.agm_par_terms).saturating_add(1) >= kn.theta_par_limbs
+}
+
+/// Eligible algorithms in `LN_WAYS` order (`[Series, Agm]`): exact powers of two (`lead == None`)
+/// and tail-only inputs (`lead >= P / 3`) stay on Series so AGM never widens unboundedly.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn ln_ways(o: usize, lead: Option<u64>) -> [bool; 2] {
+    let p_third = 64u64.saturating_mul(o as u64) / 3;
+    [true, lead.is_some_and(|l| l < p_third)]
+}
+
+/// Input feature vector for `ln_pick.net` (`LN_NET_INPUTS`). `threads` is queried only when
+/// `ln_net_pool(o, lead, cancels, kn)` is true.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn ln_net_inputs(
+    o: usize,
+    lead: u64,
+    cancels: bool,
+    kn: &LnPickKnobs,
+    threads: impl FnOnce() -> usize,
+) -> [f32; LN_NET_IN] {
+    use crate::utils::net::{octave, plog2};
+    let o = o.max(1);
+    let p_bits = 64u64.saturating_mul(o as u64);
+    let p_third = (p_bits / 3).max(1);
+    let j0 = (kn.sqrt_a * fmath::log2(p_bits as f64)).max(0.0) as u64;
+    let eff_lead = lead.max(j0).max(kn.chunk_min_bits).max(1);
+    let end_bits = if cancels {
+        p_bits.saturating_add(lead).div_ceil(3)
+    } else {
+        p_bits.div_ceil(3)
+    }
+    .max(1);
+    let series_rounds = if eff_lead >= end_bits {
+        0.0
+    } else {
+        plog2(end_bits / eff_lead)
+    };
+    let pool = ln_net_pool(o, lead, cancels, kn);
+    let thr = if pool { threads().max(1) } else { 1 };
+    let f = ln_agm_f(o, lead, cancels);
+    let par_theta =
+        thr > 1 && ln_agm_g(f, kn.agm_par_terms).saturating_add(1) >= kn.theta_par_limbs;
+    let agm_g = ln_agm_g(f, if par_theta { kn.agm_par_terms } else { kn.agm_terms });
+    let est_chunks = (series_rounds.ceil() as usize).max(2);
+    let series_par = thr > 1
+        && series_rounds >= 1.0
+        && est_chunks.saturating_mul(o.saturating_add(2)) >= kn.chunk_par_work;
+    let log_t = if pool { plog2(thr as u64) } else { 0.0 };
+    [
+        plog2(o as u64),
+        octave(o as u64),
+        plog2(lead.saturating_add(1)),
+        (lead as f32 / p_third as f32).min(1.0),
+        cancels as u8 as f32,
+        series_rounds,
+        plog2(agm_g as u64),
+        series_par as u8 as f32,
+        par_theta as u8 as f32,
+        log_t,
+    ]
+}
+
+/// `ln_pick.net`'s pick for `(o, lead, cancels)` at explicit knobs and thread query.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn dyn_ln_pick_at(
+    o: usize,
+    lead: Option<u64>,
+    cancels: bool,
+    kn: &LnPickKnobs,
+    threads: impl FnOnce() -> usize,
+) -> LnAlg {
+    let can = ln_ways(o, lead);
+    if !can[1] {
+        return LnAlg::Series;
+    }
+    let x = ln_net_inputs(o, lead.unwrap(), cancels, kn, threads);
+    LN_WAYS[crate::utils::net::pick::<LN_NET_IN, LN_NET_HIDDEN, LN_NET_OUT, 2>(kn.net, &x, can)]
+}
+
+/// Pure dispatcher predicate for `ln_dyn` at explicit knobs and thread query (invariant 6).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn dyn_ln_dispatch_at(
     x: &[u64],
     m: i64,
     o: usize,
-    (sqrt_a, cut, par_until): (f64, usize, usize),
-    threads: usize,
-) -> bool {
-    (threads <= 1 || o < par_until) && ln_agm_serial(x, m, o, (sqrt_a, cut))
+    kn: &LnPickKnobs,
+    threads: impl FnOnce() -> usize,
+) -> LnAlg {
+    let Some(nx) = LnNorm::new(x, m) else {
+        return LnAlg::Series;
+    };
+    dyn_ln_pick_at(o, nx.lead(), nx.cancels(), kn, threads)
 }
 
-// The theta–AGM logarithm where ln_takes_agm picks it on the current rayon pool, else the series.
+/// `ln_dyn`'s choice at the live knobs.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn dyn_ln_dispatch(x: &[u64], m: i64, o: usize) -> LnAlg {
+    dyn_ln_dispatch_at(x, m, o, &LnPickKnobs::read(), crate::utils::pool_width)
+}
+
+/// `(lead, cancels)` of `LnNorm::new(x, m)` for tuner candidate verification.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ln_norm_lead_cancels(x: &[u64], m: i64) -> Option<(Option<u64>, bool)> {
+    LnNorm::new(x, m).map(|n| (n.lead(), n.cancels()))
+}
+
+/// Runtime-dispatched `ln_agm_dyn_at::<T>` over `0..=16`, for tuner probes.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ln_agm_dyn_terms(
+    terms: usize,
+    x: &[u64],
+    m: i64,
+    out: &mut [u64],
+) -> Result<(i64, bool), LnError> {
+    macro_rules! at {
+        ($($n:literal)*) => {
+            match terms {
+                $($n => ln_agm_dyn_at::<$n>(x, m, out),)*
+                _ => unreachable!("a theta term count past 16"),
+            }
+        };
+    }
+    at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+}
+
+// The theta–AGM logarithm where `ln_pick.net` picks it on the current rayon pool, else the series.
 #[cfg(feature = "std")]
 pub fn ln_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<(i64, bool), LnError> {
     let o = out.len();
-    let knobs = (k::ln::dyn_sqrt_a(), k::ln::dyn_agm_limbs(), k::ln::dyn_agm_par_until());
-    let threads = rayon::current_num_threads();
-    if ln_takes_agm(x, m, o, knobs, threads) {
-        // T over the counts' valid range, 0..=THETA_MAX_TERMS: ln.dyn_agm_terms on one thread,
-        // ln.dyn_agm_par_terms on a pool, where theta's powers may run side by side.
-        return match threads > 1 {
+    let nx = LnNorm::new(x, m).ok_or(LnError::Zero)?;
+    if o == 0 {
+        return Ok((0, false));
+    }
+    let kn = LnPickKnobs::read();
+    let lead = nx.lead();
+    let cancels = nx.cancels();
+    let mut thr = 1usize;
+    let alg = dyn_ln_pick_at(o, lead, cancels, &kn, || {
+        thr = crate::utils::pool_width();
+        thr
+    });
+    if alg == LnAlg::Agm {
+        // T over the counts' valid range, 0..=THETA_MAX_TERMS: ln.dyn_agm_par_terms when theta
+        // actually runs its parallel plan on a pool, else ln.dyn_agm_terms.
+        let par_theta = ln_agm_uses_par_terms(o, lead.unwrap(), cancels, &kn, thr);
+        return match par_theta {
             true => knob_generic!(k::ln::dyn_agm_par_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
                 T => ln_agm_dyn_at::<T>(x, m, out)),
             false => knob_generic!(k::ln::dyn_agm_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
                 T => ln_agm_dyn_at::<T>(x, m, out)),
         };
     }
-    ln_dyn_at(x, m, out, k::ln::dyn_sqrt_a())
+    ln_dyn_at(x, m, out, kn.sqrt_a)
 }
 
 #[cfg(feature = "std")]

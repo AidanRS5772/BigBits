@@ -56,7 +56,9 @@ impl Value {
                     .collect(),
             ),
             Value::Steps(s) => Raw::Array(
-                s.iter().flat_map(|&(t, v)| [Num::Int(t as i128), Num::Float(v)]).collect(),
+                s.iter()
+                    .flat_map(|&(t, v)| [Num::Int(t as i128), Num::Float(v)])
+                    .collect(),
             ),
         }
     }
@@ -80,7 +82,11 @@ pub fn flat(schema: &'static [Section]) -> Vec<FlatKnob> {
     let mut out = Vec::new();
     for s in schema {
         for k in s.knobs {
-            out.push(FlatKnob { path: format!("{}.{}", s.name, k.name), section: s, knob: k });
+            out.push(FlatKnob {
+                path: format!("{}.{}", s.name, k.name),
+                section: s,
+                knob: k,
+            });
         }
     }
     out
@@ -95,7 +101,8 @@ pub const KNOWN_ARCHES: [&str; 6] = ["x86_64", "aarch64", "x86", "arm", "riscv64
 fn ident(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(f) if f.is_ascii_lowercase())
-        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn is_int(ty: Ty) -> bool {
@@ -135,21 +142,36 @@ pub fn check_table(algs: &[Alg], inputs: u8, t: &[u32]) -> Result<(), String> {
         _ => return Err(format!("a table has 1 or 2 inputs, not {inputs}")),
     };
     if t.is_empty() || t.len() % w != 0 {
-        return Err(format!("a {inputs}-input table needs a non-empty multiple of {w} numbers"));
+        return Err(format!(
+            "a {inputs}-input table needs a non-empty multiple of {w} numbers"
+        ));
     }
     let mut prev: Option<(u32, u32)> = None;
     for c in t.chunks(w) {
-        let (s, l, a) = if w == 2 { (c[0], c[0], c[1]) } else { (c[0], c[1], c[2]) };
+        let (s, l, a) = if w == 2 {
+            (c[0], c[0], c[1])
+        } else {
+            (c[0], c[1], c[2])
+        };
         let alg = algs
             .get(a as usize)
             .ok_or_else(|| format!("pick {a} is not one of the {} algorithms", algs.len()))?;
         if s < alg.min {
-            return Err(format!("{} is picked at {s}, below its minimum {}", alg.name, alg.min));
+            return Err(format!(
+                "{} is picked at {s}, below its minimum {}",
+                alg.name, alg.min
+            ));
         }
         if let Some((ps, pl)) = prev {
-            let ok = if w == 2 { s > ps } else { s > ps || (s == ps && l > pl) };
+            let ok = if w == 2 {
+                s > ps
+            } else {
+                s > ps || (s == ps && l > pl)
+            };
             if !ok {
-                return Err(format!("change points must ascend ({ps},{pl} then {s},{l})"));
+                return Err(format!(
+                    "change points must ascend ({ps},{pl} then {s},{l})"
+                ));
             }
         }
         prev = Some((s, l));
@@ -159,7 +181,12 @@ pub fn check_table(algs: &[Alg], inputs: u8, t: &[u32]) -> Result<(), String> {
 
 /// Checks `v` against `knob`'s type and valid range (invariant 1).
 pub fn check_value(knob: &Knob, v: &Value) -> Result<(), String> {
-    let bad = |what: String| Err(format!("{what} is outside the valid range {}", range_text(knob.valid)));
+    let bad = |what: String| {
+        Err(format!(
+            "{what} is outside the valid range {}",
+            range_text(knob.valid)
+        ))
+    };
     match (knob.ty, v) {
         (Ty::Usize | Ty::U64, Value::Int(x)) => {
             if matches!(knob.valid, Range::Int { min, max } if *x < min || *x > max) {
@@ -178,16 +205,29 @@ pub fn check_value(knob: &Knob, v: &Value) -> Result<(), String> {
             if s.windows(2).any(|w| w[1].0 <= w[0].0) {
                 return Err("a step function's thread counts must ascend".into());
             }
-            if let Some(&(_, x)) = s.iter().find(|&&(_, x)| x.is_nan() || !in_range(x, knob.valid)) {
+            if let Some(&(_, x)) = s
+                .iter()
+                .find(|&&(_, x)| x.is_nan() || !in_range(x, knob.valid))
+            {
                 return bad(format!("{x:?}"));
             }
         }
         (Ty::Bool, Value::Bool(_)) => {}
         (Ty::Table { algs, inputs, .. }, Value::Table(t)) => check_table(algs, inputs, t)?,
-        (Ty::Net { inputs, hidden, outputs }, Value::Net(w)) => {
+        (
+            Ty::Net {
+                inputs,
+                hidden,
+                outputs,
+            },
+            Value::Net(w),
+        ) => {
             let n = net_len(inputs, hidden, outputs);
             if w.len() != n {
-                return Err(format!("a network of {inputs}-{hidden}-{outputs} has {n} weights, not {}", w.len()));
+                return Err(format!(
+                    "a network of {inputs}-{hidden}-{outputs} has {n} weights, not {}",
+                    w.len()
+                ));
             }
             if let Some(x) = w.iter().find(|x| !x.is_finite()) {
                 return Err(format!("a weight is {x:?}"));
@@ -241,7 +281,12 @@ pub fn parse_raw(knob: &Knob, raw: &Raw) -> Result<Value, String> {
             }
             Value::Steps(s)
         }
-        (ty, raw) => return Err(format!("`{}` is not a {ty:?} value", super::file::raw_text(raw))),
+        (ty, raw) => {
+            return Err(format!(
+                "`{}` is not a {ty:?} value",
+                super::file::raw_text(raw)
+            ))
+        }
     };
     Ok(v)
 }
@@ -298,14 +343,20 @@ pub fn check_schema(schema: &'static [Section]) -> Result<(), Vec<String>> {
     let flat = flat(schema);
     for (i, s) in schema.iter().enumerate() {
         if !ident(s.name) {
-            errs.push(format!("section name `{}` must be a lowercase identifier", s.name));
+            errs.push(format!(
+                "section name `{}` must be a lowercase identifier",
+                s.name
+            ));
         }
         if schema[..i].iter().any(|t| t.name == s.name) {
             errs.push(format!("section `{}` is declared twice", s.name));
         }
         for a in s.after {
             if !schema.iter().any(|t| t.name == *a) {
-                errs.push(format!("section `{}` lists unknown upstream section `{a}`", s.name));
+                errs.push(format!(
+                    "section `{}` lists unknown upstream section `{a}`",
+                    s.name
+                ));
             }
         }
     }
@@ -315,7 +366,10 @@ pub fn check_schema(schema: &'static [Section]) -> Result<(), Vec<String>> {
             return;
         }
         if state[i] == 1 {
-            errs.push(format!("upstream sections form a cycle through `{}`", schema[i].name));
+            errs.push(format!(
+                "upstream sections form a cycle through `{}`",
+                schema[i].name
+            ));
             return;
         }
         state[i] = 1;
@@ -337,18 +391,26 @@ pub fn check_schema(schema: &'static [Section]) -> Result<(), Vec<String>> {
             errs.push(format!("knob name `{p}` must be a lowercase identifier"));
         }
         if META_KEYS.contains(&k.name) {
-            errs.push(format!("knob `{p}` collides with section metadata key `{}`", k.name));
+            errs.push(format!(
+                "knob `{p}` collides with section metadata key `{}`",
+                k.name
+            ));
         }
         if flat[..i].iter().any(|g| g.path == *p) {
             errs.push(format!("knob `{p}` is declared twice"));
         }
         if !default_type_ok(k) {
-            errs.push(format!("`{p}`'s default {:?} doesn't match its type {:?}", k.default, k.ty));
+            errs.push(format!(
+                "`{p}`'s default {:?} doesn't match its type {:?}",
+                k.default, k.ty
+            ));
         }
         if !range_type_ok(k.ty, k.valid) || !range_type_ok(k.ty, k.search) {
             errs.push(format!("`{p}`'s ranges don't match its type {:?}", k.ty));
         } else if !subrange(k.search, k.valid) {
-            errs.push(format!("`{p}`'s search range must lie inside its valid range"));
+            errs.push(format!(
+                "`{p}`'s search range must lie inside its valid range"
+            ));
         }
         if let Some(v) = default_value(k) {
             if let Err(e) = check_value(k, &v) {
@@ -361,7 +423,9 @@ pub fn check_schema(schema: &'static [Section]) -> Result<(), Vec<String>> {
             }
         }
         if steps(k) && k.threads == super::schema_types::Threads::One {
-            errs.push(format!("`{p}` is a step function of the thread count but reads one thread"));
+            errs.push(format!(
+                "`{p}` is a step function of the thread count but reads one thread"
+            ));
         }
         if let DefaultValue::Follows { from, .. } = k.default {
             match flat.iter().find(|g| g.path == from) {
@@ -416,7 +480,10 @@ impl Target<'_> {
 
     /// Where the target's preset is looked for, first match wins.
     pub fn preset_paths(&self) -> [String; 2] {
-        [format!("presets/{}.toml", self.name()), format!("presets/{}.toml", self.arch)]
+        [
+            format!("presets/{}.toml", self.name()),
+            format!("presets/{}.toml", self.arch),
+        ]
     }
 }
 
@@ -440,7 +507,9 @@ pub fn layer_features_ok(file: &File, current: &str) -> Result<(), String> {
     if *tuned_with == current {
         Ok(())
     } else {
-        Err(format!("it was tuned with features `{tuned_with}`, and this build uses `{current}`"))
+        Err(format!(
+            "it was tuned with features `{tuned_with}`, and this build uses `{current}`"
+        ))
     }
 }
 
@@ -454,7 +523,9 @@ pub fn layer_target_ok(file: &File, target: &Target) -> Result<(), String> {
     if *tuned_on == build {
         Ok(())
     } else {
-        Err(format!("it was tuned on {tuned_on}, and this build is for {build}"))
+        Err(format!(
+            "it was tuned on {tuned_on}, and this build is for {build}"
+        ))
     }
 }
 
@@ -476,8 +547,12 @@ pub struct Resolved {
 
 /// The hash of `section`'s resolved values.
 pub fn section_hash(flat: &[FlatKnob], values: &[Value], section: &str) -> u64 {
-    let pairs: Vec<(&str, String)> =
-        flat.iter().zip(values).filter(|(f, _)| f.section.name == section).map(|(f, v)| (f.knob.name, v.text())).collect();
+    let pairs: Vec<(&str, String)> = flat
+        .iter()
+        .zip(values)
+        .filter(|(f, _)| f.section.name == section)
+        .map(|(f, v)| (f.knob.name, v.text()))
+        .collect();
     hash::fnv1a(canonical(&pairs).bytes())
 }
 
@@ -503,8 +578,10 @@ pub fn resolve(
     target: &Target,
 ) -> Result<Resolved, Vec<String>> {
     let flat = flat(schema);
-    let mut values: Vec<Value> =
-        flat.iter().map(|f| default_value(f.knob).unwrap_or(Value::Int(0))).collect();
+    let mut values: Vec<Value> = flat
+        .iter()
+        .map(|f| default_value(f.knob).unwrap_or(Value::Int(0)))
+        .collect();
     let mut origin = vec![Origin::Default; flat.len()];
     let mut warnings = Vec::new();
     let mut errs = Vec::new();
@@ -541,15 +618,21 @@ pub fn resolve(
                     continue;
                 }
             }
-            let derive_ok = matches!(fs.value("derive"), Some(Raw::Int(d)) if *d == sec.derive as i128);
+            let derive_ok =
+                matches!(fs.value("derive"), Some(Raw::Int(d)) if *d == sec.derive as i128);
             let mut stale_tables = false;
             for e in &fs.entries {
                 if META_KEYS.contains(&e.key.as_str()) {
                     continue;
                 }
-                let Some(i) = flat.iter().position(|f| f.section.name == sec.name && f.knob.name == e.key)
+                let Some(i) = flat
+                    .iter()
+                    .position(|f| f.section.name == sec.name && f.knob.name == e.key)
                 else {
-                    warnings.push(format!("{lname}: unknown key `{}` in [{}] ignored", e.key, sec.name));
+                    warnings.push(format!(
+                        "{lname}: unknown key `{}` in [{}] ignored",
+                        e.key, sec.name
+                    ));
                     continue;
                 };
                 let k = flat[i].knob;
@@ -573,7 +656,10 @@ pub fn resolve(
                         values[i] = v;
                         origin[i] = Origin::Layer(li);
                     }
-                    Err(msg) => errs.push(format!("{lname}, line {}: `{}`: {msg}", e.line, flat[i].path)),
+                    Err(msg) => errs.push(format!(
+                        "{lname}, line {}: `{}`: {msg}",
+                        e.line, flat[i].path
+                    )),
                 }
             }
             if stale_tables {
@@ -596,16 +682,28 @@ pub fn resolve(
             if origin[i] != Origin::Default {
                 continue;
             }
-            let DefaultValue::Follows { from, plus } = flat[i].knob.default else { continue };
-            let j = flat.iter().position(|f| f.path == from).expect("checked by check_schema");
-            if origin[j] == Origin::Default && matches!(flat[j].knob.default, DefaultValue::Follows { .. }) {
+            let DefaultValue::Follows { from, plus } = flat[i].knob.default else {
+                continue;
+            };
+            let j = flat
+                .iter()
+                .position(|f| f.path == from)
+                .expect("checked by check_schema");
+            if origin[j] == Origin::Default
+                && matches!(flat[j].knob.default, DefaultValue::Follows { .. })
+            {
                 continue; // its source isn't resolved yet
             }
             values[i] = match (&values[j], is_int(flat[i].knob.ty)) {
-                (Value::Int(v), true) => Value::Int((*v as i128 + plus as i128).clamp(0, u64::MAX as i128) as u64),
+                (Value::Int(v), true) => {
+                    Value::Int((*v as i128 + plus as i128).clamp(0, u64::MAX as i128) as u64)
+                }
                 (Value::Float(v), false) => Value::Float(v + plus as f64),
                 (v, _) => {
-                    errs.push(format!("`{}` follows `{from}`, whose value {v:?} has another type", flat[i].path));
+                    errs.push(format!(
+                        "`{}` follows `{from}`, whose value {v:?} has another type",
+                        flat[i].path
+                    ));
                     continue;
                 }
             };
@@ -647,7 +745,11 @@ pub fn resolve(
     }
 
     if errs.is_empty() {
-        Ok(Resolved { values, origin, warnings })
+        Ok(Resolved {
+            values,
+            origin,
+            warnings,
+        })
     } else {
         Err(errs)
     }

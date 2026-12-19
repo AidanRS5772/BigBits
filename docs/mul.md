@@ -44,7 +44,7 @@ one is what a build without it has, on `core` and one thread (`parallel.md`, "Wi
   holds the value to about 2^34 units of its lowest limb, which can flip a run of zeros or ones:
   compare middle products by value, never limb by limb.
 - **`sqr_mod_bnm1_dyn(a, out)`** squares mod B^m − 1 (m = `out.len()`, `a.len() ≤ m`) into the
-  canonical residue in [0, B^m − 1). Above `mul.bnm1_floor`, `bnm1_pick.net` chooses among
+  canonical residue in [0, B^m − 1). Above `mul_floors.bnm1_floor`, `bnm1_pick.net` chooses among
   `SqrFold` (`sqr_dyn` + fold), `CyclicFft` (`fft_sqr_mod_bnm1_dyn` via `bigbits_fft::limb::SpectrumPlan`
   up to `FFT_BNM1_16BIT_CUTOFF` = 14,336), and `CyclicNtt` (`ntt_sqr_mod_bnm1_dyn` via
   `bigbits_ntt::Convolution` on `Shape::Cyclic`, CPU or optional `--features gpu`).
@@ -80,35 +80,38 @@ x86-64 SSE2 4-wide evaluation; `nn_dispatch.md`).
 **Dynamic products and squares** (`mul_dyn`, `sqr_dyn`):
 1. `mul_dyn`: s = 1 → copy-free `mul_set1_buf` (`Rows::set`); s = 2 → copy-free `mul_set2_buf`
    (`Rows::set2`); small shapes read `mul.kara` (`is_school`).
-   `sqr_dyn`: n ≤ `mul.karatsuba_sqr` → `sqr_buf`.
-2. Past the table/floor, `mul_pick.net` (11-32-5: School / Kara / Toom3 / FFT / NTT) picks among
-   the eligible algorithms (`MulAlg`: `Toom3` when `s >= mul.toom3_leaf` / `n >= mul.toom3_sqr_leaf`,
-   `Fft` when `utils::fft_product_allowed(la, lb)` holds under `FFT_VERIFICATION`, `Ntt` always
-   eligible past small floor). Inputs include `plog2(l)`, `plog2(s)`, `plog2(l + s)`, `s / l`,
-   `is_sqr`, `octave(l + s)`, `octave(l)`, `plog2(threads)` (only querying `pool_width()` past
-   calm floors), `gpu_enabled`, `fft_verify_norm`, and `log2(l / s)`.
+   `sqr_dyn`: reads `mul.sqr_small` (1D measured bottom-up table of School / Kara / Toom3 / model,
+   also read by `karatsuba_sqr_mul` and `toom_3_sqr`'s recursive sub-squares).
+2. Past the table (`mul.kara` or `mul.sqr_small`'s `model` tier), `mul_pick.net` (15-32-5:
+   School / Kara / Toom3 / FFT / NTT) picks among the eligible algorithms (`MulAlg`: `Toom3` when
+   `s >= mul.toom3_leaf` / `n >= mul.toom3_sqr_leaf`, `Fft` when `utils::fft_product_allowed(la, lb)`
+   holds under `FFT_VERIFICATION`, `Ntt` always eligible past small floor). Inputs (`MUL_NET_INPUTS`)
+   are `log2_l`, `log2_s`, `log2_sum`, `ratio`, `is_sqr`, `fft_can`, `gpu_can`, `octave_l`,
+   `octave_sum`, four pool-gated smooth-radix transform inputs (`fft_pad`, `fft_odd` from exact
+   `bigbits_fft::Product::transform_len()`, plus `ntt_pad`, `ntt_has5`, zero below calm floors),
+   `log2_toom3_leaf`, and `log2_threads` (only querying `pool_width()` past calm floors).
 
 **Static products and squares** (`mul_static<N>`, `sqr_static<N>`, `#![no_std]`):
-Schoolbook (`mul.kara` / `mul.karatsuba_sqr`) → `mul_static_pick.net` (8-32-5: School / Kara /
-Toom3 / FFT / NTT), masking `Toom3` by `mul.toom3_leaf` / `mul.toom3_sqr_leaf` and `StaticScratch::<N, 2>::LEN`,
-and masking `Fft` by `fft_product_allowed` and `FftScratch<N>` capacity. Identical in `std` and
-`no_std` (zero threads, zero `cfg(feature = "std")`).
+`mul.kara` / `mul.sqr_small` → `mul_static_pick.net` (8-32-5: School / Kara / Toom3 / FFT / NTT),
+masking `Toom3` by `mul.toom3_leaf` / `mul.toom3_sqr_leaf` and `StaticScratch::<N, 2>::LEN`, and
+masking `Fft` by `fft_product_allowed` and `FftScratch<N>` capacity. Identical in `std` and `no_std`
+(zero threads, zero `cfg(feature = "std")`).
 
 **Middle products** (`mid_mul_dyn`, `mid_mul_static<N>`):
-- Dynamic: `mid_mul_buf` below `mul.mid_floor`, then `mid_pick.net` (6-24-3: School / FFT / NTT),
+- Dynamic: `mid_mul_buf` below `mul.mid_floor`, then `mid_pick.net` (8-24-3: School / FFT / NTT),
   masking FFT by `s <= FFT_MID_16BIT_CUTOFF` (10,642).
 - Static: `mid_mul_buf` below `mul.mid_static_floor`, then `mid_static_pick.net` (4-24-3: School /
   FFT / NTT), masking FFT by `FFT_MID_16BIT_CUTOFF` + `FftMidScratch<N>` and NTT by `static_mid_ntt_lens`.
 
 **Cyclic squares mod B^m − 1** (`sqr_mod_bnm1_dyn`):
-`SqrFold` below `mul.bnm1_floor`, then `bnm1_pick.net` (5-24-3: SqrFold / CyclicFft / CyclicNtt),
+`SqrFold` below `mul_floors.bnm1_floor`, then `bnm1_pick.net` (7-24-3: SqrFold / CyclicFft / CyclicNtt),
 masking `CyclicFft` by `m <= FFT_BNM1_16BIT_CUTOFF` (14,336).
 
 **Batches** (`batch_mul_dyn`, `batch_mul_static<N>`):
 - Dynamic: under `batch.terms_to` / `batch.sparse_to`, term by term; past them, `batch_pick.net`
-  (24-32-4: Terms / FftShared / NttShared / Apart), masking `FftShared`/`Apart` by `fft_batch_sound`
+  (23-32-4: Terms / FftShared / NttShared / Apart), masking `FftShared`/`Apart` by `fft_batch_sound`
   and `NttShared` by `ntt_batch_sound`.
-- Static: under `batch.static_terms_to`, term by term; past it, `batch_static_pick.net` (16-32-3:
+- Static: under `batch.static_terms_to`, term by term; past it, `batch_static_pick.net` (14-32-3:
   Terms / FftShared / NttShared), masking `FftShared` by `fft_batch_sound` + `FftBatchTables`/`Spectrum`
   capacity and `NttShared` by `ntt_batch_sound` + `ntt_batch_static_runs`.
 
@@ -233,12 +236,12 @@ all-ones) against schoolbook `mul_buf`, into an exact output and a wider one
 `karatsuba_split(n, n)`'s split and cross length (⌊n/2⌋, 2⌈n/2⌉ + 1): the high half is the
 longer at an odd n, the sum starts from it (`sum_into`), the cross term fits `out[split..]` of an
 exactly sized output from n = 4, and the last step is one add. z0 and z2 tile the output and each
-is written whole, so nothing is zeroed first. Its cutoff is one number (`mul.karatsuba_sqr`), so a
-level's largest sub-square, the cross square with its sum carried, stands in for the others and
-`find_karatsuba_sqr_scratch_sz` asks what the most demanding operands take. (Until 2026-12-07 it
-split at ⌈n/2⌉, built its sum by a copy and an add, and zeroed its output first; the entries then
-took no level at 3 or 5.) `test_karatsuba_sqr_split_shapes` holds it to schoolbook on structured
-operands.
+is written whole, so nothing is zeroed first. Recursive sub-squares read `mul.sqr_small` (falling
+back to `mul.karatsuba_sqr` past the table's `model` tier), while `karatsuba_sqr_level_scratch`
+bounds scratch knob-independently down to `n <= 5` so every valid table fits `StaticScratch<N, 1, 192>`.
+(Until 2026-12-07 it split at ⌈n/2⌉, built its sum by a copy and an add, and zeroed its output
+first; the entries then took no level at 3 or 5.) `test_karatsuba_sqr_split_shapes` holds it to
+schoolbook on structured operands.
 
 The static entries are the dynamic ones on stack scratch: `karatsuba_entry_static` gives
 `karatsuba_mul` up to 2N limbs (a product that fits N asks for under 2N), and
@@ -314,9 +317,10 @@ the default table (k + 1) × (k + 1) alone always asks the most of the three, to
 Karatsuba's own boundary puts (k + 1) × (k + 1) on schoolbook and (k + 1) × k on Karatsuba. A
 balanced product asks about 2.5 l; one that fits N, about 1.25 N; the static entry gives 2N.
 
-**The square** (`toom_3_sqr`, built 2026-12-07; `TOOM_3_SQR_GUESS`, 200 limbs, its own GUESS,
-`is_toom_3_sqr`; under it `karatsuba_sqr_mul`) cuts x of n limbs as a product's long side is
-cut: a = a0 + a1 X + a2 X², X = B^k, k = ⌈n/3⌉, a2 of r = n − 2k limbs (k − 2 to k), and takes
+**The square** (`toom_3_sqr`, built 2026-12-07; recursive sub-squares read `mul.sqr_small` for
+direct School / Karatsuba / Toom-3 dispatch, falling back to `mul.toom3_sqr_leaf` past the table's
+`model` tier without invoking `mul_pick.net` inside recursion) cuts x of n limbs as a product's long
+side is cut: a = a0 + a1 X + a2 X², X = B^k, k = ⌈n/3⌉, a2 of r = n − 2k limbs (k − 2 to k), and takes
 **five squares** at 0, 1, −1, 2 and ∞, as GMP's `mpn_toom3_sqr` does:
 
 - p1 = a(1) and |pm1| = |a(−1)| by `toom_3_eval` (the sign ignored: it squares away), and
@@ -529,7 +533,7 @@ measurements of one), over 203 batches:
 - *What cuts it at 129 is a window.* In full, term by term first loses at 224 limbs (a b + c d,
   12%). The loss at 130 is a b + c d under a window of 92% of its limbs, 17%: nothing is cut
   for such a window, and each product is read from limb 18 as a high product, which
-  `hi_mul_dyn` makes by `hi_mul_buf` for any window up to `mul.dyn_partial_mul` limbs (244):
+  `hi_mul_dyn` makes by `hi_mul_buf` for any window up to `mul_floors.dyn_partial_mul` limbs:
   a schoolbook window of nearly the whole 130 × 117 product, where the product in full is
   Karatsuba's. That choice is `mul`'s (`hi_alg` reads the window's limbs alone) and is left
   there.

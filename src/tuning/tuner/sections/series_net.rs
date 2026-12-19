@@ -6,14 +6,17 @@
 //! `cargo tune series --net` runs it and reports; `tune` writes its network, the section's last step.
 
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
-use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::keep;
-use crate::tuning::Value;
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
-use crate::tuning::tuner::measure::{less_harness, time_fit, Level, Probe};
+use crate::tuning::tuner::measure::{less_harness, on_one_thread, time_fit, Level, Probe};
+use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sections::series::{along, framed, ALGS};
+use crate::tuning::tuner::sweep::keep;
 use crate::tuning::tuner::synth::{x_of, Big, Den, Fact, Geo, Odd, Synth};
-use crate::utils::series::{series_eval_dyn_at, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series, SeriesAlg, SeriesNode, Shape};
+use crate::tuning::Value;
+use crate::utils::series::{
+    series_eval_dyn_at, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series, SeriesAlg,
+    SeriesNode, Shape,
+};
 use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::path::Path;
@@ -204,9 +207,12 @@ fn most_terms(w: usize, work: u64) -> u64 {
 // An x, leaked once: a context borrows its x for as long as its probes live, and a shape is built
 // again for every pass that times it.
 fn x_once(bits: u64, seed: u64) -> &'static [u64] {
-    static XS: std::sync::Mutex<Option<HashMap<(u64, u64), &'static [u64]>>> = std::sync::Mutex::new(None);
+    static XS: std::sync::Mutex<Option<HashMap<(u64, u64), &'static [u64]>>> =
+        std::sync::Mutex::new(None);
     let mut xs = XS.lock().unwrap();
-    xs.get_or_insert_with(HashMap::new).entry((bits, seed)).or_insert_with(|| Box::leak(x_of(bits, seed).into_boxed_slice()))
+    xs.get_or_insert_with(HashMap::new)
+        .entry((bits, seed))
+        .or_insert_with(|| Box::leak(x_of(bits, seed).into_boxed_slice()))
 }
 
 // The points a set walks: `n` from `from` in its own stretch of the sequence, or the one of `only`.
@@ -218,23 +224,66 @@ fn stretch(set: usize, from: usize, n: usize, only: Option<Id>) -> (usize, usize
 }
 
 // A member's Hyper series with an x, at points of (frame, terms, x's bits).
-fn hyper_x<S: HyperSeries + Synth + 'static, V: Visit>(set: usize, from: usize, n: usize, only: Option<Id>, v: &mut V) {
+fn hyper_x<S: HyperSeries + Synth + 'static, V: Visit>(
+    set: usize,
+    from: usize,
+    n: usize,
+    only: Option<Id>,
+    v: &mut V,
+) {
     let (start, n) = stretch(set, from, n, only);
-    for (i, (w, y, z)) in scatter3(start, n, (4.0, TOP.0), (1.0, 2.0), (1.0, 2.0)).into_iter().enumerate() {
+    for (i, (w, y, z)) in scatter3(start, n, (4.0, TOP.0), (1.0, 2.0), (1.0, 2.0))
+        .into_iter()
+        .enumerate()
+    {
         let w = w.round() as usize;
-        let (t, xb) = (along(2.0, most_terms(w, TOP.1) as f64, y), along(2.0, 64.0 * w as f64, z));
-        let ctx = Hyper::<S>::new(x_once(xb, 31 * xb + w as u64), xb + S::decay(64 * w as u64, t)).expect("x 2^-shift <= 1/2");
-        v.series(Id { set, at: start + i + 1 }, format!("hyper {} w{w} t{t} x{xb}", S::name()), ctx, w);
+        let (t, xb) = (
+            along(2.0, most_terms(w, TOP.1) as f64, y),
+            along(2.0, 64.0 * w as f64, z),
+        );
+        let ctx = Hyper::<S>::new(
+            x_once(xb, 31 * xb + w as u64),
+            xb + S::decay(64 * w as u64, t),
+        )
+        .expect("x 2^-shift <= 1/2");
+        v.series(
+            Id {
+                set,
+                at: start + i + 1,
+            },
+            format!("hyper {} w{w} t{t} x{xb}", S::name()),
+            ctx,
+            w,
+        );
     }
 }
 
 // A member's series without an x of its own, at points of (frame, terms).
-fn plain<S: Synth, C: Series + 'static, V: Visit>(set: usize, kind: &str, make: impl Fn(u64) -> C, from: usize, n: usize, only: Option<Id>, v: &mut V) {
+fn plain<S: Synth, C: Series + 'static, V: Visit>(
+    set: usize,
+    kind: &str,
+    make: impl Fn(u64) -> C,
+    from: usize,
+    n: usize,
+    only: Option<Id>,
+    v: &mut V,
+) {
     let (start, n) = stretch(set, from, n, only);
-    for (i, (w, y)) in scatter(start, n, (4.0, TOP.0), (1.0, 2.0)).into_iter().enumerate() {
+    for (i, (w, y)) in scatter(start, n, (4.0, TOP.0), (1.0, 2.0))
+        .into_iter()
+        .enumerate()
+    {
         let w = w.round() as usize;
         let t = along(2.0, most_terms(w, TOP.1) as f64, y);
-        v.series(Id { set, at: start + i + 1 }, format!("{kind} {} w{w} t{t}", S::name()), make(S::decay(64 * w as u64, t)), w);
+        v.series(
+            Id {
+                set,
+                at: start + i + 1,
+            },
+            format!("{kind} {} w{w} t{t}", S::name()),
+            make(S::decay(64 * w as u64, t)),
+            w,
+        );
     }
 }
 
@@ -258,7 +307,15 @@ pub(super) fn walk<V: Visit>(from: usize, per: usize, only: Option<Id>, v: &mut 
     macro_rules! x0 {
         ($S:ty, $units:expr) => {
             if let (set, true) = wanted() {
-                plain::<$S, _, V>(set, "hyper x0", |s| Hyper::<$S>::new(&[1], s).expect("a shift of 1 or more"), from, $units * per, only, v);
+                plain::<$S, _, V>(
+                    set,
+                    "hyper x0",
+                    |s| Hyper::<$S>::new(&[1], s).expect("a shift of 1 or more"),
+                    from,
+                    $units * per,
+                    only,
+                    v,
+                );
             }
         };
     }
@@ -350,7 +407,9 @@ struct Cands {
 
 impl Visit for Cands {
     fn series<C: Series + 'static>(&mut self, id: Id, name: String, ctx: C, w: usize) {
-        let Some((zeros, len, (a, b))) = framed(&ctx, w) else { return };
+        let Some((zeros, len, (a, b))) = framed(&ctx, w) else {
+            return;
+        };
         if !self.seen.insert(name.clone()) {
             return;
         }
@@ -372,7 +431,11 @@ impl Visit for Cands {
 
 // The family's candidates: `per` points a unit of a set's weight from `from`, `inside` the reach.
 pub(super) fn candidates(from: usize, per: usize, reach: (f64, u64)) -> Vec<Cand<Id>> {
-    let mut c = Cands { reach, list: Vec::new(), seen: HashSet::new() };
+    let mut c = Cands {
+        reach,
+        list: Vec::new(),
+        seen: HashSet::new(),
+    };
     walk(from, per, None, &mut c);
     c.list
 }
@@ -413,7 +476,10 @@ impl Visit for Live {
     fn series<C: Series + 'static>(&mut self, _: Id, _: String, ctx: C, w: usize) {
         let (zeros, len, (a, b)) = framed(&ctx, w).expect("a candidate has a frame");
         let alg: SeriesAlg = <C::Dyn as SeriesNode>::dispatch(&ctx.dyn_ctx(), a, b, len, zeros);
-        self.0 = ALGS.iter().position(|&x| x == alg).expect("one of the three");
+        self.0 = ALGS
+            .iter()
+            .position(|&x| x == alg)
+            .expect("one of the three");
     }
 }
 
@@ -425,13 +491,27 @@ fn time_here(level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> 
     for (id, can) in shapes {
         let (id, can): (Id, [bool; K]) = (*id, can[..].try_into().expect("three ways"));
         let mut probes = Vec::new();
-        walk(0, 0, Some(id), &mut Build { want: can, entry: false, probes: &mut probes });
+        walk(
+            0,
+            0,
+            Some(id),
+            &mut Build {
+                want: can,
+                entry: false,
+                probes: &mut probes,
+            },
+        );
         let of: Vec<usize> = (0..K).filter(|&i| can[i]).collect();
         let mut ns = [f64::NAN; K];
         for (p, &i) in probes.iter_mut().zip(&of) {
             ns[i] = once(p);
         }
-        let least = |ns: &[f64; K]| ns.iter().cloned().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+        let least = |ns: &[f64; K]| {
+            ns.iter()
+                .cloned()
+                .filter(|t| t.is_finite())
+                .fold(f64::INFINITY, f64::min)
+        };
         // What reads hopeless is read again and the lesser kept: one slow reading of the fastest
         // algorithm would otherwise be its time, charged to every pick of it.
         let first = least(&ns);
@@ -444,19 +524,34 @@ fn time_here(level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> 
         keep.push([0, 1, 2].map(|i| ns[i] <= HOPELESS * best));
         let mut live = Live(0);
         walk(0, 0, Some(id), &mut live);
-        runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: 0.0, live: live.0 });
+        runs.push(Run {
+            ns: ns.to_vec(),
+            pass: [ns.to_vec(), ns.to_vec()],
+            entry: 0.0,
+            live: live.0,
+        });
     }
     let timed = time_fit(level, |_| {
         let mut probes = Vec::new();
         for ((id, _), &want) in shapes.iter().zip(&keep) {
-            walk(0, 0, Some(*id), &mut Build { want, entry, probes: &mut probes });
+            walk(
+                0,
+                0,
+                Some(*id),
+                &mut Build {
+                    want,
+                    entry,
+                    probes: &mut probes,
+                },
+            );
         }
         probes
     });
     let mut at = 0;
     for (run, want) in runs.iter_mut().zip(&keep) {
         for i in (0..K).filter(|&i| want[i]) {
-            (run.ns[i], run.pass[0][i], run.pass[1][i]) = (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
+            (run.ns[i], run.pass[0][i], run.pass[1][i]) =
+                (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
             at += 1;
         }
         if entry {
@@ -467,20 +562,22 @@ fn time_here(level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> 
     runs
 }
 
-// The reference probe: a fixed series, Horner forced. A machine that has warmed reads it slow.
-// Run for 30 ms before it is read: a thread back from a sleep is on an idle core, which reads
-// several times slow by itself (the wait below then never ended).
+// The reference probe: a fixed series, Horner forced, on the dedicated fast-core single-thread
+// pool. A machine that has warmed reads it slow. Run for 60 ms before it is read: a thread back
+// from a sleep can wake on an idle/efficiency core, which reads several times slow by itself.
 pub(super) fn reference() -> f64 {
-    let ctx = Hyper::<Geo<8>>::new(x_once(1000, 7), 1000 + 64).expect("x 2^-shift <= 1/2");
-    let mut out = vec![0u64; 128];
-    let mut p = Probe::new("reference", move || {
-        black_box(series_eval_dyn_at(&ctx, &mut out, SeriesAlg::Horner));
-    });
-    let t = Instant::now();
-    while t.elapsed().as_millis() < 30 {
-        (p.run)();
-    }
-    (0..5).map(|_| once(&mut p)).fold(f64::INFINITY, f64::min)
+    on_one_thread(|| {
+        let ctx = Hyper::<Geo<8>>::new(x_once(1000, 7), 1000 + 64).expect("x 2^-shift <= 1/2");
+        let mut out = vec![0u64; 128];
+        let mut p = Probe::new("reference", move || {
+            black_box(series_eval_dyn_at(&ctx, &mut out, SeriesAlg::Horner));
+        });
+        let t = Instant::now();
+        while t.elapsed().as_millis() < 60 {
+            (p.run)();
+        }
+        (0..5).map(|_| once(&mut p)).fold(f64::INFINITY, f64::min)
+    })
 }
 
 /// The series' side of a pick network's tune.
@@ -508,7 +605,13 @@ impl Stack for SeriesStack {
 
     fn reach(level: Level) -> (String, f64) {
         let (frames, work) = range(level);
-        (format!("frames to {frames} limbs, a probe's work to 2^{}", work.ilog2()), frames)
+        (
+            format!(
+                "frames to {frames} limbs, a probe's work to 2^{}",
+                work.ilog2()
+            ),
+            frames,
+        )
     }
 
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<Id>> {
@@ -538,7 +641,15 @@ impl Stack for SeriesStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("series", &mut out, Tuned { key: "pick_net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "series",
+            &mut out,
+            Tuned {
+                key: "pick_net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("the series' pick network: {e}"),
     }
     out

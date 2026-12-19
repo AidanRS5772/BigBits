@@ -352,16 +352,30 @@ fn test_rect_every_block_length() {
 // while the ladder reaches it.
 #[test]
 fn test_rect_ladder() {
-    let mut want: Vec<usize> = (0..=20).map(|i| 2f64.sqrt().powi(i).round() as usize).collect();
+    let mut want: Vec<usize> = (0..=20)
+        .map(|i| 2f64.sqrt().powi(i).round() as usize)
+        .collect();
     want.dedup();
     assert_eq!(RECT_LADDER.to_vec(), want);
-    assert_eq!((rect_rungs(1), rect_rungs(2), rect_rungs(3), rect_rungs(5)), (1, 2, 3, 5));
-    assert_eq!((rect_rungs(1024), rect_rungs(1025), rect_rungs(u64::MAX)), (20, 20, 20));
+    assert_eq!(
+        (rect_rungs(1), rect_rungs(2), rect_rungs(3), rect_rungs(5)),
+        (1, 2, 3, 5)
+    );
+    assert_eq!(
+        (rect_rungs(1024), rect_rungs(1025), rect_rungs(u64::MAX)),
+        (20, 20, 20)
+    );
     for terms in (1..=1100).chain([5000, u64::MAX]) {
         let n = rect_rungs(terms);
         let lens: Vec<usize> = (0..n).map(|i| rect_rung_len(i, terms)).collect();
-        assert!(lens.windows(2).all(|w| w[0] < w[1]), "terms {terms}: {lens:?}");
-        assert!(lens.iter().all(|&m| m >= 1 && m as u64 <= terms), "terms {terms}: {lens:?}");
+        assert!(
+            lens.windows(2).all(|w| w[0] < w[1]),
+            "terms {terms}: {lens:?}"
+        );
+        assert!(
+            lens.iter().all(|&m| m >= 1 && m as u64 <= terms),
+            "terms {terms}: {lens:?}"
+        );
         assert_eq!(lens[n - 1] as u64, terms.min(1024), "terms {terms}");
     }
 }
@@ -376,7 +390,10 @@ fn test_rect_ladder() {
 fn test_rect_rounds_match_exact() {
     use crate::utils::mul::batch_floored;
     let mut rng = StdRng::seed_from_u64(2026);
-    let Some(floor) = (2..=300).find(|&l| !batch_floored(l, 2, 5) && !batch_floored(l, 4, 9)) else { return };
+    let Some(floor) = (2..=300).find(|&l| !batch_floored(l, 2, 5) && !batch_floored(l, 4, 9))
+    else {
+        return;
+    };
     let len = floor + 11;
     let p = len + 3;
     let rand = |n: usize, rng: &mut StdRng| -> Vec<u64> {
@@ -389,15 +406,28 @@ fn test_rect_rounds_match_exact() {
     holes[p / 4] = 0;
     let mut bit = vec![0; p / 3];
     bit[p / 3 - 1] = 1 << 63;
-    let xs = [rand(p, &mut rng), rand(p / 3 + 1, &mut rng), rand(p + 7, &mut rng), holes, vec![u64::MAX; p / 2 + 1], bit];
+    let xs = [
+        rand(p, &mut rng),
+        rand(p / 3 + 1, &mut rng),
+        rand(p + 7, &mut rng),
+        holes,
+        vec![u64::MAX; p / 2 + 1],
+        bit,
+    ];
     for (i, x) in xs.iter().enumerate() {
         let bits = 64 * x.len() as u64;
         for (extra, t) in [(64, 18), (3, 13)] {
             let ctx = DynHyperCtx::new(x, bits + extra);
             let want = want_hyper::<Exp>(&ctx, 1, 1 + t, 0, len);
             let swant = want_hyper::<SgHyp>(&ctx, 0, t, 0, len);
-            for m in [2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 16, 17, 18].into_iter().filter(|&m| m as u64 <= t) {
-                let what = format!("x {i} of {} limbs, extra {extra}, len {len}, t {t}, m {m}", x.len());
+            for m in [2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 16, 17, 18]
+                .into_iter()
+                .filter(|&m| m as u64 <= t)
+            {
+                let what = format!(
+                    "x {i} of {} limbs, extra {extra}, len {len}, t {t}, m {m}",
+                    x.len()
+                );
                 let mut out = vec![0; len];
                 let neg = rect_dyn_m::<Exp>(&ctx, 1, 1 + t, 0, &mut out, m);
                 assert_close(&out, neg, &want, &what);
@@ -1266,18 +1296,32 @@ fn check_node_costs<N: SeriesNode>(ctx: &N::Ctx, max_m: u64, what: &str) {
                 // pool the call is on; a static node takes its model's least prediction.
                 let (alg, m) = N::decide(ctx, a, b, len, zeros);
                 assert!(ok.allows(alg), "{what}: decided {alg:?}");
-                assert!(alg != SeriesAlg::Rect || m.is_some_and(|m| m >= 1 && m as u64 <= b - a), "{what}: rect at {m:?}");
+                assert!(
+                    alg != SeriesAlg::Rect || m.is_some_and(|m| m >= 1 && m as u64 <= b - a),
+                    "{what}: rect at {m:?}"
+                );
                 if N::TABLED {
                     let s = N::shape(ctx, a, b, len, zeros);
-                    let (net, len_net) = (crate::tuning::k::series::pick_net(), crate::tuning::k::rect_len::net());
-                    assert_eq!((alg, m), s.decide_at(ok, net, len_net, rayon::current_num_threads()), "{what}");
+                    let (net, len_net) = (
+                        crate::tuning::k::series::pick_net(),
+                        crate::tuning::k::rect_len::net(),
+                    );
+                    assert_eq!(
+                        (alg, m),
+                        s.decide_at(ok, net, len_net, rayon::current_num_threads()),
+                        "{what}"
+                    );
                 } else {
                     assert_eq!(alg, costs.unwrap().pick(), "{what}");
                 }
                 // The small-series table is read ahead of both, and only ever names an
                 // algorithm that can sum the range.
                 let small = N::small(ctx, a, b, len, zeros);
-                assert!(small.map_or(true, |(alg, m)| ok.allows(alg) && (alg == SeriesAlg::Rect) == m.is_some()), "{what}: {small:?}");
+                assert!(
+                    small.map_or(true, |(alg, m)| ok.allows(alg)
+                        && (alg == SeriesAlg::Rect) == m.is_some()),
+                    "{what}: {small:?}"
+                );
                 let want = small.map_or(if first { SeriesAlg::Horner } else { alg }, |s| s.0);
                 assert_eq!(N::dispatch(ctx, a, b, len, zeros), want, "{what}");
                 if ok.rect && !N::TABLED {
@@ -1307,29 +1351,95 @@ fn test_small_series_table_layout() {
     for len in 1..65536 {
         let b = small_frame(len).unwrap();
         let (lo, hi) = small_frame_span(b);
-        assert!(lo <= len && len <= hi && b < SMALL_ROWS && (b == last || b == last + 1), "frame {len}: bucket {b} holds {lo}-{hi}");
+        assert!(
+            lo <= len && len <= hi && b < SMALL_ROWS && (b == last || b == last + 1),
+            "frame {len}: bucket {b} holds {lo}-{hi}"
+        );
         last = b;
     }
-    assert_eq!((small_frame(1), small_frame(3), small_frame(5), small_frame(6), small_frame(11), small_frame(12), small_frame(255)), (Some(0), Some(1), Some(2), Some(2), Some(3), Some(3), Some(7)));
-    assert_eq!((small_frame(256), small_frame(511), small_frame(512), small_frame(65535)), (Some(8), Some(8), Some(9), Some(SMALL_ROWS - 1)));
-    assert_eq!((small_frame_span(5), small_frame_span(8), small_frame_span(15)), ((32, 63), (256, 511), (32768, 65535)));
+    assert_eq!(
+        (
+            small_frame(1),
+            small_frame(3),
+            small_frame(5),
+            small_frame(6),
+            small_frame(11),
+            small_frame(12),
+            small_frame(255)
+        ),
+        (
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(3),
+            Some(3),
+            Some(7)
+        )
+    );
+    assert_eq!(
+        (
+            small_frame(256),
+            small_frame(511),
+            small_frame(512),
+            small_frame(65535)
+        ),
+        (Some(8), Some(8), Some(9), Some(SMALL_ROWS - 1))
+    );
+    assert_eq!(
+        (
+            small_frame_span(5),
+            small_frame_span(8),
+            small_frame_span(15)
+        ),
+        ((32, 63), (256, 511), (32768, 65535))
+    );
     // A class is the kind alone: the family and x's width, whatever q's and r's sizes; none
     // past 64 bits, which the table doesn't hold.
     assert_eq!(small_class(0, 1, 0), Some(0));
     assert_eq!(small_class(0, 8, 0), small_class(0, 64, 0));
-    assert_eq!(small_class(2, 8, 1), small_class(2, 40, 5), "neither q's size nor an r past 1 is in the class");
+    assert_eq!(
+        small_class(2, 8, 1),
+        small_class(2, 40, 5),
+        "neither q's size nor an r past 1 is in the class"
+    );
     assert_ne!(small_class(1, 8, 0), small_class(2, 8, 1));
     assert_eq!(small_class(1, 65, 0), None);
     assert_eq!(small_class(2, 8, 70), None);
-    let kinds: Vec<usize> = [0u64, 2, 16, 17, 64, 65, 128, 129, 256, 1024, 1025, 2048, 2049].iter().map(|&b| small_kind_hyper(b)).collect();
+    let kinds: Vec<usize> = [
+        0u64, 2, 16, 17, 64, 65, 128, 129, 256, 1024, 1025, 2048, 2049,
+    ]
+    .iter()
+    .map(|&b| small_kind_hyper(b))
+    .collect();
     // No x, an x to a limb, of 2 limbs, of 3 to 16, of 17 to 32, and of more.
     assert_eq!(kinds, [2, 3, 3, 3, 3, 4, 4, 5, 5, 5, 6, 6, 7]);
     assert!(SMALL_KINDS == 8 && small_class(SMALL_KINDS - 1, 64, 64) == Some(SMALL_KINDS - 1));
     // A table by hand: class 3 at frames of 4-7 limbs runs Horner to 9 terms, binary splitting
     // from 10 and leaves 200 and more to the equations; at 8 limbs and up, rect from 3 terms.
-    let key = |class: usize, frame: usize| (class * SMALL_ROWS + small_frame(frame).unwrap()) as u32;
-    let t: &'static [u32] = Box::leak(Box::new([key(3, 4), 1, 0, key(3, 4), 10, 2, key(3, 4), 200, 3, key(3, 8), 1, 3, key(3, 8), 3, 1]));
-    let table = Table2 { t, rows: Box::leak(row_index(t).into_boxed_slice()) };
+    let key =
+        |class: usize, frame: usize| (class * SMALL_ROWS + small_frame(frame).unwrap()) as u32;
+    let t: &'static [u32] = Box::leak(Box::new([
+        key(3, 4),
+        1,
+        0,
+        key(3, 4),
+        10,
+        2,
+        key(3, 4),
+        200,
+        3,
+        key(3, 8),
+        1,
+        3,
+        key(3, 8),
+        3,
+        1,
+    ]));
+    let table = Table2 {
+        t,
+        rows: Box::leak(row_index(t).into_boxed_slice()),
+    };
     assert_eq!(small_pick(&table, 3, 4, 1), Some(SeriesAlg::Horner));
     assert_eq!(small_pick(&table, 3, 5, 9), Some(SeriesAlg::Horner));
     assert_eq!(small_pick(&table, 3, 5, 10), Some(SeriesAlg::BinSplit));
@@ -1337,20 +1447,52 @@ fn test_small_series_table_layout() {
     assert_eq!(small_pick(&table, 3, 7, 200), None, "past the extent");
     assert_eq!(small_pick(&table, 3, 8, 2), None);
     assert_eq!(small_pick(&table, 3, 15, 1 << 40), Some(SeriesAlg::Rect));
-    assert_eq!(small_pick(&table, 3, 200, 5), Some(SeriesAlg::Rect), "a frame past the last row reads it");
-    assert_eq!(small_pick(&table, 3, 65536, 5), None, "a frame past the buckets");
-    assert_eq!(small_pick(&table, 2, 4, 5), Some(SeriesAlg::Horner), "below the first row: its first pick");
+    assert_eq!(
+        small_pick(&table, 3, 200, 5),
+        Some(SeriesAlg::Rect),
+        "a frame past the last row reads it"
+    );
+    assert_eq!(
+        small_pick(&table, 3, 65536, 5),
+        None,
+        "a frame past the buckets"
+    );
+    assert_eq!(
+        small_pick(&table, 2, 4, 5),
+        Some(SeriesAlg::Horner),
+        "below the first row: its first pick"
+    );
     // The default table hands everything to the equations.
-    let none = Table2 { t: &[0, 0, 3], rows: &[0] };
-    assert!((0..SMALL_KINDS).all(|c| [1, 30, 255, 4000].iter().all(|&f| small_pick(&none, c, f, 7).is_none())));
+    let none = Table2 {
+        t: &[0, 0, 3],
+        rows: &[0],
+    };
+    assert!((0..SMALL_KINDS).all(|c| [1, 30, 255, 4000]
+        .iter()
+        .all(|&f| small_pick(&none, c, f, 7).is_none())));
     // The live table through a node: its class, and a pick the range's own eligibility allows.
     type N = DynNodeHyper<Exp>;
     let ctx = DynHyperCtx::new(&[0x1234_5678], 80);
-    assert_eq!(N::small_class(&ctx, 1, 20), small_class(small_kind_hyper(29), 4, 1));
-    assert_eq!(<DynNodeBBP<ATanh> as SeriesNode>::small_class(&Shift(9), 1, 20), small_class(0, 5, 0));
-    assert_eq!(<StaticNodeHyper<16, Exp> as SeriesNode>::small_class(&StaticHyperCtx::<16>::new(&[5], 80), 1, 20), None);
+    assert_eq!(
+        N::small_class(&ctx, 1, 20),
+        small_class(small_kind_hyper(29), 4, 1)
+    );
+    assert_eq!(
+        <DynNodeBBP<ATanh> as SeriesNode>::small_class(&Shift(9), 1, 20),
+        small_class(0, 5, 0)
+    );
+    assert_eq!(
+        <StaticNodeHyper<16, Exp> as SeriesNode>::small_class(
+            &StaticHyperCtx::<16>::new(&[5], 80),
+            1,
+            20
+        ),
+        None
+    );
     if let Some((alg, m)) = N::small(&ctx, 1, 20, 3, 0) {
-        assert!(N::eligible(&ctx, 1, 20, 3, 0).allows(alg) && (alg == SeriesAlg::Rect) == m.is_some());
+        assert!(
+            N::eligible(&ctx, 1, 20, 3, 0).allows(alg) && (alg == SeriesAlg::Rect) == m.is_some()
+        );
         assert_eq!(N::dispatch(&ctx, 1, 20, 3, 0), alg);
     }
 }
@@ -1373,18 +1515,42 @@ fn test_shape_inputs_and_the_networks_pick() {
     let s = N::shape(&ctx, a, b, len, 0);
     // rho: x's 2560 bits over the frame's 3200 a term of 300. beta: the tree's P, 300 terms of
     // the shift's 2561 bits and q's, over the frame.
-    assert!((s.rho() - 240.0).abs() < 1e-9 && s.x_limbs() == 40, "{}", s.rho());
+    assert!(
+        (s.rho() - 240.0).abs() < 1e-9 && s.x_limbs() == 40,
+        "{}",
+        s.rho()
+    );
     assert!((240.0..250.0).contains(&s.beta()), "{}", s.beta());
-    let (none, horner) = (Eligible { horner: false, rect: false }, Eligible { horner: true, rect: false });
+    let (none, horner) = (
+        Eligible {
+            horner: false,
+            rect: false,
+        },
+        Eligible {
+            horner: true,
+            rect: false,
+        },
+    );
     // An x of one limb has no rho to speak of, and a narrow tree no beta.
     let narrow = N::shape(&DynHyperCtx::new(&[5], 3000), 1, 4, 200, 0);
-    assert!(narrow.rho() < 0.01 && narrow.beta() < 1.0, "{} {}", narrow.rho(), narrow.beta());
+    assert!(
+        narrow.rho() < 0.01 && narrow.beta() < 1.0,
+        "{} {}",
+        narrow.rho(),
+        narrow.beta()
+    );
 
     // A network's inputs: named, grouped in order, and the shape's own numbers.
-    assert_eq!(Shape::INPUT_GROUPS.iter().map(|g| g.1).sum::<usize>(), Shape::INPUTS.len());
+    assert_eq!(
+        Shape::INPUT_GROUPS.iter().map(|g| g.1).sum::<usize>(),
+        Shape::INPUTS.len()
+    );
     let at = |name: &str| Shape::INPUTS.iter().position(|&n| n == name).unwrap();
     let (one, eight) = (s.inputs(1), s.inputs(8));
-    assert_eq!((one[at("bbp")], one[at("engel")], one[at("hyper")]), (0.0, 0.0, 1.0));
+    assert_eq!(
+        (one[at("bbp")], one[at("engel")], one[at("hyper")]),
+        (0.0, 0.0, 1.0)
+    );
     // 300 terms, 50 limbs, an x of 40: sizes as plog2(v + 1).
     assert_eq!(one[at("terms")], 8.0 + 45.0 / 256.0);
     assert_eq!(one[at("len")], 5.0 + 19.0 / 32.0);
@@ -1409,9 +1575,20 @@ fn test_shape_inputs_and_the_networks_pick() {
         for threads in [1, 8] {
             let (got, m) = s.decide_at(ok, &bias(k), len_net, threads);
             assert_eq!((got, m.is_some()), (alg, alg == SeriesAlg::Rect), "{alg:?}");
-            assert_eq!(s.decide_at(none, &bias(k), len_net, threads), (SeriesAlg::BinSplit, None));
+            assert_eq!(
+                s.decide_at(none, &bias(k), len_net, threads),
+                (SeriesAlg::BinSplit, None)
+            );
             let got = s.decide_at(horner, &bias(k), len_net, threads).0;
-            assert_eq!(got, if alg == SeriesAlg::Rect { SeriesAlg::Horner } else { alg }, "rect can't run: the first that can");
+            assert_eq!(
+                got,
+                if alg == SeriesAlg::Rect {
+                    SeriesAlg::Horner
+                } else {
+                    alg
+                },
+                "rect can't run: the first that can"
+            );
         }
     }
     // Weights that overflow every logit still pick an algorithm that can run.
@@ -1428,18 +1605,34 @@ fn test_shape_inputs_and_the_networks_pick() {
         for threads in [1, 8] {
             let want = if k < 17 { rung.min(300) } else { 1 };
             assert_eq!(s.rect_len_at(&w, threads), want, "rung {k}");
-            assert_eq!(s.decide_at(ok, &bias(1), &w, threads), (SeriesAlg::Rect, Some(want)), "rung {k}");
+            assert_eq!(
+                s.decide_at(ok, &bias(1), &w, threads),
+                (SeriesAlg::Rect, Some(want)),
+                "rung {k}"
+            );
         }
     }
-    let wild = vec![f32::MAX; crate::tuning::schema_types::net_len(26, 32, 20)];
+    let (ri, rh, ro) = crate::tuning::schema::RECT_LEN_NET;
+    let wild = vec![f32::MAX; crate::tuning::schema_types::net_len(ri, rh, ro)];
     assert!((1..=300).contains(&s.rect_len_at(&wild, 8)));
-    let m = s.decide_at(ok, &bias(1), len_net, 1).1.expect("rect's block length");
+    let m = s
+        .decide_at(ok, &bias(1), len_net, 1)
+        .1
+        .expect("rect's block length");
     assert_eq!(m, s.rect_len_at(len_net, 1));
     // The live dispatch is `decide_at` under the live networks on this pool, past the table.
-    let live = s.decide_at(ok, crate::tuning::k::series::pick_net(), len_net, rayon::current_num_threads());
+    let live = s.decide_at(
+        ok,
+        crate::tuning::k::series::pick_net(),
+        len_net,
+        rayon::current_num_threads(),
+    );
     assert_eq!(N::decide(&ctx, a, b, len, 0), live);
     if live.0 == SeriesAlg::Rect {
-        assert_eq!(live.1, Some(s.rect_len_at(len_net, rayon::current_num_threads())));
+        assert_eq!(
+            live.1,
+            Some(s.rect_len_at(len_net, rayon::current_num_threads()))
+        );
     }
     if N::small(&ctx, a, b, len, 0).is_none() {
         assert_eq!(N::dispatch(&ctx, a, b, len, 0), live.0);
@@ -1448,10 +1641,18 @@ fn test_shape_inputs_and_the_networks_pick() {
     let (mut by_rect, mut by_tree) = (vec![0u64; len], vec![0u64; len]);
     N::rect(&ctx, a, b, 0, &mut by_rect, Some(m));
     series_eval_at::<N>(&ctx, a, b, 0, &mut by_tree, SeriesAlg::BinSplit);
-    let (hi, lo) = if cmp_buf(&by_rect, &by_tree) == Ordering::Less { (&by_tree, &by_rect) } else { (&by_rect, &by_tree) };
+    let (hi, lo) = if cmp_buf(&by_rect, &by_tree) == Ordering::Less {
+        (&by_tree, &by_rect)
+    } else {
+        (&by_rect, &by_tree)
+    };
     let mut d = hi.clone();
     sub_buf(&mut d, lo);
-    assert!(buf_len(&d) <= 1 && d[0] <= 1, "rect at m = {m} is {} units off", d[0]);
+    assert!(
+        buf_len(&d) <= 1 && d[0] <= 1,
+        "rect at m = {m} is {} units off",
+        d[0]
+    );
 }
 
 fn static_costs<const N: usize>(x: &[u64]) {
@@ -1530,7 +1731,8 @@ fn test_rect_powers_match_exact_powers() {
     let check = |xn: &[u64], p: usize, m: usize, what: &str| {
         let base = &xn[xn.len() - xn.len().min(p)..];
         for kernel in ["chain", "static chain", "rounds"] {
-            let (mut rows, mut zs, mut tmp) = (vec![vec![0xAAu64; p]; m], vec![0u64; m], vec![0xAA; p]);
+            let (mut rows, mut zs, mut tmp) =
+                (vec![vec![0xAAu64; p]; m], vec![0u64; m], vec![0xAA; p]);
             let mut pw: Vec<&mut [u64]> = rows.iter_mut().map(|r| &mut r[..]).collect();
             match kernel {
                 "rounds" => rect_powers_dyn(xn, &mut pw, &mut zs, &mut tmp),
@@ -1540,13 +1742,23 @@ fn test_rect_powers_match_exact_powers() {
             for k in 1..=m {
                 let (got, want) = (&rows[k - 1], exact(base, k, p));
                 let what = format!("{what}, power {k}, {kernel}");
-                assert_eq!(zs[k - 1] as usize, got.iter().position(|&l| l != 0).unwrap_or(0), "{what}: zeros");
+                assert_eq!(
+                    zs[k - 1] as usize,
+                    got.iter().position(|&l| l != 0).unwrap_or(0),
+                    "{what}: zeros"
+                );
                 let mut under = want.clone();
                 assert!(!sub_buf(&mut under, got), "{what}: above x^{k}");
                 trim_lz(&mut under);
-                assert!(under.len() <= 1 && under.first().map_or(0, |&u| u) <= k as u64, "{what}: {under:?} under");
+                assert!(
+                    under.len() <= 1 && under.first().map_or(0, |&u| u) <= k as u64,
+                    "{what}: {under:?} under"
+                );
                 if base.len() * k <= p {
-                    assert!(under.is_empty(), "{what}: a power short of the frame is exact");
+                    assert!(
+                        under.is_empty(),
+                        "{what}: a power short of the frame is exact"
+                    );
                 }
             }
         }
@@ -1563,7 +1775,12 @@ fn test_rect_powers_match_exact_powers() {
                 xn[c - 1] |= 1 << 63;
                 check(&xn, p, m, &format!("frame {p}, x of {c}, m {m}"));
             }
-            check(&vec![u64::MAX; p / 2 + 1], p, m, &format!("frame {p}, all ones, m {m}"));
+            check(
+                &vec![u64::MAX; p / 2 + 1],
+                p,
+                m,
+                &format!("frame {p}, all ones, m {m}"),
+            );
             let mut bit = vec![0; p / 4 + 1];
             *bit.last_mut().unwrap() = 1 << 63;
             check(&bit, p, m, &format!("frame {p}, a lone top bit, m {m}"));

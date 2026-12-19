@@ -341,7 +341,7 @@ leaves every output untouched.
   full and past it, and each output in full beside the other's window; both the cut batch and
   term by term must have run over a thousand outputs. Singles
   (`test_batch_single_windows_are_high_products`): products and squares with shifts, schoolbook
-  windows and guarded ones past `mul.dyn_partial_mul` and `mul.dyn_partial_sqr` (read live), all
+  windows and guarded ones past `mul_floors.dyn_partial_mul` and `mul_floors.dyn_partial_sqr` (read live), all
   `Single`. The anchor (`test_batch_window_is_placed_by_lengths`): 5 × 7 in one limb is zero;
   inputs full to the top, with a top limb of 1 and with zero limbs on top have one
   `batch_out_lens` and the oracle's windows. The cut
@@ -589,9 +589,12 @@ so the static entries and the theta–AGM logarithm run all of them.
   past the batch dispatcher's floor (found with `batch_floored`) each never above its value and
   within a unit under it, under the floor within a few units either side; θ3 = 1 exactly, θ2
   all ones, of one limb and below zero limbs.
-- `test_agm_wins_shape` and `test_ln_takes_agm_reads_the_bound_for_its_threads` check the dispatch
-  rule at explicit cutoffs (`ln_agm_serial`, `ln_static`'s whole rule, is its one-thread half
-  whatever the machine); `test_ln_dyn_dispatch_by_threads` on 1, 2 and 8 threads.
+- `test_agm_wins_shape` and `test_ln_pick_dispatch_and_invariants` check `ln_static`'s
+  single-thread rule (`ln_agm_serial` / `agm_wins`) and `ln_dyn`'s neural dispatch
+  (`ln_pick.net`: hard Series eligibility for powers of two and `lead >= P / 3`, biased-network
+  selection, calm `ln_net_pool` thread guard, `ln_agm_uses_par_terms`, and `ln_norm_lead_cancels`);
+  `test_ln_dyn_dispatch_by_threads` checks 1-thread vs. 2-thread agreement within 1 ulp against
+  both forced paths.
 
 **`test_theta.rs`, `test_theta_plan.rs`** — theta within one unit of `theta_oracle` (every power by
 binary powering with schoolbook products, not theta's plans), in each `ThetaMode`, with the two

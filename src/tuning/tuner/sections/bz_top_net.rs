@@ -110,9 +110,17 @@ impl Stack for BzTopStack {
         out
     }
 
-    fn time_here(&self, level: Level, shapes: &[((usize, usize), Vec<bool>)], _entry: bool) -> Vec<Run> {
+    fn time_here(
+        &self,
+        level: Level,
+        shapes: &[((usize, usize), Vec<bool>)],
+        _entry: bool,
+    ) -> Vec<Run> {
         let kn = BzTopKnobs::read();
-        let (mut runs, mut keep_w) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let (mut runs, mut keep_w) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         for &(at @ (d, top), _) in shapes {
             let mut ns = [f64::NAN; K];
             let mut probes: Vec<(usize, Probe)> = (0..K).map(|k| (k, way(at, k, 0))).collect();
@@ -172,7 +180,15 @@ impl Stack for BzTopStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("bz_top_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "bz_top_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("bz_top_pick network: {e}"),
     }
     out

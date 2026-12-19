@@ -2725,3 +2725,68 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
     `status`, and adapt CLI hints under `BIGBITS_TUNE_HARNESS=1`.
   - Added `Cargo.toml` `exclude` list and `[package.metadata.docs.rs]`, updated `README.md`, and
     added unit + offline downstream end-to-end tests in `tests/cargo_bigbits.rs`.
+- **Full-stack thorough tuner audit & one-shot fix pass (2026-12-18)**:
+  - Executed a 24-item fix plan (22 audit problems + 2 bonus sweep fixes) across `src/utils/` and
+    `src/tuning/` on M1 (`aarch64-macos`, `--features tune,gpu`, `presets/local.toml`, leaving
+    `presets/aarch64.toml` untouched), achieving `check all: 0.8908 [0.8891, 0.8924]` over 307
+    workloads (`mul 0.7643`, `consts 0.6437`, `trans 0.8657`, `series 0.8981`, `batch 0.9077`,
+    `div 0.9079`, `sqrt 0.9279`, `divgrid 0.9388`).
+  - **DAG & schema updates**: split `mul_floors` (`dyn_partial_*`, `static_partial_*`, `bnm1_floor`;
+    `after: &["mul", "mul_pick", "mul_static_pick"]`, `mul` v22) and `div_small` (`dyn_small`,
+    `dyn_rem_small`; `after: &["div", "bz_top_pick", "div_pick"]`, `div` v12); decoupled `theta`
+    from `ln.dyn_agm_par_terms`; bumped `derive` on the 9 updated NN sections.
+  - **Verified PASS (16/24)**: CLI `BIGBITS_TUNING` loading + stderr warnings (`#6`), `sweep::settle`
+    `UNSTABLE` reporting (`#13e`), separate `networks:` rejection summary (`#13g`), 1-thread
+    `gpu_can` alignment (`#4`), `div_small.dyn_small` `min_end = 8` fixing all 39 dispatch breaches
+    to 0 (`#5`), `ntt.pool_from64` + `NttKnobs::calm()` + `work64` (`#2`), `ntt.device_*`
+    off-by-one/NEVER/warmup/GPU gate coverage (`#3`), `exp.*_sqr_bits` pass-invariant `q=0`/`q=1`
+    sweep fixing `exp_static<1100> 4` (`#13d`), `floor_sweep_whole` replacing `clamp_floor` (`#13f`),
+    DAG cycle removal (`#12b`), multi-seed parallel KL distillation (`#9`), `div_pick` `THREADS`
+    input (`#10b`), 14 pruned dead NN inputs (`#10c`), `RectStack::ACCEPT_MEAN = 0.015` (`#7`),
+    static `div.bz_top_padded_cost_scale` sweep (`Bonus A`), and multi-size static `bin_split`
+    sweeps (`Bonus B`).
+  - **Remaining FAILs recorded under one-shot protocol (8/24)** (left for targeted follow-ups):
+    - `#1` (`fft`): `FFT_PRESET_POOL_LEAST` and `par_chunk_from = 32769` fixed, 0 edges, but
+      `roof_sweep_whole` pushed `par_fft_from = 40961` and `check fft` dropped it at `1.0112x`.
+    - `#13a` (`base`/`ln` edges): `base` reached 0 edges, but `ln.dyn_agm_limbs` still hit its
+      lowered floor `8` (`0.00%` loss, `check ln 0.9748x`, `edges: 1`).
+    - `#13b` (`base.simd_mul_min`): composite 1:1/2:1/4:1 probe cleanly picked `21` (`check base 0.9596x`),
+      yet `div_rem_dyn 1200/600` still slowed `1.244x` (stemming from another `base` knob).
+    - `#13c` (`sqr_dyn` Toom-3 below `karatsuba_sqr`): opening `59..112` to `mul_pick.net` broke
+      `dispatch`'s 5% rule on `sqr 59/64/72` (`11.3%/9.0%/9.3%`); needs a small-square table or
+      higher floor.
+    - `#12a` (`batch` floors): oracle sweep chose `terms_to = 54`, `sparse_to = 80`, 0 UNSTABLE /
+      0 edges, but `check batch` evaluates lowered floors against untuned `batch_pick.net` and
+      dropped `batch` at `1.0103x` (also `worst` floor loss 261.7%/657.5%).
+    - `#8` (`batch_pick`): wall time dropped `~2700 s -> 1562 s` and unseen to `0.55%/0.52%`
+      (`check batch_pick 0.9474x`), but still hit the 1,200 s cap at `1.0%` untimed split
+      (`8193-16384` splits 36.3%).
+    - `#10a` (`mul_pick` smooth inputs): held pool dropped `1.85% -> 0.50%`, unseen `0.35% -> 0.08%`,
+      worst `71.8% -> 15.2%` (`check mul_pick 0.9791x`), missing strict `< 15%` worst and `< 3%`
+      8,193–16,384 splits (`11.5%`, partly from `fft` drop).
+    - `#11` (`Clock::settle`/macOS): wait cap cut `batch_pick` waits `1399 s -> 122 s` and 7/11 nets
+      held `<= 5 s` wait / `<= 4.8%` drift, but 4/11 still saw 1.84x–2.45x E-core/thermal spikes
+      and 61–122 s waits (main-thread `reference()` + sandboxed `caffeinate`).
+- **Tuner stabilization follow-up (2026-12-18)**:
+  - **Prior follow-up already resolved 5 of the 8 recorded audit FAILs**: `#13a` (`ln` v8 + `ln_pick`
+    v1 NN), `#13c` (`mul.sqr_small` measured table, `mul` v23), `#12a` (`batch_pick`/`batch_static_pick`
+    reordered before `batch`), `#8`/`#10a` (both converged under `< 1%` untimed splits), and `#13b`
+    (verified `0.948x` faster vs. defaults / `0.975x` vs. `local.toml` under warm interleaved A/B;
+    the prior `1.244x` reading was a cold-start / E-core spike).
+  - **Whole-algorithm stability vs. tie band (`sweep.rs`)**: decoupled per-pass stability tolerance
+    (`stability_eps = 2 * level.eps()`) from the selection tie band (`level.eps()`) so candidates
+    legitimately chosen near the edge of the tie band (`keep_or_take`, `param_sweep_lowest`,
+    `param_sweep_highest`) are not falsely tripped `UNSTABLE` by normal single-pass jitter.
+  - **`bin_split` thermal & pass hygiene (`sections/bin_split.rs`)**: threaded `pass` into `caller`
+    buffer padding, added bounded `rest()` cooldowns between dynamic sweeps, skipped round 2 when
+    round 1 converges, and reset superseded round-1 stability counts when round 2 runs.
+  - **`fft.par_pair_from` batch coverage (`sections/fft.rs`)**: added `Load::Batch` across its full
+    range to Stage 3's `pair_groups` alongside `Load::Mul` (`fft_batch_dyn`/`fft_batch_apart` read
+    `par_pair_from` directly at every size without a `par_fft_from` floor, so sweeping `Load::Mul`
+    alone above `par_fft_from` left batch parallelism untuned below `par_fft_from`).
+  - **Cold-start warmup & fast-core reference probes (`measure.rs`, `mod.rs`, `sections/batch.rs`,
+    `sections/series_net.rs`)**: added `measure::warmup_cpu()` at the end of `setup_pool()` to
+    ramp P-core clocks and wake pool workers before the first measurement, and moved
+    `batch::reference()` / `series_net::reference()` onto `measure::on_one_thread` with a 60 ms
+    warmup.
+  - **Build tracking (`build.rs`)**: added `src/tuning/ln_pick_net.in` to `cargo:rerun-if-changed`.

@@ -1687,3 +1687,68 @@ dispatcher (both dynamic and static `#![no_std]`) and dynamic BZ's top block, co
 
 Default weights are clean baseline seeds (in `src/tuning/*_net.in`, watched by `build.rs`) ready
 for per-machine council tuning (`--features tune` or `cargo tune-gpu` for GPU builds).
+
+## Tuner fix pass, input pruning, multi-seed KL distillation, and `rect_len` threshold (2026-12-18)
+
+Following the first full `--level thorough` audit over the new multiplication stack on M1
+(`aarch64-macos`, `--features tune,gpu`), the following neural-network and council changes landed:
+
+- **Multi-seed parallel KL distillation (`tuner/net.rs`)**: `net::copy_hidden` now trains `COUNCIL`
+  (= 8) student copies in parallel via `rayon` from fixed seeds `seed..seed + COUNCIL` over the
+  full candidate pool and selects the student minimizing `KL(vote || copy)` (zero held-out/unseen
+  leakage), eliminating 2x–5x distillation blowups (`series` copy `0.45%/0.69%` beat council
+  `0.36%/0.87%` on time-weighted loss; `bnm1_pick` dropped from `0.50%/0.75%` to `0.24%/0.22%`).
+- **1-thread `gpu_can` alignment (`tuner/council.rs`, `utils/mul.rs`)**: added `Stack::adjust_inputs`
+  (overridden in `MulStack`/`MidStack`/`Bnm1Stack` and called by `Rows::push` and `inputs_of`) to
+  zero `gpu_can` whenever `!c.pool || threads != NttKnobs::read().threads`, and aligned the 1-limb
+  GPU threshold checks in `mul_net_inputs` (`sum - 1 >= from`) and `mid_net_inputs` (`mid_ntt_len(s) >= from`).
+- **Acceptance threshold for `rect_len` (`Stack::ACCEPT_MEAN`)**: added `const ACCEPT_MEAN: f64 = net::ACCEPT`
+  on `Stack` and overrode `RectStack::ACCEPT_MEAN = 0.015` (keeping time-weighted at `0.01`), honoring
+  the 2026-12-01 ruling; thorough `rect_len` (23-32-20) accepted at `1.33%` unseen mean / `0.56%` time.
+- **Feature updates & approved dead-input pruning (14 pruned across 9 networks; `gpu_can` kept in
+  `mul_pick`/`mid_pick`/`bnm1_pick`)**:
+  - `mul_pick` (`derive: 2`, `15-32-5`): dropped `fft_verify`, aligned `mul_net_pool` (`4*sum -> 2*sum`),
+    and added 4 pool-gated O(1) smooth-radix inputs (`fft_pad`, `fft_odd`, `ntt_pad`, `ntt_has5`),
+    cutting held pool loss `1.85% -> 0.50%`, unseen `0.35% -> 0.08%`, and worst `71.8% -> 15.2%`.
+  - `div_pick` (`derive: 2`, `13-32-3`): fenced `DivKnobs` with `#[cfg(feature = "std")]`, added
+    `div_net_pool` + pool-gated `log2_threads` (`DivStack::THREADS = Some(12)`), accepted at `0.11%/0.11%`.
+  - Pruned constant/always-1 inputs across `mul_static_pick` (`8-32-5`, `derive: 2`), `mid_static_pick`
+    (`4-24-3`, `derive: 2`), `bnm1_pick` (`7-24-3`, `derive: 2`), `batch_pick` (`23-32-4`, `derive: 4`),
+    `batch_static_pick` (`14-32-3`, `derive: 2`), `bz_top_pick` (`6-24-2`, `derive: 2`), and `rect_len`
+    (`23-32-20`, `derive: 2`, via zero-copy `&x[3..]`).
+  - `src/tuning/div_pick_net.in` and `src/tuning/rect_len_net.in` updated with the thorough M1 weights;
+    the 8 bootstrap `.in` files projected to match their updated input widths.
+  - `BatchStack::time_here` dropped its unused `dispatch_probe("entry")` timing; `Clock::settle`
+    added a cumulative wait cap (`10%` of budget or `120 s`) and `<= 1.25x` stabilized re-anchor.
+  - Network rejections are now reported separately under `networks:` rather than under `fits:`.
+
+## Dynamic logarithm pick network (`ln_pick`, 2026-12-19)
+
+The 1D cutoffs `ln.dyn_agm_limbs` and `ln.dyn_agm_par_until` (`ln` v7) could not represent the
+multi-dimensional crossover between the argument-reduced series (`ln_dyn_at`) and the theta–AGM
+logarithm (`ln_agm_dyn_at::<T>`) across output size `o`, distance from a power of two (`lead`),
+cancellation (`X in [1/2, 2)`), and pool width (where on M1 AGM wins across most of 1–4,096 limbs
+on 1 thread, yet only in an interior `o ~ 41–143` limb island on 8 threads before parallel series
+chunks take over).
+
+- **Section & architecture**: new section `ln_pick` (`version: 1`, `derive: 1`, `after: &["ln"]`,
+  CLI `cargo tune ln --net`, trainer `tuner/sections/ln_net.rs`), with `LN_NET = (10, 24, 4)`
+  (2-way `[Series, Agm]` over `LN_NET_INPUTS`: `log2_o`, `octave_o`, `log2_lead`, `lead_frac`,
+  `cancels`, `series_rounds`, `log2_agm_g`, `series_par`, `theta_par`, `log2_threads`).
+- **Eligibility & guards**: exact powers of two (`lead == None`) and tail-only inputs
+  (`lead >= P / 3`) keep hard `can = [true, false]` on Series so the AGM frame never widens
+  unboundedly. `ln_net_pool` gates `pool_width()` below `chunk_par_work`, `theta_par_limbs`,
+  `fft_calm`, and `ntt_calm`. `LnStack::adjust_inputs` recomputes `ln_net_inputs` verbatim on each
+  thread count so thread-dependent features (`log2_agm_g`, `series_par`, `theta_par`,
+  `log2_threads`) match runtime dispatch bit-for-bit. `ln_static` (`#![no_std]`) keeps
+  `ln_agm_serial` (`ln.static_agm_limbs`).
+- **Decoupled parallel theta terms (`ln` v8)**: `ln.dyn_agm_par_terms` now activates whenever
+  `theta_dyn` runs its parallel plan (`threads > 1 && agm_g + 1 >= theta.dyn_par_limbs`),
+  removing the old circular dependency with `dyn_agm_par_until`; `tune_ln` sweeps it cleanly at
+  parallel theta frames (`12` on M1, `dyn_agm_terms = 5`, `dyn_chunk_par_work = 768`).
+- **Thorough M1 run (2026-12-19, `presets/local.toml`, promoted to `src/tuning/ln_pick_net.in`)**:
+  converged in 5 council rounds (`0.4%` untimed splits on 1,499 candidates, `2m38s` total for
+  `ln` + `ln_pick`); **0.07% mean / 0.04% time-weighted loss** on 962 unseen shapes (vs. 6.47% /
+  8.90% for the baseline; noise floor 0.16%), **0.00% peel loss** on the 42 held-out shapes past
+  2,048 limbs, and **`check ln_pick`: 0.9468 `[0.9446, 0.9490]`** over the 48 `trans` workloads
+  (`check trans`: 0.8384, zero slower `ln_dyn` workloads).

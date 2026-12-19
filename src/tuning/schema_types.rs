@@ -50,7 +50,10 @@ pub enum DefaultValue {
     Net(&'static [f32]),
     /// A step function of the thread count: (threads, value) from each count up.
     Steps(&'static [(u32, f64)]),
-    Follows { from: &'static str, plus: i64 },
+    Follows {
+        from: &'static str,
+        plus: i64,
+    },
 }
 
 /// A range of values. `valid` is a correctness contract (invariant 1); `search` is where a sweep
@@ -70,7 +73,9 @@ pub enum Range {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Interim,
-    Model { work: &'static str },
+    Model {
+        work: &'static str,
+    },
     Sweep,
     /// A dispatcher's table, measured: at each index where reading the dispatcher's equations would
     /// cost more than `tuner::tables::SHARE` of the call, the algorithm that was fastest there. Its
@@ -121,9 +126,18 @@ pub struct Section {
 
 const fn full_range(ty: Ty) -> Range {
     match ty {
-        Ty::Usize => Range::Int { min: 0, max: usize::MAX as u64 },
-        Ty::U64 => Range::Int { min: 0, max: u64::MAX },
-        Ty::F64 => Range::Float { min: 0.0, max: f64::MAX },
+        Ty::Usize => Range::Int {
+            min: 0,
+            max: usize::MAX as u64,
+        },
+        Ty::U64 => Range::Int {
+            min: 0,
+            max: u64::MAX,
+        },
+        Ty::F64 => Range::Float {
+            min: 0.0,
+            max: f64::MAX,
+        },
         Ty::Bool => Range::Bool,
         Ty::Table { .. } => Range::Table,
         Ty::Net { .. } => Range::Net,

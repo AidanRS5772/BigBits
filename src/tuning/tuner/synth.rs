@@ -43,7 +43,9 @@ fn geometric(n: u64, per: u64) -> u64 {
 fn factorial(n: u64, s: i64) -> u64 {
     let nf = n as f64;
     let fact = (nf * (nf.log2() - std::f64::consts::LOG2_E)).max(0.0) as u64;
-    n.saturating_mul(s.max(0) as u64).saturating_add(fact).saturating_sub(1)
+    n.saturating_mul(s.max(0) as u64)
+        .saturating_add(fact)
+        .saturating_sub(1)
 }
 
 impl<const LQ: u32> Synth for Geo<LQ> {

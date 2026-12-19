@@ -199,7 +199,8 @@ harnesses still run in a worktree at `faa9971`.
   context (`Bbp`, `Engel`, `Hyper`); `bin_split*` builds exact (dynamic) or truncated (static) nodes.
   A static tree is built in turn (`Node::fork`'s default; the dynamic nodes fork on the pool).
 - **`trans.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
-  `ln` (square roots, atanh chunks; or theta and the AGM), `theta_*`, `agm_*`, and inline
+  `ln` (square roots, atanh chunks; or theta and the AGM — `ln_dyn` dispatches between them
+  through `ln_pick.net` in `ln_pick`), `theta_*`, `agm_*`, and inline
   `mod theta_plan` (compile-time plans for theta's powers, placed with the logarithm/theta code).
   The static entries sum their chunks in turn, run theta's serial plan and
   take the AGM by the one-thread rule (`ln_agm_serial`).
@@ -240,26 +241,38 @@ utils API. Left as they are: the user is getting to them (2026-12-01).
 - **The FFT and NTT crates' own values are set by sections `fft` and `ntt`** (upstream of `mul`).
   - `fft` (`utils::FftKnobs`, `fft.enabled` false by default): runs `bigbits_fft::Tuning::preset(width)`
     when untuned, or applies the five swept parallel thresholds (`par_fft_grain`, `par_fft_from`,
-    `par_pair_from`, `par_chunk_from`, `par_linear_from`) when `fft.enabled` is true. Calm calls
-    below `FftKnobs::calm_points()` use `FFT_ONE` without querying rayon; static calls always use
-    `fft_tuning_static()` (`FFT_ONE`).
+    `par_pair_from`, `par_chunk_from`, `par_linear_from`) when `fft.enabled` is true. All CPU
+    threading cutoffs are swept under the warm least-mean-loss policy (`cutoff_sweep_whole`). Calm
+    calls below `FftKnobs::calm_points()` use `FFT_ONE` without querying rayon; static calls always
+    use `fft_tuning_static()` (`FFT_ONE`).
   - `ntt` v2 (`utils::NttKnobs`, `ntt.threads` 0 by default): untuned, runs `bigbits_ntt::Tuning::preset(width)`;
     tuned, overrides CPU fields (`load_top_from`, `pool_from`, `pool_from64`, `split_from`, `cut_light`,
     `chunk_from`, `wide`, `trip`) and, under `--features gpu`, GPU fields (`device_from`, `device_group`,
-    `device_wide`, `device_native64`, `device_spec_from`). Calm calls below `NttKnobs::calm()` never
-    query rayon; static calls always use `ntt_tuning_static()`.
+    `device_wide`, `device_native64`, `device_spec_from`). CPU pool cutoffs (`pool_from`, `pool_from64`)
+    are swept under the same warm least-mean-loss policy (`cutoff_sweep_whole`). Calm calls below
+    `NttKnobs::calm()` never query rayon; static calls always use `ntt_tuning_static()`.
+- **Small-size dispatch tables** (`dispatch::TABLES`, checked by `cargo tune dispatch` at 5% decision
+  share): `mul.kara` (2D product schoolbook vs Karatsuba), `mul.sqr_small` (1D bottom-up table of
+  School/Kara/Toom3/model shared by `sqr_dyn`, `sqr_static`, `karatsuba_sqr_mul`, and `toom_3_sqr`'s
+  recursive sub-squares), `div_small.dyn_small` / `dyn_rem_small`, and `series.small`.
 - **Multi-input and thread-dependent dispatchers use small neural networks** (`utils::net::pick`, pure
   `core`, trained by `tuner/council.rs`; `MulEq` and `DivEq` are completely purged):
-  - **Multiplication stack (dynamic)**: `mul_pick.net` (11-32-5: School/Kara/Toom3/FFT/NTT for both
-    `mul_dyn` and `sqr_dyn` past `mul.kara` / `mul.karatsuba_sqr`), `mid_pick.net` (6-24-3: School/FFT/NTT
-    past `mul.mid_floor`), `bnm1_pick.net` (5-24-3: SqrFold/CyclicFft/CyclicNtt past `mul.bnm1_floor`),
-    `batch_pick.net` (24-32-4: Terms/FftShared/NttShared/Apart past `batch.terms_to`/`sparse_to`).
+  - **Multiplication stack (dynamic)**: `mul_pick.net` (15-32-5: School/Kara/Toom3/FFT/NTT for both
+    `mul_dyn` and `sqr_dyn` past `mul.kara` / `mul.sqr_small`, with 4 pool-gated smooth-radix
+    FFT/NTT inputs using exact `bigbits_fft::Product::transform_len()`), `mid_pick.net` (8-24-3:
+    School/FFT/NTT past `mul.mid_floor`), `bnm1_pick.net` (7-24-3: SqrFold/CyclicFft/CyclicNtt past
+    `mul_floors.bnm1_floor`), `batch_pick.net` (23-32-4: Terms/FftShared/NttShared/Apart, trained
+    ahead of `batch` with floors zeroed; `batch.terms_to`/`sparse_to` are swept downstream against
+    the tuned `batch_pick.net`).
   - **Multiplication stack (static, `#![no_std]`)**: `mul_static_pick.net` (8-32-5: School/Kara/Toom3/FFT/NTT
-    for `mul_static`/`sqr_static`), `mid_static_pick.net` (4-24-3: School/FFT/NTT past `mul.mid_static_floor`),
-    `batch_static_pick.net` (16-32-3: Terms/FftShared/NttShared past `batch.static_terms_to`).
-  - **Division**: `div_pick.net` (12-32-3: Knuth/BZ/NR past `div.dyn_small`/`dyn_rem_small`) and
-    `bz_top_pick.net` (8-24-2: Knuth/Padded for dynamic BZ's top block, replacing `DivEq`).
-  - **Series**: `series.pick_net` (15-32-3 past `series.small`) and `rect_len.net` (15-32-20).
+    for `mul_static`/`sqr_static` past `mul.kara` / `mul.sqr_small`), `mid_static_pick.net` (4-24-3:
+    School/FFT/NTT past `mul.mid_static_floor`), `batch_static_pick.net` (14-32-3: Terms/FftShared/NttShared,
+    trained ahead of `batch` with floor zeroed; `batch.static_terms_to` is swept downstream against it).
+  - **Division**: `div_pick.net` (13-32-3: Knuth/BZ/NR past `div_small.dyn_small`/`dyn_rem_small`,
+    with pool-gated `log2_threads`) and `bz_top_pick.net` (6-24-2: Knuth/Padded for dynamic BZ's
+    top block, replacing `DivEq`).
+  - **Series**: `series.pick_net` (26-32-3 past `series.small`) and `rect_len.net` (23-32-20;
+    three constant family flags pruned; `RectStack::ACCEPT_MEAN = 0.015`).
 - **Other static dispatchers** (`div_static`, `series_eval_static`) keep cutoff rules and the `fmath`
   cost model. Static BZ's top block classes its d × d product via `mul::static_dispatch_at`.
 - Every dispatcher has a pure predicate at explicit knob values (`*_at`), which tests and the tuner
@@ -421,14 +434,15 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   removed" and "Karatsuba's scratch sized for every table". The square
   (`karatsuba_sqr_core`) takes the product's balanced split since 2026-12-07 ("Karatsuba's
   square in line with the product").
-- **Multiplication-stack integration & NN dispatchers (2026-12-15)**: `bigbits-fft` (`043f171`,
-  removing `rustfft`), upgraded `bigbits-ntt` (`e9df366`, with opt-in `gpu`), static `no_std` FFT,
-  Toom-3 dispatch, and all 8 new/upgraded NN dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`,
-  `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`, `bz_top_pick`) are live
-  with `MulEq` and `DivEq` purged (`mul` v21, `batch` v11, `div` v11). Their default weights are
-  heuristic/baseline seeds until a dedicated thorough tune runs on each target (`presets/aarch64.toml`
-  is untouched and its old `[mul]`/`[batch]`/`[div]` sections fall through by version bump until
-  retuned).
+- **Multiplication-stack integration & NN dispatchers (2026-12-15; tuner fix passes 2026-12-18)**:
+  `bigbits-fft` (`043f171`, removing `rustfft`), upgraded `bigbits-ntt` (`e9df366`, with opt-in `gpu`),
+  static `no_std` FFT, Toom-3 dispatch, and all 12 NN dispatchers (`mul_pick`, `mul_static_pick`,
+  `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`, `bz_top_pick`,
+  `div_pick`, `series.pick_net`, `rect_len`, `ln_pick`) are live with `MulEq` and `DivEq` purged
+  (`mul` v23 with `sqr_small`, `mul_floors` v1, `batch` v11, `div` v12, `div_small` v1, `ln` v8;
+  see `docs/tuning_implementation.md` for the 2026-12-18 tuner audit, DAG split, feature updates,
+  and Phase 1 stabilization pass). `presets/aarch64.toml` is untouched and its old
+  `[mul]`/`[batch]`/`[div]`/`[ln]` sections fall through by version bump until retuned.
 - The preset carries the retune of 2026-11-20: `batch` (its pool and static sides too, on its
   callers' batches as well as its family; the preset's first section of that name),
   `bin_split`, `series` (replaced 2026-11-30 and 2026-12-02, below), `theta`, `exp` and `ln`, each thorough, written into
@@ -509,9 +523,13 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   network, from the same inputs). The thorough tune of 2026-11-30 read it at 2.6%
   of a call on average, past 5% at 12 indices, BBP series in frames of 2 to 4 limbs that the
   table hands on (`docs/series.md`).
-- `ln_dyn` reads theta's term count by its pool (`ln.dyn_agm_terms`, `ln.dyn_agm_par_terms`;
-  the user's say, 2026-11-20). Both read 5: on a pool `ln_dyn` takes the AGM only under 129
-  limbs, where theta is not threaded (`docs/ln_agm.md`).
+- `ln_dyn` dispatches between the argument-reduced series and the theta–AGM logarithm through
+  neural network `ln_pick.net` (section `ln_pick`, `(10, 24, 4)` over size, octave, `lead`,
+  cancellation, estimated work, and pool-gated thread count; exact powers of two and `lead >= P/3`
+  stay on Series). When AGM is picked, it selects `ln.dyn_agm_par_terms` where `theta_dyn` runs
+  its parallel plan (`threads > 1` and `agm_g + 1 >= theta.dyn_par_limbs`) and `ln.dyn_agm_terms`
+  otherwise (`docs/ln_agm.md`, `docs/nn_dispatch.md`). `ln_static` keeps its single-thread
+  `ln_agm_serial` (`ln.static_agm_limbs`) rule.
 - **Division's network** (2026-12-01): `src/tuning/div_pick_net.in` is the equations'
   copy (`--teach` before NR's equations were purged: it picks as they did on 97.6% of held-out
   shapes, 0.09% of their price lost), and x86 runs on it. Its thorough runs

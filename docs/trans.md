@@ -122,16 +122,19 @@ the residual's top bit passes ⌈64w/3⌉ + 2, where its cubic term is below the
 serially or on rayon (`ln.dyn_chunk_par_work`) beside the tail. `ln_static_entry::<N>` needs
 N ≥ out.len() + 3 and runs the same serial chain, each series as the chain finds its chunk.
 
-**Series or AGM** (`ln_agm_serial` → `agm_wins`; for `ln_dyn`, `ln_takes_agm` over it): the
-theta–AGM logarithm from `ln.<dyn|static>_agm_limbs` output limbs on one thread, and for
-`ln_dyn` on two or more threads only below `ln.dyn_agm_par_until`. The series' chunks and their
-trees split across threads while the AGM is one serial chain, so on a pool the series takes
-over again once it is large enough to split; that is why the parallel knob is a bound, not a
-second cutoff. On the M1: 32 and 129. The schema's defaults (1024 and 0) mean the AGM from 1024
-limbs on one thread and the series on every pool. **`ln_static` reads the one-thread rule
-alone** (`ln_agm_serial`; `ln.static_agm_par_until` is gone): static code is one thread's, so
-on a machine with several cores it takes the AGM where it never did. Above the cutoff `agm_wins` still keeps X near 1, or near any power of 2, on the series
-longer (per M(P): the series about L²/S, L = log2(P/max(λ, j0, 1)); the AGM about
+**Series or AGM** (`ln_dyn` through `ln_pick.net`; `ln_static` through `ln_agm_serial` →
+`agm_wins`): for `ln_dyn`, exact powers of two (`lead == None`) and tail-only inputs
+(`lead >= P / 3`) stay on Series so the AGM frame never widens unboundedly; for all other inputs,
+`dyn_ln_pick_at` evaluates `ln_pick.net` (`(10, 24, 4)`, inputs `LN_NET_INPUTS`: `log2_o`,
+`octave_o`, `log2_lead`, `lead_frac`, `cancels`, `series_rounds`, `log2_agm_g`, `series_par`,
+`theta_par`, `log2_threads`, with `pool_width()` queried only past `ln_net_pool`). On the M1,
+`ln_pick.net` captures both the 1-thread Series/AGM boundary across `(o, lead, cancels)` and the
+8-thread pool island (`o` ~ 41–143 limbs) before parallel series chunks (`ln.dyn_chunk_par_work`)
+pull ahead, replacing the old 1D cutoffs `ln.dyn_agm_limbs` and `ln.dyn_agm_par_until` (`ln` v8,
+2026-12-19; `docs/nn_dispatch.md`). **`ln_static` reads the one-thread rule alone**
+(`ln_agm_serial`, cutoff `ln.static_agm_limbs`; `ln.static_agm_par_until` is gone): static code is
+one thread's, so above the cutoff `agm_wins` still keeps X near 1, or near any power of 2, on the
+series longer (per M(P): the series about L²/S, L = log2(P/max(λ, j0, 1)); the AGM about
 κ(1 + w/P)·log2(P + w)). `ln_static` takes the AGM only when N also has room for its frame.
 
 Left unswept on purpose: `ln.*_chunk_min_bits` (2) and `ln.*_sqrt_a` (0.25). Their best values
@@ -220,9 +223,9 @@ not built.
 
 ln's theta term count is a const generic, so `ln_dyn`/`ln_static` call `ln_agm_*_at::<T>` through
 `knob_generic!`: a const argument in a normal build, a `match` over the knob's valid values in a
-tune build (0..=16 dynamic, 0..=9 static). `ln_dyn` has two counts and reads one by the pool
-it is on: `ln.dyn_agm_terms` on one thread, `ln.dyn_agm_par_terms` on two or more (the user's
-say, 2026-11-20; `ln_agm.md`, "The term count again").
+tune build (0..=16 dynamic, 0..=9 static). `ln_dyn` has two counts and selects
+`ln.dyn_agm_par_terms` when `theta_dyn` actually runs its parallel plan (`ln_agm_uses_par_terms`:
+`threads > 1` and `agm_g + 1 >= theta.dyn_par_limbs`), else `ln.dyn_agm_terms` (`ln_agm.md`).
 
 ## The AGM
 
@@ -269,8 +272,9 @@ two squares where the step's own way is two products. From 250 it takes 0.78. Th
 logarithm reads 0.986 to 0.994 of its time from 300 to 3,000 limbs and 1.004 to 1.014 from 100
 to 200 (one thread; the same within noise on eight). A cutoff of its own for the step, swept,
 would take the band out: proposed for the retune, not built. X = 2^e skips the AGM. The static entry needs N ≥ g + 2, which depends on
-X, so it is checked after reading X but before touching `out`. Theta terms: `ln.dyn_agm_terms` = 5
-and `ln.dyn_agm_par_terms` = 5 (one thread and a pool), `ln.static_agm_terms` = 6.
+X, so it is checked after reading X but before touching `out`. Theta terms (M1 thorough tune):
+`ln.dyn_agm_terms` = 5 (serial / below `theta.dyn_par_limbs`), `ln.dyn_agm_par_terms` = 12
+(parallel `theta_dyn`), `ln.static_agm_terms` = 6.
 
 ## Constant caches (`consts/`)
 

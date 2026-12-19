@@ -542,6 +542,11 @@ const NTT_POOL_LEAST: usize = match bigbits_ntt::Tuning::min_preset_pool_from() 
     None => usize::MAX,
 };
 
+const NTT_POOL_LEAST64: usize = match bigbits_ntt::Tuning::min_preset_pool_from64() {
+    Some(v) => v,
+    None => usize::MAX,
+};
+
 /// Section `ntt` knobs, read once per call.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,22 +595,20 @@ impl NttKnobs {
         if self.threads == 0 {
             return preset;
         }
-        let mut tuned = preset.with_load_top_from(opt_ntt(self.load_top_from as u64));
-        if width == self.threads {
+        let mut tuned = preset
+            .with_load_top_from(opt_ntt(self.load_top_from as u64))
+            .with_chunk_from(opt_ntt(self.chunk_from))
+            .with_wide(opt_ntt(self.wide));
+        if width == self.threads && width > 1 {
             tuned = tuned
-                .with_chunk_from(opt_ntt(self.chunk_from))
-                .with_wide(opt_ntt(self.wide));
-            if width > 1 {
-                tuned = tuned
-                    .with_pool_from(opt_ntt(self.pool_from as u64))
-                    .with_pool_from64(opt_ntt(self.pool_from64))
-                    .with_split_from(opt_ntt(self.split_from as u64))
-                    .with_cut_light(bigbits_ntt::Cut {
-                        least: self.cut_light.0,
-                        count: self.cut_light.1,
-                    })
-                    .with_trip(opt_ntt(self.trip));
-            }
+                .with_pool_from(opt_ntt(self.pool_from as u64))
+                .with_pool_from64(opt_ntt(self.pool_from64))
+                .with_split_from(opt_ntt(self.split_from as u64))
+                .with_cut_light(bigbits_ntt::Cut {
+                    least: self.cut_light.0,
+                    count: self.cut_light.1,
+                })
+                .with_trip(opt_ntt(self.trip));
         }
         if GPU_ENABLED {
             tuned = tuned
@@ -619,7 +622,8 @@ impl NttKnobs {
         tuned
     }
 
-    /// Max coefficients an NTT call can take without reaching any pool floor (`27/8 * points < from`).
+    /// Max coefficients an NTT call can take without reaching any pool floor (30-bit `27/8 * points < from`,
+    /// and 60-bit `3/2 * points < from64` once `wide` enables the 60-bit tier).
     pub fn calm(&self) -> usize {
         let tuned = if self.threads > 1 {
             opt_ntt(self.pool_from as u64).unwrap_or(usize::MAX)
@@ -632,7 +636,25 @@ impl NttKnobs {
             bigbits_ntt::SpectrumPlan::TABLE_EXTRA32,
         );
         let max_points = ((from as u128).saturating_mul(8) / 27) as usize;
-        max_points.saturating_sub(extra + 1) / slope
+        let calm32 = max_points.saturating_sub(extra + 1) / slope;
+        if self.threads != 0 {
+            if let Some(w) = opt_ntt(self.wide) {
+                let tuned64 = if self.threads > 1 {
+                    opt_ntt(self.pool_from64).unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                };
+                let from64 = NTT_POOL_LEAST64.min(tuned64);
+                let (slope64, extra64) = (
+                    bigbits_ntt::SpectrumPlan::TABLE_SLOPE64 / 2,
+                    bigbits_ntt::SpectrumPlan::TABLE_EXTRA64,
+                );
+                let max_points64 = ((from64 as u128).saturating_mul(2) / 3) as usize;
+                let calm64 = max_points64.saturating_sub(extra64 + 1) / slope64;
+                return calm32.min(calm64.max(w.saturating_sub(1)));
+            }
+        }
+        calm32
     }
 
     #[cfg(feature = "std")]
@@ -744,7 +766,10 @@ const FFT_PRESET_POOL_LEAST: usize = {
         p.par_pair_from(),
         p.par_fft_from(),
         p.par_chunk_from(),
-        p.par_linear_from(),
+        match p.par_linear_from() {
+            Some(v) => Some(v / 4),
+            None => None,
+        },
     ])
 };
 
@@ -793,7 +818,7 @@ impl FftKnobs {
     /// Complex-point count below which `bigbits-fft` never touches rayon (`par_linear_from` scaled by 1/4).
     pub fn calm_points(&self) -> usize {
         if !self.enabled {
-            return FFT_PRESET_POOL_LEAST / 4;
+            return FFT_PRESET_POOL_LEAST;
         }
         min_opts([
             opt_fft(self.par_pair_from),

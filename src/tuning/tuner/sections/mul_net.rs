@@ -1,6 +1,6 @@
 //! Dynamic and static product/square pick networks (`mul_pick.net` and `mul_static_pick.net`):
 //! 5-way dispatch among School, Karatsuba, Toom-3, FFT, and NTT past `mul.kara` /
-//! `mul.karatsuba_sqr`.
+//! `mul.sqr_small`.
 
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
 use crate::tuning::tuner::design::{scatter, UNSEEN};
@@ -14,10 +14,9 @@ use crate::utils::mul::{
     karatsuba_sqr_entry_static, mul_buf, mul_net_inputs, mul_net_pool, mul_static_net_inputs,
     mul_static_ways, mul_ways, ntt_entry_dyn, ntt_entry_static, ntt_sqr_entry_dyn,
     ntt_sqr_entry_static, school_at, sqr_buf, static_dispatch_at, static_sqr_dispatch_at,
-    toom_3_entry_dyn_at, toom_3_entry_static_at, toom_3_sqr_entry_dyn_at,
-    toom_3_sqr_entry_static_at, MulDynDispatch, MulPickKnobs, MulStaticPickKnobs, StaticDispatch,
-    MUL_NET_GROUPS, MUL_NET_INPUTS, MUL_STATIC_NET_GROUPS, MUL_STATIC_NET_INPUTS, MUL_STATIC_WAYS,
-    MUL_WAYS,
+    toom_3_entry_dyn_at, toom_3_entry_static_at, toom_3_sqr_entry_dyn, toom_3_sqr_entry_static,
+    MulDynDispatch, MulPickKnobs, MulStaticPickKnobs, StaticDispatch, MUL_NET_GROUPS,
+    MUL_NET_INPUTS, MUL_STATIC_NET_GROUPS, MUL_STATIC_NET_INPUTS, MUL_STATIC_WAYS, MUL_WAYS,
 };
 use crate::utils::net::plog2;
 use std::collections::HashSet;
@@ -25,7 +24,11 @@ use std::hint::black_box;
 use std::path::Path;
 
 const K: usize = 5;
-const DYN_TOP: f64 = if crate::utils::GPU_ENABLED { 262_144.0 } else { 131_072.0 };
+const DYN_TOP: f64 = if crate::utils::GPU_ENABLED {
+    262_144.0
+} else {
+    131_072.0
+};
 const STATIC_TOP: f64 = 8192.0;
 const DRAWN: (usize, usize) = (6000, 1500);
 
@@ -76,7 +79,7 @@ fn points(start: usize, n: usize, top: f64, l_cap: usize) -> Vec<Shape> {
 }
 
 fn dyn_way((l, s, sqr): Shape, k: usize, kn: &MulPickKnobs, pass: usize) -> Probe<'static> {
-    let leaf = if sqr { kn.toom3_sqr_leaf } else { kn.toom3_leaf };
+    let leaf = kn.toom3_leaf;
     if sqr {
         let a = pad(l, l as u64 * 61, pass);
         let mut o = pad(2 * l - 1, 23, pass);
@@ -84,7 +87,7 @@ fn dyn_way((l, s, sqr): Shape, k: usize, kn: &MulPickKnobs, pass: usize) -> Prob
             let top = match k {
                 0 => sqr_buf(black_box(&a), &mut o),
                 1 => karatsuba_sqr_entry_dyn(black_box(&a), &mut o),
-                2 => toom_3_sqr_entry_dyn_at(black_box(&a), &mut o, leaf),
+                2 => toom_3_sqr_entry_dyn(black_box(&a), &mut o),
                 3 => fft_sqr_entry_dyn(black_box(&a), &mut o),
                 _ => ntt_sqr_entry_dyn(black_box(&a), &mut o),
             };
@@ -127,7 +130,7 @@ fn run_static_way<const N: usize>(
             let top = match k {
                 0 => sqr_buf(black_box(&a), &mut o),
                 1 => karatsuba_sqr_entry_static::<N>(black_box(&a), &mut o),
-                2 => toom_3_sqr_entry_static_at::<N>(black_box(&a), &mut o, leaf),
+                2 => toom_3_sqr_entry_static::<N>(black_box(&a), &mut o),
                 3 => fft_sqr_entry_static::<N>(black_box(&a), &mut o),
                 _ => ntt_sqr_entry_static::<N>(black_box(&a), &mut o),
             };
@@ -149,8 +152,17 @@ fn run_static_way<const N: usize>(
     }
 }
 
-fn static_way(at @ (l, s, sqr): Shape, k: usize, kn: &MulStaticPickKnobs, pass: usize) -> Probe<'static> {
-    let leaf = if sqr { kn.toom3_sqr_leaf } else { kn.toom3_leaf };
+fn static_way(
+    at @ (l, s, sqr): Shape,
+    k: usize,
+    kn: &MulStaticPickKnobs,
+    pass: usize,
+) -> Probe<'static> {
+    let leaf = if sqr {
+        kn.toom3_sqr_leaf
+    } else {
+        kn.toom3_leaf
+    };
     let need = l + s;
     if need <= 1024 {
         run_static_way::<1024>(at, k, leaf, pass)
@@ -197,14 +209,25 @@ impl Stack for MulStack {
         let (top, kn) = (dyn_range(level), MulPickKnobs::read());
         let cap = DYN_TOP as usize;
         let mut seen: HashSet<String> = if unseen {
-            points(0, DRAWN.0, DYN_TOP, cap).into_iter().map(label).collect()
+            points(0, DRAWN.0, DYN_TOP, cap)
+                .into_iter()
+                .map(label)
+                .collect()
         } else {
             HashSet::new()
         };
-        let (start, n) = if unseen { (UNSEEN, DRAWN.1) } else { (0, DRAWN.0) };
+        let (start, n) = if unseen {
+            (UNSEEN, DRAWN.1)
+        } else {
+            (0, DRAWN.0)
+        };
         let mut out = Vec::new();
         for at @ (l, s, sqr) in points(start, n, DYN_TOP, cap) {
-            let eligible = if sqr { l > kn.kara_sqr } else { !school_at(kn.kara, l, s) };
+            let eligible = if sqr {
+                crate::tuning::table::pick1(kn.sqr_small, l as u64) == 3
+            } else {
+                !school_at(kn.kara, l, s)
+            };
             if !eligible || !seen.insert(label(at)) {
                 continue;
             }
@@ -226,7 +249,10 @@ impl Stack for MulStack {
 
     fn time_here(&self, level: Level, shapes: &[(Shape, Vec<bool>)], _entry: bool) -> Vec<Run> {
         let kn = MulPickKnobs::read();
-        let (mut runs, mut keep_w) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let (mut runs, mut keep_w) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         for (at, can) in shapes {
             let at @ (l, s, sqr) = *at;
             let mut ns = [f64::NAN; K];
@@ -245,7 +271,12 @@ impl Stack for MulStack {
             for (k, p) in probes.iter_mut() {
                 ns[*k] = once(p);
             }
-            let least = |ns: &[f64; K]| ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+            let least = |ns: &[f64; K]| {
+                ns.iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .fold(f64::INFINITY, f64::min)
+            };
             let first = least(&ns);
             for (k, p) in probes.iter_mut() {
                 if ns[*k] > HOPELESS * first {
@@ -269,7 +300,11 @@ impl Stack for MulStack {
         let timed = time_fit(level, |pass| {
             let mut probes = Vec::new();
             for (&(at, _), want) in shapes.iter().zip(&keep_w) {
-                probes.extend((0..K).filter(|&k| want[k]).map(|k| dyn_way(at, k, &kn, pass)));
+                probes.extend(
+                    (0..K)
+                        .filter(|&k| want[k])
+                        .map(|k| dyn_way(at, k, &kn, pass)),
+                );
             }
             probes
         });
@@ -297,6 +332,17 @@ impl Stack for MulStack {
             plog2(threads as u64)
         } else {
             0.0
+        }
+    }
+
+    fn adjust_inputs(c: &Cand<Shape>, x: &mut [f32], threads: usize) {
+        if let Some(at) = Self::THREADS {
+            x[at] = Self::threads_input(c, threads);
+        }
+        if let Some(g) = Self::inputs().iter().position(|&n| n == "gpu_can") {
+            if !c.pool || threads != crate::utils::NttKnobs::read().threads {
+                x[g] = 0.0;
+            }
         }
     }
 }
@@ -333,14 +379,25 @@ impl Stack for MulStaticStack {
         let (top, kn) = (static_range(level), MulStaticPickKnobs::read());
         let cap = STATIC_TOP as usize;
         let mut seen: HashSet<String> = if unseen {
-            points(0, DRAWN.0, STATIC_TOP, cap).into_iter().map(label).collect()
+            points(0, DRAWN.0, STATIC_TOP, cap)
+                .into_iter()
+                .map(label)
+                .collect()
         } else {
             HashSet::new()
         };
-        let (start, n) = if unseen { (UNSEEN, DRAWN.1) } else { (0, DRAWN.0) };
+        let (start, n) = if unseen {
+            (UNSEEN, DRAWN.1)
+        } else {
+            (0, DRAWN.0)
+        };
         let mut out = Vec::new();
         for at @ (l, s, sqr) in points(start, n, STATIC_TOP, cap) {
-            let eligible = if sqr { l > kn.kara_sqr } else { !school_at(kn.kara, l, s) };
+            let eligible = if sqr {
+                crate::tuning::table::pick1(kn.sqr_small, l as u64) == 3
+            } else {
+                !school_at(kn.kara, l, s)
+            };
             if !eligible || l + s > 16_384 || !seen.insert(label(at)) {
                 continue;
             }
@@ -359,72 +416,76 @@ impl Stack for MulStaticStack {
 
     fn time_here(&self, level: Level, shapes: &[(Shape, Vec<bool>)], _entry: bool) -> Vec<Run> {
         let shapes_owned: Vec<(Shape, Vec<bool>)> = shapes.to_vec();
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(move || {
-                let kn = MulStaticPickKnobs::read();
-                let (mut runs, mut keep_w) =
-                    (Vec::with_capacity(shapes_owned.len()), Vec::with_capacity(shapes_owned.len()));
-                for (at, can) in &shapes_owned {
-                    let at @ (l, s, sqr) = *at;
-                    let mut ns = [f64::NAN; K];
-                    let mut probes: Vec<(usize, Probe)> = Vec::new();
-                    for k in 0..K {
-                        if !can[k] {
-                            continue;
-                        }
-                        if k == 0 && (l as u64) * (s as u64) > 150_000 {
-                            ns[0] = (l as f64) * (s as f64);
-                            continue;
-                        }
-                        probes.push((k, static_way(at, k, &kn, 0)));
+        crate::tuning::tuner::measure::on_big_stack("static-mul-tuner", move || {
+            let kn = MulStaticPickKnobs::read();
+            let (mut runs, mut keep_w) = (
+                Vec::with_capacity(shapes_owned.len()),
+                Vec::with_capacity(shapes_owned.len()),
+            );
+            for (at, can) in &shapes_owned {
+                let at @ (l, s, sqr) = *at;
+                let mut ns = [f64::NAN; K];
+                let mut probes: Vec<(usize, Probe)> = Vec::new();
+                for k in 0..K {
+                    if !can[k] {
+                        continue;
                     }
-                    for (k, p) in probes.iter_mut() {
-                        ns[*k] = once(p);
+                    if k == 0 && (l as u64) * (s as u64) > 150_000 {
+                        ns[0] = (l as f64) * (s as f64);
+                        continue;
                     }
-                    let least = |ns: &[f64; K]| {
-                        ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min)
-                    };
-                    let first = least(&ns);
-                    for (k, p) in probes.iter_mut() {
-                        if ns[*k] > HOPELESS * first {
-                            ns[*k] = ns[*k].min(once(p));
-                        }
-                    }
-                    let best = least(&ns);
-                    keep_w.push([0, 1, 2, 3, 4].map(|k| can[k] && ns[k] <= HOPELESS * best));
-                    let live_alg = if sqr {
-                        static_sqr_dispatch_at(l, &kn)
-                    } else {
-                        static_dispatch_at(l, s, &kn)
-                    };
-                    runs.push(Run {
-                        ns: ns.to_vec(),
-                        pass: [ns.to_vec(), ns.to_vec()],
-                        entry: 0.0,
-                        live: static_way_index(live_alg),
-                    });
+                    probes.push((k, static_way(at, k, &kn, 0)));
                 }
-                let timed = time_fit(level, |pass| {
-                    let mut probes = Vec::new();
-                    for (&(at, _), want) in shapes_owned.iter().zip(&keep_w) {
-                        probes.extend((0..K).filter(|&k| want[k]).map(|k| static_way(at, k, &kn, pass)));
+                for (k, p) in probes.iter_mut() {
+                    ns[*k] = once(p);
+                }
+                let least = |ns: &[f64; K]| {
+                    ns.iter()
+                        .copied()
+                        .filter(|t| t.is_finite())
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let first = least(&ns);
+                for (k, p) in probes.iter_mut() {
+                    if ns[*k] > HOPELESS * first {
+                        ns[*k] = ns[*k].min(once(p));
                     }
-                    probes
+                }
+                let best = least(&ns);
+                keep_w.push([0, 1, 2, 3, 4].map(|k| can[k] && ns[k] <= HOPELESS * best));
+                let live_alg = if sqr {
+                    static_sqr_dispatch_at(l, &kn)
+                } else {
+                    static_dispatch_at(l, s, &kn)
+                };
+                runs.push(Run {
+                    ns: ns.to_vec(),
+                    pass: [ns.to_vec(), ns.to_vec()],
+                    entry: 0.0,
+                    live: static_way_index(live_alg),
                 });
-                let mut i = 0;
-                for (run, want) in runs.iter_mut().zip(&keep_w) {
-                    for k in (0..K).filter(|&k| want[k]) {
-                        (run.ns[k], run.pass[0][k], run.pass[1][k]) =
-                            (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
-                        i += 1;
-                    }
+            }
+            let timed = time_fit(level, |pass| {
+                let mut probes = Vec::new();
+                for (&(at, _), want) in shapes_owned.iter().zip(&keep_w) {
+                    probes.extend(
+                        (0..K)
+                            .filter(|&k| want[k])
+                            .map(|k| static_way(at, k, &kn, pass)),
+                    );
                 }
-                runs
-            })
-            .expect("spawn static mul tuner thread")
-            .join()
-            .expect("static mul tuner thread")
+                probes
+            });
+            let mut i = 0;
+            for (run, want) in runs.iter_mut().zip(&keep_w) {
+                for k in (0..K).filter(|&k| want[k]) {
+                    (run.ns[k], run.pass[0][k], run.pass[1][k]) =
+                        (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
+                    i += 1;
+                }
+            }
+            runs
+        })
     }
 
     fn reference(&self) -> f64 {
@@ -439,7 +500,15 @@ impl Stack for MulStaticStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("mul_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "mul_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("mul_pick network: {e}"),
     }
     out
@@ -456,13 +525,25 @@ pub fn collect(level: Level, path: &Path) -> Result<(), String> {
 pub fn tune_static(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report_static(level, false, None) {
-        Ok(t) => keep("mul_static_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "mul_static_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("mul_static_pick network: {e}"),
     }
     out
 }
 
-pub fn report_static(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
+pub fn report_static(
+    level: Level,
+    analyze: bool,
+    timings: Option<&Path>,
+) -> Result<Trained, String> {
     council::report(&MulStaticStack, level, analyze, timings)
 }
 

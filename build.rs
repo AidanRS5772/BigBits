@@ -42,6 +42,7 @@ fn main() {
         "src/tuning/div_pick_net.in",
         "src/tuning/rect_len_net.in",
         "src/tuning/series_pick_net.in",
+        "src/tuning/ln_pick_net.in",
         "src/tuning/schema_types.rs",
         "src/tuning/table.rs",
     ] {
@@ -49,11 +50,18 @@ fn main() {
     }
 
     if let Err(errs) = resolve::check_schema(schema::SCHEMA) {
-        panic!("src/tuning/schema.rs has {} error(s):\n  {}", errs.len(), errs.join("\n  "));
+        panic!(
+            "src/tuning/schema.rs has {} error(s):\n  {}",
+            errs.len(),
+            errs.join("\n  ")
+        );
     }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target = resolve::Target { arch: &arch, os: &os };
+    let target = resolve::Target {
+        arch: &arch,
+        os: &os,
+    };
     let gpu = env::var_os("CARGO_FEATURE_GPU").is_some();
     let verify_bits: u16 = if env::var_os("CARGO_FEATURE_FFT_VERIFY_200").is_some() {
         200
@@ -99,7 +107,10 @@ fn main() {
     // ignores, so a machine that has tuned itself builds with its own values and any other with
     // the preset. A file tuned on another target (a cross build would find the host's) is skipped.
     println!("cargo:rerun-if-env-changed=BIGBITS_TUNING");
-    if let Some(path) = env::var_os("BIGBITS_TUNING").filter(|p| !p.is_empty()).map(PathBuf::from) {
+    if let Some(path) = env::var_os("BIGBITS_TUNING")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+    {
         let name = path.display().to_string();
         match fs::read_to_string(&path) {
             Ok(text) => {
@@ -120,16 +131,20 @@ fn main() {
                 // file (`bigbits-tuning.toml` written by `cargo bigbits init`), a machine that has
                 // not tuned yet falls back to the preset or defaults silently. Any other missing
                 // path is reported so typos aren't silent.
-                let in_presets = path.parent().and_then(|d| fs::canonicalize(d).ok()) == fs::canonicalize("presets").ok();
-                let is_default_name = path.file_name().and_then(|n| n.to_str()) == Some("bigbits-tuning.toml");
+                let in_presets = path.parent().and_then(|d| fs::canonicalize(d).ok())
+                    == fs::canonicalize("presets").ok();
+                let is_default_name =
+                    path.file_name().and_then(|n| n.to_str()) == Some("bigbits-tuning.toml");
                 if !in_presets && !is_default_name {
                     println!("cargo:warning=BIGBITS_TUNING names {name}, which doesn't exist; the preset or the defaults apply");
                 }
             }
         }
     }
-    let layers: Vec<resolve::Layer> =
-        files.iter().map(|(name, file)| resolve::Layer { name, file }).collect();
+    let layers: Vec<resolve::Layer> = files
+        .iter()
+        .map(|(name, file)| resolve::Layer { name, file })
+        .collect();
     let resolved = resolve::resolve(schema::SCHEMA, &layers, &target).unwrap_or_else(|errs| {
         panic!("tuning values don't resolve:\n  {}", errs.join("\n  "));
     });

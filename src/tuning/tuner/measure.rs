@@ -27,7 +27,9 @@ pub fn prefer_fast_cores() {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         static FAST: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
-        let Some(set) = FAST.get_or_init(|| fastest_of(&linux_core_ratings())) else { return };
+        let Some(set) = FAST.get_or_init(|| fastest_of(&linux_core_ratings())) else {
+            return;
+        };
         if rayon::current_thread_index().is_some() && rayon::current_num_threads() > set.len() {
             return;
         }
@@ -54,7 +56,11 @@ pub fn linux_core_ratings() -> Vec<(usize, u64)> {
         if !std::path::Path::new(&dir).exists() {
             break;
         }
-        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).ok().and_then(|s| s.trim().parse::<u64>().ok());
+        let read = |f: &str| {
+            std::fs::read_to_string(format!("{dir}/{f}"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
         if let Some(r) = read("cpu_capacity").or_else(|| read("cpufreq/cpuinfo_max_freq")) {
             rated.push((cpu, r));
         }
@@ -66,7 +72,11 @@ pub fn linux_core_ratings() -> Vec<(usize, u64)> {
 /// performance cores, not its efficiency ones), or None when that is all of them or none is rated.
 pub fn fastest_of(rated: &[(usize, u64)]) -> Option<Vec<usize>> {
     let top = rated.iter().map(|r| r.1).max()?;
-    let fast: Vec<usize> = rated.iter().filter(|r| r.1 * 100 >= top * 85).map(|r| r.0).collect();
+    let fast: Vec<usize> = rated
+        .iter()
+        .filter(|r| r.1 * 100 >= top * 85)
+        .map(|r| r.0)
+        .collect();
     (fast.len() < rated.len()).then_some(fast)
 }
 
@@ -83,7 +93,9 @@ impl Level {
         v[self as usize]
     }
     pub fn parse(s: &str) -> Option<Level> {
-        [Level::Quick, Level::Normal, Level::Thorough].into_iter().find(|l| l.name() == s)
+        [Level::Quick, Level::Normal, Level::Thorough]
+            .into_iter()
+            .find(|l| l.name() == s)
     }
     pub fn name(self) -> &'static str {
         self.of(["quick", "normal", "thorough"])
@@ -152,7 +164,10 @@ pub struct Probe<'a> {
 
 impl<'a> Probe<'a> {
     pub fn new(name: impl Into<String>, run: impl FnMut() + 'a) -> Self {
-        Probe { name: name.into(), run: Box::new(run) }
+        Probe {
+            name: name.into(),
+            run: Box::new(run),
+        }
     }
 }
 
@@ -163,7 +178,10 @@ static UNSETTLED: AtomicUsize = AtomicUsize::new(0);
 /// (sweep probes measured, those still unsettled at `max_rounds` or their budget) since the last
 /// call, which resets both. Many unsettled: a busy machine, or one changing speed.
 pub fn settle_counts() -> (usize, usize) {
-    (PROBES.swap(0, Ordering::Relaxed), UNSETTLED.swap(0, Ordering::Relaxed))
+    (
+        PROBES.swap(0, Ordering::Relaxed),
+        UNSETTLED.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// What `time_fit` measured.
@@ -242,7 +260,15 @@ pub fn time_fit<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>
         total.0 += passes[0].len();
         total.1 += 2.0 * passes[0].len() as f64 * noise * noise;
     }
-    Timed { ns: passes[0].iter().zip(&passes[1]).map(|(a, b)| a.min(*b)).collect(), noise, passes }
+    Timed {
+        ns: passes[0]
+            .iter()
+            .zip(&passes[1])
+            .map(|(a, b)| a.min(*b))
+            .collect(),
+        noise,
+        passes,
+    }
 }
 
 // ns per call over one batch of `iters` calls.
@@ -398,11 +424,54 @@ pub fn rest(reference: &dyn Fn() -> f64, first: f64, most: f64) -> (f64, f64) {
     (t.elapsed().as_secs_f64(), now)
 }
 
-/// Runs `f` on a rayon pool of one thread, so a dynamic entry inside it stays serial.
+/// Runs `f` on a rayon pool of one thread on performance cores, so a dynamic entry inside it stays serial.
 pub fn on_one_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).stack_size(64 << 20).build().expect("a one-thread pool"))
-        .install(f)
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(64 << 20)
+            .start_handler(|_| prefer_fast_cores())
+            .build()
+            .expect("a one-thread pool")
+    })
+    .install(f)
+}
+
+/// Spins a short integer workload on the calling thread, the global rayon pool, and the
+/// single-thread fast-core pool so P-core clocks ramp up and workers are awake before the first
+/// timed measurement (avoids cold-launch high readings on macOS and x86 turbo).
+pub fn warmup_cpu() {
+    let spin = |ms: u128| {
+        let t = Instant::now();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut y: u64 = 0xbf58_476d_1ce4_e5b9;
+        while t.elapsed().as_millis() < ms {
+            for _ in 0..4096 {
+                let p = (x as u128).wrapping_mul(y as u128);
+                x = (p as u64).wrapping_add(1);
+                y = (p >> 64) as u64 ^ 0x94d0_49bb_1331_11eb;
+            }
+            std::hint::black_box(x ^ y);
+        }
+    };
+    spin(200);
+    rayon::broadcast(|_| spin(120));
+    on_one_thread(|| spin(80));
+}
+
+/// Runs `f` on a dedicated 64 MiB stack thread pinned to performance cores (for static stack frames).
+pub fn on_big_stack<R: Send + 'static>(name: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(64 << 20)
+        .spawn(move || {
+            prefer_fast_cores();
+            f()
+        })
+        .unwrap_or_else(|e| panic!("spawn {name}: {e}"))
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
 /// A buffer of `n` limbs from `seed`, `13 * pass + 1` limbs into its allocation: each pass puts
@@ -410,7 +479,10 @@ pub fn on_one_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 pub fn pad(n: usize, seed: u64, pass: usize) -> PadBuf {
     let off = 13 * pass + 1;
     let mut x = seed | 1;
-    PadBuf { v: (0..n + off).map(|_| xorshift(&mut x)).collect(), off }
+    PadBuf {
+        v: (0..n + off).map(|_| xorshift(&mut x)).collect(),
+        off,
+    }
 }
 
 // One step of a 64-bit xorshift generator, from a nonzero state.

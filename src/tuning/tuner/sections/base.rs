@@ -137,7 +137,8 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         );
     }
 
-    let mid_sizes: Vec<usize> = (4..=48).step_by(2).collect();
+    let mut mid_sizes: Vec<usize> = vec![1, 2, 3];
+    mid_sizes.extend((4..=48).step_by(2));
     keep_above(
         &mut out,
         sweep_pair(
@@ -167,20 +168,24 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         4,
     );
 
-    let sqr_sizes: Vec<usize> = (4..=56).step_by(2).collect();
-    keep_below(
-        &mut out,
-        sweep_pair(
-            level,
-            "base.sqr_doubled_max",
-            &sqr_sizes,
-            0,
-            [&max_on, &zero],
-            Some(("base.simd_sqr_min", &never)),
-            |n, p| sqr_probe(n, 23, p),
-        ),
-        4,
+    let sqr_sizes: Vec<usize> = (4..=128).step_by(2).collect();
+    let sqr_top = *sqr_sizes.last().unwrap();
+    let mut sqr_t = sweep_pair(
+        level,
+        "base.sqr_doubled_max",
+        &sqr_sizes,
+        0,
+        [&max_on, &zero],
+        Some(("base.simd_sqr_min", &never)),
+        |n, p| sqr_probe(n, 23, p),
     );
+    if int(&sqr_t.value) as usize >= sqr_top {
+        sqr_t.value = Value::Int(1 << 20);
+        sqr_t
+            .evidence
+            .push_str("; upper side never won; mapped to always-on");
+    }
+    keep_below(&mut out, sqr_t, 4);
 
     #[cfg(target_arch = "x86_64")]
     if crate::utils::avx2_fma_available() {
@@ -220,8 +225,31 @@ pub fn tune(level: Level) -> Vec<Tuned> {
                     top,
                 );
             };
-        sweep_simd(&mut out, "base.simd_mul_min", &|n, p| {
-            mul_probe(n, 37, 41, p)
+        // Runtime gates `simd_mul_min` on `b >= 4 && 2*a*b/(a+b) >= min`: sweep 1:1, 2:1, and 4:1
+        // shapes sharing harmonic mean `h` together so asymmetric products are represented.
+        sweep_simd(&mut out, "base.simd_mul_min", &|h, p| {
+            let b2 = ((3 * h + 2) / 4).max(4);
+            let b4 = ((5 * h + 4) / 8).max(4);
+            let (a1, b1, mut d1) = (
+                pad(h, h as u64 * 37 + 1, p),
+                pad(h, h as u64 * 41 + 2, p),
+                vec![0u64; 2 * h - 1],
+            );
+            let (a2, s2, mut d2) = (
+                pad(2 * b2, h as u64 * 43 + 3, p),
+                pad(b2, h as u64 * 47 + 4, p),
+                vec![0u64; 3 * b2 - 1],
+            );
+            let (a4, s4, mut d4) = (
+                pad(4 * b4, h as u64 * 53 + 5, p),
+                pad(b4, h as u64 * 59 + 6, p),
+                vec![0u64; 5 * b4 - 1],
+            );
+            Probe::new("mul_buf_harmonic", move || {
+                black_box(mul_buf(black_box(&a1), black_box(&b1), black_box(&mut d1)));
+                black_box(mul_buf(black_box(&a2), black_box(&s2), black_box(&mut d2)));
+                black_box(mul_buf(black_box(&a4), black_box(&s4), black_box(&mut d4)));
+            })
         });
         sweep_simd(&mut out, "base.simd_sqr_min", &|n, p| sqr_probe(n, 43, p));
         sweep_simd(&mut out, "base.simd_mid_min", &|n, p| {

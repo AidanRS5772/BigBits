@@ -1,11 +1,17 @@
 use core::{fmt, marker::PhantomData};
 
 use crate::tuning::k;
+#[cfg(feature = "std")]
+use crate::utils::div::div_dyn;
+#[cfg(feature = "std")]
+use crate::utils::mul::{batch_mul_dyn, hi_mul_dyn, mul_dyn};
+#[cfg(feature = "std")]
+use crate::utils::utils::trim_lz;
 use crate::utils::{
     div::{div_prim, div_prim2, rcp_static},
     mul::{
-        batch_floored, batch_out_lens, hi_mul_static, mul_add_prim,
-        mul_prim, mul_prim2, mul_static, mul_work, Coef, Form,
+        batch_floored, batch_out_lens, hi_mul_static, mul_add_prim, mul_prim, mul_prim2,
+        mul_static, mul_work, Coef, Form,
     },
     utils::{
         add_buf, add_mul, add_prim, buf_len, fmath, inc_buf, shl_buf, shr_buf, split_sh, sub_mul,
@@ -14,12 +20,6 @@ use crate::utils::{
 };
 #[cfg(feature = "std")]
 use crate::utils::{in_section, join, DynScratch};
-#[cfg(feature = "std")]
-use crate::utils::div::div_dyn;
-#[cfg(feature = "std")]
-use crate::utils::mul::{batch_mul_dyn, hi_mul_dyn, mul_dyn};
-#[cfg(feature = "std")]
-use crate::utils::utils::trim_lz;
 
 #[cfg(feature = "std")]
 pub(crate) fn join2<A: Send, B: Send>(
@@ -876,7 +876,9 @@ pub(crate) const BBP_TERMS: usize = 3;
 #[cfg(feature = "std")]
 pub(crate) fn bbp_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<4>; 2] {
     [
-        Form::zero().with::<0, 3>(Coef { sh, neg: ln }).with::<1, 2>(Coef { sh: 0, neg: rn }),
+        Form::zero()
+            .with::<0, 3>(Coef { sh, neg: ln })
+            .with::<1, 2>(Coef { sh: 0, neg: rn }),
         Form::zero().with::<1, 3>(Coef::ONE),
     ]
 }
@@ -898,7 +900,9 @@ pub(crate) const HYPER_TERMS: usize = 4;
 #[cfg(feature = "std")]
 pub(crate) fn hyper_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<6>; 3] {
     [
-        Form::zero().with::<0, 4>(Coef { sh, neg: ln }).with::<2, 3>(Coef { sh: 0, neg: rn }),
+        Form::zero()
+            .with::<0, 4>(Coef { sh, neg: ln })
+            .with::<2, 3>(Coef { sh: 0, neg: rn }),
         Form::zero().with::<1, 4>(Coef::ONE),
         Form::zero().with::<2, 5>(Coef::ONE),
     ]
@@ -910,7 +914,9 @@ pub(crate) const HYPER_LAST_TERMS: usize = 3;
 #[cfg(feature = "std")]
 pub(crate) fn hyper_last_forms(sh: u64, (ln, rn): (bool, bool)) -> [Form<5>; 2] {
     [
-        Form::zero().with::<0, 4>(Coef { sh, neg: ln }).with::<2, 3>(Coef { sh: 0, neg: rn }),
+        Form::zero()
+            .with::<0, 4>(Coef { sh, neg: ln })
+            .with::<2, 3>(Coef { sh: 0, neg: rn }),
         Form::zero().with::<1, 4>(Coef::ONE),
     ]
 }
@@ -2045,13 +2051,27 @@ pub trait SeriesNode: Node + Send {
     // Read ahead of everything else: a lookup costs a coefficient or two and a few compares,
     // where the network costs a share of a short series.
     #[doc(hidden)]
-    fn small(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Option<(SeriesAlg, Option<usize>)> {
-        let alg = small_pick(k::series::small(), Self::small_class(ctx, a, b)?, len, b - a)?;
-        if (alg == SeriesAlg::Rect && !Self::RECT) || !Self::eligible(ctx, a, b, len, zeros).allows(alg) {
+    fn small(
+        ctx: &Self::Ctx,
+        a: u64,
+        b: u64,
+        len: usize,
+        zeros: usize,
+    ) -> Option<(SeriesAlg, Option<usize>)> {
+        let alg = small_pick(
+            k::series::small(),
+            Self::small_class(ctx, a, b)?,
+            len,
+            b - a,
+        )?;
+        if (alg == SeriesAlg::Rect && !Self::RECT)
+            || !Self::eligible(ctx, a, b, len, zeros).allows(alg)
+        {
             return None;
         }
         // Rect's block length is its network's, as wherever a dynamic rect runs without one.
-        let m = (alg == SeriesAlg::Rect).then(|| Self::rect_len(&Self::shape(ctx, a, b, len, zeros)));
+        let m =
+            (alg == SeriesAlg::Rect).then(|| Self::rect_len(&Self::shape(ctx, a, b, len, zeros)));
         Some((alg, m))
     }
     // Rect's block length where a run is given none: the model's (`Shape::rect_model_len`). A
@@ -2065,7 +2085,13 @@ pub trait SeriesNode: Node + Send {
     // (`Shape::decide_model`), which is a static node's. A dynamic node takes its network's pick
     // among the algorithms that can sum the range instead (`Shape::decide_net`).
     #[doc(hidden)]
-    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+    fn decide(
+        ctx: &Self::Ctx,
+        a: u64,
+        b: u64,
+        len: usize,
+        zeros: usize,
+    ) -> (SeriesAlg, Option<usize>) {
         let ok = Self::eligible(ctx, a, b, len, zeros);
         Self::shape(ctx, a, b, len, zeros).decide_model(ok)
     }
@@ -2777,7 +2803,13 @@ fn rect_step(prev: &[u64], x1: &[u64], out: &mut [u64], tmp: &mut [u64], hi_mul:
 
 // The powers as a chain, each from the last by x': the static kernel's, and the dynamic one's
 // under the batch dispatcher's floor.
-pub(crate) fn rect_powers(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64], hi_mul: HiMul) {
+pub(crate) fn rect_powers(
+    xn: &[u64],
+    pw: &mut [&mut [u64]],
+    zs: &mut [u64],
+    tmp: &mut [u64],
+    hi_mul: HiMul,
+) {
     let (first, rest) = pw.split_first_mut().expect("rect needs a power");
     rect_first(xn, first);
     let x1 = &first[low_zeros(first)..];
@@ -2791,7 +2823,12 @@ pub(crate) fn rect_powers(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp
     }
 }
 
-fn rect_powers_static<const N: usize>(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
+fn rect_powers_static<const N: usize>(
+    xn: &[u64],
+    pw: &mut [&mut [u64]],
+    zs: &mut [u64],
+    tmp: &mut [u64],
+) {
     rect_powers(xn, pw, zs, tmp, hi_mul_static::<N>)
 }
 
@@ -2996,7 +3033,16 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     let mut powers = DynScratch::acquire();
     let mut pw = powers.get_split_vec(core::iter::repeat(n).take(m));
     let (bufs, p) = ([acc, tmp, xs], (&mut pw[..], zs));
-    hyper_rect::<S>((ctx.shift, x), a, b, zeros, out, bufs, p, (rect_powers_dyn, hi_mul_dyn))
+    hyper_rect::<S>(
+        (ctx.shift, x),
+        a,
+        b,
+        zeros,
+        out,
+        bufs,
+        p,
+        (rect_powers_dyn, hi_mul_dyn),
+    )
 }
 
 // series_eval's dispatch. A dynamic node's pick is a network's (`series.pick_net`, read by
@@ -3086,7 +3132,12 @@ impl SeriesModel {
 impl Work {
     // The predicted time in ns under the model `m`.
     pub fn ns_with(&self, m: &SeriesModel) -> f64 {
-        m.div * self.div + m.scalar * self.scalar + m.product * self.product + m.term * self.term + m.call * self.call + m.fill * self.fill
+        m.div * self.div
+            + m.scalar * self.scalar
+            + m.product * self.product
+            + m.term * self.term
+            + m.call * self.call
+            + m.fill * self.fill
     }
 }
 
@@ -3150,7 +3201,12 @@ impl Costs {
 /// (`tuning/schema.rs`), so a table of the old layout is not read as one of the new, and the
 /// table measured again (`cargo tune tune series --tables`).
 #[doc(hidden)]
-pub const SMALL_PICKS: [Option<SeriesAlg>; 4] = [Some(SeriesAlg::Horner), Some(SeriesAlg::Rect), Some(SeriesAlg::BinSplit), None];
+pub const SMALL_PICKS: [Option<SeriesAlg>; 4] = [
+    Some(SeriesAlg::Horner),
+    Some(SeriesAlg::Rect),
+    Some(SeriesAlg::BinSplit),
+    None,
+];
 #[doc(hidden)]
 pub const SMALL_ROWS: usize = 16;
 #[cfg(feature = "std")]
@@ -3202,8 +3258,16 @@ pub fn small_frame_span(bucket: usize) -> (usize, usize) {
 /// The table's pick for a class, a frame and a term count, at an explicit table: None where it
 /// hands the range to the network (and for a frame past the table's buckets).
 #[doc(hidden)]
-pub fn small_pick(table: &crate::tuning::table::Table2, class: usize, len: usize, terms: u64) -> Option<SeriesAlg> {
-    let pick = table.pick(class * SMALL_ROWS + small_frame(len)?, terms.min(u32::MAX as u64) as usize);
+pub fn small_pick(
+    table: &crate::tuning::table::Table2,
+    class: usize,
+    len: usize,
+    terms: u64,
+) -> Option<SeriesAlg> {
+    let pick = table.pick(
+        class * SMALL_ROWS + small_frame(len)?,
+        terms.min(u32::MAX as u64) as usize,
+    );
     SMALL_PICKS.get(pick).copied().flatten()
 }
 
@@ -3224,22 +3288,32 @@ const _: () = assert!(NET_IN == crate::tuning::schema::SERIES_NET.0 as usize);
 /// loses 0.5% to the best length where powers of two lose 3% (the test of 2026-12-01).
 #[cfg(feature = "std")]
 #[doc(hidden)]
-pub const RECT_LADDER: [usize; 20] = [1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024];
+pub const RECT_LADDER: [usize; 20] = [
+    1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024,
+];
 
-// The block length network's widths (`rect_len.net`): the pick network's inputs, a logit a rung.
+// The block length network's widths (`rect_len.net`): `Shape::inputs()[3..]` (dropping the three
+// constant family flags since only Hyper uses rect), a logit a rung.
+#[cfg(feature = "std")]
+const LEN_IN: usize = crate::tuning::schema::RECT_LEN_NET.0 as usize;
 #[cfg(feature = "std")]
 const LEN_HIDDEN: usize = crate::tuning::schema::RECT_LEN_NET.1 as usize;
 #[cfg(feature = "std")]
 const LEN_OUT: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
 #[cfg(feature = "std")]
-const _: () = assert!(NET_IN == crate::tuning::schema::RECT_LEN_NET.0 as usize && LEN_OUT == RECT_LADDER.len());
+const _: () = assert!(LEN_IN == NET_IN - 3 && LEN_OUT == RECT_LADDER.len());
 
 /// The rungs of `RECT_LADDER` a range of `terms` allows: those under it, and the first at or past
 /// it, which runs at `terms` (every term in one block, which needs no block product).
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn rect_rungs(terms: u64) -> usize {
-    (RECT_LADDER.iter().take_while(|&&m| (m as u64) < terms).count() + 1).min(RECT_LADDER.len())
+    (RECT_LADDER
+        .iter()
+        .take_while(|&&m| (m as u64) < terms)
+        .count()
+        + 1)
+    .min(RECT_LADDER.len())
 }
 
 /// Rung `i`'s block length on a range of `terms`: within 1 and `terms` for every rung it allows.
@@ -3354,7 +3428,11 @@ impl Shape {
         // makes one group or two turns on less.
         let qs = {
             let t = (b - a) as f64;
-            let (l0, l1) = if (gq[1] - gq[0]).abs() <= 0.02 * lq.max(1.0) { (0.0, 0.0) } else { (log2(lo), log2(hi)) };
+            let (l0, l1) = if (gq[1] - gq[0]).abs() <= 0.02 * lq.max(1.0) {
+                (0.0, 0.0)
+            } else {
+                (log2(lo), log2(hi))
+            };
             // A q of one size needs none of it (and the dispatch pays for every logarithm).
             if l1 <= l0 {
                 t * lq
@@ -3369,7 +3447,8 @@ impl Shape {
                     x * (l - core::f64::consts::LOG2_E) + 0.5 * (2.651_496_129 + l) + 0.120_224 / x
                 };
                 let (most, least) = (t * gq[0].max(gq[1]), t * gq[0].min(gq[1]));
-                (t * (gq[0] - d * l0) + d * (lf(b - 1) - lf(a.saturating_sub(1)))).clamp(least, most)
+                (t * (gq[0] - d * l0) + d * (lf(b - 1) - lf(a.saturating_sub(1))))
+                    .clamp(least, most)
             }
         };
         Shape {
@@ -3420,7 +3499,10 @@ impl Shape {
 
     /// The names of `dials`' numbers.
     #[cfg(feature = "std")]
-    pub const DIALS: [&'static str; 13] = ["family", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits", "lq", "lr", "p_limbs"];
+    pub const DIALS: [&'static str; 13] = [
+        "family", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits",
+        "lq", "lr", "p_limbs",
+    ];
 
     /// The shape's own numbers, for the tuner's dumps (`DIALS`): the family (0 BBP, 1 Engel,
     /// 2 Hyper), the terms, the output's limbs and the zero limbs above it, the frame's and the
@@ -3448,12 +3530,86 @@ impl Shape {
     /// The names of `inputs`' numbers, and their groups in order: (name, how many).
     #[cfg(feature = "std")]
     pub const INPUTS: [&'static str; 26] = [
-        "bbp", "engel", "hyper", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits", "p_bits", "lq", "lr", "gq0", "gq1", "qs", "q1", "p_limbs",
-        "q_limbs", "r_limbs", "signed", "len_octave", "p_octave", "threads",
+        "bbp",
+        "engel",
+        "hyper",
+        "terms",
+        "len",
+        "zeros",
+        "k",
+        "shift",
+        "x_bits",
+        "x_limbs",
+        "q_bits",
+        "r_bits",
+        "p_bits",
+        "lq",
+        "lr",
+        "gq0",
+        "gq1",
+        "qs",
+        "q1",
+        "p_limbs",
+        "q_limbs",
+        "r_limbs",
+        "signed",
+        "len_octave",
+        "p_octave",
+        "threads",
     ];
     #[cfg(feature = "std")]
-    pub const INPUT_GROUPS: [(&'static str, usize); 10] =
-        [("kind", 3), ("call", 3), ("shifts", 2), ("x", 2), ("coefficients", 5), ("growth of q", 4), ("exact fraction", 3), ("sign", 1), ("transform position", 2), ("pool", 1)];
+    pub const INPUT_GROUPS: [(&'static str, usize); 10] = [
+        ("kind", 3),
+        ("call", 3),
+        ("shifts", 2),
+        ("x", 2),
+        ("coefficients", 5),
+        ("growth of q", 4),
+        ("exact fraction", 3),
+        ("sign", 1),
+        ("transform position", 2),
+        ("pool", 1),
+    ];
+    /// Inputs of `rect_len.net`: `INPUTS[3..]` (omitting the three constant family flags since
+    /// only Hyper is eligible for rectangular splitting).
+    #[cfg(feature = "std")]
+    pub const RECT_INPUTS: [&'static str; 23] = [
+        "terms",
+        "len",
+        "zeros",
+        "k",
+        "shift",
+        "x_bits",
+        "x_limbs",
+        "q_bits",
+        "r_bits",
+        "p_bits",
+        "lq",
+        "lr",
+        "gq0",
+        "gq1",
+        "qs",
+        "q1",
+        "p_limbs",
+        "q_limbs",
+        "r_limbs",
+        "signed",
+        "len_octave",
+        "p_octave",
+        "threads",
+    ];
+    #[cfg(feature = "std")]
+    pub const RECT_INPUT_GROUPS: [(&'static str, usize); 9] = [
+        ("call", 3),
+        ("shifts", 2),
+        ("x", 2),
+        ("coefficients", 5),
+        ("growth of q", 4),
+        ("exact fraction", 3),
+        ("sign", 1),
+        ("transform position", 2),
+        ("pool", 1),
+    ];
 
     /// What a dispatch network sees of the shape on a pool of `threads` (docs/nn_dispatch.md):
     /// the family as three flags, sizes as `plog2(v + 1)`, the logarithms as they are, the
@@ -3503,7 +3659,12 @@ impl Shape {
     // `rect_len.net`) on the pool the call is on.
     #[cfg(feature = "std")]
     fn decide_net(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
-        self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), rayon::current_num_threads())
+        self.decide_at(
+            ok,
+            k::series::pick_net(),
+            k::rect_len::net(),
+            rayon::current_num_threads(),
+        )
     }
 
     /// A dynamic node's decision at explicit networks and thread count (invariant 6): the
@@ -3511,11 +3672,24 @@ impl Shape {
     /// rect, its block length by `len_net` from the same inputs (`rect_len_at`), whatever the
     /// weights are.
     #[cfg(feature = "std")]
-    pub fn decide_at(&self, ok: Eligible, net: &[f32], len_net: &[f32], threads: usize) -> (SeriesAlg, Option<usize>) {
+    pub fn decide_at(
+        &self,
+        ok: Eligible,
+        net: &[f32],
+        len_net: &[f32],
+        threads: usize,
+    ) -> (SeriesAlg, Option<usize>) {
         let x = self.inputs(threads);
-        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(net, &x, [ok.horner, ok.rect, true]);
+        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(
+            net,
+            &x,
+            [ok.horner, ok.rect, true],
+        );
         let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
-        (alg, (alg == SeriesAlg::Rect).then(|| rect_rung_len(self.rung_of(len_net, &x), self.t)))
+        (
+            alg,
+            (alg == SeriesAlg::Rect).then(|| rect_rung_len(self.rung_of(len_net, &x), self.t)),
+        )
     }
 
     /// A dynamic node's rect block length at an explicit network and thread count (invariant
@@ -3535,7 +3709,12 @@ impl Shape {
     #[cfg(feature = "std")]
     fn rung_of(&self, net: &[f32], x: &[f32; NET_IN]) -> usize {
         let n = rect_rungs(self.t);
-        crate::utils::net::pick::<NET_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(net, x, core::array::from_fn(|i| i < n))
+        let rx: &[f32; LEN_IN] = (&x[3..]).try_into().expect("rect_len drops family flags");
+        crate::utils::net::pick::<LEN_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(
+            net,
+            rx,
+            core::array::from_fn(|i| i < n),
+        )
     }
 
     // A static node's prediction of every eligible algorithm, rect's at block length m (None: its
@@ -3550,7 +3729,10 @@ impl Shape {
         };
         Costs {
             horner: ok.horner.then(|| self.horner().ns_with(&model)),
-            rect: ok.rect.then(|| rect(m)).map(|(m, w)| (m, w.ns_with(&model))),
+            rect: ok
+                .rect
+                .then(|| rect(m))
+                .map(|(m, w)| (m, w.ns_with(&model))),
             bin_split: Some(self.bin_split().ns_with(&model)),
         }
     }
@@ -3703,15 +3885,21 @@ impl Shape {
     // Rect's block length and work: the fastest of the balance of block products against
     // powers and term adds, 1, and the length whose power first fills the accumulator.
     fn rect_best(&self) -> (usize, Work) {
-        let hi = RECT_MAX_M.min(usize::try_from(self.t).unwrap_or(usize::MAX)).max(1);
+        let hi = RECT_MAX_M
+            .min(usize::try_from(self.t).unwrap_or(usize::MAX))
+            .max(1);
         let (f, xl) = (self.rect_fixed(), self.xl.max(1));
         let model = SeriesModel::read();
         // Time ~ a / m + b m: full blocks and their divisions against the powers and the
         // growth of the term adds while powers are short.
-        let a = model.product * f.steps / f.p as f64 * mul_work(f.p, f.p)
-            + model.div * f.steps;
+        let a = model.product * f.steps / f.p as f64 * mul_work(f.p, f.p) + model.div * f.steps;
         let b = model.product * f.power + model.scalar * self.t as f64 * xl as f64 / 2.0;
-        let ms = [fmath::round(fmath::sqrt(a / b)) as usize, 1, f.p.div_ceil(xl)].map(|m| m.clamp(1, hi));
+        let ms = [
+            fmath::round(fmath::sqrt(a / b)) as usize,
+            1,
+            f.p.div_ceil(xl),
+        ]
+        .map(|m| m.clamp(1, hi));
         let mut best = (0, Work::default(), f64::INFINITY);
         for (i, &m) in ms.iter().enumerate() {
             if ms[..i].contains(&m) {
@@ -3755,12 +3943,18 @@ impl Shape {
             (l.max(1) as f64 / (1u64 << j) as f64).min(n)
         };
         let product = |a: f64, b: f64| {
-            mul_work(fmath::ceil(a).max(1.0) as usize, fmath::ceil(b).max(1.0) as usize)
+            mul_work(
+                fmath::ceil(a).max(1.0) as usize,
+                fmath::ceil(b).max(1.0) as usize,
+            )
         };
         let pairs = fam.products();
         let (mut merges, mut passes) = (0.0, 0.0);
         for j in 0..d as i32 {
-            let level: f64 = pairs.iter().map(|&(a, b)| product(part(a, j + 1), part(b, j + 1))).sum();
+            let level: f64 = pairs
+                .iter()
+                .map(|&(a, b)| product(part(a, j + 1), part(b, j + 1)))
+                .sum();
             let nodes = (1u64 << j) as f64;
             merges += nodes * level;
             // The merged P is shifted into place and summed: two passes.
@@ -3816,7 +4010,13 @@ impl Shape {
 impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
     const TABLED: bool = true;
 
-    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+    fn decide(
+        ctx: &Self::Ctx,
+        a: u64,
+        b: u64,
+        len: usize,
+        zeros: usize,
+    ) -> (SeriesAlg, Option<usize>) {
         Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
     }
 
@@ -3878,7 +4078,13 @@ impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
 impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
     const TABLED: bool = true;
 
-    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+    fn decide(
+        ctx: &Self::Ctx,
+        a: u64,
+        b: u64,
+        len: usize,
+        zeros: usize,
+    ) -> (SeriesAlg, Option<usize>) {
         Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
     }
 
@@ -3956,7 +4162,13 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
     const RECT: bool = true;
     const TABLED: bool = true;
 
-    fn decide(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> (SeriesAlg, Option<usize>) {
+    fn decide(
+        ctx: &Self::Ctx,
+        a: u64,
+        b: u64,
+        len: usize,
+        zeros: usize,
+    ) -> (SeriesAlg, Option<usize>) {
         Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
     }
 
@@ -3972,7 +4184,11 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
 
     fn small_class(ctx: &DynHyperCtx, a: u64, b: u64) -> Option<usize> {
         let mid = (a + (b - a) / 2) as u128;
-        small_class(small_kind_hyper(ctx.x_bits), bit_len128(S::q(mid)), bit_len128(S::r(mid)))
+        small_class(
+            small_kind_hyper(ctx.x_bits),
+            bit_len128(S::q(mid)),
+            bit_len128(S::r(mid)),
+        )
     }
 
     fn shape(ctx: &DynHyperCtx, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
@@ -4050,7 +4266,8 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         out: &mut [u64],
         m: Option<usize>,
     ) -> bool {
-        let m = m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_model_len());
+        let m =
+            m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_model_len());
         rect_static_m::<N, S>(ctx, a, b, zeros, out, m)
     }
 }
@@ -4072,14 +4289,29 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
     );
     let (x, l) = ctx.x.as_ref().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
-    let (mut scratch, mut store) =
-        (StaticScratch::<N, 3>::new(), StaticScratch::<N, RECT_MAX_M>::new());
+    let (mut scratch, mut store) = (
+        StaticScratch::<N, 3>::new(),
+        StaticScratch::<N, RECT_MAX_M>::new(),
+    );
     // SAFETY: rect writes each buffer and each power before reading it, as its pooled ones need
     // too.
-    let (bufs, mut pw) =
-        unsafe { (scratch.get_splits([n, n, *l]), store.get_splits([n; RECT_MAX_M])) };
+    let (bufs, mut pw) = unsafe {
+        (
+            scratch.get_splits([n, n, *l]),
+            store.get_splits([n; RECT_MAX_M]),
+        )
+    };
     let mut zs = [0; RECT_MAX_M];
     let x = (ctx.shift, &x[..*l]);
     let p = (&mut pw[..m], &mut zs[..m]);
-    hyper_rect::<S>(x, a, b, zeros, out, bufs, p, (rect_powers_static::<N>, hi_mul_static::<N>))
+    hyper_rect::<S>(
+        x,
+        a,
+        b,
+        zeros,
+        out,
+        bufs,
+        p,
+        (rect_powers_static::<N>, hi_mul_static::<N>),
+    )
 }

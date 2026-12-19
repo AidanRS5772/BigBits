@@ -3103,27 +3103,31 @@ pub const MUL_WAYS: [MulDynDispatch; 5] = [
 
 /// The dynamic product/square pick network's inputs (`mul_pick.net`), in groups.
 #[cfg(feature = "std")]
-pub const MUL_NET_INPUTS: [&str; 12] = [
+pub const MUL_NET_INPUTS: [&str; 15] = [
     "log2_l",
     "log2_s",
     "log2_sum", // size
     "ratio",
-    "is_sqr", // shape
-    "fft_can",
-    "fft_verify", // fft
-    "gpu_can",    // gpu
+    "is_sqr",  // shape
+    "fft_can", // fft
+    "gpu_can", // gpu
     "octave_l",
-    "octave_sum",      // transform position
+    "octave_sum", // transform position
+    "fft_pad",
+    "fft_odd",
+    "ntt_pad",
+    "ntt_has5",        // smooth padding (pool-gated)
     "log2_toom3_leaf", // toom3
     "log2_threads",    // pool
 ];
 #[cfg(feature = "std")]
-pub const MUL_NET_GROUPS: [(&str, usize); 7] = [
+pub const MUL_NET_GROUPS: [(&str, usize); 8] = [
     ("size", 3),
     ("shape", 2),
-    ("fft", 2),
+    ("fft", 1),
     ("gpu", 1),
     ("transform position", 2),
+    ("smooth padding", 4),
     ("toom3", 1),
     ("pool", 1),
 ];
@@ -3141,7 +3145,7 @@ const _: () = assert!(MUL_NET_IN == crate::tuning::schema::MUL_NET.0 as usize);
 #[derive(Debug, Clone, Copy)]
 pub struct MulPickKnobs<'a> {
     pub kara: &'static crate::tuning::table::Table2,
-    pub kara_sqr: usize,
+    pub sqr_small: &'a [u32],
     pub toom3_leaf: usize,
     pub toom3_sqr_leaf: usize,
     pub fft_calm: usize,
@@ -3157,7 +3161,7 @@ impl MulPickKnobs<'static> {
         let ntt = NttKnobs::read();
         MulPickKnobs {
             kara: k::mul::kara(),
-            kara_sqr: k::mul::karatsuba_sqr(),
+            sqr_small: k::mul::sqr_small(),
             toom3_leaf: k::mul::toom3_leaf(),
             toom3_sqr_leaf: k::mul::toom3_sqr_leaf(),
             fft_calm: fft_calm_points(),
@@ -3176,9 +3180,25 @@ impl MulPickKnobs<'static> {
 #[inline]
 pub fn mul_net_pool(l: usize, s: usize, kn: &MulPickKnobs) -> bool {
     let sum = l.saturating_add(s);
-    4usize.saturating_mul(sum) >= kn.fft_calm
-        || sum > kn.ntt_calm
-        || kn.gpu_from.is_some_and(|from| sum >= from)
+    let coefs = sum.saturating_sub(1);
+    2usize.saturating_mul(sum) >= kn.fft_calm
+        || coefs > kn.ntt_calm
+        || kn.gpu_from.is_some_and(|from| coefs >= from)
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn next_smooth_ntt(n: usize) -> usize {
+    let n = n.max(1);
+    let mut best = n.next_power_of_two();
+    for odd in [3usize, 5, 9, 15, 27] {
+        let k = n.div_ceil(odd);
+        let cand = odd.saturating_mul(k.next_power_of_two());
+        if cand < best {
+            best = cand;
+        }
+    }
+    best
 }
 
 /// Eligible engines in `MUL_WAYS` order for an `l x s` product (`l >= s`, or `l == s` when `is_sqr`).
@@ -3194,8 +3214,8 @@ pub fn mul_ways(l: usize, s: usize, is_sqr: bool, kn: &MulPickKnobs) -> [bool; 5
     [true, s >= 4, toom, fft_product_allowed(l, s), true]
 }
 
-/// Input feature vector for `mul_pick.net` (`MUL_NET_INPUTS`). `threads` is called only when
-/// `mul_net_pool(l, s, kn)` is true.
+/// Input feature vector for `mul_pick.net` (`MUL_NET_INPUTS`). `threads` and smooth-transform
+/// features are computed only when `mul_net_pool(l, s, kn)` is true.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
@@ -3215,14 +3235,30 @@ pub fn mul_net_inputs(
         kn.toom3_leaf
     }
     .max(TOOM_3_MIN_LEAF);
-    let (gpu_can, log_t) = if mul_net_pool(l, s, kn) {
+    let (gpu_can, fft_pad, fft_odd, ntt_pad, ntt_has5, log_t) = if mul_net_pool(l, s, kn) {
         let thr = threads();
+        let coefs = sum.saturating_sub(1).max(1);
         let gpu = kn
             .gpu_from
-            .is_some_and(|from| sum >= from && kn.ntt_threads == thr);
-        (gpu, plog2(thr as u64))
+            .is_some_and(|from| coefs >= from && kn.ntt_threads == thr);
+        let (fp, fo) = if fft_can {
+            let base = 2usize.saturating_mul(sum).max(1);
+            let fft_pts = FftProduct::new(l, s, &FFT_ONE)
+                .ok()
+                .map(|p| p.transform_len())
+                .unwrap_or_else(|| base.next_power_of_two());
+            let odd = fft_pts >> fft_pts.trailing_zeros();
+            ((fft_pts as f32 / base as f32) - 1.0, plog2(odd as u64))
+        } else {
+            (0.0, 0.0)
+        };
+        let ntt_len = next_smooth_ntt(coefs);
+        let ntt_odd = ntt_len >> ntt_len.trailing_zeros();
+        let np = (ntt_len as f32 / coefs as f32) - 1.0;
+        let nh5 = (ntt_odd % 5 == 0) as u8 as f32;
+        (gpu, fp, fo, np, nh5, plog2(thr as u64))
     } else {
-        (false, 0.0)
+        (false, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
     [
         plog2(l as u64),
@@ -3231,10 +3267,13 @@ pub fn mul_net_inputs(
         s as f32 / l.max(1) as f32,
         is_sqr as u8 as f32,
         fft_can as u8 as f32,
-        FFT_VERIFY_NORM,
         gpu_can as u8 as f32,
         octave(l as u64),
         octave(sum as u64),
+        fft_pad,
+        fft_odd,
+        ntt_pad,
+        ntt_has5,
         plog2(leaf as u64),
         log_t,
     ]
@@ -3336,22 +3375,19 @@ pub const MUL_STATIC_WAYS: [StaticDispatch; 5] = [
 ];
 
 /// The static (`no_std`) product/square pick network's inputs (`mul_static_pick.net`), in groups.
-pub const MUL_STATIC_NET_INPUTS: [&str; 10] = [
+pub const MUL_STATIC_NET_INPUTS: [&str; 8] = [
     "log2_l",
     "log2_s",
     "log2_sum", // size
     "ratio",
     "is_sqr", // shape
-    "fft_can",
-    "fft_verify", // fft
     "octave_l",
     "octave_sum",      // transform position
     "log2_toom3_leaf", // toom3
 ];
-pub const MUL_STATIC_NET_GROUPS: [(&str, usize); 5] = [
+pub const MUL_STATIC_NET_GROUPS: [(&str, usize); 4] = [
     ("size", 3),
     ("shape", 2),
-    ("fft", 2),
     ("transform position", 2),
     ("toom3", 1),
 ];
@@ -3363,7 +3399,7 @@ pub(crate) const MUL_STATIC_NET_OUT: usize = 8;
 #[derive(Debug, Clone, Copy)]
 pub struct MulStaticPickKnobs<'a> {
     pub kara: &'static crate::tuning::table::Table2,
-    pub kara_sqr: usize,
+    pub sqr_small: &'a [u32],
     pub toom3_leaf: usize,
     pub toom3_sqr_leaf: usize,
     pub net: &'a [f32],
@@ -3373,7 +3409,7 @@ impl MulStaticPickKnobs<'static> {
     pub fn read() -> Self {
         MulStaticPickKnobs {
             kara: k::mul::kara(),
-            kara_sqr: k::mul::karatsuba_sqr(),
+            sqr_small: k::mul::sqr_small(),
             toom3_leaf: k::mul::toom3_leaf(),
             toom3_sqr_leaf: k::mul::toom3_sqr_leaf(),
             net: k::mul_static_pick::net(),
@@ -3404,7 +3440,6 @@ pub fn mul_static_net_inputs(
 ) -> [f32; MUL_STATIC_NET_IN] {
     use crate::utils::net::{octave, plog2};
     let sum = l.saturating_add(s);
-    let fft_can = fft_product_allowed(l, s);
     let leaf = if is_sqr {
         kn.toom3_sqr_leaf
     } else {
@@ -3417,8 +3452,6 @@ pub fn mul_static_net_inputs(
         plog2(sum as u64),
         s as f32 / l.max(1) as f32,
         is_sqr as u8 as f32,
-        fft_can as u8 as f32,
-        FFT_VERIFY_NORM,
         octave(l as u64),
         octave(sum as u64),
         plog2(leaf as u64),
@@ -3800,9 +3833,21 @@ pub(crate) fn karatsuba_sqr_core(
     of + add_buf(&mut out[split..], cross) as u64
 }
 
+#[inline(always)]
+fn karatsuba_sqr_is_school(n: usize) -> bool {
+    if n <= 5 {
+        return true;
+    }
+    match crate::tuning::table::pick1(k::mul::sqr_small(), n as u64) {
+        0 => true,
+        3 => n <= k::mul::karatsuba_sqr(),
+        _ => false,
+    }
+}
+
 fn karatsuba_sqr_mul(buf: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     let n = buf.len();
-    if n <= k::mul::karatsuba_sqr() {
+    if karatsuba_sqr_is_school(n) {
         return sqr_buf(buf, out);
     }
     let (split, cross_len) = karatsuba_split(n, n);
@@ -3810,18 +3855,28 @@ fn karatsuba_sqr_mul(buf: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     karatsuba_sqr_core(buf, split, out, cross, rest)
 }
 
-// The scratch karatsuba_sqr_mul needs for n limbs.
-pub fn find_karatsuba_sqr_scratch_sz(n: usize) -> usize {
-    if n <= k::mul::karatsuba_sqr() {
+// Knob-independent upper bound on `karatsuba_sqr_mul`'s scratch for n limbs over every valid
+// `mul.sqr_small` table and `mul.karatsuba_sqr` cutoff.
+fn karatsuba_sqr_bound(n: usize) -> usize {
+    if n <= 5 {
         return 0;
     }
     karatsuba_sqr_level_scratch(n)
 }
 
-// One level's scratch at n >= 4, whatever the cutoff: its cross buffer and its cross square's,
-// the sum carried.
+// The scratch karatsuba_sqr_mul needs for n limbs: none when it drops straight to sqr_buf,
+// otherwise the table-independent recursive upper bound.
+pub fn find_karatsuba_sqr_scratch_sz(n: usize) -> usize {
+    if karatsuba_sqr_is_school(n) {
+        return 0;
+    }
+    karatsuba_sqr_level_scratch(n)
+}
+
+// One level's scratch at n >= 4, whatever the table or cutoff: its cross buffer and the
+// table-independent upper bound for its cross square (the sum carried).
 pub fn karatsuba_sqr_level_scratch(n: usize) -> usize {
-    karatsuba_split(n, n).1 + find_karatsuba_sqr_scratch_sz(n - n / 2 + 1)
+    karatsuba_split(n, n).1 + karatsuba_sqr_bound(n - n / 2 + 1)
 }
 
 // One Karatsuba level at the top, at any buf.len() from 4.
@@ -3868,9 +3923,16 @@ pub fn is_toom_3_sqr(n: usize) -> bool {
 
 // x² at k (n >= 5) into out (>= 2n - 1 limbs). Scratch: vm1 and v2. Out: v0, v1 (its top limb
 // under vinf's first) and vinf; a(1) and a(2) wait in out[..k + 1] and out[2k..3k + 1] until
-// squared. Never inlined, as toom_33 is not.
+// squared. Never inlined, as toom_33 is not. When `TABLE` is true, recursive sub-squares dispatch
+// through `mul.sqr_small` (`toom_3_sqr_sub`); otherwise through `toom_3_sqr_at(..., leaf)`.
 #[inline(never)]
-fn toom_3_sqr_core(x: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64], leaf: usize) -> u64 {
+fn toom_3_sqr_core<const TABLE: bool>(
+    x: &[u64],
+    k: usize,
+    out: &mut [u64],
+    scratch: &mut [u64],
+    leaf: usize,
+) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(x, [k, k]);
     let ([wm, w2], rest) = split_buf_mut(scratch, [w, w]);
@@ -3880,11 +3942,11 @@ fn toom_3_sqr_core(x: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64], le
     toom_3_eval([a0, a1, a2], wm, &mut v0[..kk], &mut w2[..kk]);
     w1[k] = v0[k] + add_into(&mut w1[..k], &v0[..k], a1) as u64;
     add_mul(&mut w1[..kk], a2, 3);
-    toom_3_sqr_at(trim_top(&w2[..kk]), wm, rest, leaf);
-    toom_3_sqr_at(trim_top(&w1[..kk]), w2, rest, leaf);
+    toom_3_sqr_step::<TABLE>(trim_top(&w2[..kk]), wm, rest, leaf);
+    toom_3_sqr_step::<TABLE>(trim_top(&w1[..kk]), w2, rest, leaf);
     let w1 = &mut w1[..w];
-    toom_3_sqr_at(trim_top(&v0[..kk]), w1, rest, leaf);
-    toom_3_sqr_at(a0, v0, rest, leaf);
+    toom_3_sqr_step::<TABLE>(trim_top(&v0[..kk]), w1, rest, leaf);
+    toom_3_sqr_step::<TABLE>(a0, v0, rest, leaf);
     // In brackets, a value's coefficients of (c4..c0).
     addsub_divexact_by3(w2, wm, false); // (v2 - vm1) / 3 [5 3 1 1 0]
     rsub_rsh1(wm, w1); // (v1 - vm1) / 2 [0 1 0 1 0]
@@ -3894,7 +3956,7 @@ fn toom_3_sqr_core(x: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64], le
                      // vinf = a2² into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
     let top1 = out[4 * k];
     let lv = (2 * a2.len()).min(out.len() - 4 * k);
-    let mut of = toom_3_sqr_at(a2, &mut out[4 * k..], rest, leaf);
+    let mut of = toom_3_sqr_step::<TABLE>(a2, &mut out[4 * k..], rest, leaf);
     let (lo, hi) = out.split_at_mut(4 * k);
     let vinf = &hi[..lv];
     // c3 = t2 - 2 vinf.
@@ -3910,18 +3972,54 @@ fn toom_3_sqr_core(x: &[u64], k: usize, out: &mut [u64], scratch: &mut [u64], le
     of + add_at(out, 3 * k, w2)
 }
 
-// x² into out (>= 2n - 1 limbs).
+#[inline(always)]
+fn toom_3_sqr_step<const TABLE: bool>(
+    x: &[u64],
+    out: &mut [u64],
+    scratch: &mut [u64],
+    leaf: usize,
+) -> u64 {
+    if TABLE {
+        toom_3_sqr_sub(x, out, scratch)
+    } else {
+        toom_3_sqr_at(x, out, scratch, leaf)
+    }
+}
+
+// Recursive sub-square dispatch for Toom-3 squaring: reads `mul.sqr_small` directly so small
+// sub-squares pick School, Karatsuba, or Toom-3 in one scan; past the table (`model`), falls back
+// to `mul.toom3_sqr_leaf` without reading the neural network inside recursion.
+fn toom_3_sqr_sub(x: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
+    let n = x.len();
+    if n < TOOM_3_MIN_LEAF {
+        return sqr_buf(x, out);
+    }
+    match crate::tuning::table::pick1(k::mul::sqr_small(), n as u64) {
+        0 => sqr_buf(x, out),
+        1 => karatsuba_sqr_mul(x, out, scratch),
+        2 => toom_3_sqr_core::<true>(x, n.div_ceil(3), out, scratch, 0),
+        _ => {
+            if is_toom_3_sqr(n) {
+                toom_3_sqr_core::<true>(x, n.div_ceil(3), out, scratch, 0)
+            } else {
+                karatsuba_sqr_mul(x, out, scratch)
+            }
+        }
+    }
+}
+
+// x² into out (>= 2n - 1 limbs) at an explicit Toom-3 leaf cutoff.
 fn toom_3_sqr_at(x: &[u64], out: &mut [u64], scratch: &mut [u64], leaf: usize) -> u64 {
     if !is_toom_3_sqr_at(x.len(), leaf) {
         return karatsuba_sqr_mul(x, out, scratch);
     }
-    toom_3_sqr_core(x, x.len().div_ceil(3), out, scratch, leaf)
+    toom_3_sqr_core::<false>(x, x.len().div_ceil(3), out, scratch, leaf)
 }
 
-// Knob-independent upper bound on `toom_3_sqr_at`'s scratch over every valid `leaf >= 5`.
-// Monotone in n (for every valid `karatsuba_sqr` cutoff), so k + 1 dominates k and n - 2k.
+// Knob-independent upper bound on `toom_3_sqr_core`'s scratch over every valid `mul.sqr_small`
+// table, `mul.karatsuba_sqr`, and `leaf >= 5`. Monotone in n, so k + 1 dominates k and n - 2k.
 pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
-    let kara = find_karatsuba_sqr_scratch_sz(n);
+    let kara = karatsuba_sqr_bound(n);
     if n < TOOM_3_MIN_LEAF {
         return kara;
     }
@@ -3931,7 +4029,12 @@ pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
 
 #[cfg(feature = "std")]
 pub fn toom_3_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
-    toom_3_sqr_entry_dyn_at(buf, out, k::mul::toom3_sqr_leaf())
+    let n = buf.len();
+    if n < TOOM_3_MIN_LEAF {
+        return sqr_buf(buf, out);
+    }
+    let need = find_toom_3_sqr_scratch(n);
+    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, DynScratch::acquire().get(need), 0)
 }
 
 #[cfg(feature = "std")]
@@ -3943,7 +4046,17 @@ pub fn toom_3_sqr_entry_dyn_at(buf: &[u64], out: &mut [u64], leaf: usize) -> u64
 
 // toom_3_sqr_entry_dyn on stack scratch: up to 2N limbs.
 pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
-    toom_3_sqr_entry_static_at::<N>(buf, out, k::mul::toom3_sqr_leaf())
+    let n = buf.len();
+    if n < TOOM_3_MIN_LEAF {
+        return sqr_buf(buf, out);
+    }
+    let need = find_toom_3_sqr_scratch(n);
+    if need > StaticScratch::<N, 2>::LEN {
+        return karatsuba_sqr_entry_static::<N>(buf, out);
+    }
+    let mut scratch = StaticScratch::<N, 2>::new();
+    // SAFETY: toom_3_sqr_core writes each scratch limb it reads, as the pooled scratch needs too.
+    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, unsafe { scratch.get(need) }, 0)
 }
 
 #[doc(hidden)]
@@ -4038,19 +4151,18 @@ pub const BNM1_WAYS: [Bnm1Pick; 3] = [Bnm1Pick::SqrFold, Bnm1Pick::CyclicFft, Bn
 
 /// Dynamic cyclic-square pick network's inputs (`bnm1_pick.net`), in groups.
 #[cfg(feature = "std")]
-pub const BNM1_NET_INPUTS: [&str; 8] = [
+pub const BNM1_NET_INPUTS: [&str; 7] = [
     "log2_a",
     "log2_m",
     "fill",
-    "octave_m", // size
-    "fft_can",
-    "ntt_can",      // cyclic
+    "octave_m",     // size
+    "fft_can",      // cyclic
     "gpu_can",      // gpu
     "log2_threads", // pool
 ];
 #[cfg(feature = "std")]
 pub const BNM1_NET_GROUPS: [(&str, usize); 4] =
-    [("size", 4), ("cyclic", 2), ("gpu", 1), ("pool", 1)];
+    [("size", 4), ("cyclic", 1), ("gpu", 1), ("pool", 1)];
 #[cfg(feature = "std")]
 const BNM1_NET_IN: usize = BNM1_NET_INPUTS.len();
 #[cfg(feature = "std")]
@@ -4077,7 +4189,7 @@ impl Bnm1PickKnobs<'static> {
     pub fn read() -> Self {
         let ntt = NttKnobs::read();
         Bnm1PickKnobs {
-            floor: k::mul::bnm1_floor(),
+            floor: k::mul_floors::bnm1_floor(),
             fft_calm: fft_calm_points(),
             ntt_calm: ntt.calm(),
             ntt_threads: ntt.threads,
@@ -4130,7 +4242,6 @@ fn bnm1_net_inputs_for(
         a_len as f32 / m.max(1) as f32,
         octave(m.max(1) as u64),
         fft_can as u8 as f32,
-        ntt_can as u8 as f32,
         gpu_can as u8 as f32,
         log_t,
     ]
@@ -4290,7 +4401,7 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
 
 /// Computes `a² mod (B^m − 1)`, `m = out.len()`, `B = 2^64`, as the canonical residue in
 /// `[0, B^m − 1)`. Requires `a`'s trimmed length to be at most `m`. Dispatches via
-/// `bnm1_pick.net` (past `mul.bnm1_floor`) among `sqr_dyn` + fold, cyclic FFT, and cyclic NTT.
+/// `bnm1_pick.net` (past `mul_floors.bnm1_floor`) among `sqr_dyn` + fold, cyclic FFT, and cyclic NTT.
 #[cfg(feature = "std")]
 pub fn sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
     let a = &a[..buf_len(a)];
@@ -4446,15 +4557,17 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
 
 //END NTT SQUARE
 
-/// `sqr_dyn`'s choice at explicit knobs (invariant 6): `sqr_buf` up to `mul.karatsuba_sqr`,
-/// `mul_pick.net` past it.
+/// `sqr_dyn`'s choice at explicit knobs (invariant 6): `mul.sqr_small` decides small squares
+/// directly (School, Karatsuba, Toom-3) and hands larger sizes (`model`) to `mul_pick.net`.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_sqr_dispatch_at(n: usize, kn: &MulPickKnobs) -> MulDynDispatch {
-    if n <= kn.kara_sqr {
-        MulDynDispatch::School
-    } else {
-        dyn_mul_pick_at(n, n, true, kn, pool_width)
+    match crate::tuning::table::pick1(kn.sqr_small, n as u64) {
+        0 => MulDynDispatch::School,
+        1 if n >= 6 => MulDynDispatch::Karatsuba,
+        2 if n >= TOOM_3_MIN_LEAF => MulDynDispatch::Toom3,
+        3 => dyn_mul_pick_at(n, n, true, kn, pool_width),
+        _ => MulDynDispatch::School,
     }
 }
 
@@ -4482,7 +4595,7 @@ pub fn sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
             sqr_buf(buf, out_core)
         }
         MulDynDispatch::Karatsuba => karatsuba_sqr_entry_dyn(buf, out_core),
-        MulDynDispatch::Toom3 => toom_3_sqr_entry_dyn_at(buf, out_core, kn.toom3_sqr_leaf),
+        MulDynDispatch::Toom3 => toom_3_sqr_entry_dyn(buf, out_core),
         MulDynDispatch::FFT => fft_sqr_entry(buf, out_core),
         MulDynDispatch::NTT => ntt_sqr_entry_dyn(buf, out_core),
     };
@@ -4502,10 +4615,12 @@ pub fn sqr_vec(buf: &[u64]) -> (Vec<u64>, u64) {
 /// `sqr_static`'s choice at explicit knobs (invariant 6, pure `core`).
 #[doc(hidden)]
 pub fn static_sqr_dispatch_at(n: usize, kn: &MulStaticPickKnobs) -> StaticDispatch {
-    if n <= kn.kara_sqr {
-        StaticDispatch::School
-    } else {
-        static_mul_pick_at(n, n, true, kn)
+    match crate::tuning::table::pick1(kn.sqr_small, n as u64) {
+        0 => StaticDispatch::School,
+        1 if n >= 6 => StaticDispatch::Karatsuba,
+        2 if n >= TOOM_3_MIN_LEAF => StaticDispatch::Toom3,
+        3 => static_mul_pick_at(n, n, true, kn),
+        _ => StaticDispatch::School,
     }
 }
 
@@ -4535,7 +4650,7 @@ pub fn sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
             sqr_buf(buf, out_core)
         }
         StaticDispatch::Karatsuba => karatsuba_sqr_entry_static::<N>(buf, out_core),
-        StaticDispatch::Toom3 => toom_3_sqr_entry_static_at::<N>(buf, out_core, kn.toom3_sqr_leaf),
+        StaticDispatch::Toom3 => toom_3_sqr_entry_static::<N>(buf, out_core),
         StaticDispatch::FFT => fft_sqr_entry_static::<N>(buf, out_core),
         StaticDispatch::NTT => ntt_sqr_entry_static::<N>(buf, out_core),
     };
@@ -4730,7 +4845,11 @@ pub fn hi_mul_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if a.is_empty() || b.is_empty() {
         return 0;
     }
-    match hi_alg(a.len() + b.len() - 1, out.len(), k::mul::dyn_partial_mul()) {
+    match hi_alg(
+        a.len() + b.len() - 1,
+        out.len(),
+        k::mul_floors::dyn_partial_mul(),
+    ) {
         HiAlg::Full => mul_dyn(a, b, out),
         HiAlg::School => hi_mul_buf(a, b, out),
         HiAlg::Guarded => hi_mul_guarded_dyn(a, b, out),
@@ -4765,7 +4884,7 @@ pub fn hi_mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u
     match hi_alg(
         a.len() + b.len() - 1,
         out.len(),
-        k::mul::static_partial_mul(),
+        k::mul_floors::static_partial_mul(),
     ) {
         HiAlg::Full => mul_static::<N>(a, b, out),
         HiAlg::School => hi_mul_buf(a, b, out),
@@ -4932,7 +5051,11 @@ pub fn hi_sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
-    match hi_alg(2 * buf.len() - 1, out.len(), k::mul::dyn_partial_sqr()) {
+    match hi_alg(
+        2 * buf.len() - 1,
+        out.len(),
+        k::mul_floors::dyn_partial_sqr(),
+    ) {
         HiAlg::Full => sqr_dyn(buf, out),
         HiAlg::School => hi_sqr_buf(buf, out),
         HiAlg::Guarded => hi_sqr_guarded_dyn(buf, out),
@@ -4959,7 +5082,11 @@ pub fn hi_sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
         out.len() <= N,
         "out is to large for static parameter N: {N}"
     );
-    match hi_alg(2 * buf.len() - 1, out.len(), k::mul::static_partial_sqr()) {
+    match hi_alg(
+        2 * buf.len() - 1,
+        out.len(),
+        k::mul_floors::static_partial_sqr(),
+    ) {
         HiAlg::Full => sqr_static::<N>(buf, out),
         HiAlg::School => hi_sqr_buf(buf, out),
         HiAlg::Guarded => hi_sqr_guarded_static::<N>(buf, out),
@@ -5535,10 +5662,10 @@ impl MidPickKnobs<'static> {
 #[doc(hidden)]
 #[inline]
 pub fn mid_net_pool(s: usize, kn: &MidPickKnobs) -> bool {
-    let coefs = 2usize.saturating_mul(s);
-    4usize.saturating_mul(coefs) >= kn.fft_calm
-        || coefs > kn.ntt_calm
-        || kn.gpu_spec_from.is_some_and(|from| coefs >= from)
+    let ntt_coefs = mid_ntt_len(s);
+    8usize.saturating_mul(s) >= kn.fft_calm
+        || ntt_coefs > kn.ntt_calm
+        || kn.gpu_spec_from.is_some_and(|from| ntt_coefs >= from)
 }
 
 #[cfg(feature = "std")]
@@ -5559,7 +5686,7 @@ pub fn mid_net_inputs(
     use crate::utils::net::{octave, plog2};
     let fft_can = s <= FFT_MID_16BIT_CUTOFF;
     let ls = plog2(s.max(1) as u64);
-    let coefs = 2usize.saturating_mul(s);
+    let coefs = mid_ntt_len(s);
     let (gpu_can, log_t) = if mid_net_pool(s, kn) {
         let thr = threads();
         let gpu = kn
@@ -5615,15 +5742,13 @@ pub fn mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
 }
 
 /// Static (`no_std`) middle-product pick network's inputs (`mid_static_pick.net`), in groups.
-pub const MID_STATIC_NET_INPUTS: [&str; 6] = [
+pub const MID_STATIC_NET_INPUTS: [&str; 4] = [
     "log2_s",
     "octave_s", // size
-    "fft_fits",
-    "ntt_fits", // capacity
     "fft_guaranteed",
     "ratio_n", // shape
 ];
-pub const MID_STATIC_NET_GROUPS: [(&str, usize); 3] = [("size", 2), ("capacity", 2), ("shape", 2)];
+pub const MID_STATIC_NET_GROUPS: [(&str, usize); 2] = [("size", 2), ("shape", 2)];
 pub(crate) const MID_STATIC_NET_IN: usize = MID_STATIC_NET_INPUTS.len();
 pub(crate) const MID_STATIC_NET_HIDDEN: usize = 24;
 pub(crate) const MID_STATIC_NET_OUT: usize = 4;
@@ -5654,28 +5779,16 @@ pub fn mid_static_ways<const N: usize>(s: usize) -> [bool; 3] {
     ]
 }
 
-#[inline(always)]
-fn mid_static_net_inputs_for<const N: usize>(
-    s: usize,
-    fft_fits: bool,
-    ntt_fits: bool,
-) -> [f32; MID_STATIC_NET_IN] {
+#[doc(hidden)]
+#[inline]
+pub fn mid_static_net_inputs<const N: usize>(s: usize) -> [f32; MID_STATIC_NET_IN] {
     use crate::utils::net::{octave, plog2};
     [
         plog2(s.max(1) as u64),
         octave(s.max(1) as u64),
-        fft_fits as u8 as f32,
-        ntt_fits as u8 as f32,
         (s <= FFT_MID_GUARANTEED) as u8 as f32,
         s as f32 / N.max(1) as f32,
     ]
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn mid_static_net_inputs<const N: usize>(s: usize) -> [f32; MID_STATIC_NET_IN] {
-    let [_, fft_fits, ntt_fits] = mid_static_ways::<N>(s);
-    mid_static_net_inputs_for::<N>(s, fft_fits, ntt_fits)
 }
 
 /// `mid_mul_static`'s choice for a short operand of `s` limbs at explicit knobs (pure `core`).
@@ -5688,7 +5801,7 @@ pub fn mid_static_pick_at<const N: usize>(s: usize, kn: &MidStaticPickKnobs) -> 
     if !can[1] && !can[2] {
         return MidPick::School;
     }
-    let x = mid_static_net_inputs_for::<N>(s, can[1], can[2]);
+    let x = mid_static_net_inputs::<N>(s);
     MID_WAYS[crate::utils::net::pick::<
         MID_STATIC_NET_IN,
         MID_STATIC_NET_HIDDEN,
@@ -8272,7 +8385,7 @@ pub(crate) fn ntt_batch_mul_static_at<const N: usize, const I: usize, const O: u
 }
 
 /// Static (`no_std`) batch pick network's inputs (`batch_static_pick.net`), in groups.
-pub const BATCH_STATIC_NET_INPUTS: [&str; 16] = [
+pub const BATCH_STATIC_NET_INPUTS: [&str; 14] = [
     "longest",
     "shortest",
     "mean", // size
@@ -8280,11 +8393,9 @@ pub const BATCH_STATIC_NET_INPUTS: [&str; 16] = [
     "outputs",
     "terms",
     "products", // counts
-    "fft_can",
     "fft_digits",
     "fft_octave",
     "fft_shifted", // fft
-    "ntt_can",
     "ntt_digits",
     "ntt_octave",
     "ntt_shifted", // ntt
@@ -8293,8 +8404,8 @@ pub const BATCH_STATIC_NET_INPUTS: [&str; 16] = [
 pub const BATCH_STATIC_NET_GROUPS: [(&str, usize); 5] = [
     ("size", 3),
     ("counts", 4),
-    ("fft", 4),
-    ("ntt", 4),
+    ("fft", 3),
+    ("ntt", 3),
     ("shift", 1),
 ];
 pub(crate) const BATCH_STATIC_NET_IN: usize = BATCH_STATIC_NET_INPUTS.len();
@@ -8415,22 +8526,12 @@ fn batch_static_net_inputs<const I: usize, const O: usize>(
         ways.products as f32,
     ]);
     if let Some((fft, counts)) = &ways.fft {
-        x[7..11].copy_from_slice(&[
-            1.0,
-            plog2(fft.digits),
-            octave(fft.digits),
-            counts.shifted as f32,
-        ]);
+        x[7..10].copy_from_slice(&[plog2(fft.digits), octave(fft.digits), counts.shifted as f32]);
     }
     if let Some((ntt, counts)) = &ways.ntt {
-        x[11..15].copy_from_slice(&[
-            1.0,
-            plog2(ntt.digits),
-            octave(ntt.digits),
-            counts.shifted as f32,
-        ]);
+        x[10..13].copy_from_slice(&[plog2(ntt.digits), octave(ntt.digits), counts.shifted as f32]);
     }
-    x[15] = plog2((ways.shift / 64) + 1);
+    x[13] = plog2((ways.shift / 64) + 1);
     x
 }
 
@@ -8602,7 +8703,7 @@ pub(crate) fn batch_static_facts_at<const N: usize, const I: usize, const O: usi
 /// ceilings, its floors and its 4-way network.
 #[derive(Debug, Clone, Copy)]
 pub struct BatchKnobs<'a> {
-    /// `mul.dyn_partial_mul` and `mul.dyn_partial_sqr`: a window past it is a guarded product.
+    /// `mul_floors.dyn_partial_mul` and `mul_floors.dyn_partial_sqr`: a window past it is a guarded product.
     pub partial: (usize, usize),
     /// The engines' calm ceilings: `fft_calm_points()` (complex points) and `ntt_calm()`
     /// (coefficients) below which neither engine reaches rayon's pool.
@@ -8663,7 +8764,10 @@ impl BatchCounts {
 impl BatchKnobs<'static> {
     pub fn read() -> Self {
         BatchKnobs {
-            partial: (k::mul::dyn_partial_mul(), k::mul::dyn_partial_sqr()),
+            partial: (
+                k::mul_floors::dyn_partial_mul(),
+                k::mul_floors::dyn_partial_sqr(),
+            ),
             par: (fft_calm_points(), ntt_calm()),
             terms_to: k::batch::terms_to(),
             sparse_to: k::batch::sparse_to(),
@@ -8879,7 +8983,7 @@ fn batch_ways<const I: usize, const O: usize>(
 
 /// The dynamic batch's 4-way pick network's inputs (`batch_pick.net`), in groups.
 #[cfg(feature = "std")]
-pub const BATCH_NET_INPUTS: [&str; 24] = [
+pub const BATCH_NET_INPUTS: [&str; 23] = [
     "longest",
     "shortest",
     "mean", // size
@@ -8893,7 +8997,6 @@ pub const BATCH_NET_INPUTS: [&str; 24] = [
     "fft_digits",
     "fft_octave",
     "fft_shifted", // fft
-    "ntt_can",
     "ntt_digits",
     "ntt_octave",
     "ntt_shifted", // ntt
@@ -8911,7 +9014,7 @@ pub const BATCH_NET_GROUPS: [(&str, usize); 9] = [
     ("counts", 4),
     ("passes", 2),
     ("fft", 4),
-    ("ntt", 4),
+    ("ntt", 3),
     ("apart", 3),
     ("window", 2),
     ("shift", 1),
@@ -8978,18 +9081,13 @@ fn batch_net_inputs<const I: usize, const O: usize>(
         ]);
     }
     if let Some((ntt, counts)) = &ways.ntt {
-        x[13..17].copy_from_slice(&[
-            1.0,
-            plog2(ntt.digits),
-            octave(ntt.digits),
-            counts.shifted as f32,
-        ]);
+        x[13..16].copy_from_slice(&[plog2(ntt.digits), octave(ntt.digits), counts.shifted as f32]);
     }
     if let Some((apart, _, _)) = &ways.apart {
-        x[17..20].copy_from_slice(&[1.0, plog2(apart.digits), octave(apart.digits)]);
+        x[16..19].copy_from_slice(&[1.0, plog2(apart.digits), octave(apart.digits)]);
     }
     let low = floor.iter().copied().max().unwrap_or(0);
-    x[20..23].copy_from_slice(&[
+    x[19..22].copy_from_slice(&[
         (low > 0) as u8 as f32,
         more(low as f64),
         more(ways.shift as f64 / 64.0),

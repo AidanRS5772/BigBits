@@ -13,9 +13,11 @@ use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::keep;
 use crate::tuning::Value;
 use crate::utils::div::{
-    div_net_inputs, div_prepared_dyn, div_rem_prepared_dyn, division_preflight, dyn_div_has_choice, dyn_div_live, dyn_div_ways, DivAlg, DivKnobs,
-    DIV_NET_GROUPS, DIV_NET_INPUTS, DIV_WAYS,
+    div_net_inputs, div_net_pool, div_prepared_dyn, div_rem_prepared_dyn, division_preflight,
+    dyn_div_has_choice, dyn_div_live, dyn_div_ways, DivAlg, DivKnobs, DIV_NET_GROUPS,
+    DIV_NET_INPUTS, DIV_WAYS,
 };
+use crate::utils::net::plog2;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
@@ -49,7 +51,11 @@ fn label((q, d, rem): Shape) -> String {
 // `n` points from `start`: q and d each from 2 limbs to the thorough range's top, every other one
 // with the remainder.
 fn points(start: usize, n: usize) -> Vec<Shape> {
-    scatter(start, n, (2.0, TOP), (2.0, TOP)).into_iter().enumerate().map(|(i, (q, d))| (q.round() as usize, d.round() as usize, i % 2 == 1)).collect()
+    scatter(start, n, (2.0, TOP), (2.0, TOP))
+        .into_iter()
+        .enumerate()
+        .map(|(i, (q, d))| (q.round() as usize, d.round() as usize, i % 2 == 1))
+        .collect()
 }
 
 // A way's probe: the prepared driver forced (the dispatch is in none of them). With the remainder
@@ -57,19 +63,30 @@ fn points(start: usize, n: usize) -> Vec<Shape> {
 // allocation is the division section's (Knuth's loads can alias its stores: docs/div.md).
 fn way((q, d, rem): Shape, alg: DivAlg, pass: usize) -> Probe<'static> {
     let dv = placed_divisor(d, pass);
-    let (n0, mut n, mut quo) = (numerator(q, d, pass), numerator(q, d, pass), pad(q - 1, 7, pass));
+    let (n0, mut n, mut quo) = (
+        numerator(q, d, pass),
+        numerator(q, d, pass),
+        pad(q - 1, 7, pass),
+    );
     Probe::new("div", move || {
         if rem {
             n.copy_from_slice(&n0);
         }
         let r = division_preflight(&n, &dv, &mut quo).expect("a nonempty request");
-        let top = if rem { div_rem_prepared_dyn(&mut n, &dv, &mut quo, r, alg) } else { div_prepared_dyn(&n, &dv, &mut quo, r, alg) };
+        let top = if rem {
+            div_rem_prepared_dyn(&mut n, &dv, &mut quo, r, alg)
+        } else {
+            div_prepared_dyn(&n, &dv, &mut quo, r, alg)
+        };
         black_box(top);
     })
 }
 
 fn way_index(alg: DivAlg) -> usize {
-    DIV_WAYS.iter().position(|&a| a == alg).expect("one of the three")
+    DIV_WAYS
+        .iter()
+        .position(|&a| a == alg)
+        .expect("one of the three")
 }
 
 /// Division's side of a pick network's tune.
@@ -81,12 +98,14 @@ impl Stack for DivStack {
     const TAG: &'static str = "division pick network";
     const DUMP: &'static str = "div";
     const WAYS: &'static [&'static str] = &["ns_knuth", "ns_bz", "ns_nr"];
-    const SIZE: (&'static str, &'static str) = ("quotients and divisors", "the larger of quotient and divisor");
+    const SIZE: (&'static str, &'static str) = (
+        "quotients and divisors",
+        "the larger of quotient and divisor",
+    );
     const SPAN: (f64, f64) = (4.0, TOP);
     const SHAPES: &'static str = "divisions";
     const OUTPUTS: usize = crate::tuning::schema::DIV_NET.2 as usize;
-    // Nothing a division runs under the FFT's limit reads the pool.
-    const THREADS: Option<usize> = None;
+    const THREADS: Option<usize> = Some(DIV_NET_INPUTS.len() - 1);
 
     fn inputs() -> &'static [&'static str] {
         &DIV_NET_INPUTS
@@ -105,15 +124,32 @@ impl Stack for DivStack {
     // collection.
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<Shape>> {
         let (top, kn) = (range(level), DivKnobs::read());
-        let mut seen: HashSet<String> = if unseen { points(0, DRAWN.0).into_iter().map(label).collect() } else { HashSet::new() };
-        let (start, n) = if unseen { (UNSEEN, DRAWN.1) } else { (0, DRAWN.0) };
+        let mut seen: HashSet<String> = if unseen {
+            points(0, DRAWN.0).into_iter().map(label).collect()
+        } else {
+            HashSet::new()
+        };
+        let (start, n) = if unseen {
+            (UNSEEN, DRAWN.1)
+        } else {
+            (0, DRAWN.0)
+        };
         let mut out = Vec::new();
         for at @ (q, d, rem) in points(start, n) {
             if !dyn_div_has_choice(q, d, kn.bz_leaf) || !seen.insert(label(at)) {
                 continue;
             }
             let size = q.max(d) as f64;
-            out.push(Cand { id: at, name: label(at), x: div_net_inputs(q, d, rem, &kn).to_vec(), can: dyn_div_ways(q, d, kn.bz_leaf).to_vec(), size, inside: size <= top, pool: false });
+            let pool = div_net_pool(q, d, &kn);
+            out.push(Cand {
+                id: at,
+                name: label(at),
+                x: div_net_inputs(q, d, rem, &kn, || 1).to_vec(),
+                can: dyn_div_ways(q, d, kn.bz_leaf).to_vec(),
+                size,
+                inside: size <= top,
+                pool,
+            });
         }
         out
     }
@@ -122,15 +158,26 @@ impl Stack for DivStack {
     // the fastest through `time_fit`, a remainder's numerator copy beside them (`entry`, taken
     // off by `own`). `live` is the live dispatch's pick.
     fn time_here(&self, level: Level, shapes: &[(Shape, Vec<bool>)], entry: bool) -> Vec<Run> {
-        let (mut runs, mut keep) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let (mut runs, mut keep) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         for (at, can) in shapes {
             let at = *at;
             let mut ns = [f64::NAN; K];
-            let mut probes: Vec<(usize, Probe)> = (0..K).filter(|&k| can[k]).map(|k| (k, way(at, DIV_WAYS[k], 0))).collect();
+            let mut probes: Vec<(usize, Probe)> = (0..K)
+                .filter(|&k| can[k])
+                .map(|k| (k, way(at, DIV_WAYS[k], 0)))
+                .collect();
             for (k, p) in probes.iter_mut() {
                 ns[*k] = once(p);
             }
-            let least = |ns: &[f64; K]| ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+            let least = |ns: &[f64; K]| {
+                ns.iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .fold(f64::INFINITY, f64::min)
+            };
             let first = least(&ns);
             for (k, p) in probes.iter_mut() {
                 if ns[*k] > HOPELESS * first {
@@ -139,7 +186,12 @@ impl Stack for DivStack {
             }
             let best = least(&ns);
             keep.push([0, 1, 2].map(|k| ns[k] <= HOPELESS * best));
-            runs.push(Run { ns: ns.to_vec(), pass: [ns.to_vec(), ns.to_vec()], entry: 0.0, live: way_index(dyn_div_live(at.0, at.1, at.2)) });
+            runs.push(Run {
+                ns: ns.to_vec(),
+                pass: [ns.to_vec(), ns.to_vec()],
+                entry: 0.0,
+                live: way_index(dyn_div_live(at.0, at.1, at.2)),
+            });
         }
         let copies = |at: &Shape| entry && at.2;
         let timed = time_fit(level, |pass| {
@@ -148,7 +200,11 @@ impl Stack for DivStack {
                 if copies(&at) {
                     probes.push(copy_probe(at.0, at.1, pass));
                 }
-                probes.extend((0..K).filter(|&k| want[k]).map(|k| way(at, DIV_WAYS[k], pass)));
+                probes.extend(
+                    (0..K)
+                        .filter(|&k| want[k])
+                        .map(|k| way(at, DIV_WAYS[k], pass)),
+                );
             }
             probes
         });
@@ -159,7 +215,8 @@ impl Stack for DivStack {
                 i += 1;
             }
             for k in (0..K).filter(|&k| want[k]) {
-                (run.ns[k], run.pass[0][k], run.pass[1][k]) = (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
+                (run.ns[k], run.pass[0][k], run.pass[1][k]) =
+                    (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
                 i += 1;
             }
         }
@@ -177,6 +234,15 @@ impl Stack for DivStack {
     fn own(t: f64, copy: f64) -> f64 {
         less_harness(t, copy)
     }
+
+    // The dispatcher reads the pool's size only where internal products can reach it (div_net_pool).
+    fn threads_input(c: &Cand<Shape>, threads: usize) -> f32 {
+        if c.pool {
+            plog2(threads as u64)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// The section's tune: the network trained at `level`'s range (div's tables, sweeps and BZ's
@@ -184,7 +250,15 @@ impl Stack for DivStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("div_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "div_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("division's pick network: {e}"),
     }
     out

@@ -9,7 +9,8 @@ use crate::tuning::tuner::measure::{dump, verbose, Level, Probe};
 use crate::tuning::tuner::synth::{x_static, Big, Den, Geo, Synth};
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::utils::series::{
-    series_eval_at, small_frame_span, Bbp, Engel, Hyper, Series, SeriesAlg, SeriesNode, Shape, SMALL_KINDS, SMALL_PICKS, SMALL_ROWS,
+    series_eval_at, small_frame_span, Bbp, Engel, Hyper, Series, SeriesAlg, SeriesNode, Shape,
+    SMALL_KINDS, SMALL_PICKS, SMALL_ROWS,
 };
 use std::hint::black_box;
 use std::rc::Rc;
@@ -32,9 +33,17 @@ pub(crate) fn along(lo: f64, hi: f64, y: f64) -> u64 {
 // A probe of the decision for a range: its shape, the network's inputs and its pick (and rect's
 // block length by its own network where it picks rect), the networks read beforehand. What a
 // decision costs does not follow its weights, so the table is measured before a tune trains them.
-pub(crate) fn decide_probe<C: Series + 'static>(node: Rc<<C::Dyn as crate::utils::series::Node>::Ctx>, (a, b): (u64, u64), (len, zeros): (usize, usize)) -> Probe<'static> {
+pub(crate) fn decide_probe<C: Series + 'static>(
+    node: Rc<<C::Dyn as crate::utils::series::Node>::Ctx>,
+    (a, b): (u64, u64),
+    (len, zeros): (usize, usize),
+) -> Probe<'static> {
     let ok = <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros);
-    let (net, len_net, threads) = (crate::tuning::k::series::pick_net(), crate::tuning::k::rect_len::net(), rayon::current_num_threads());
+    let (net, len_net, threads) = (
+        crate::tuning::k::series::pick_net(),
+        crate::tuning::k::rect_len::net(),
+        rayon::current_num_threads(),
+    );
     Probe::new("decide", move || {
         let shape = <C::Dyn as SeriesNode>::shape(black_box(&node), a, b, len, zeros);
         black_box(shape.decide_at(ok, net, len_net, threads));
@@ -63,17 +72,32 @@ pub(crate) fn member_kind(member: usize) -> usize {
 
 // A member's series at `len` limbs and `n` terms, as probes (each algorithm that can sum it,
 // forced, then the decision); None where the member has no series.
-pub(crate) fn member_cell(member: usize, len: usize, n: u64, probes: &mut Vec<Probe<'static>>) -> Option<Plan> {
+pub(crate) fn member_cell(
+    member: usize,
+    len: usize,
+    n: u64,
+    probes: &mut Vec<Probe<'static>>,
+) -> Option<Plan> {
     // Each Hyper width's x in bits.
     const X_BITS: [u64; 8] = [0, 12, 60, 2 * 64 - 8, 7 * 64, 14 * 64, 28 * 64, 48 * 64];
-    let (rc, qc, width) = (member % 2, member / 2 % MEMBER_Q.len(), member / 2 / MEMBER_Q.len());
+    let (rc, qc, width) = (
+        member % 2,
+        member / 2 % MEMBER_Q.len(),
+        member / 2 / MEMBER_Q.len(),
+    );
     if width >= MEMBER_KIND.len() || (width < 2 && rc == 1) {
         return None;
     }
     let class = MEMBER_KIND[width];
     // The shift's inputs, by the member's own rule: the frame's bits over the terms after the first.
     let (bits, after) = (64 * len as u64, n.max(2) - 1);
-    fn cell<C: Series + 'static>(ctx: C, class: usize, len: usize, n: u64, probes: &mut Vec<Probe<'static>>) -> Option<Plan> {
+    fn cell<C: Series + 'static>(
+        ctx: C,
+        class: usize,
+        len: usize,
+        n: u64,
+        probes: &mut Vec<Probe<'static>>,
+    ) -> Option<Plan> {
         let (zeros, a) = (ctx.zeros(), ctx.start());
         let node = Rc::new(ctx.dyn_ctx());
         // Not filed under the member's kind: it would be timed for the wrong row.
@@ -90,14 +114,31 @@ pub(crate) fn member_cell(member: usize, len: usize, n: u64, probes: &mut Vec<Pr
             picks.push(i as u32);
             let (node, mut out) = (node.clone(), vec![0u64; len]);
             probes.push(Probe::new("cell", move || {
-                black_box(series_eval_at::<C::Dyn>(&node, a, a + n, zeros, &mut out, alg));
+                black_box(series_eval_at::<C::Dyn>(
+                    &node,
+                    a,
+                    a + n,
+                    zeros,
+                    &mut out,
+                    alg,
+                ));
             }));
         }
         // For the dump: the series' numbers and its two ratios.
         let shape = <C::Dyn as SeriesNode>::shape(&node, a, a + n, len, zeros);
-        let note: Vec<f64> = shape.dials().into_iter().chain([shape.rho(), shape.beta()]).collect();
+        let note: Vec<f64> = shape
+            .dials()
+            .into_iter()
+            .chain([shape.rho(), shape.beta()])
+            .collect();
         probes.push(decide_probe::<C>(node, (a, a + n), (len, zeros)));
-        Some(Plan { harness: false, picks, decide: true, least: 1.0, note })
+        Some(Plan {
+            harness: false,
+            picks,
+            decide: true,
+            least: 1.0,
+            note,
+        })
     }
     // The cell of the context `$ctx` makes of the member `$S` with q of the member's bits.
     macro_rules! by_q {
@@ -119,11 +160,17 @@ pub(crate) fn member_cell(member: usize, len: usize, n: u64, probes: &mut Vec<Pr
         (1, _) => by_q!(Den, |S| Engel::<S>::new(S::decay(bits, after))),
         (width, rc) => {
             let xb = X_BITS[width - 2];
-            let x: &'static [u64] = if xb == 0 { &[1] } else { x_static(xb, 31 * xb + len as u64) };
-            if rc == 1 {
-                by_q!(Geo, |S| Hyper::<S>::new(x, xb + S::decay(bits, after)).ok()?)
+            let x: &'static [u64] = if xb == 0 {
+                &[1]
             } else {
-                by_q!(Den, |S| Hyper::<S>::new(x, xb + S::decay(bits, after)).ok()?)
+                x_static(xb, 31 * xb + len as u64)
+            };
+            if rc == 1 {
+                by_q!(Geo, |S| Hyper::<S>::new(x, xb + S::decay(bits, after))
+                    .ok()?)
+            } else {
+                by_q!(Den, |S| Hyper::<S>::new(x, xb + S::decay(bits, after))
+                    .ok()?)
             }
         }
     }
@@ -138,7 +185,12 @@ impl Spec for SmallSpec {
         if self.bucket >= SMALL_ROWS || self.open.is_empty() {
             return None;
         }
-        Some(self.open.iter().map(|&kind| ((kind * SMALL_ROWS + self.bucket) as u32, self.terms.clone())).collect())
+        Some(
+            self.open
+                .iter()
+                .map(|&kind| ((kind * SMALL_ROWS + self.bucket) as u32, self.terms.clone()))
+                .collect(),
+        )
     }
 
     fn probes(&self, key: u32, size: u32, _: usize, probes: &mut Vec<Probe<'static>>) -> Vec<Plan> {
@@ -147,15 +199,27 @@ impl Spec for SmallSpec {
         let frame = small_frame_span(bucket).0;
         // A grid step is timed at its last term count (binary splitting steps up where its Q passes
         // a limb); the rule is read at its first, that fraction of the terms timed.
-        let i = self.terms.iter().position(|&t| t == size).expect("a size of the grid");
+        let i = self
+            .terms
+            .iter()
+            .position(|&t| t == size)
+            .expect("a size of the grid");
         let count = self.terms.get(i + 1).map_or(size, |&next| next - 1) as u64;
         let least = size as f64 / count as f64;
-        (0..MEMBERS).filter(|&m| member_kind(m) == kind).filter_map(|m| member_cell(m, frame, count, probes)).map(|p| Plan { least, ..p }).collect()
+        (0..MEMBERS)
+            .filter(|&m| member_kind(m) == kind)
+            .filter_map(|m| member_cell(m, frame, count, probes))
+            .map(|p| Plan { least, ..p })
+            .collect()
     }
 
     fn settled(&mut self, rows: Vec<Row>) {
         let equations = self.equations();
-        self.open.retain(|&kind| !rows.iter().any(|r| r.key as usize / SMALL_ROWS == kind && r.all_equations(equations)));
+        self.open.retain(|&kind| {
+            !rows
+                .iter()
+                .any(|r| r.key as usize / SMALL_ROWS == kind && r.all_equations(equations))
+        });
         self.rows.extend(rows);
         self.bucket += 1;
     }
@@ -165,18 +229,27 @@ impl Spec for SmallSpec {
 /// by thirds of an octave, the kind's members each summed by every algorithm that can, with the
 /// decision beside them (`tables::measure`).
 pub fn small_table(level: Level) -> (Vec<u32>, String) {
-    let mut spec = SmallSpec { terms: tables::octave_steps(1, 1 << 15, 3.0), bucket: 0, open: (0..SMALL_KINDS).collect(), rows: Vec::new() };
+    let mut spec = SmallSpec {
+        terms: tables::octave_steps(1, 1 << 15, 3.0),
+        bucket: 0,
+        open: (0..SMALL_KINDS).collect(),
+        rows: Vec::new(),
+    };
     let eps = level.eps().max(0.03);
     // Timed at the level below: tens of thousands of probes.
     let tally = tables::measure(level.lighter(), &mut spec, eps);
     spec.rows.sort_by_key(|r| r.key);
     if verbose() {
         // Every series at every index: a layout can be scored on these without timing again.
-        let mut tsv = vec![format!("kind\tbucket\tstep\tleast\t{}\trho\tbeta\thorner\trect\tbin_split\tdecide", Shape::DIALS.join("\t"))];
+        let mut tsv = vec![format!(
+            "kind\tbucket\tstep\tleast\t{}\trho\tbeta\thorner\trect\tbin_split\tdecide",
+            Shape::DIALS.join("\t")
+        )];
         for r in &spec.rows {
             for c in &r.cells {
                 for m in &c.of {
-                    let of = |pick: u32| m.ns.iter().find(|x| x.0 == pick).map_or(f64::NAN, |x| x.1);
+                    let of =
+                        |pick: u32| m.ns.iter().find(|x| x.0 == pick).map_or(f64::NAN, |x| x.1);
                     let note: Vec<String> = m.note.iter().map(|v| format!("{v}")).collect();
                     tsv.push(format!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",

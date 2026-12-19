@@ -88,33 +88,31 @@ Static division has no carry.
 
 1. Knuth, reading nothing, where nothing else can run. NR needs `nr_split`'s room (q ≥ 8); BZ
    needs a divisor past `div.bz`; Knuth always can (`dyn_div_can`, `dyn_div_ways`).
-2. The measured tables `div.dyn_small` and `div.dyn_rem_small` (rows by the divisor's limbs, change
-   points over the quotient's; a cell is Knuth, BZ, NR or "the network"; `dyn_div_small`), where
-   the network's decision would be past 5% of the call. A pick that can't take the shape is handed
-   on. On the M1 they hold only Knuth cells, with rows at divisors to 38 limbs (quotient only) and
-   108 (with remainder): measured when the decision past them was the equations'. Measured
-   against the network's decision (thorough, 2026-12-02; in the preset since, with
-   `[div_pick]`) they reach divisors of 558 and 664 limbs (91 and 81 change points), and
-   `div_dyn` still reads past 5% at 12 indices they hand on (q 8 and 9, 9.4%).
+2. The measured tables `div_small.dyn_small` and `div_small.dyn_rem_small` (section `div_small`,
+   `after: &["div", "bz_top_pick", "div_pick"]`; rows by the divisor's limbs, change points over
+   the quotient's; a cell is Knuth, BZ, NR or "the network"; `dyn_div_small`), where the network's
+   decision would be past 5% of the call. A pick that can't take the shape is handed on. For
+   quotient-only `dyn_small`, `SmallSpec::min_end() = 8` prevents premature row termination before
+   NR activates at `q = 8`, reaching 0 dispatch-rule breaches on both tables (2026-12-18).
 3. **The network** `div_pick.net` (its own section, `div_pick`, since 2026-12-01): the greatest
    logit among the algorithms that can take the shape (`dyn_div_pick_at`, `utils::net::pick`), so
    any weights are correct. One network for both entries, the remainder an input.
 
-**The network's inputs** (`DIV_NET_INPUTS`, 12 in six groups; the thorough analysis of
-2026-12-02 found none but the remainder worth more than the seeds' spread alone, and four groups
-together worth 154%: pruning is the user's word): q, d and the numerator as `plog2`; log q − log d; the remainder; BZ's shape
-(whole 2/1 blocks, the top block's share of d, the levels from d to the leaf); NR's shape (its
-reciprocal's precision h + 2 against `mul.mid_floor` and `mul.dyn_partial_mul`, where its middle and
-high products leave schoolbook); where q and d sit in their octaves. No thread count: a
-division's products are the FFT's up to the transform limits, and nothing under them reads the
-pool. Its tune, its range by level and its default are in `nn_dispatch.md`, "Division".
+**The network's inputs** (`DIV_NET_INPUTS`, 13 in seven groups): q, d and the numerator as `plog2`;
+log q − log d; the remainder; BZ's shape (whole 2/1 blocks, the top block's share of d, the levels
+from d to the leaf); NR's shape (its reciprocal's precision h + 2 against `mul.mid_floor` and
+`mul_floors.dyn_partial_mul`, where its middle and high products leave schoolbook); where q and d
+sit in their octaves; and pool-gated `log2_threads` (added 2026-12-18, `derive: 2`, querying
+`pool_width()` only when `div_net_pool(q, d, kn)` holds so small divisions never start rayon). Its
+tune, its range by level and its default are in `nn_dispatch.md`, "Division".
 
-**BZ's top block** uses its own neural network (`bz_top_pick.net`, 8-24-2: Knuth vs Padded,
-section `bz_top_pick`, replacing `DivEq` on 2026-12-15; `div` v11). Dynamic BZ runs a top block
-of `(q - 1) % d + 1` quotient limbs padded when `dyn_bz_top_padded` picks Padded (the tune-only
-`BZ_TOP_FORCE` overrides it for forced timings during `cargo tune bz-top --net`). The 8 inputs are
-`plog2(d)`, `plog2(top)`, `plog2(q)`, `top / d`, `plog2(bz_leaf)`, `bz_levels`, `octave(d)`, and
-`octave(top)`. `DivEq`, `div.knuth_ns_*`, and `div.bz_ns_*` are purged.
+**BZ's top block** uses its own neural network (`bz_top_pick.net`, 6-24-2: Knuth vs Padded,
+section `bz_top_pick`, `derive: 2`, replacing `DivEq` on 2026-12-15; `div` v12). Dynamic BZ runs a
+top block of `(q - 1) % d + 1` quotient limbs padded when `dyn_bz_top_padded` picks Padded (the
+tune-only `BZ_TOP_FORCE` overrides it for forced timings during `cargo tune bz-top --net`). The 6
+inputs are `log2_d`, `log2_top`, `fill` (`top / d`), `depth`, `octave_d`, and `log2_threads`
+(`log2_bz_leaf` and `fft_can` were pruned on 2026-12-18). `DivEq`, `div.knuth_ns_*`, and
+`div.bz_ns_*` are purged.
 - **NR's equations** (`div.nr_ns_*`, `div.nr_rem_ns_*`, 12 knobs, `DivEq::nr_parts`: NR's
   products priced by tier), the second fit after the tables and `dyn_div_best` were purged on
   2026-12-01: nothing reads them once the network picks (the series' finalize had stopped

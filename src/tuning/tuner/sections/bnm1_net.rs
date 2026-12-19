@@ -1,5 +1,5 @@
 //! Dynamic cyclic-square (mod B^m - 1) pick network (`bnm1_pick.net`): 3-way dispatch among
-//! full `sqr_dyn` + fold, cyclic FFT, and cyclic NTT from `mul.bnm1_floor`.
+//! full `sqr_dyn` + fold, cyclic FFT, and cyclic NTT from `mul_floors.bnm1_floor`.
 
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
 use crate::tuning::tuner::design::{scatter, UNSEEN};
@@ -36,7 +36,11 @@ fn way_index(p: Bnm1Pick) -> usize {
 fn way((a_len, m): (usize, usize), k: usize, pass: usize) -> Probe<'static> {
     let a = pad(a_len, a_len as u64 * 29 + m as u64, pass);
     let mut o = pad(m, 31, pass);
-    let mut sq = if k == 0 { pad(2 * a_len, 41, pass) } else { pad(1, 41, pass) };
+    let mut sq = if k == 0 {
+        pad(2 * a_len, 41, pass)
+    } else {
+        pad(1, 41, pass)
+    };
     Probe::new("bnm1", move || {
         match k {
             0 => {
@@ -75,7 +79,10 @@ impl Stack for Bnm1Stack {
 
     fn reach(level: Level) -> (String, f64) {
         let top = range(level);
-        (format!("moduli m from mul.bnm1_floor to {top} limbs"), top)
+        (
+            format!("moduli m from mul_floors.bnm1_floor to {top} limbs"),
+            top,
+        )
     }
 
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<(usize, usize)>> {
@@ -122,17 +129,32 @@ impl Stack for Bnm1Stack {
         out
     }
 
-    fn time_here(&self, level: Level, shapes: &[((usize, usize), Vec<bool>)], _entry: bool) -> Vec<Run> {
+    fn time_here(
+        &self,
+        level: Level,
+        shapes: &[((usize, usize), Vec<bool>)],
+        _entry: bool,
+    ) -> Vec<Run> {
         let kn = Bnm1PickKnobs::read();
-        let (mut runs, mut keep_w) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let (mut runs, mut keep_w) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         for &(at @ (a_len, m), ref can) in shapes {
             let mut ns = [f64::NAN; K];
-            let mut probes: Vec<(usize, Probe)> =
-                (0..K).filter(|&k| can[k]).map(|k| (k, way(at, k, 0))).collect();
+            let mut probes: Vec<(usize, Probe)> = (0..K)
+                .filter(|&k| can[k])
+                .map(|k| (k, way(at, k, 0)))
+                .collect();
             for (k, p) in probes.iter_mut() {
                 ns[*k] = once(p);
             }
-            let least = |ns: &[f64; K]| ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+            let least = |ns: &[f64; K]| {
+                ns.iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .fold(f64::INFINITY, f64::min)
+            };
             let first = least(&ns);
             for (k, p) in probes.iter_mut() {
                 if ns[*k] > HOPELESS * first {
@@ -181,12 +203,31 @@ impl Stack for Bnm1Stack {
             0.0
         }
     }
+
+    fn adjust_inputs(c: &Cand<(usize, usize)>, x: &mut [f32], threads: usize) {
+        if let Some(at) = Self::THREADS {
+            x[at] = Self::threads_input(c, threads);
+        }
+        if let Some(g) = Self::inputs().iter().position(|&n| n == "gpu_can") {
+            if !c.pool || threads != crate::utils::NttKnobs::read().threads {
+                x[g] = 0.0;
+            }
+        }
+    }
 }
 
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("bnm1_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "bnm1_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("bnm1_pick network: {e}"),
     }
     out

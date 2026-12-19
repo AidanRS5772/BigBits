@@ -2385,7 +2385,7 @@ fn test_hi_mul_buf_accuracy_small() {
 
 #[test]
 fn test_hi_mul_buf_accuracy_at_cutoff() {
-    let out_len = k::mul::dyn_partial_mul();
+    let out_len = k::mul_floors::dyn_partial_mul();
     for seed in 0u64..10 {
         let a_len = out_len + 3;
         let b_len = out_len + 2;
@@ -2433,8 +2433,8 @@ fn test_hi_mul_dyn_exact_fit() {
 
 #[test]
 fn test_hi_mul_dyn_below_cutoff() {
-    // out.len() <= mul.dyn_partial_mul → hi_mul_buf path
-    let out_len = k::mul::dyn_partial_mul();
+    // out.len() <= mul_floors.dyn_partial_mul → hi_mul_buf path
+    let out_len = k::mul_floors::dyn_partial_mul();
     for seed in 0u64..10 {
         let a_len = out_len + 5;
         let b_len = out_len + 3;
@@ -2459,10 +2459,10 @@ fn test_hi_mul_dyn_below_cutoff() {
 
 #[test]
 fn test_hi_mul_dyn_above_cutoff() {
-    // out.len() > mul.dyn_partial_mul → truncation path
+    // out.len() > mul_floors.dyn_partial_mul → truncation path
     // hi_mul_dyn truncates inputs to out_len before multiplying. The only
     // omitted effect should be carry into the lowest returned limbs.
-    let out_len = k::mul::dyn_partial_mul() + 10;
+    let out_len = k::mul_floors::dyn_partial_mul() + 10;
     for seed in 0u64..10 {
         let a_len = out_len + 20;
         let b_len = out_len + 15;
@@ -2555,7 +2555,7 @@ fn test_hi_sqr_buf_accuracy_small() {
 
 #[test]
 fn test_hi_sqr_buf_accuracy_at_cutoff() {
-    let out_len = k::mul::dyn_partial_sqr();
+    let out_len = k::mul_floors::dyn_partial_sqr();
     for seed in 0u64..10 {
         let n = out_len + 3;
         let a = rand_nonzero_vec(n, seed + 6900);
@@ -2594,12 +2594,12 @@ fn test_hi_sqr_dyn_exact_when_out_is_larger_than_full_product() {
 #[test]
 fn test_hi_sqr_dyn_below_and_above_cutoff() {
     for seed in 0u64..10 {
-        let n = k::mul::dyn_partial_sqr() + 20 + seed as usize;
+        let n = k::mul_floors::dyn_partial_sqr() + 20 + seed as usize;
         let a = rand_nonzero_vec(n, seed + 7100);
 
-        let mut below_dyn = vec![0u64; k::mul::dyn_partial_sqr()];
+        let mut below_dyn = vec![0u64; k::mul_floors::dyn_partial_sqr()];
         let c_below_dyn = hi_sqr_dyn(&a, &mut below_dyn);
-        let mut below_buf = vec![0u64; k::mul::dyn_partial_sqr()];
+        let mut below_buf = vec![0u64; k::mul_floors::dyn_partial_sqr()];
         let c_below_buf = hi_sqr_buf(&a, &mut below_buf);
         assert_eq_result(
             &below_dyn,
@@ -2609,7 +2609,7 @@ fn test_hi_sqr_dyn_below_and_above_cutoff() {
             &format!("hi_sqr_dyn below cutoff seed={seed}"),
         );
 
-        let out_len = k::mul::dyn_partial_sqr() + 10;
+        let out_len = k::mul_floors::dyn_partial_sqr() + 10;
         let mut above = vec![0u64; out_len];
         let _c = hi_sqr_dyn(&a, &mut above);
         let ref_top = hi_sqr_ref(&a, out_len);
@@ -4372,8 +4372,8 @@ fn test_toom_3_sqr_equals_toom_3_mul() {
 #[test]
 fn test_hi_mul_static_split_matches_dyn() {
     const N: usize = 1 + max_usize(
-        resolved::mul::DYN_PARTIAL_MUL,
-        resolved::mul::STATIC_PARTIAL_MUL,
+        resolved::mul_floors::DYN_PARTIAL_MUL,
+        resolved::mul_floors::STATIC_PARTIAL_MUL,
     );
     for seed in 0u64..5 {
         let a = rand_nonzero_vec(N, seed + 9_700);
@@ -4405,8 +4405,8 @@ fn test_hi_mul_static_split_matches_dyn() {
 #[test]
 fn test_hi_sqr_static_split_matches_dyn() {
     const N: usize = 1 + max_usize(
-        resolved::mul::DYN_PARTIAL_SQR,
-        resolved::mul::STATIC_PARTIAL_SQR,
+        resolved::mul_floors::DYN_PARTIAL_SQR,
+        resolved::mul_floors::STATIC_PARTIAL_SQR,
     );
     for seed in 0u64..5 {
         let a = rand_nonzero_vec(N, seed + 9_900);
@@ -4454,9 +4454,25 @@ fn test_find_scratch_sizes() {
     assert!(recurse_sz > 0, "recurse scratch should be > 0");
 
     // find_karatsuba_sqr_scratch_sz
-    assert_eq!(find_karatsuba_sqr_scratch_sz(k::mul::karatsuba_sqr()), 0);
-    let sqr_scratch = find_karatsuba_sqr_scratch_sz(k::mul::karatsuba_sqr() + 1);
-    assert!(sqr_scratch > 0, "sqr scratch should be > 0 above cutoff");
+    assert_eq!(find_karatsuba_sqr_scratch_sz(5), 0);
+    let mut saw_zero = false;
+    let mut saw_pos = false;
+    for n in 6..=400 {
+        let got = find_karatsuba_sqr_scratch_sz(n);
+        let expect_zero = match crate::tuning::table::pick1(k::mul::sqr_small(), n as u64) {
+            0 => true,
+            3 => n <= k::mul::karatsuba_sqr(),
+            _ => false,
+        };
+        if expect_zero {
+            assert_eq!(got, 0, "sqr scratch should be 0 when schoolbook at n={n}");
+            saw_zero = true;
+        } else {
+            assert!(got > 0, "sqr scratch should be > 0 when recursive at n={n}");
+            saw_pos = true;
+        }
+    }
+    assert!(saw_zero && saw_pos);
 }
 
 #[test]
@@ -4548,15 +4564,32 @@ fn test_mul_stack_pick_networks() {
     assert_eq!(x[3], 150.0 / 200.0);
     assert_eq!(x[4], 0.0);
     assert_eq!(x[5], 1.0);
-    assert_eq!(x[7], 0.0);
-    assert_eq!(x[8], octave(200));
-    assert_eq!(x[9], octave(350));
-    assert_eq!(x[11], 0.0);
+    assert_eq!(x[6], 0.0);
+    assert_eq!(x[7], octave(200));
+    assert_eq!(x[8], octave(350));
+    assert_eq!(x[9..13], [0.0; 4]);
+    assert_eq!(x[14], 0.0);
 
     // Forced 5-way preferences (School=0, Kara=1, Toom3=2, FFT=3, NTT=4).
-    let prefer_toom = bias_net(12, 32, 8, &[0.0, 1.0, 5.0, 2.0, 1.5]);
-    let prefer_fft = bias_net(12, 32, 8, &[0.0, 1.0, 2.0, 5.0, 3.0]);
-    let prefer_ntt = bias_net(12, 32, 8, &[0.0, 1.0, 2.0, 3.0, 5.0]);
+    let (mi, mh, mo) = crate::tuning::schema::MUL_NET;
+    let prefer_toom = bias_net(
+        mi as usize,
+        mh as usize,
+        mo as usize,
+        &[0.0, 1.0, 5.0, 2.0, 1.5],
+    );
+    let prefer_fft = bias_net(
+        mi as usize,
+        mh as usize,
+        mo as usize,
+        &[0.0, 1.0, 2.0, 5.0, 3.0],
+    );
+    let prefer_ntt = bias_net(
+        mi as usize,
+        mh as usize,
+        mo as usize,
+        &[0.0, 1.0, 2.0, 3.0, 5.0],
+    );
     assert_eq!(
         dyn_dispatch_at(
             240,
@@ -4608,20 +4641,59 @@ fn test_mul_stack_pick_networks() {
         ),
         MulDynDispatch::NTT
     );
-    // Bootstrap defaults: Kara -> Toom3 -> FFT -> NTT, and thin lopsided stays Kara.
-    assert_eq!(dyn_dispatch(80, 80), MulDynDispatch::Karatsuba);
-    assert_eq!(dyn_dispatch(240, 240), MulDynDispatch::Toom3);
-    assert_eq!(dyn_dispatch(1000, 1000), MulDynDispatch::FFT);
+    // Bootstrap defaults (independent of any local preset): Kara -> Toom3 -> FFT -> NTT,
+    // and thin lopsided stays Kara.
+    let default_net = |path: &str| match crate::tuning::knob(path).unwrap().default {
+        crate::tuning::schema_types::DefaultValue::Net(w) => w,
+        _ => panic!("{path} is not a net"),
+    };
+    static BOOT_KARA_T: [u32; 6] = [3, 3, 0, 64, 64, 1];
+    static BOOT_KARA_R: [u32; 65] = {
+        let mut r = [u32::MAX; 65];
+        let mut i = 3;
+        while i < 64 {
+            r[i] = 0;
+            i += 1;
+        }
+        r[64] = 1;
+        r
+    };
+    static BOOT_KARA: crate::tuning::table::Table2 = crate::tuning::table::Table2 {
+        t: &BOOT_KARA_T,
+        rows: &BOOT_KARA_R,
+    };
+    static BOOT_SQR_SMALL: [u32; 4] = [1, 0, 65, 3];
+    let boot_dyn = MulPickKnobs {
+        kara: &BOOT_KARA,
+        sqr_small: &BOOT_SQR_SMALL,
+        toom3_leaf: 24,
+        toom3_sqr_leaf: 24,
+        net: default_net("mul_pick.net"),
+        ..kn
+    };
+    assert_eq!(
+        dyn_dispatch_at(80, 80, &boot_dyn),
+        MulDynDispatch::Karatsuba
+    );
+    assert_eq!(dyn_dispatch_at(240, 240, &boot_dyn), MulDynDispatch::Toom3);
+    assert_eq!(dyn_dispatch_at(1000, 1000, &boot_dyn), MulDynDispatch::FFT);
+    assert_eq!(
+        dyn_dispatch_at(past_fft, past_fft, &boot_dyn),
+        MulDynDispatch::NTT
+    );
     assert_eq!(dyn_dispatch(past_fft, past_fft), MulDynDispatch::NTT);
-    assert_eq!(dyn_dispatch(300_000, 64), MulDynDispatch::Karatsuba);
-    assert_eq!(dyn_sqr_dispatch(40), MulDynDispatch::School);
-    assert_eq!(dyn_sqr_dispatch(240), MulDynDispatch::Toom3);
-    assert_eq!(dyn_sqr_dispatch(1000), MulDynDispatch::FFT);
+    assert_eq!(
+        dyn_dispatch_at(300_000, 64, &boot_dyn),
+        MulDynDispatch::Karatsuba
+    );
+    assert_eq!(dyn_sqr_dispatch_at(20, &boot_dyn), MulDynDispatch::School);
+    assert_eq!(dyn_sqr_dispatch_at(240, &boot_dyn), MulDynDispatch::Toom3);
+    assert_eq!(dyn_sqr_dispatch_at(1000, &boot_dyn), MulDynDispatch::FFT);
     // GPU boost in bootstrap net selects NTT when gpu_from triggers.
     let gpu_kn = MulPickKnobs {
         gpu_from: Some(4096),
         ntt_threads: 4,
-        ..kn
+        ..boot_dyn
     };
     assert_eq!(
         dyn_mul_pick_at(5000, 5000, false, &gpu_kn, || 4),
@@ -4629,14 +4701,47 @@ fn test_mul_stack_pick_networks() {
     );
 
     // 2. Static mul_static_pick (pure core): Kara -> Toom3 -> FFT -> NTT.
-    assert_eq!(static_dispatch(80, 80), StaticDispatch::Karatsuba);
-    assert_eq!(static_dispatch(240, 240), StaticDispatch::Toom3);
-    assert_eq!(static_dispatch(1000, 1000), StaticDispatch::FFT);
+    let boot_static = MulStaticPickKnobs {
+        kara: &BOOT_KARA,
+        sqr_small: &BOOT_SQR_SMALL,
+        toom3_leaf: 24,
+        toom3_sqr_leaf: 24,
+        net: default_net("mul_static_pick.net"),
+        ..MulStaticPickKnobs::read()
+    };
+    assert_eq!(
+        static_dispatch_at(80, 80, &boot_static),
+        StaticDispatch::Karatsuba
+    );
+    assert_eq!(
+        static_dispatch_at(240, 240, &boot_static),
+        StaticDispatch::Toom3
+    );
+    assert_eq!(
+        static_dispatch_at(1000, 1000, &boot_static),
+        StaticDispatch::FFT
+    );
+    assert_eq!(
+        static_dispatch_at(past_fft, past_fft, &boot_static),
+        StaticDispatch::NTT
+    );
     assert_eq!(static_dispatch(past_fft, past_fft), StaticDispatch::NTT);
-    assert_eq!(static_dispatch(300_000, 64), StaticDispatch::Karatsuba);
-    assert_eq!(static_sqr_dispatch(40), StaticDispatch::School);
-    assert_eq!(static_sqr_dispatch(240), StaticDispatch::Toom3);
-    assert_eq!(static_sqr_dispatch(1000), StaticDispatch::FFT);
+    assert_eq!(
+        static_dispatch_at(300_000, 64, &boot_static),
+        StaticDispatch::Karatsuba
+    );
+    assert_eq!(
+        static_sqr_dispatch_at(20, &boot_static),
+        StaticDispatch::School
+    );
+    assert_eq!(
+        static_sqr_dispatch_at(240, &boot_static),
+        StaticDispatch::Toom3
+    );
+    assert_eq!(
+        static_sqr_dispatch_at(1000, &boot_static),
+        StaticDispatch::FFT
+    );
 
     // 3. Dynamic & static mid_pick: floor, School, FFT, NTT.
     assert_eq!(dyn_mid_dispatch(40), MidPick::School);
@@ -4644,7 +4749,8 @@ fn test_mul_stack_pick_networks() {
     assert_eq!(dyn_mid_dispatch(FFT_MID_16BIT_CUTOFF + 1), MidPick::Ntt);
     assert_eq!(static_mid_dispatch::<2048>(40), MidPick::School);
     assert_eq!(static_mid_dispatch::<2048>(200), MidPick::Fft);
-    let mid_pref_ntt = bias_net(6, 24, 4, &[0.0, 1.0, 5.0]);
+    let (msi, msh, mso) = crate::tuning::schema::MID_STATIC_NET;
+    let mid_pref_ntt = bias_net(msi as usize, msh as usize, mso as usize, &[0.0, 1.0, 5.0]);
     assert_eq!(
         mid_static_pick_at::<2048>(
             200,
@@ -4657,8 +4763,24 @@ fn test_mul_stack_pick_networks() {
     );
 
     // 4. Dynamic bnm1_pick: floor, SqrFold, CyclicFft, CyclicNtt.
-    assert_eq!(bnm1_pick(60, bnm1_size(60)), Bnm1Pick::SqrFold);
-    assert_eq!(bnm1_pick(1000, bnm1_size(1000)), Bnm1Pick::CyclicFft);
+    let below_bnm1 = k::mul_floors::bnm1_floor().saturating_sub(1).max(1);
+    assert_eq!(
+        bnm1_pick(below_bnm1, bnm1_size(below_bnm1)),
+        Bnm1Pick::SqrFold
+    );
+    assert_eq!(
+        bnm1_pick_at(
+            1000,
+            bnm1_size(1000),
+            &Bnm1PickKnobs {
+                floor: 64,
+                net: default_net("bnm1_pick.net"),
+                ..Bnm1PickKnobs::read()
+            },
+            || 1
+        ),
+        Bnm1Pick::CyclicFft
+    );
     let past_bnm1 = bnm1_size(FFT_BNM1_16BIT_CUTOFF + 1);
     assert_eq!(
         bnm1_pick(FFT_BNM1_16BIT_CUTOFF, past_bnm1),
@@ -4690,8 +4812,8 @@ fn mid_values_agree(a: &[u64], ac: (u64, u64), b: &[u64], bc: (u64, u64)) -> boo
 // `fft_reroutes()`) and produce exact results on both random and worst-case operands.
 #[test]
 fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
-    use crate::utils::utils::fold_mod_bnm1;
     use super::verify::{verify_mul, verify_sqr};
+    use crate::utils::utils::fold_mod_bnm1;
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xf1f1);
 
@@ -4778,8 +4900,8 @@ fn test_fft_unproven_and_past_limit_reroute_to_ntt_exact() {
 #[test]
 fn test_dyn_dispatch_exact_around_fft_limits() {
     use super::fft_worst_operand as worst;
-    use crate::utils::utils::fold_mod_bnm1;
     use super::verify::{verify_mul, verify_sqr};
+    use crate::utils::utils::fold_mod_bnm1;
     use rand::{Rng, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xd15b);
     let operand = |kind: usize, len: usize, rng: &mut rand::rngs::StdRng| match kind {
@@ -5140,8 +5262,14 @@ fn test_hi_mul_guard_terms_match_exact_window() {
         // Past every partial cutoff, so all four entries take their guarded window.
         let k =
             1 + max_usize(
-                max_usize(k::mul::dyn_partial_mul(), k::mul::static_partial_mul()),
-                max_usize(k::mul::dyn_partial_sqr(), k::mul::static_partial_sqr()),
+                max_usize(
+                    k::mul_floors::dyn_partial_mul(),
+                    k::mul_floors::static_partial_mul(),
+                ),
+                max_usize(
+                    k::mul_floors::dyn_partial_sqr(),
+                    k::mul_floors::static_partial_sqr(),
+                ),
             ) + (seed as usize * 37) % 500;
         let a_len = [k - 50, k, k + 1, k + 2, k + 3, k + 40][(seed % 6) as usize];
         let b_len = [k + 2, k + 1, k + 7, k, k + 300, 3][(seed / 6 % 6) as usize];
@@ -5248,7 +5376,7 @@ fn test_sqr_mod_bnm1_matches_folded_square() {
 #[test]
 fn test_sqr_mod_bnm1_non_fft_modulus_and_zero() {
     let m = (1..1000)
-        .find(|&m| m > k::mul::bnm1_floor() && bnm1_size(m) != m)
+        .find(|&m| m > k::mul_floors::bnm1_floor() && bnm1_size(m) != m)
         .unwrap();
     for len in [1, m / 2, m] {
         let a = rand_nonzero_vec(len, 0xb_9000 + len as u64);

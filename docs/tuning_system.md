@@ -40,9 +40,10 @@ approximate contracts (different tunings pick different algorithms, which agree 
 - **Knob.** A value that affects only speed: a cutoff, an equation's constant, a parallel gate, an
   algorithm parameter, a dispatcher's table. Written `section.name`.
 - **Section.** Knobs tuned together that go stale together. The unit of the tuner, the file and
-  versioning: `base`, `fft`, `ntt`, `mul`, `mul_pick`, `mul_static_pick`, `mid_pick`,
-  `mid_static_pick`, `bnm1_pick`, `batch`, `batch_pick`, `batch_static_pick`, `div`, `div_pick`,
-  `bz_top_pick`, `sqrt`, `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`, `exp`, `ln`.
+  versioning: `base`, `fft`, `ntt`, `mul`, `mul_pick`, `mul_static_pick`, `mul_floors`, `mid_pick`,
+  `mid_static_pick`, `bnm1_pick`, `batch_pick`, `batch_static_pick`, `batch`, `div`, `bz_top_pick`,
+  `div_pick`, `div_small`, `sqrt`, `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`,
+  `exp`, `ln`.
 - **Fixed constant.** A soundness limit, guard, capacity or policy: a plain `const`, never tuned.
 - **Kind.** How a knob's value is decided: `Sweep` (a one-input decision timed directly), `Model`
   (a constant of a fitted runtime equation), `Table` (a dispatcher's measured table), `Interim` (an
@@ -352,12 +353,14 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
 **What kind of measurement a decision gets.**
 
 - *One input: a sweep.* A cutoff, a gate or a balance point is measured directly: both sides timed
-  over sizes, the value with the least measured time lost. One knob is a floor from above,
-  `ntt.pool_from`, the least value from which the pool never loses in either of two readings
-  ("The NTT's tuning", below). Two knobs are floors and not
-  crossings, `batch.terms_to` and `batch.sparse_to`, under which the batch dispatcher decides
-  without looking: `floor_sweep_whole` gives each the largest size up to which that side never
-  loses by more than the tie band, on the least of two measurements (the user's say,
+  over sizes, the value with the least measured time lost. All CPU multithreading cutoffs in `fft`
+  and `ntt` (`fft.par_fft_from`, `par_pair_from`, `par_linear_from`, `par_chunk_from`,
+  `ntt.pool_from`, `ntt.pool_from64`) follow the same warm least-mean-loss policy
+  (`cutoff_sweep_whole`). Three knobs are pre-NN floors swept downstream of `batch_pick` and
+  `batch_static_pick` against the tuned networks (`batch.terms_to`, `batch.sparse_to`,
+  `batch.static_terms_to`), under which the batch dispatcher goes term by term without calling the
+  network: each takes the largest size up to which forced term-by-term is never slower than the
+  tuned network (including decision cost) by more than the tie band, on the least of two measurements.
   2026-11-17: "the size where it is always faster"). The first is 91 limbs on the M1 (90 before
   the sweep took batches with windows); the least-loss cut read 110 on the timings of
   2026-11-17, with one batch of 132 under it 8% slower. The second, for a batch with at most
@@ -394,7 +397,8 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
   the pick that costs them least together, and handing the call on (to the series' network) is
   one of the picks.
   `dispatch::TABLES` lists every dispatcher with its table (`mul_dyn` and `mul.kara`, `div_dyn` and
-  `div.dyn_small`, `div_rem_dyn` and `div.dyn_rem_small`, the series' entry and `series.small`).
+  `div_small.dyn_small`, `div_rem_dyn` and `div_small.dyn_rem_small`, the series' entry and
+  `series.small`).
   `batch_mul_dyn` has none (the user's say, 2026-11-17): where its decision is dear its answer is
   always the same, so a swept floor, `batch.terms_to` (and `batch.sparse_to` for a sparser
   batch), sends a batch term by term unpriced under it (`mul.md`, "The dispatchers").
@@ -484,15 +488,15 @@ form's.
 - *A phase's fits go live before its sweeps.* A sweep through an entry that dispatches on equations
   must run under the equations just fitted, or a tune that starts from defaults keeps a wrong value.
 
-**Parallel algorithms.** A tune runs at the thread count the code will be used at. A
-thread-dependent value is a serial/parallel pair: a second plain knob read by the call site for its
-thread count (`ln.dyn_agm_limbs` and `ln.dyn_agm_par_until`; `ln.dyn_agm_terms` and
-`ln.dyn_agm_par_terms`). The parallel half is swept where the call site reads it: the pool's
-term count at the sizes `ln_dyn` takes the AGM at on a pool, since the count best where theta
-is threaded (10 to 12) costs 6 to 14% at those. On a pool a decision may not be
-one-directional, so shape the parallel knob as a bound. Measure from the main thread on rayon's
-global pool, not from a private pool's worker. The tuner's main thread is a caller outside the
-pool: it doesn't call `set_threads` (`parallel.md`).
+**Parallel algorithms.** A tune runs at the thread count the code will be used at. Multi-input
+thread-dependent dispatch (including `ln_dyn`'s Series vs. Theta–AGM choice in `ln_pick.net`) is
+handled by neural pick networks that receive pool-gated `log2_threads` and train on both 1 thread
+and the global pool. A thread-dependent scalar parameter is a serial/parallel pair read by the
+call site where each path actually runs (`ln.dyn_agm_terms` serially or below
+`theta.dyn_par_limbs`; `ln.dyn_agm_par_terms` on a pool at/above `theta.dyn_par_limbs`, swept at
+parallel theta frames). Measure from the main thread on rayon's global pool, not from a private
+pool's worker. The tuner's main thread is a caller outside the pool: it doesn't call
+`set_threads` (`parallel.md`).
 
 **The gate.** Each section ends with the end-to-end check: `tuner/check.rs` times the workloads of
 that section and of every section built on it (`check_items.rs`, shared with
@@ -567,20 +571,15 @@ size is its work as the crate counts it against `pool_from` (three times a produ
 points, twice a square's, one transform's of a spectrum), read from the crate's public
 lengths; loads of one work are one size of a sweep, timed together.
 
-**The pool's floor is no least-loss cut.** A call near the floor gains from the pool while its
-threads are awake and loses when they have gone to sleep, which they do within a few dozen
-microseconds of the caller doing something else, and a caller is in either. The crate settles
-its own floor on the worse of two readings for that reason (its `examples/tune.rs`), and so
-does this section: each size is timed with its calls back to back and with 200 µs of the
-caller's own work (a spin, taken off the reading again) before each, and the floor is the
-least value from which the pooled side is never slower than the other by more than the tie
-band in either, on the least of two measurements (`sweep::roof_sweep_whole`). The first form
-of the sweep (2026-12-03, a least-loss cut on back-to-back calls) put the floor at 30,721
-points on a 12-thread i7 where products of 1,500 limbs (46,080) then read 1.34 and 1.26 times
-slower in the gate; the two readings put it at 46,081, past them
-(`tuning_implementation.md`, "The NTT crate's second API"). How the pool cuts what reaches
-it (`split_from`, `cut_light`) is swept back to back only, where the crate takes `cut_light`
-on the worse of the two readings as well: not built here.
+**The pool's cutoffs (warm least-mean-loss policy).** All CPU multithreading cutoffs in `fft` and
+`ntt` (`fft.par_*_from`, `ntt.pool_from`, `ntt.pool_from64`) are swept warm with
+`sweep::cutoff_sweep_whole` (least mean time lost over back-to-back calls on the tune's pool, with
+stability check and top-edge mapping to `NEVER`). Earlier revisions used a cold-start `apart` spin
+with `roof_sweep_whole`, which pushed floors well above the warm crossover and could regress
+back-to-back callers (`fft`'s gate dropped); GPU offload floors (`ntt.device_from`,
+`ntt.device_spec_from`) still use `roof_sweep_whole` on a single warm reading so GPU dispatch never
+loses where CPU beats it. `ntt.wide`'s sweep includes a `131072`-limb square (`262143` coefficients)
+so every candidate (`<= 131072`) is genuinely distinguished from `NEVER`.
 
 The section ends in the gate, whose
 `ntt` item section is the entries alone (`ntt_entry_dyn`, `ntt_entry_static<8192>`,

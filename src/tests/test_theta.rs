@@ -65,11 +65,7 @@ fn theta_oracle(
         add_buf(s, &p);
     }
     s3[w] += 1;
-    (
-        s2[w - z - w2..w - z].to_vec(),
-        s3[w + 1 - w3..].to_vec(),
-        z,
-    )
+    (s2[w - z - w2..w - z].to_vec(), s3[w + 1 - w3..].to_vec(), z)
 }
 
 fn assert_within_unit(got: &[u64], want: &[u64], what: &str) {
@@ -148,7 +144,10 @@ fn check(theta: ThetaFn, x: &[u64], l: u64, terms: usize, w2: usize, w3: usize, 
     for mode in MODES {
         let (mut th2, mut th3) = (vec![0; w2], vec![0; w3]);
         let z = theta(x, shift, terms, &mut th2, &mut th3, mode);
-        let what = format!("x.len()={} l={l} terms={terms} w2={w2} w3={w3} {mode:?}", x.len());
+        let what = format!(
+            "x.len()={} l={l} terms={terms} w2={w2} w3={w3} {mode:?}",
+            x.len()
+        );
         assert_eq!(z, wz, "z {what}");
         if exact {
             assert_eq!(th2, want2, "th2 {what}");
@@ -159,7 +158,11 @@ fn check(theta: ThetaFn, x: &[u64], l: u64, terms: usize, w2: usize, w3: usize, 
         }
         if let ThetaMode::Parallel { .. } = mode {
             let got = (th2, th3);
-            assert_eq!(parallel.get_or_insert_with(|| got.clone()), &got, "threads {what}");
+            assert_eq!(
+                parallel.get_or_insert_with(|| got.clone()),
+                &got,
+                "threads {what}"
+            );
         }
     }
 }
@@ -222,7 +225,7 @@ fn test_theta_dyn_sparse_and_all_ones() {
     }
 }
 
-// Past `mul.dyn_partial_mul` and `mul.static_partial_sqr`, so the guarded high products and
+// Past `mul_floors.dyn_partial_mul` and `mul_floors.static_partial_sqr`, so the guarded high products and
 // the transforms run, and past theta.dyn_par_limbs, so Auto takes the threaded parallel plan: l
 // for N = 3 (p / (4 (N + 1)²)), and a small l capped by the frame.
 #[test]
@@ -235,7 +238,10 @@ fn test_theta_dyn_large() {
 // On a one-thread pool the threaded plan still runs (its tasks in turn) and gives the same bits.
 #[test]
 fn test_theta_dyn_one_thread_pool() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
     pool.install(|| {
         let x = rand_nonzero_vec(40, 7100);
         for terms in [1, 3, 16] {

@@ -10,8 +10,8 @@ use crate::tuning::Value;
 use crate::utils::mul::{
     dyn_mid_pick_at, fft_mid_mul_dyn, fft_mid_mul_static, mid_mul_buf, mid_net_inputs,
     mid_net_pool, mid_static_net_inputs, mid_static_pick_at, mid_static_ways, mid_ways,
-    ntt_mid_mul_dyn, ntt_mid_mul_static, MidPick, MidPickKnobs, MidStaticPickKnobs,
-    MID_NET_GROUPS, MID_NET_INPUTS, MID_STATIC_NET_GROUPS, MID_STATIC_NET_INPUTS, MID_WAYS,
+    ntt_mid_mul_dyn, ntt_mid_mul_static, MidPick, MidPickKnobs, MidStaticPickKnobs, MID_NET_GROUPS,
+    MID_NET_INPUTS, MID_STATIC_NET_GROUPS, MID_STATIC_NET_INPUTS, MID_WAYS,
 };
 use crate::utils::net::plog2;
 use std::collections::HashSet;
@@ -44,7 +44,10 @@ fn way_index(p: MidPick) -> usize {
 }
 
 fn dyn_way(s: usize, k: usize, pass: usize) -> Probe<'static> {
-    let (long, short) = (pad(2 * s - 1, s as u64 * 17, pass), pad(s, s as u64 * 19, pass));
+    let (long, short) = (
+        pad(2 * s - 1, s as u64 * 17, pass),
+        pad(s, s as u64 * 19, pass),
+    );
     let mut o = pad(s, 23, pass);
     Probe::new("mid_dyn", move || {
         let c = match k {
@@ -57,7 +60,10 @@ fn dyn_way(s: usize, k: usize, pass: usize) -> Probe<'static> {
 }
 
 fn run_static_mid<const N: usize>(s: usize, k: usize, pass: usize) -> Probe<'static> {
-    let (long, short) = (pad(2 * s - 1, s as u64 * 17, pass), pad(s, s as u64 * 19, pass));
+    let (long, short) = (
+        pad(2 * s - 1, s as u64 * 17, pass),
+        pad(s, s as u64 * 19, pass),
+    );
     let mut o = pad(s, 23, pass);
     Probe::new("mid_static", move || {
         let c = match k {
@@ -80,14 +86,42 @@ fn static_way((n_idx, s): (usize, usize), k: usize, pass: usize) -> Probe<'stati
     }
 }
 
-fn static_meta(n_idx: usize, s: usize, kn: &MidStaticPickKnobs) -> ([f32; 6], [bool; 3], MidPick) {
+fn static_meta(
+    n_idx: usize,
+    s: usize,
+    kn: &MidStaticPickKnobs,
+) -> ([f32; MID_STATIC_NET_INPUTS.len()], [bool; 3], MidPick) {
     match n_idx {
-        0 => (mid_static_net_inputs::<256>(s), mid_static_ways::<256>(s), mid_static_pick_at::<256>(s, kn)),
-        1 => (mid_static_net_inputs::<512>(s), mid_static_ways::<512>(s), mid_static_pick_at::<512>(s, kn)),
-        2 => (mid_static_net_inputs::<1024>(s), mid_static_ways::<1024>(s), mid_static_pick_at::<1024>(s, kn)),
-        3 => (mid_static_net_inputs::<2048>(s), mid_static_ways::<2048>(s), mid_static_pick_at::<2048>(s, kn)),
-        4 => (mid_static_net_inputs::<4096>(s), mid_static_ways::<4096>(s), mid_static_pick_at::<4096>(s, kn)),
-        _ => (mid_static_net_inputs::<8192>(s), mid_static_ways::<8192>(s), mid_static_pick_at::<8192>(s, kn)),
+        0 => (
+            mid_static_net_inputs::<256>(s),
+            mid_static_ways::<256>(s),
+            mid_static_pick_at::<256>(s, kn),
+        ),
+        1 => (
+            mid_static_net_inputs::<512>(s),
+            mid_static_ways::<512>(s),
+            mid_static_pick_at::<512>(s, kn),
+        ),
+        2 => (
+            mid_static_net_inputs::<1024>(s),
+            mid_static_ways::<1024>(s),
+            mid_static_pick_at::<1024>(s, kn),
+        ),
+        3 => (
+            mid_static_net_inputs::<2048>(s),
+            mid_static_ways::<2048>(s),
+            mid_static_pick_at::<2048>(s, kn),
+        ),
+        4 => (
+            mid_static_net_inputs::<4096>(s),
+            mid_static_ways::<4096>(s),
+            mid_static_pick_at::<4096>(s, kn),
+        ),
+        _ => (
+            mid_static_net_inputs::<8192>(s),
+            mid_static_ways::<8192>(s),
+            mid_static_pick_at::<8192>(s, kn),
+        ),
     }
 }
 
@@ -116,7 +150,10 @@ impl Stack for MidStack {
 
     fn reach(level: Level) -> (String, f64) {
         let top = dyn_range(level);
-        (format!("short operands from mul.mid_floor to {top} limbs"), top)
+        (
+            format!("short operands from mul.mid_floor to {top} limbs"),
+            top,
+        )
     }
 
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<usize>> {
@@ -155,7 +192,10 @@ impl Stack for MidStack {
 
     fn time_here(&self, level: Level, shapes: &[(usize, Vec<bool>)], _entry: bool) -> Vec<Run> {
         let kn = MidPickKnobs::read();
-        let (mut runs, mut keep_w) = (Vec::with_capacity(shapes.len()), Vec::with_capacity(shapes.len()));
+        let (mut runs, mut keep_w) = (
+            Vec::with_capacity(shapes.len()),
+            Vec::with_capacity(shapes.len()),
+        );
         for &(s, ref can) in shapes {
             let mut ns = [f64::NAN; K];
             let mut probes: Vec<(usize, Probe)> = Vec::new();
@@ -172,7 +212,12 @@ impl Stack for MidStack {
             for (k, p) in probes.iter_mut() {
                 ns[*k] = once(p);
             }
-            let least = |ns: &[f64; K]| ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min);
+            let least = |ns: &[f64; K]| {
+                ns.iter()
+                    .copied()
+                    .filter(|t| t.is_finite())
+                    .fold(f64::INFINITY, f64::min)
+            };
             let first = least(&ns);
             for (k, p) in probes.iter_mut() {
                 if ns[*k] > HOPELESS * first {
@@ -221,6 +266,17 @@ impl Stack for MidStack {
             0.0
         }
     }
+
+    fn adjust_inputs(c: &Cand<usize>, x: &mut [f32], threads: usize) {
+        if let Some(at) = Self::THREADS {
+            x[at] = Self::threads_input(c, threads);
+        }
+        if let Some(g) = Self::inputs().iter().position(|&n| n == "gpu_can") {
+            if !c.pool || threads != crate::utils::NttKnobs::read().threads {
+                x[g] = 0.0;
+            }
+        }
+    }
 }
 
 struct MidStaticStack;
@@ -248,7 +304,10 @@ impl Stack for MidStaticStack {
 
     fn reach(level: Level) -> (String, f64) {
         let top = static_range(level);
-        (format!("static short operands from mul.mid_static_floor to {top} limbs"), top)
+        (
+            format!("static short operands from mul.mid_static_floor to {top} limbs"),
+            top,
+        )
     }
 
     fn candidates(&self, level: Level, unseen: bool) -> Vec<Cand<(usize, usize)>> {
@@ -294,69 +353,74 @@ impl Stack for MidStaticStack {
         out
     }
 
-    fn time_here(&self, level: Level, shapes: &[((usize, usize), Vec<bool>)], _entry: bool) -> Vec<Run> {
+    fn time_here(
+        &self,
+        level: Level,
+        shapes: &[((usize, usize), Vec<bool>)],
+        _entry: bool,
+    ) -> Vec<Run> {
         let owned: Vec<((usize, usize), Vec<bool>)> = shapes.to_vec();
-        std::thread::Builder::new()
-            .stack_size(64 << 20)
-            .spawn(move || {
-                let kn = MidStaticPickKnobs::read();
-                let (mut runs, mut keep_w) =
-                    (Vec::with_capacity(owned.len()), Vec::with_capacity(owned.len()));
-                for &(at @ (n_idx, s), ref can) in &owned {
-                    let mut ns = [f64::NAN; K];
-                    let mut probes: Vec<(usize, Probe)> = Vec::new();
-                    for k in 0..K {
-                        if !can[k] {
-                            continue;
-                        }
-                        if k == 0 && s > 1500 {
-                            ns[0] = (s as f64) * (s as f64);
-                            continue;
-                        }
-                        probes.push((k, static_way(at, k, 0)));
+        crate::tuning::tuner::measure::on_big_stack("static-mid-tuner", move || {
+            let kn = MidStaticPickKnobs::read();
+            let (mut runs, mut keep_w) = (
+                Vec::with_capacity(owned.len()),
+                Vec::with_capacity(owned.len()),
+            );
+            for &(at @ (n_idx, s), ref can) in &owned {
+                let mut ns = [f64::NAN; K];
+                let mut probes: Vec<(usize, Probe)> = Vec::new();
+                for k in 0..K {
+                    if !can[k] {
+                        continue;
                     }
-                    for (k, p) in probes.iter_mut() {
-                        ns[*k] = once(p);
+                    if k == 0 && s > 1500 {
+                        ns[0] = (s as f64) * (s as f64);
+                        continue;
                     }
-                    let least = |ns: &[f64; K]| {
-                        ns.iter().copied().filter(|t| t.is_finite()).fold(f64::INFINITY, f64::min)
-                    };
-                    let first = least(&ns);
-                    for (k, p) in probes.iter_mut() {
-                        if ns[*k] > HOPELESS * first {
-                            ns[*k] = ns[*k].min(once(p));
-                        }
-                    }
-                    let best = least(&ns);
-                    keep_w.push([0, 1, 2].map(|k| can[k] && ns[k] <= HOPELESS * best));
-                    let (_, _, live) = static_meta(n_idx, s, &kn);
-                    runs.push(Run {
-                        ns: ns.to_vec(),
-                        pass: [ns.to_vec(), ns.to_vec()],
-                        entry: 0.0,
-                        live: way_index(live),
-                    });
+                    probes.push((k, static_way(at, k, 0)));
                 }
-                let timed = time_fit(level, |pass| {
-                    let mut probes = Vec::new();
-                    for (&(at, _), want) in owned.iter().zip(&keep_w) {
-                        probes.extend((0..K).filter(|&k| want[k]).map(|k| static_way(at, k, pass)));
+                for (k, p) in probes.iter_mut() {
+                    ns[*k] = once(p);
+                }
+                let least = |ns: &[f64; K]| {
+                    ns.iter()
+                        .copied()
+                        .filter(|t| t.is_finite())
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let first = least(&ns);
+                for (k, p) in probes.iter_mut() {
+                    if ns[*k] > HOPELESS * first {
+                        ns[*k] = ns[*k].min(once(p));
                     }
-                    probes
+                }
+                let best = least(&ns);
+                keep_w.push([0, 1, 2].map(|k| can[k] && ns[k] <= HOPELESS * best));
+                let (_, _, live) = static_meta(n_idx, s, &kn);
+                runs.push(Run {
+                    ns: ns.to_vec(),
+                    pass: [ns.to_vec(), ns.to_vec()],
+                    entry: 0.0,
+                    live: way_index(live),
                 });
-                let mut i = 0;
-                for (run, want) in runs.iter_mut().zip(&keep_w) {
-                    for k in (0..K).filter(|&k| want[k]) {
-                        (run.ns[k], run.pass[0][k], run.pass[1][k]) =
-                            (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
-                        i += 1;
-                    }
+            }
+            let timed = time_fit(level, |pass| {
+                let mut probes = Vec::new();
+                for (&(at, _), want) in owned.iter().zip(&keep_w) {
+                    probes.extend((0..K).filter(|&k| want[k]).map(|k| static_way(at, k, pass)));
                 }
-                runs
-            })
-            .expect("spawn static mid tuner thread")
-            .join()
-            .expect("static mid tuner thread")
+                probes
+            });
+            let mut i = 0;
+            for (run, want) in runs.iter_mut().zip(&keep_w) {
+                for k in (0..K).filter(|&k| want[k]) {
+                    (run.ns[k], run.pass[0][k], run.pass[1][k]) =
+                        (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
+                    i += 1;
+                }
+            }
+            runs
+        })
     }
 
     fn reference(&self) -> f64 {
@@ -371,7 +435,15 @@ impl Stack for MidStaticStack {
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report(level, false, None) {
-        Ok(t) => keep("mid_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "mid_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("mid_pick network: {e}"),
     }
     out
@@ -388,13 +460,25 @@ pub fn collect(level: Level, path: &Path) -> Result<(), String> {
 pub fn tune_static(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     match report_static(level, false, None) {
-        Ok(t) => keep("mid_static_pick", &mut out, Tuned { key: "net", value: Value::Net(t.weights), evidence: t.evidence }),
+        Ok(t) => keep(
+            "mid_static_pick",
+            &mut out,
+            Tuned {
+                key: "net",
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
         Err(e) => eprintln!("mid_static_pick network: {e}"),
     }
     out
 }
 
-pub fn report_static(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {
+pub fn report_static(
+    level: Level,
+    analyze: bool,
+    timings: Option<&Path>,
+) -> Result<Trained, String> {
     council::report(&MidStaticStack, level, analyze, timings)
 }
 
