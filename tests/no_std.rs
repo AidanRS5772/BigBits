@@ -26,7 +26,7 @@ use big_bits::bit_nums::bitint_static::BitIntStatic;
 use big_bits::bit_nums::traits::{DivRem, LogI, PowI, Sqr};
 use big_bits::bit_nums::ubitint_static::UBitIntStatic;
 use big_bits::tuning::{k, resolved};
-use big_bits::utils::consts::consts::{ln2_static, pi_static};
+use big_bits::utils::consts::{ln2_static, pi_static};
 use big_bits::utils::div::{
     div_prepared_static, div_rem_prepared_static, div_rem_static, div_static, division_preflight,
     hi_div_static, rcp_prepared_static, rcp_static, reciprocal_preflight, DivAlg, RcpAlg,

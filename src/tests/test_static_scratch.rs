@@ -7,7 +7,7 @@ use super::{rand_nonzero_vec, structured_vec};
 #[cfg(debug_assertions)]
 use crate::tuning::resolved;
 #[cfg(debug_assertions)]
-use crate::utils::consts::consts::{ln2_static_sum, pi_static_sum};
+use crate::utils::consts::{ln2_static_sum, pi_static_sum};
 use crate::utils::div::*;
 use crate::utils::mul::*;
 #[cfg(debug_assertions)]
@@ -16,6 +16,8 @@ use crate::utils::series::*;
 use crate::utils::sqrt::*;
 #[cfg(debug_assertions)]
 use crate::utils::trans::*;
+#[cfg(debug_assertions)]
+use crate::utils::utils::bits;
 #[cfg(debug_assertions)]
 use crate::utils::{assume_init_ref, init_zero, static_scratch_poison};
 use crate::utils::{init_fill, StaticScratch, FFT_ONE, NTT_ONE};

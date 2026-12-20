@@ -5,7 +5,7 @@
 //! Because rayon's global pool is initialized once per process, this test runs in its own binary
 //! (`cargo test --test pi_serial_no_pool`).
 
-use big_bits::utils::consts::consts::{pi_build, pi_dyn};
+use big_bits::utils::consts::{pi_build, pi_dyn};
 use big_bits::utils::set_threads;
 
 #[test]

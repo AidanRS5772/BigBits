@@ -1058,7 +1058,7 @@ fn test_synthetic_series_converge_and_agree() {
         } else {
             x_of(xb, 7 * xb + 1)
         };
-        assert!(xb == 0 || crate::utils::series::bits(&x) == xb && x[0] & 1 == 1);
+        assert!(xb == 0 || crate::utils::utils::bits(&x) == xb && x[0] & 1 == 1);
         check(
             &format!("hyper {} w{w} t{t} x{xb}", S::name()),
             Hyper::<S>::new(&x, xb + S::decay(64 * w as u64, t)).unwrap(),

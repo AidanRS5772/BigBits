@@ -31,6 +31,18 @@ fn init_shl_top_copy<'a>(src: &[u64], out: &'a mut [MaybeUninit<u64>], sh: u8) -
     unsafe { assume_init_mut(out) }
 }
 
+// Copies the top `out.len()` limbs of `src << sh` into `out`; reads one limb below
+// the copied window for the shifted-in bits and zero-pads when `src` is shorter.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn shl_top_copy(src: &[u64], out: &mut [u64], sh: u8) {
+    // SAFETY: `MaybeUninit<u64>` has identical layout to `u64`, and `init_shl_top_copy`
+    // initializes every limb of `out`.
+    let uninit = unsafe {
+        core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u64>>(), out.len())
+    };
+    init_shl_top_copy(src, uninit, sh);
+}
+
 /// Algorithm selected by dispatch or supplied to a prepared division driver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DivAlg {
@@ -1110,23 +1122,28 @@ pub fn reciprocal_2_1(d: u64) -> u64 {
     let t = v3 as u128 * d as u128 + d as u128;
     v3.wrapping_sub((t >> 64) as u64).wrapping_sub(d)
 }
-// floor((B^3 - 1) / (d1 B + d0)) - B for a normalized d1 d0: d1's 2/1 reciprocal lowered by up
-// to 2 for d0 and up to 2 more for v d0 (algorithm 6), as masks: branches mispredict when the
-// divisor changes between calls.
-pub fn reciprocal_3_2(d1: u64, d0: u64) -> u64 {
-    let v = reciprocal_2_1(d1);
+// floor((B^3 - 1) / (d1 B + d0)) - B from d1's 2/1 reciprocal v1 = reciprocal_2_1(d1):
+// lowered by up to 2 for d0 and up to 2 more for v d0 (algorithm 6), as masks: branches
+// mispredict when the divisor changes between calls.
+#[inline(always)]
+pub(crate) fn reciprocal_3_2_from_2_1(d1: u64, d0: u64, v1: u64) -> u64 {
+    debug_assert!(d1 >> 63 == 1 && v1 == reciprocal_2_1(d1));
     // d1 v + d0 carried: v -= 1, and once more (p -= d1) if p >= d1; then p -= d1.
-    let (p, c1) = d1.wrapping_mul(v).overflowing_add(d0);
+    let (p, c1) = d1.wrapping_mul(v1).overflowing_add(d0);
     let ge1 = c1 & (p >= d1);
-    let v = v.wrapping_sub(c1 as u64 + ge1 as u64);
+    let v = v1.wrapping_sub(c1 as u64 + ge1 as u64);
     let p = p
         .wrapping_sub(d1 & (ge1 as u64).wrapping_neg())
         .wrapping_sub(d1 & (c1 as u64).wrapping_neg());
     // p + hi(v d0) carried: v -= 1, and once more if (p lo(v d0)) >= (d1 d0).
-    let (t1, t0) = unsafe { mul_u64_asm(v, d0) };
+    let (t1, t0) = mul_u64(v, d0);
     let (p, c2) = p.overflowing_add(t1);
     let ge2 = c2 & ((p > d1) | ((p == d1) & (t0 >= d0)));
     v.wrapping_sub(c2 as u64 + ge2 as u64)
+}
+// floor((B^3 - 1) / (d1 B + d0)) - B for a normalized d1 d0.
+pub fn reciprocal_3_2(d1: u64, d0: u64) -> u64 {
+    reciprocal_3_2_from_2_1(d1, d0, reciprocal_2_1(d1))
 }
 // (u2 u1 u0) / (d1 d0) for (u2 u1) < (d1 d0), with v = reciprocal_3_2(d1, d0): the quotient limb
 // and the remainder's two limbs (algorithm 5). One asm block: each Knuth limb waits on the last
@@ -1756,6 +1773,17 @@ fn knuth_rcp_rows<K: Rows>(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u6
     }
     win.iter_mut().for_each(|x| *x = !*x);
 }
+#[inline(always)]
+fn end_ref(buf: &[u64], idx: usize) -> &[u64] {
+    &buf[buf.len().saturating_sub(idx)..]
+}
+
+#[inline(always)]
+fn end_mut(buf: &mut [u64], idx: usize) -> &mut [u64] {
+    let len = buf.len();
+    &mut buf[len.saturating_sub(idx)..]
+}
+
 // Refines rcp from precision p to 2p, or 2p - 1 when trunc drops the correction's low limb.
 pub fn nr_refine_rcp(
     d: &[u64],
@@ -2768,11 +2796,6 @@ pub fn div_prim2(buf: &mut [u64], prim: u128) -> u128 {
     let r0 = (top << s) | ((next >> 1) >> (63 - s));
     buf[len - 1] = 0;
     unsafe { div_prim2_asm(&mut buf[..len - 1], d1, d0, v, s, r1, r0) >> s }
-}
-#[inline(always)]
-pub unsafe fn mul_u64_asm(a: u64, b: u64) -> (u64, u64) {
-    let t = a as u128 * b as u128;
-    ((t >> 64) as u64, t as u64)
 }
 
 #[cfg(all(test, feature = "std"))]

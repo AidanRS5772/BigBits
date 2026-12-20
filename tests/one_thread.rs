@@ -2,7 +2,7 @@
 //! caller. One test, in a process of its own (`cargo test --test one_thread`), as rayon's global
 //! pool is fixed once a process.
 
-use big_bits::utils::consts::consts::{ln2_dyn, pi_dyn};
+use big_bits::utils::consts::{ln2_dyn, pi_dyn};
 use big_bits::utils::mul::{
     batch_mul_dyn, fft_batch_mul, mul_buf, ntt_batch_mul_dyn, ntt_entry_dyn, Coef, Form,
 };

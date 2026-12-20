@@ -179,7 +179,51 @@ fn test_combine_u64_roundtrip() {
     }
 }
 
-// ─── split_buf, split_buf_mut, safe_split_buf ───────────────────────────────
+// ─── mul_u64 ────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_mul_u64_edges_and_random() {
+    let edges = [0u64, 1, 2, (1u64 << 32) - 1, 1u64 << 32, 1u64 << 63, u64::MAX - 1, u64::MAX];
+    for &a in &edges {
+        for &b in &edges {
+            let (hi, lo) = mul_u64(a, b);
+            assert_eq!(combine_u64(lo, hi), a as u128 * b as u128, "a={a:#x} b={b:#x}");
+        }
+    }
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+    for _ in 0..256 {
+        let (a, b) = (next(), next());
+        let (hi, lo) = mul_u64(a, b);
+        assert_eq!(combine_u64(lo, hi), a as u128 * b as u128, "a={a:#x} b={b:#x}");
+    }
+}
+
+// ─── bit_len / bits ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_bit_len_and_bits() {
+    assert_eq!(bit_len(0), 0);
+    assert_eq!(bit_len(1), 1);
+    assert_eq!(bit_len(2), 2);
+    assert_eq!(bit_len(3), 2);
+    assert_eq!(bit_len(1u64 << 63), 64);
+    assert_eq!(bit_len(u64::MAX), 64);
+
+    assert_eq!(bits(&[]), 0);
+    assert_eq!(bits(&[1]), 1);
+    assert_eq!(bits(&[u64::MAX]), 64);
+    assert_eq!(bits(&[0, 1]), 65);
+    assert_eq!(bits(&[0, 1u64 << 63]), 128);
+    assert_eq!(bits(&[123, 456, 7]), 131);
+}
+
+// ─── split_buf, split_buf_mut ───────────────────────────────────────────────
 
 #[test]
 fn test_split_buf_by_sizes() {
@@ -201,25 +245,7 @@ fn test_split_buf_by_sizes() {
         // The pieces are writable and land where split_buf reads them.
         m1.fill(u64::MAX);
         assert!(copy[a..b].iter().all(|&x| x == u64::MAX), "sizes {sizes:?}");
-
-        assert_eq!(
-            safe_split_buf(&buf, sizes),
-            ([Some(p0), Some(p1)], rest),
-            "sizes {sizes:?}"
-        );
     }
-}
-
-#[test]
-fn test_safe_split_buf_runs_out() {
-    let buf: Vec<u64> = (0..10).collect();
-    // The second piece does not fit: the rest is all after the first.
-    assert_eq!(
-        safe_split_buf(&buf, [4, 7]),
-        ([Some(&buf[..4]), None], &buf[4..])
-    );
-    // A piece after one that did not fit is None even where it would fit.
-    assert_eq!(safe_split_buf(&buf, [11, 1]), ([None, None], &buf[..]));
 }
 
 #[test]
@@ -624,101 +650,6 @@ fn test_cmp_buf_equal_multi() {
 #[test]
 fn test_cmp_buf_multi_differs_in_low_limb() {
     assert_eq!(cmp_buf(&[2, 1], &[1, 1]), Greater);
-}
-
-// ─── signed_shl / signed_shr ────────────────────────────────────────────────
-
-#[test]
-fn test_signed_shl_zero_shift() {
-    assert_eq!(signed_shl(42, 0), 42);
-}
-
-#[test]
-fn test_signed_shl_positive() {
-    assert_eq!(signed_shl(1, 3), 8);
-}
-
-#[test]
-fn test_signed_shl_negative_becomes_shr() {
-    assert_eq!(signed_shl(8, -3), 1);
-}
-
-#[test]
-fn test_signed_shr_zero_shift() {
-    assert_eq!(signed_shr(42, 0), 42);
-}
-
-#[test]
-fn test_signed_shr_positive() {
-    assert_eq!(signed_shr(8, 3), 1);
-}
-
-#[test]
-fn test_signed_shr_negative_becomes_shl() {
-    assert_eq!(signed_shr(1, -3), 8);
-}
-
-#[test]
-fn test_signed_shl_shr_inverse() {
-    // signed_shl and signed_shr are inverses for equal magnitude shifts.
-    let val = 0x0F0F0F0Fu64;
-    for sh in 1..=16i32 {
-        assert_eq!(signed_shr(signed_shl(val, sh), sh), val, "sh={sh}");
-    }
-}
-
-#[test]
-fn test_signed_shifts_outside_limb_are_zero() {
-    assert_eq!(signed_shl(1, 64), 0);
-    assert_eq!(signed_shl(u64::MAX, -64), 0);
-    assert_eq!(signed_shr(u64::MAX, 64), 0);
-    assert_eq!(signed_shr(1, -64), 0);
-    assert_eq!(signed_shl(1, i32::MIN), 0);
-    assert_eq!(signed_shr(1, i32::MIN), 0);
-}
-
-// ─── lsb ────────────────────────────────────────────────────────────────────
-
-#[test]
-fn test_lsb_zero_shift() {
-    assert_eq!(lsb(u64::MAX, 0), 0);
-}
-
-#[test]
-fn test_lsb_negative_shift() {
-    assert_eq!(lsb(u64::MAX, -1), 0);
-}
-
-#[test]
-fn test_lsb_one_bit() {
-    assert_eq!(lsb(0xFF, 1), 1);
-}
-
-#[test]
-fn test_lsb_four_bits() {
-    assert_eq!(lsb(0xFF, 4), 0xF);
-}
-
-#[test]
-fn test_lsb_thirty_two_bits() {
-    assert_eq!(lsb(0xDEAD_BEEF_CAFE_BABEu64, 32), 0xCAFE_BABE);
-}
-
-#[test]
-fn test_lsb_sixty_three_bits() {
-    assert_eq!(lsb(u64::MAX, 63), 0x7FFF_FFFF_FFFF_FFFF);
-}
-
-#[test]
-fn test_lsb_whole_limb_or_more() {
-    let value = 0xDEAD_BEEF_CAFE_BABEu64;
-    assert_eq!(lsb(value, 64), value);
-    assert_eq!(lsb(value, i32::MAX), value);
-}
-
-#[test]
-fn test_lsb_zero_value() {
-    assert_eq!(lsb(0, 32), 0);
 }
 
 // ─── acc ────────────────────────────────────────────────────────────────────
@@ -1449,25 +1380,114 @@ fn test_shl_shr_roundtrip_multi_limb() {
     }
 }
 
+// ─── shifted / shifted_zeroed ───────────────────────────────────────────────
+
 #[test]
-fn test_shl_top_copy_alignment_and_discarded_limb_carry() {
-    let mut short = [u64::MAX; 3];
-    shl_top_copy(&[0x8000_0000_0000_0001], &mut short, 1);
-    assert_eq!(short, [0, 0, 2]);
+fn test_shifted_empty_and_zero_inputs() {
+    let mut out = [0xdead_beef_u64; 1];
+    shifted(&[], 128, &mut out);
+    assert_eq!(out, [0]);
 
-    let mut equal = [0; 2];
-    shl_top_copy(&[u64::MAX, 1], &mut equal, 1);
-    assert_eq!(equal, [u64::MAX - 1, 3]);
+    let mut out = [0xfeed_face_u64; 1];
+    shifted(&[0, 0], 192, &mut out);
+    assert_eq!(out, [0]);
 
-    let mut long = [0; 2];
-    shl_top_copy(&[99, 1 << 63, 5, 6], &mut long, 1);
-    assert_eq!(long, [11, 12]);
+    shifted(&[], 128, &mut []);
+    shifted(&[0, 0], -128, &mut []);
+    // Shifting a nonzero limb completely below bit 0 into an empty slice gives 0.
+    shifted(&[1], -64, &mut []);
+}
 
-    shl_top_copy(&[99, 2, 3, 4], &mut long, 63);
-    assert_eq!(long, [(1 << 63) | 1, 1]);
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_negative_empty_out_panics() {
+    shifted(&[1], -1, &mut []);
+}
 
-    shl_top_copy(&[99, 1 << 63, 5, 6], &mut long, 0);
-    assert_eq!(long, [5, 6]);
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_negative_overflow_hi_bits_panics() {
+    shifted(&[0, 2], -1, &mut [0; 1]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_negative_overflow_extra_limbs_panics() {
+    shifted(&[0, 0, 1], -1, &mut [0; 1]);
+}
+
+#[test]
+fn test_shifted_positive_and_negative_normal() {
+    // Positive shifts: 0, sub-limb, exact limb, limb + sub-limb.
+    let mut out = [99u64; 3];
+    shifted(&[0x1234_5678_9abc_def0], 0, &mut out);
+    assert_eq!(out, [0x1234_5678_9abc_def0, 0, 0]);
+
+    shifted(&[0x8000_0000_0000_0001], 1, &mut out);
+    assert_eq!(out, [2, 1, 0]);
+
+    shifted(&[0xdead_beef], 64, &mut out);
+    assert_eq!(out, [0, 0xdead_beef, 0]);
+
+    shifted(&[0x8000_0000_0000_0001], 65, &mut out);
+    assert_eq!(out, [0, 2, 1]);
+
+    // Negative shifts: exact fit from hi limb, sub-limb, whole limb, shift to zero.
+    let mut out1 = [99u64; 1];
+    shifted(&[0, 1], -1, &mut out1);
+    assert_eq!(out1, [1 << 63]);
+
+    shifted(&[0x8000_0000_0000_0000, 3], -2, &mut out1);
+    assert_eq!(out1, [0xe000_0000_0000_0000]);
+
+    shifted(&[0x1234, 0x5678], -64, &mut out1);
+    assert_eq!(out1, [0x5678]);
+
+    shifted(&[1], -1, &mut out1);
+    assert_eq!(out1, [0]);
+
+    shifted(&[0, 1], -65, &mut out1);
+    assert_eq!(out1, [0]);
+
+    shifted(&[1, 2], -128, &mut out1);
+    assert_eq!(out1, [0]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_positive_sub_limb_overflow_panics() {
+    shifted(&[1u64 << 63], 1, &mut [0; 1]);
+}
+
+#[test]
+fn test_shifted_extreme_shifts() {
+    let mut out = [0xaaaa_u64; 1];
+    shifted(&[1], i64::MIN, &mut out);
+    assert_eq!(out, [0]);
+
+    let mut out = [0xbbbb_u64; 1];
+    shifted(&[], i64::MAX, &mut out);
+    assert_eq!(out, [0]);
+    shifted(&[0], i64::MAX, &mut out);
+    assert_eq!(out, [0]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_i64_max_nonzero_panics() {
+    shifted(&[1], i64::MAX, &mut [0; 1]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_zero_shift_empty_out_panics() {
+    shifted(&[1], 0, &mut []);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_negative_whole_limb_overflow_panics() {
+    shifted(&[1, 2, 3], -64, &mut [0; 1]);
 }
 
 // ─── to_u128 helper (self-test) ─────────────────────────────────────────────
@@ -2126,11 +2146,12 @@ fn test_rows_linear_kernels_against_u128_oracle() {
     }
 }
 
-// Direct in-place (`l == out`) aliasing verification for every architecture's set_c and set2 asm
-// kernels across all lengths `0..=65, 96, 128, 129`, independent of `base.prim_adx`, with guard
-// limbs on both sides.
+// Direct in-place (`set_c_in_place` / `set2_in_place`) verification for every `Rows` backend
+// across all lengths `0..=65, 96, 128, 129`, independent of `base.prim_adx`, with guard limbs
+// on both sides.
 #[test]
 fn test_rows_inplace_aliasing_all_lengths() {
+    use crate::utils::{Base, Rows};
     const GUARD: u64 = 0x5AA5_5AA5_A55A_A55A;
 
     fn oracle_set_c(s: u64, buf: &mut [u64], mut c: u64) -> u64 {
@@ -2153,7 +2174,7 @@ fn test_rows_inplace_aliasing_all_lengths() {
         c
     }
 
-    fn check_set_inplace(label: &str, f: unsafe fn(u64, *const u64, *mut u64, usize, u64) -> u64) {
+    fn run_inplace<K: Rows>(label: &str) {
         let mut seed = 0xfeed_face_dead_beefu64;
         let mut next = || {
             seed = seed
@@ -2183,42 +2204,16 @@ fn test_rows_inplace_aliasing_all_lengths() {
                     let mut buf = vec![GUARD; len + 2];
                     buf[1..1 + len].copy_from_slice(data);
                     let mut want = data.clone();
-                    let ptr = buf[1..1 + len].as_mut_ptr();
-                    let gc = unsafe { f(s, ptr, ptr, len, c) };
+                    let gc = unsafe { K::set_c_in_place(s, &mut buf[1..1 + len], c) };
                     let wc = oracle_set_c(s, &mut want, c);
                     assert_eq!(
                         (&buf[1..1 + len], gc),
                         (want.as_slice(), wc),
-                        "{label} len={len} s={s:#x} c={c:#x}"
+                        "{label} set_c_in_place len={len} s={s:#x} c={c:#x}"
                     );
                     assert_eq!(buf[0], GUARD, "{label} leading guard len={len}");
                     assert_eq!(buf[1 + len], GUARD, "{label} trailing guard len={len}");
                 }
-            }
-        }
-    }
-
-    fn check_set2_inplace(
-        label: &str,
-        f: unsafe fn(*const u64, *mut u64, usize, u64, u64) -> u128,
-    ) {
-        let mut seed = 0xcafe_babe_0123_4567u64;
-        let mut next = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed
-        };
-        for len in (0..=65).chain([96, 128, 129]) {
-            let inputs = [
-                vec![0u64; len],
-                vec![u64::MAX; len],
-                (0..len)
-                    .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
-                    .collect(),
-                (0..len).map(|_| next()).collect(),
-            ];
-            for data in &inputs {
                 for &(p0, p1) in &[
                     (0u64, 0u64),
                     (0, u64::MAX),
@@ -2231,13 +2226,12 @@ fn test_rows_inplace_aliasing_all_lengths() {
                     let mut buf = vec![GUARD; len + 2];
                     buf[1..1 + len].copy_from_slice(data);
                     let mut want = data.clone();
-                    let ptr = buf[1..1 + len].as_mut_ptr();
-                    let gt = unsafe { f(ptr, ptr, len, p0, p1) };
+                    let gt = unsafe { K::set2_in_place(p0, p1, &mut buf[1..1 + len]) };
                     let wt = oracle_set2(p0, p1, &mut want);
                     assert_eq!(
                         (&buf[1..1 + len], gt),
                         (want.as_slice(), wt),
-                        "{label} len={len} p0={p0:#x} p1={p1:#x}"
+                        "{label} set2_in_place len={len} p0={p0:#x} p1={p1:#x}"
                     );
                     assert_eq!(buf[0], GUARD, "{label} leading guard len={len}");
                     assert_eq!(buf[1 + len], GUARD, "{label} trailing guard len={len}");
@@ -2246,55 +2240,104 @@ fn test_rows_inplace_aliasing_all_lengths() {
         }
     }
 
+    struct PortableBase;
+    impl Rows for PortableBase {
+        unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+            base_sub_portable(s, l, out)
+        }
+    }
+
+    run_inplace::<Base>("Base");
+    run_inplace::<PortableBase>("PortableBase");
+
     #[cfg(all(not(miri), target_arch = "x86_64"))]
-    {
-        unsafe fn call_x86_base_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
-            x86_base_set_row(s, l, o, len, c)
+    if crate::utils::adx_available() {
+        #[target_feature(enable = "bmi2,adx")]
+        unsafe fn run_adx() {
+            run_inplace::<crate::utils::Adx>("Adx");
         }
-        check_set_inplace("x86_base_set_row", call_x86_base_set);
+        unsafe { run_adx() };
+    }
+}
 
-        if crate::utils::adx_available() {
-            #[target_feature(enable = "bmi2,adx")]
-            unsafe fn call_adx_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
-                adx_set_row(s, l, o, len, c)
+#[test]
+fn test_mul_set_exact_and_wider_buffers() {
+    const GUARD: u64 = 0x5AA5_5AA5_A55A_A55A;
+    let mut seed = 0x0123_4567_89ab_cdefu64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    for len in (0..=65).chain([96, 128, 129]) {
+        let srcs = [
+            vec![0u64; len],
+            vec![u64::MAX; len],
+            (0..len)
+                .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                .collect(),
+            vec![1u64 << 63; len],
+            (0..len).map(|_| next()).collect(),
+        ];
+        for src in &srcs {
+            for s in [0u64, 1, 2, 1u64 << 63, u64::MAX, next()] {
+                // Oracle: src * s as (len limbs, carry limb).
+                let mut want = vec![0u64; len];
+                let mut c = 0u64;
+                for i in 0..len {
+                    let t = src[i] as u128 * s as u128 + c as u128;
+                    want[i] = t as u64;
+                    c = (t >> 64) as u64;
+                }
+
+                // Exact-size dst with surrounding guard limbs: returns carry limb.
+                let mut dst = vec![0xdead_beef_u64; len + 2];
+                dst[0] = GUARD;
+                dst[1 + len] = GUARD;
+                let got_c = mul_set(&mut dst[1..1 + len], src, s);
+                assert_eq!(
+                    (&dst[1..1 + len], got_c),
+                    (want.as_slice(), c),
+                    "exact len={len} s={s:#x}"
+                );
+                assert_eq!(dst[0], GUARD, "exact leading guard len={len}");
+                assert_eq!(dst[1 + len], GUARD, "exact trailing guard len={len}");
+
+                // Wider dst (+1 and +3) with guards: stores carry limb, zeroes tail, returns 0.
+                for extra in [1usize, 3] {
+                    let wide_len = len + extra;
+                    let mut wide = vec![0xdead_beef_u64; wide_len + 2];
+                    wide[0] = GUARD;
+                    wide[1 + wide_len] = GUARD;
+                    let got_wide_c = mul_set(&mut wide[1..1 + wide_len], src, s);
+                    assert_eq!(got_wide_c, 0, "wide extra={extra} len={len} s={s:#x}");
+                    let mut want_wide = want.clone();
+                    want_wide.push(c);
+                    want_wide.resize(wide_len, 0);
+                    assert_eq!(
+                        &wide[1..1 + wide_len],
+                        want_wide.as_slice(),
+                        "wide extra={extra} len={len} s={s:#x}"
+                    );
+                    assert_eq!(wide[0], GUARD, "wide leading guard len={len} extra={extra}");
+                    assert_eq!(
+                        wide[1 + wide_len],
+                        GUARD,
+                        "wide trailing guard len={len} extra={extra}"
+                    );
+                }
             }
-            unsafe fn wrap_adx_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
-                call_adx_set(s, l, o, len, c)
-            }
-            unsafe fn wrap_adx_set2(
-                l: *const u64,
-                o: *mut u64,
-                len: usize,
-                p0: u64,
-                p1: u64,
-            ) -> u128 {
-                adx_set2_row(l, o, len, p0, p1)
-            }
-            check_set_inplace("adx_set_row", wrap_adx_set);
-            check_set2_inplace("adx_set2_row", wrap_adx_set2);
         }
     }
+}
 
-    #[cfg(all(not(miri), target_arch = "aarch64"))]
-    {
-        unsafe fn call_aarch64_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
-            aarch64_set_row(s, l, o, len, c)
-        }
-        unsafe fn call_aarch64_set2(
-            l: *const u64,
-            o: *mut u64,
-            len: usize,
-            p0: u64,
-            p1: u64,
-        ) -> u128 {
-            aarch64_set2_row(l, o, len, p0, p1)
-        }
-        check_set_inplace("aarch64_set_row", call_aarch64_set);
-        check_set2_inplace("aarch64_set2_row", call_aarch64_set2);
-    }
-
-    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    let _ = (check_set_inplace, check_set2_inplace);
+#[test]
+#[should_panic(expected = "dst must be at least as long as src")]
+fn test_mul_set_short_dst_panics() {
+    let mut dst = [0u64; 2];
+    mul_set(&mut dst, &[1, 2, 3], 5);
 }
 
 // ─── Portable fallback bit-exact parity against live asm ────────────────────

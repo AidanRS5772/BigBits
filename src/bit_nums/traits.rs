@@ -1,6 +1,34 @@
 #![allow(dead_code)]
-use crate::utils::utils::{lsb, signed_shl, signed_shr};
 use core::ops::{Deref, DerefMut, Div, Neg, Rem};
+
+#[inline]
+pub(crate) fn signed_shl(val: u64, sh: i32) -> u64 {
+    if sh < 0 {
+        val.checked_shr(sh.unsigned_abs()).unwrap_or(0)
+    } else {
+        val.checked_shl(sh.unsigned_abs()).unwrap_or(0)
+    }
+}
+
+#[inline]
+pub(crate) fn signed_shr(val: u64, sh: i32) -> u64 {
+    if sh < 0 {
+        val.checked_shl(sh.unsigned_abs()).unwrap_or(0)
+    } else {
+        val.checked_shr(sh.unsigned_abs()).unwrap_or(0)
+    }
+}
+
+#[inline]
+pub(crate) fn lsb(val: u64, sh: i32) -> u64 {
+    if sh <= 0 {
+        0
+    } else if sh >= 64 {
+        val
+    } else {
+        val & ((1u64 << sh) - 1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SmallBuf {

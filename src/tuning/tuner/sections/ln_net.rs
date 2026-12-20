@@ -8,7 +8,7 @@ use crate::tuning::tuner::measure::{pad, time_fit, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::keep;
 use crate::tuning::Value;
-use crate::utils::consts::consts::{ln2_dyn, pi_dyn};
+use crate::utils::consts::{ln2_dyn, pi_dyn};
 use crate::utils::net::plog2;
 use crate::utils::trans::{
     dyn_ln_pick_at, ln_agm_dyn_terms, ln_agm_uses_par_terms, ln_dyn_at, ln_net_inputs, ln_net_pool,

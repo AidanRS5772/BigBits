@@ -11,7 +11,7 @@ use crate::tuning::tuner::sweep::{
     int, ints, keep, param_sweep, param_sweep_lowest, restore_stability, stability_snapshot,
     with_knob,
 };
-use crate::utils::consts::consts::Ln2S;
+use crate::utils::consts::Ln2S;
 use crate::utils::series::{
     bin_split_tree_at, DynHyperCtx, DynNodeBBP, DynNodeEngel, DynNodeHyper, Node, Shift,
     SplitCutoffs, StaticHyperCtx, StaticNodeBBP, StaticNodeEngel, StaticNodeHyper,

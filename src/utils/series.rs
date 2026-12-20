@@ -16,26 +16,13 @@ use crate::utils::{
     mul::{hi_mul_static, mul_add_prim, mul_prim, mul_prim2, mul_static, mul_work},
     split_uninit_off,
     utils::{
-        add_buf, add_mul, add_prim, buf_len, dec_buf, fmath, inc_buf, shl_buf, shr_buf, split_sh,
-        sub_mul,
+        add_buf, add_mul, add_prim, bit_len, bits, buf_len, dec_buf, fmath, inc_buf, shl_buf,
+        shr_buf, split_sh, sub_mul,
     },
     CapacityError, StaticScratch,
 };
 #[cfg(feature = "std")]
-use crate::utils::{in_section, join, pool_width, DynScratch};
-
-#[cfg(feature = "std")]
-pub(crate) fn join2<A: Send, B: Send>(
-    par: bool,
-    a: impl FnOnce() -> A + Send,
-    b: impl FnOnce() -> B + Send,
-) -> (A, B) {
-    if par {
-        join(a, b)
-    } else {
-        (a(), b())
-    }
-}
+use crate::utils::{in_section, join2, pool_width, DynScratch};
 
 fn push(buf: &mut [u64], len: &mut usize, c: u64) {
     if c != 0 {
@@ -631,18 +618,8 @@ fn product(a: &[u64], b: &[u64]) -> Vec<u64> {
     v
 }
 
-pub(crate) fn bit_len(x: u64) -> u64 {
-    (64 - x.leading_zeros()) as u64
-}
-
 fn bit_len128(x: u128) -> u64 {
     (128 - x.leading_zeros()) as u64
-}
-
-// Bits of x, whose top limb is nonzero.
-pub(crate) fn bits(x: &[u64]) -> u64 {
-    x.last()
-        .map_or(0, |&top| 64 * x.len() as u64 - top.leading_zeros() as u64)
 }
 
 fn prod_fits(a: u64, b: u64, f: impl Fn(u128) -> u128, cap: u64) -> bool {
@@ -1237,6 +1214,42 @@ where
     N::Ctx: Sync,
 {
     bin_split_tree::<N>(ctx, a, b, true)
+}
+
+/// Builds or strictly extends a binary-splitting tree in `node` to cover `[start, end)`.
+///
+/// # Panics
+/// - If `start >= end`.
+/// - If `node` is `Some(old)` and `old.range().0 >= old.range().1`, `old.range().0 != start`,
+///   or `old.range().1 >= end`.
+pub fn bin_split_extend<'a, N>(ctx: &N::Ctx, node: &'a mut Option<N>, start: u64, end: u64) -> &'a N
+where
+    N: Node + Send,
+    N::Ctx: Sync,
+{
+    assert!(start < end, "bin_split_extend requires start < end");
+    let s = match node.as_ref() {
+        Some(old) => {
+            let (old_start, old_end) = old.range();
+            assert!(
+                old_start < old_end,
+                "bin_split_extend cached node has invalid range [{old_start}, {old_end})"
+            );
+            assert_eq!(
+                old_start, start,
+                "bin_split_extend requires cached start ({old_start}) == start ({start})"
+            );
+            assert!(
+                old_end < end,
+                "bin_split_extend requires cached end ({old_end}) < end ({end})"
+            );
+            let new = bin_split_tree::<N>(ctx, old_end, end, false);
+            let old = node.take().unwrap();
+            N::merge(ctx, old, new)
+        }
+        None => bin_split_tree::<N>(ctx, start, end, false),
+    };
+    node.insert(s)
 }
 
 // Only merges drop bits, so a static leaf too big for N limbs splits itself.

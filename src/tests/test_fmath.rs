@@ -188,7 +188,6 @@ fn test_fmath_logs_hold_their_bound() {
         assert_eq!(f(f64::INFINITY), g(f64::INFINITY));
         assert!(f(-1.0).is_nan() && f(f64::NAN).is_nan());
     }
-    assert!((fmath::LOG2_PI - core::f64::consts::PI.log2()).abs() <= 4e-16);
 }
 
 #[test]

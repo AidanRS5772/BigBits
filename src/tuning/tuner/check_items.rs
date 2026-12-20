@@ -7,7 +7,7 @@ use super::synth::{x_static, Big, Den, Fact, Geo, Odd, Synth};
 use big_bits::utils::series::{
     series_eval_dyn, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series,
 };
-use big_bits::utils::{consts::consts::*, div::*, mul::*, sqrt::*, trans::*};
+use big_bits::utils::{consts::*, div::*, mul::*, sqrt::*, trans::*};
 use std::hint::black_box;
 
 // exp's scale for a full-precision X in [0, 1): x's top limb is worth 2^(64m), so m = -1 puts

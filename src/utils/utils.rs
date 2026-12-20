@@ -18,6 +18,18 @@ pub fn buf_len(val: &[u64]) -> usize {
 }
 
 #[inline(always)]
+pub(crate) fn bit_len(x: u64) -> u64 {
+    (64 - x.leading_zeros()) as u64
+}
+
+// Bits of x, whose top limb is nonzero.
+#[inline(always)]
+pub(crate) fn bits(x: &[u64]) -> u64 {
+    x.last()
+        .map_or(0, |&top| 64 * x.len() as u64 - top.leading_zeros() as u64)
+}
+
+#[inline(always)]
 pub fn scmp(s: bool, ord: core::cmp::Ordering) -> core::cmp::Ordering {
     if s {
         ord.reverse()
@@ -43,23 +55,11 @@ pub fn combine_u64(x0: u64, x1: u64) -> u128 {
     x0 as u128 | (x1 as u128) << 64
 }
 
+/// Returns `(hi, lo)` of the 128-bit product `a * b`.
 #[inline(always)]
-pub fn safe_split_buf<const N: usize>(
-    mut rest: &[u64],
-    sizes: [usize; N],
-) -> ([Option<&[u64]>; N], &[u64]) {
-    let mut fits = true;
-    let pieces = sizes.map(|n| {
-        if fits {
-            if let Some((piece, tail)) = rest.split_at_checked(n) {
-                rest = tail;
-                return Some(piece);
-            }
-            fits = false;
-        }
-        None
-    });
-    (pieces, rest)
+pub fn mul_u64(a: u64, b: u64) -> (u64, u64) {
+    let t = a as u128 * b as u128;
+    ((t >> 64) as u64, t as u64)
 }
 
 pub fn eq_buf(lhs: &[u64], rhs: &[u64]) -> bool {
@@ -76,35 +76,6 @@ pub fn cmp_buf(lhs: &[u64], rhs: &[u64]) -> core::cmp::Ordering {
         return core::cmp::Ordering::Less;
     }
     lhs[..n].iter().rev().cmp(rhs[..n].iter().rev())
-}
-
-#[inline]
-pub fn signed_shl(val: u64, sh: i32) -> u64 {
-    if sh < 0 {
-        val.checked_shr(sh.unsigned_abs()).unwrap_or(0)
-    } else {
-        val.checked_shl(sh.unsigned_abs()).unwrap_or(0)
-    }
-}
-
-#[inline]
-pub fn signed_shr(val: u64, sh: i32) -> u64 {
-    if sh < 0 {
-        val.checked_shl(sh.unsigned_abs()).unwrap_or(0)
-    } else {
-        val.checked_shr(sh.unsigned_abs()).unwrap_or(0)
-    }
-}
-
-#[inline]
-pub fn lsb(val: u64, sh: i32) -> u64 {
-    if sh <= 0 {
-        0
-    } else if sh >= 64 {
-        val
-    } else {
-        val & ((1u64 << sh) - 1)
-    }
 }
 
 // x86-64's add and sub, one template: 4 limbs a block, counted in rcx, then a limb at a time (mov,
@@ -472,18 +443,6 @@ pub fn sub_prim(buf: &mut [u64], prim: u64) -> bool {
 // product. mulx/adcx/adox rows, run inside rows_dispatch!'s bmi2/adx copies.
 // Each 8-limb block uses macro-fused `dec rcx; jnz` by folding the OF chain into the fresh
 // high product word (clearing OF while preserving CF across `dec rcx`).
-#[inline(always)]
-pub(crate) fn absorb_top(out: &mut [u64], len: usize, top: u64) -> u64 {
-    if out.len() > len {
-        out[len] = top;
-        if out.len() > len + 1 {
-            out[len + 1..].fill(0);
-        }
-        0
-    } else {
-        top
-    }
-}
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 macro_rules! adx_row4_impl {
@@ -717,9 +676,19 @@ impl Rows for Adx {
     }
 
     #[inline(always)]
+    unsafe fn set_c_in_place(s: u64, buf: &mut [u64], c: u64) -> u64 {
+        adx_set_row(s, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), c)
+    }
+
+    #[inline(always)]
     unsafe fn set2(p0: u64, p1: u64, l: &[u64], out: &mut [u64]) -> u128 {
         debug_assert!(out.len() >= l.len());
         adx_set2_row(l.as_ptr(), out.as_mut_ptr(), l.len(), p0, p1)
+    }
+
+    #[inline(always)]
+    unsafe fn set2_in_place(p0: u64, p1: u64, buf: &mut [u64]) -> u128 {
+        adx_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1)
     }
 
     #[inline(always)]
@@ -987,7 +956,7 @@ impl Rows for Adx {
 // (CF survives `dec rcx`).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-pub(crate) unsafe fn adx_set_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) -> u64 {
+unsafe fn adx_set_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) -> u64 {
     let top: u64;
     asm!(
         "test rcx, rcx",                        // CF = 0
@@ -1054,12 +1023,12 @@ pub(crate) unsafe fn adx_set_row(s: u64, l: *const u64, out: *mut u64, len: usiz
 
 // out[..len] = l[..len] * (p1 B + p0), returning the top two limbs as u128.
 // Single-pass rolling 2-row kernel: loads each `l[j]` once into `rdx` before storing `out[j]`, so
-// it works both out-of-place (`Adx::set2`) and in-place (`mul_prim2`, `l == out`). Uses 12 GPRs
-// (zero XMM spills) and macro-fused `dec rcx; jnz`. By induction `w1*B + w0 <= B^2 - 2`, so at
-// every step `T <= B^3 - B - 1` and the final `adox`/`adcx` folds both clear CF and OF.
+// it works both out-of-place (`Adx::set2`) and in-place (`Adx::set2_in_place`, `l == out`). Uses
+// 12 GPRs (zero XMM spills) and macro-fused `dec rcx; jnz`. By induction `w1*B + w0 <= B^2 - 2`,
+// so at every step `T <= B^3 - B - 1` and the final `adox`/`adcx` folds both clear CF and OF.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
-#[target_feature(enable = "bmi2,adx")]
-pub(crate) unsafe fn adx_set2_row(
+#[inline(always)]
+unsafe fn adx_set2_row(
     l: *const u64,
     out: *mut u64,
     len: usize,
@@ -1167,13 +1136,13 @@ pub(crate) unsafe fn adx_set2_row(
 // Rust elsewhere.
 
 // out[..len] = s * l[..len] + c, returning the top limb. Works both out-of-place (`Base::set_c`)
-// and in-place (`mul_add_prim_base`, `l == out`): all four limbs of a block are loaded before
+// and in-place (`Base::set_c_in_place`, `l == out`): all four limbs of a block are loaded before
 // storing. Keeps the carry flag C live across blocks and into the tail, with `h` holding the
 // pending product high word; `sub`, `cbz`, `cbnz`, `add`, `mov`, `mul`, `umulh`, `ldp`, `stp`
 // leave NZCV untouched.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-pub(crate) unsafe fn aarch64_set_row(
+unsafe fn aarch64_set_row(
     s: u64,
     l: *const u64,
     out: *mut u64,
@@ -1240,13 +1209,13 @@ pub(crate) unsafe fn aarch64_set_row(
 }
 
 // out[..len] = l[..len] * (p1 B + p0), returning the top two limbs as u128.
-// Works both out-of-place (`Base::set2`) and in-place (`mul_prim2`, `l == out`): all four
-// limbs of a block are loaded before storing. Decomposes each 4-limb block as
+// Works both out-of-place (`Base::set2`) and in-place (`Base::set2_in_place`, `l == out`): all
+// four limbs of a block are loaded before storing. Decomposes each 4-limb block as
 // `T = (c0 + A * p0) + B * (c1 + A * p1)` with three 5-word carry chains (no carry out of
 // `c1`: `T <= (B^2 - 1) + (B^4 - 1)(B^2 - 1) = B^6 - 1`).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-pub(crate) unsafe fn aarch64_set2_row(
+unsafe fn aarch64_set2_row(
     l: *const u64,
     out: *mut u64,
     len: usize,
@@ -1433,9 +1402,19 @@ impl Rows for Base {
     }
 
     #[inline(always)]
+    unsafe fn set_c_in_place(s: u64, buf: &mut [u64], c: u64) -> u64 {
+        aarch64_set_row(s, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), c)
+    }
+
+    #[inline(always)]
     unsafe fn set2(p0: u64, p1: u64, l: &[u64], out: &mut [u64]) -> u128 {
         debug_assert!(out.len() >= l.len());
         aarch64_set2_row(l.as_ptr(), out.as_mut_ptr(), l.len(), p0, p1)
+    }
+
+    #[inline(always)]
+    unsafe fn set2_in_place(p0: u64, p1: u64, buf: &mut [u64]) -> u128 {
+        aarch64_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1)
     }
 
     // Four limbs a pass: first subtract the four product low limbs (`subs`/`sbcs`/`cinc cc`),
@@ -1786,7 +1765,7 @@ impl Rows for Base {
 // input limbs are multiplied before any store.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-pub(crate) unsafe fn x86_base_set_row(
+unsafe fn x86_base_set_row(
     s: u64,
     l: *const u64,
     out: *mut u64,
@@ -1949,6 +1928,11 @@ impl Rows for Base {
     }
 
     #[inline(always)]
+    unsafe fn set_c_in_place(s: u64, buf: &mut [u64], c: u64) -> u64 {
+        x86_base_set_row(s, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), c)
+    }
+
+    #[inline(always)]
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
         x86_base_aors_row!("sub", "sbb", s, l, out, 0u64)
     }
@@ -2058,6 +2042,36 @@ pub fn sub_mul(x: &mut [u64], s: &[u64], d: u64) -> u64 {
     }
 }
 
+// Writes `src * s` into `dst` (`dst.len() >= src.len()`), returning the overflow limb when
+// `dst.len() == src.len()`, or storing it at `dst[src.len()]` (zeroing any limbs above it) and
+// returning `0`.
+rows_dispatch!(
+    pub(crate) fn mul_set(dst: &mut [u64], src: &[u64], s: u64) -> u64 = mul_set_rows
+    if !src.is_empty() && src.len() >= k::base::prim_adx()
+);
+
+#[inline(always)]
+fn mul_set_rows<K: Rows>(dst: &mut [u64], src: &[u64], s: u64) -> u64 {
+    assert!(
+        dst.len() >= src.len(),
+        "dst must be at least as long as src"
+    );
+    if src.is_empty() || s == 0 {
+        dst.fill(0);
+        return 0;
+    }
+    let carry = unsafe { K::set(s, src, dst) };
+    if dst.len() > src.len() {
+        dst[src.len()] = carry;
+        if dst.len() > src.len() + 1 {
+            dst[src.len() + 1..].fill(0);
+        }
+        0
+    } else {
+        carry
+    }
+}
+
 pub fn twos_comp(buf: &mut [u64]) {
     buf.iter_mut().for_each(|l| *l = !*l);
     inc_buf(buf);
@@ -2124,38 +2138,61 @@ pub fn shl_buf(buf: &mut [u64], sh: u8) -> u64 {
     prev >> r
 }
 
-// Copies the top out.len() limbs of (src << sh) into out; reads one limb below
-// the copied window for the shifted-in bits and zero-pads when src is shorter.
-#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
-pub(crate) fn shl_top_copy(src: &[u64], out: &mut [u64], sh: u8) {
-    let copy_len = src.len().min(out.len());
-    let src_start = src.len() - copy_len;
-    let out_start = out.len() - copy_len;
-
-    out[..out_start].fill(0);
-    out[out_start..].copy_from_slice(&src[src_start..]);
-
-    if sh != 0 && copy_len != 0 {
-        shl_buf(&mut out[out_start..], sh);
-        if src_start != 0 {
-            out[0] |= src[src_start - 1] >> (64 - sh);
+// Writes floor(x * 2^sh) into an already-zeroed `out`, which must fit the result.
+pub(crate) fn shifted_zeroed(x: &[u64], sh: i64, out: &mut [u64]) {
+    let x = &x[..buf_len(x)];
+    if x.is_empty() {
+        return;
+    }
+    let abs = sh.unsigned_abs();
+    let v = (abs % 64) as u8;
+    if sh >= 0 {
+        let w = usize::try_from(abs / 64).expect("shifted result does not fit output buffer");
+        let end = w
+            .checked_add(x.len())
+            .expect("shifted result does not fit output buffer");
+        assert!(
+            end <= out.len(),
+            "shifted result does not fit output buffer"
+        );
+        out[w..end].copy_from_slice(x);
+        let c = shl_buf(&mut out[w..], v);
+        assert_eq!(c, 0, "shifted result does not fit output buffer");
+    } else {
+        let Ok(w) = usize::try_from(abs / 64) else {
+            return;
+        };
+        if w < x.len() {
+            let x = &x[w..];
+            let n = x.len().min(out.len());
+            assert!(
+                x.len() <= n + 1,
+                "shifted result does not fit output buffer"
+            );
+            if let Some(&hi) = x.get(n) {
+                assert!(
+                    n > 0 && v > 0 && hi >> v == 0,
+                    "shifted result does not fit output buffer"
+                );
+                out[..n].copy_from_slice(&x[..n]);
+                shr_buf(&mut out[..n], v);
+                out[n - 1] |= hi << (64 - v);
+            } else {
+                out[..n].copy_from_slice(&x[..n]);
+                shr_buf(&mut out[..n], v);
+            }
         }
     }
 }
 
+// out <- floor(x * 2^sh), which must fit out.
+pub(crate) fn shifted(x: &[u64], sh: i64, out: &mut [u64]) {
+    out.fill(0);
+    shifted_zeroed(x, sh, out);
+}
+
 pub(crate) fn split_sh(bits: u64) -> (usize, u8) {
     ((bits / 64) as usize, (bits % 64) as u8)
-}
-
-#[inline(always)]
-pub fn end_ref(buf: &[u64], idx: usize) -> &[u64] {
-    &buf[buf.len().saturating_sub(idx)..]
-}
-
-#[inline(always)]
-pub fn end_mut(buf: &mut [u64], idx: usize) -> &mut [u64] {
-    let len = buf.len();
-    &mut buf[len.saturating_sub(idx)..]
 }
 
 #[doc(hidden)]
@@ -2166,34 +2203,6 @@ pub mod fmath {
     //! under true value by <= 1.6e-5, over only by rounding).
 
     use core::f64::consts::LN_2;
-
-    /// log2 π.
-    pub const LOG2_PI: f64 = 1.651_496_129_472_318_8;
-
-    /// Selects `powf` for shared cost forms (`Own` on `core`, `Std` for `std`-fitted models).
-    pub trait Pow {
-        fn powf(x: f64, y: f64) -> f64;
-    }
-
-    pub struct Own;
-
-    impl Pow for Own {
-        #[inline(always)]
-        fn powf(x: f64, y: f64) -> f64 {
-            powf(x, y)
-        }
-    }
-
-    #[cfg(feature = "std")]
-    pub struct Std;
-
-    #[cfg(feature = "std")]
-    impl Pow for Std {
-        #[inline(always)]
-        fn powf(x: f64, y: f64) -> f64 {
-            x.powf(y)
-        }
-    }
 
     const WHOLE: f64 = 4_503_599_627_370_496.0; // 2^52
 

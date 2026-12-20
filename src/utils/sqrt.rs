@@ -8,10 +8,13 @@ use crate::utils::utils::{fold_mod_bnm1, sub_mod_bnm1};
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 use crate::utils::{
-    div::{div_rem_static, div_static, knuth_est, mul_u64_asm, reciprocal_3_2},
+    div::{div_rem_static, div_static, knuth_est, reciprocal_3_2},
     init_zero,
     mul::sqr_static,
-    utils::{add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, shl_buf, shr_buf, sub_buf},
+    utils::{
+        add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, mul_u64, shl_buf, shr_buf,
+        sub_buf,
+    },
     StaticScratch,
 };
 
@@ -113,7 +116,7 @@ pub fn binom_sqrt_core(x: &mut [u64], s: &mut [u64]) {
             add_buf(rem, root);
         }
         s[j] = q;
-        let s_sqr = unsafe { mul_u64_asm(q, q) };
+        let s_sqr = mul_u64(q, q);
         if correct_sqrt(&mut x[x_start..x_end], &s[j..], &[s_sqr.1, s_sqr.0]) {
             s[j] -= 1;
         }
@@ -126,7 +129,7 @@ fn sqrt_denormalization(x: &mut [u64], s: &mut [u64], sh: u8) {
     }
     let d = s[0] & ((1 << sh / 2) - 1);
     add_mul(x, s, 2 * d);
-    let d_sqr = unsafe { mul_u64_asm(d, d) };
+    let d_sqr = mul_u64(d, d);
     sub_buf(x, &[d_sqr.1, d_sqr.0]);
     shr_buf(x, sh);
     shr_buf(s, sh / 2);

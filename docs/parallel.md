@@ -16,7 +16,7 @@ and never asks the pool its width, so it never starts it. Static code is what a 
 | `join_at(threads, a, b)` | `join` at an explicit thread count, for tests |
 | `section(f)` | runs `f` marked as a branch of a parallel section, on whichever thread takes it |
 | `in_section()` | doc-hidden: whether a section started here would be nested in another |
-| `series::join2(par, a, b)` | `join` behind a gate |
+| `join2(par, a, b)` | `join` behind a gate |
 | `on_pool(f)` | crate: `f` on the pool, entered once, for a run of NTT plan calls (below); no section and no mark |
 
 Two rules keep these true:
@@ -152,7 +152,6 @@ the tuning's schema and file format. `fft-verify-{40,80,120,160,200}` work in bo
   | the series' entry (`SeriesNode::decide`) | the node's own `decide` | `Shape::decide_model`, the cost model | `Shape::decide_net`, the table and the networks |
   | Zimmermann's root (`sqrt::Wrap`) | the wrapped remainder | `NoWrap` | `DynWrap { from }`: pooled scratch and `sqr_mod_bnm1_dyn` |
   | `exp_reduced` | `par: fn(&[u64], u64, usize) -> bool` | never | `chunks_par` |
-  | Karatsuba's cost forms (`fmath::Pow`) | whose `powf` | `Own` (`utils::utils::fmath`) | `Std`, for `MulEq`, fitted with it |
   | `Series` | `type Dyn`, `dyn_ctx` | absent | the dynamic context |
 
 What a static entry does where it forked:
