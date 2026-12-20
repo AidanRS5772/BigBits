@@ -2659,6 +2659,159 @@ mod sound_scratch_and_net {
         assert_eq!(untuned_fft.at(4), bigbits_fft::Tuning::preset(4));
     }
 
+    #[test]
+    fn test_rows_default_set4_and_add4_match_u128_oracle() {
+        use crate::utils::Rows;
+
+        struct DefaultRows;
+        impl Rows for DefaultRows {
+            unsafe fn sub(_s: u64, _l: &[u64], _out: &mut [u64]) -> u64 {
+                unreachable!("only default set4/add4 are exercised here")
+            }
+        }
+
+        // Exact multi-precision oracle: computes `init + a * b (+ base_out if add)` into `n + 4` limbs.
+        fn oracle_row4(
+            a: &[u64],
+            b: [u64; 4],
+            base_out: Option<&[u64]>,
+            init: [u64; 4],
+        ) -> (Vec<u64>, [u64; 4]) {
+            let n = a.len();
+            let mut acc = vec![0u64; n + 4];
+            if let Some(bo) = base_out {
+                acc[..n].copy_from_slice(&bo[..n]);
+            }
+            // Add `init` into `acc[0..4]`.
+            let mut c = 0u128;
+            for k in 0..4 {
+                let s = acc[k] as u128 + init[k] as u128 + c;
+                acc[k] = s as u64;
+                c = s >> 64;
+            }
+            let mut pos = 4;
+            while c != 0 {
+                let s = acc[pos] as u128 + c;
+                acc[pos] = s as u64;
+                c = s >> 64;
+                pos += 1;
+            }
+            // Add `a * b[k] * B^k` for k = 0..4.
+            for (k, &bk) in b.iter().enumerate() {
+                let mut carry = 0u128;
+                for (j, &aj) in a.iter().enumerate() {
+                    let s = acc[j + k] as u128 + (aj as u128) * (bk as u128) + carry;
+                    acc[j + k] = s as u64;
+                    carry = s >> 64;
+                }
+                let mut p = n + k;
+                while carry != 0 {
+                    let s = acc[p] as u128 + carry;
+                    acc[p] = s as u64;
+                    carry = s >> 64;
+                    p += 1;
+                }
+            }
+            let tail = [acc[n], acc[n + 1], acc[n + 2], acc[n + 3]];
+            acc.truncate(n);
+            (acc, tail)
+        }
+
+        const GUARD: u64 = 0xA55A_5AA5_A55A_5AA5;
+        const DIRTY: u64 = 0xDEAD_BEEF_CAFE_BABE;
+
+        let b_cases = [
+            [0u64, 0, 0, 0],
+            [1, 0, 0, 0],
+            [0, 0, 0, 1],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            [0xFFFF_FFFF_FFFF_FFFE, 1 << 63, 0, u64::MAX],
+            [
+                0x0123_4567_89AB_CDEF,
+                0xFEDC_BA98_7654_3210,
+                0x5555_AAAA_3333_CCCC,
+                0x9E37_79B9_7F4A_7C15,
+            ],
+        ];
+        let init_cases = [
+            [0u64, 0, 0, 0],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            [1, u64::MAX, 0, 1 << 63],
+        ];
+
+        for len in [0usize, 1, 2, 3, 4, 7, 8, 9] {
+            let a_cases: [Vec<u64>; 4] = [
+                vec![0; len],
+                vec![u64::MAX; len],
+                (0..len).map(|i| 1u64 << (i % 64)).collect(),
+                (0..len)
+                    .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678)
+                    .collect(),
+            ];
+            for a in &a_cases {
+                for &b in &b_cases {
+                    for &init in &init_cases {
+                        // Write-only `set4` must ignore DIRTY destination limbs and preserve guards.
+                        let mut got_set = vec![DIRTY; len];
+                        got_set.extend_from_slice(&[GUARD, GUARD]);
+                        let (want_set, want_tail) = oracle_row4(a, b, None, init);
+                        // SAFETY: `got_set.len() == len + 2 >= a.len()`.
+                        let got_tail = unsafe { DefaultRows::set4(a, b, &mut got_set, init) };
+                        assert_eq!(
+                            got_tail, want_tail,
+                            "set4 tail len={len} b={b:?} init={init:?}"
+                        );
+                        assert_eq!(
+                            &got_set[..len],
+                            &want_set[..],
+                            "set4 limbs len={len} b={b:?} init={init:?}"
+                        );
+                        assert_eq!(&got_set[len..], &[GUARD, GUARD], "set4 guard corrupted");
+
+                        // `add4` accumulates onto existing `out[..len]` and preserves guards.
+                        let base: Vec<u64> = (0..len)
+                            .map(|i| {
+                                if b == [u64::MAX; 4] && init == [u64::MAX; 4] {
+                                    u64::MAX
+                                } else {
+                                    DIRTY.wrapping_add(i as u64 * 29)
+                                }
+                            })
+                            .collect();
+                        let mut got_add = base.clone();
+                        got_add.extend_from_slice(&[GUARD, GUARD]);
+                        let (want_add, want_add_tail) = oracle_row4(a, b, Some(&base), init);
+                        // SAFETY: `got_add.len() == len + 2 >= a.len()`.
+                        let got_add_tail = unsafe { DefaultRows::add4(a, b, &mut got_add, init) };
+                        assert_eq!(
+                            got_add_tail, want_add_tail,
+                            "add4 tail len={len} b={b:?} init={init:?}"
+                        );
+                        assert_eq!(
+                            &got_add[..len],
+                            &want_add[..],
+                            "add4 limbs len={len} b={b:?} init={init:?}"
+                        );
+                        assert_eq!(&got_add[len..], &[GUARD, GUARD], "add4 guard corrupted");
+                    }
+                }
+            }
+        }
+
+        // Empty slice with non-zero init returns `init` untouched without dereferencing `out`.
+        let mut empty = [];
+        let init = [11, 22, 33, 44];
+        // SAFETY: `empty.len() == 0 >= [].len()`.
+        assert_eq!(
+            unsafe { DefaultRows::set4(&[], [u64::MAX; 4], &mut empty, init) },
+            init
+        );
+        assert_eq!(
+            unsafe { DefaultRows::add4(&[], [u64::MAX; 4], &mut empty, init) },
+            init
+        );
+    }
+
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[test]
     fn test_raw_cpu_features_init_bit_and_mask() {

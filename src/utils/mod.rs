@@ -46,6 +46,33 @@ unsafe fn row_mul_c<const ADD: bool>(s: u64, l: &[u64], out: &mut [u64], mut c: 
     c
 }
 
+#[inline(always)]
+unsafe fn row4<const ADD: bool>(
+    a: &[u64],
+    b: [u64; 4],
+    out: &mut [u64],
+    mut w: [u64; 4],
+) -> [u64; 4] {
+    debug_assert!(out.len() >= a.len());
+    let (ap, op) = (a.as_ptr(), out.as_mut_ptr());
+    for j in 0..a.len() {
+        let aj = *ap.add(j) as u128;
+        let mut t0 = w[0] as u128 + aj * b[0] as u128;
+        if ADD {
+            t0 += *op.add(j) as u128;
+        }
+        *op.add(j) = t0 as u64;
+        let t1 = w[1] as u128 + (t0 >> 64) + aj * b[1] as u128;
+        w[0] = t1 as u64;
+        let t2 = w[2] as u128 + (t1 >> 64) + aj * b[2] as u128;
+        w[1] = t2 as u64;
+        let t3 = w[3] as u128 + (t2 >> 64) + aj * b[3] as u128;
+        w[2] = t3 as u64;
+        w[3] = (t3 >> 64) as u64;
+    }
+    w
+}
+
 // Row kernels on out[..l.len()]: add/set (+= / = s*l + c), set2 (= l*(p1*B + p0)), sub (-= s*l),
 // set_c_in_place / set2_in_place (in-place variants), add4 (four fused rows), diag (square
 // diagonal pass). Impls live in utils.rs.
@@ -115,26 +142,12 @@ pub(crate) trait Rows {
 
     #[inline(always)]
     unsafe fn set4(a: &[u64], b: [u64; 4], out: &mut [u64], init: [u64; 4]) -> [u64; 4] {
-        out[..a.len()].fill(0);
-        Self::add4(a, b, out, init)
+        row4::<false>(a, b, out, init)
     }
 
     #[inline(always)]
-    unsafe fn add4(a: &[u64], b: [u64; 4], out: &mut [u64], mut w: [u64; 4]) -> [u64; 4] {
-        let (ap, op) = (a.as_ptr(), out.as_mut_ptr());
-        for j in 0..a.len() {
-            let aj = *ap.add(j) as u128;
-            let t0 = w[0] as u128 + *op.add(j) as u128 + aj * b[0] as u128;
-            *op.add(j) = t0 as u64;
-            let t1 = w[1] as u128 + (t0 >> 64) + aj * b[1] as u128;
-            w[0] = t1 as u64;
-            let t2 = w[2] as u128 + (t1 >> 64) + aj * b[2] as u128;
-            w[1] = t2 as u64;
-            let t3 = w[3] as u128 + (t2 >> 64) + aj * b[3] as u128;
-            w[2] = t3 as u64;
-            w[3] = (t3 >> 64) as u64;
-        }
-        w
+    unsafe fn add4(a: &[u64], b: [u64; 4], out: &mut [u64], w: [u64; 4]) -> [u64; 4] {
+        row4::<true>(a, b, out, w)
     }
 
     #[inline(always)]
