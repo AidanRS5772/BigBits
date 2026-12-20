@@ -111,6 +111,62 @@ fn test_fmath_sqrt_is_correctly_rounded() {
 }
 
 #[test]
+fn test_fmath_sqrt_specials_and_portable_parity() {
+    let non_nan_cases = [
+        0.0f64,
+        -0.0,
+        f64::from_bits(1),
+        f64::from_bits(2),
+        f64::from_bits((1u64 << 52) - 1),
+        f64::MIN_POSITIVE,
+        f64::from_bits(f64::MIN_POSITIVE.to_bits() + 1),
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        9.0,
+        f64::from_bits(1.0f64.to_bits() - 1),
+        f64::from_bits(1.0f64.to_bits() + 1),
+        1e-100,
+        1e100,
+        f64::MAX,
+        f64::from_bits(f64::MAX.to_bits() - 1),
+        f64::INFINITY,
+    ];
+    for x in non_nan_cases {
+        let want = x.sqrt().to_bits();
+        assert_eq!(fmath::sqrt(x).to_bits(), want, "sqrt({x:e})");
+        assert_eq!(
+            fmath::sqrt_portable(x).to_bits(),
+            want,
+            "sqrt_portable({x:e})"
+        );
+    }
+    let nan_cases = [
+        -f64::from_bits(1),
+        f64::from_bits(0x8000_0000_0000_0001),
+        -f64::MIN_POSITIVE,
+        -1.0,
+        -f64::MAX,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0xfff0_0000_0000_0001),
+    ];
+    for x in nan_cases {
+        assert!(fmath::sqrt(x).is_nan(), "sqrt({x:e}) should be NaN");
+        assert!(
+            fmath::sqrt_portable(x).is_nan(),
+            "sqrt_portable({x:e}) should be NaN"
+        );
+    }
+}
+
+#[test]
 fn test_fmath_log2_is_exact_at_powers_of_two() {
     for k in -1074..=1023 {
         let x = if k < -1022 {

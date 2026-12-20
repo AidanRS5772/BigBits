@@ -1958,8 +1958,19 @@ pub mod fmath {
         exp2(y * log2(x))
     }
 
-    /// Correctly rounded `sqrt(x)` via `u128::isqrt` + round-to-nearest-even.
-    pub fn sqrt(x: f64) -> f64 {
+    #[cfg(any(
+        test,
+        not(all(
+            not(miri),
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        ))
+    ))]
+    #[cfg_attr(test, allow(dead_code))]
+    #[inline]
+    pub(crate) fn sqrt_portable(x: f64) -> f64 {
         if !(x > 0.0) {
             return if x == 0.0 { x } else { f64::NAN };
         }
@@ -1984,5 +1995,49 @@ pub mod fmath {
         let (half, top) = (r & 1, r >> 1);
         let q = top + (half & (inexact | top & 1));
         q as f64 * pow2(e / 2 - 26)
+    }
+
+    /// Correctly rounded `sqrt(x)` via hardware `fsqrt`/`sqrtsd` on AArch64/x86-64
+    /// and `u128::isqrt` + round-to-nearest-even elsewhere.
+    #[inline]
+    pub fn sqrt(x: f64) -> f64 {
+        #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "neon"))]
+        {
+            let out: f64;
+            // SAFETY: scalar IEEE-754 `fsqrt` is available with AArch64 FP/NEON and has no memory or stack effects.
+            unsafe {
+                core::arch::asm!(
+                    "fsqrt {out:d}, {x:d}",
+                    x = in(vreg) x,
+                    out = lateout(vreg) out,
+                    options(pure, nomem, nostack),
+                );
+            }
+            out
+        }
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        {
+            let mut out = x;
+            // SAFETY: SSE2 `sqrtsd` is mandatory on x86-64 (enforced by crate's +sse2 check) and
+            // has no memory or stack effects; in-place avoids partial-XMM false dependencies.
+            unsafe {
+                core::arch::asm!(
+                    "sqrtsd {x}, {x}",
+                    x = inout(xmm_reg) out,
+                    options(pure, nomem, nostack),
+                );
+            }
+            out
+        }
+        #[cfg(not(all(
+            not(miri),
+            any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        )))]
+        {
+            sqrt_portable(x)
+        }
     }
 }
