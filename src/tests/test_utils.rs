@@ -669,6 +669,55 @@ fn test_cmp_buf_multi_differs_in_low_limb() {
     assert_eq!(cmp_buf(&[2, 1], &[1, 1]), Greater);
 }
 
+#[test]
+fn test_eq_cmp_buf_unequal_trimmed_and_untrimmed_tails() {
+    // Nonzero placed at every index of the longer tail, with matching and differing prefixes.
+    for short_len in 0..=4 {
+        let base = rand_vec(short_len, 0xec_10 + short_len as u64);
+        for extra in 1..=5 {
+            // All-zero tail: equal regardless of length.
+            let mut padded = base.clone();
+            padded.resize(short_len + extra, 0);
+            assert!(eq_buf(&padded, &base));
+            assert!(eq_buf(&base, &padded));
+            assert_eq!(cmp_buf(&padded, &base), Equal);
+            assert_eq!(cmp_buf(&base, &padded), Equal);
+
+            // Nonzero at any position pos in short_len..short_len+extra (both trimmed top and buried).
+            for pos in short_len..short_len + extra {
+                let mut larger = padded.clone();
+                larger[pos] = 1;
+                assert!(!eq_buf(&larger, &base), "short={short_len} pos={pos}");
+                assert!(!eq_buf(&base, &larger), "short={short_len} pos={pos}");
+                assert_eq!(cmp_buf(&larger, &base), Greater);
+                assert_eq!(cmp_buf(&base, &larger), Less);
+
+                // Even when low limbs of larger are smaller than base, nonzero tail dominates.
+                if short_len > 0 {
+                    let mut low_smaller = vec![0u64; short_len + extra];
+                    low_smaller[pos] = 1;
+                    let max_short = vec![u64::MAX; short_len];
+                    assert!(!eq_buf(&low_smaller, &max_short));
+                    assert!(!eq_buf(&max_short, &low_smaller));
+                    assert_eq!(cmp_buf(&low_smaller, &max_short), Greater);
+                    assert_eq!(cmp_buf(&max_short, &low_smaller), Less);
+                }
+            }
+
+            // All-zero tail with a differing low limb.
+            if short_len > 0 {
+                let mut diff_padded = padded.clone();
+                diff_padded[0] ^= 1;
+                let want = diff_padded[0].cmp(&base[0]);
+                assert!(!eq_buf(&diff_padded, &base));
+                assert!(!eq_buf(&base, &diff_padded));
+                assert_eq!(cmp_buf(&diff_padded, &base), want);
+                assert_eq!(cmp_buf(&base, &diff_padded), want.reverse());
+            }
+        }
+    }
+}
+
 // ─── acc ────────────────────────────────────────────────────────────────────
 
 // Addition (comp = 0)

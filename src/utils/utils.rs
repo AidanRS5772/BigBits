@@ -64,15 +64,17 @@ pub fn mul_u64(a: u64, b: u64) -> (u64, u64) {
 
 pub fn eq_buf(lhs: &[u64], rhs: &[u64]) -> bool {
     let n = lhs.len().min(rhs.len());
-    lhs[..n] == rhs[..n] && lhs[n..].iter().all(|&x| x == 0) && rhs[n..].iter().all(|&x| x == 0)
+    lhs[n..].iter().rev().all(|&x| x == 0)
+        && rhs[n..].iter().rev().all(|&x| x == 0)
+        && lhs[..n] == rhs[..n]
 }
 
 pub fn cmp_buf(lhs: &[u64], rhs: &[u64]) -> core::cmp::Ordering {
     let n = lhs.len().min(rhs.len());
-    if lhs[n..].iter().any(|&x| x != 0) {
+    if lhs[n..].iter().rev().any(|&x| x != 0) {
         return core::cmp::Ordering::Greater;
     }
-    if rhs[n..].iter().any(|&x| x != 0) {
+    if rhs[n..].iter().rev().any(|&x| x != 0) {
         return core::cmp::Ordering::Less;
     }
     lhs[..n].iter().rev().cmp(rhs[..n].iter().rev())
