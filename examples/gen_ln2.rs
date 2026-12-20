@@ -5,7 +5,7 @@
 //
 // The cache sizes its table from the file, so any limb count works.
 
-use big_bits::utils::consts::consts::ln2_dyn;
+use big_bits::utils::consts::ln2_dyn;
 use std::{env, fs};
 
 const DEFAULT_LIMBS: usize = 1024;

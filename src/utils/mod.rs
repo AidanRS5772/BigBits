@@ -32,7 +32,8 @@ impl core::fmt::Display for CapacityError {
 impl core::error::Error for CapacityError {}
 
 // Row kernels on out[..l.len()]: add/set (+= / = s*l + c), set2 (= l*(p1*B + p0)), sub (-= s*l),
-// add4 (four fused rows), diag (square diagonal pass). Impls live in utils.rs.
+// set_c_in_place / set2_in_place (in-place variants), add4 (four fused rows), diag (square
+// diagonal pass). Impls live in utils.rs.
 pub(crate) trait Rows {
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64;
 
@@ -69,6 +70,16 @@ pub(crate) trait Rows {
     }
 
     #[inline(always)]
+    unsafe fn set_c_in_place(s: u64, buf: &mut [u64], mut c: u64) -> u64 {
+        for e in buf {
+            let t = (*e as u128) * (s as u128) + (c as u128);
+            *e = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
+
+    #[inline(always)]
     unsafe fn set2(p0: u64, p1: u64, l: &[u64], out: &mut [u64]) -> u128 {
         let n = l.len();
         if n == 0 {
@@ -81,6 +92,22 @@ pub(crate) trait Rows {
             0
         };
         top0 as u128 + top1 as u128 + (*l.get_unchecked(n - 1) as u128) * (p1 as u128)
+    }
+
+    #[inline(always)]
+    unsafe fn set2_in_place(p0: u64, p1: u64, buf: &mut [u64]) -> u128 {
+        let (mut w0, mut w1) = (0u64, 0u64);
+        let (p0, p1) = (p0 as u128, p1 as u128);
+        for e in buf {
+            let a = *e as u128;
+            let t0 = a * p0 + w0 as u128;
+            *e = t0 as u64;
+            // t1 <= (B - 1)^2 + (B - 1) + (B - 1) = B^2 - 1 = u128::MAX.
+            let t1 = a * p1 + w1 as u128 + (t0 >> 64);
+            w0 = t1 as u64;
+            w1 = (t1 >> 64) as u64;
+        }
+        ((w1 as u128) << 64) | (w0 as u128)
     }
 
     #[inline(always)]
@@ -119,8 +146,8 @@ pub(crate) struct Base;
 #[cfg_attr(miri, allow(dead_code))]
 pub(crate) struct Adx;
 
-// Two x86-64 kernels park values in xmm registers (mul_prim2_adx, div_prim2_asm), static code's
-// among them, and a target with no operating system has SSE off (x86_64-unknown-none).
+// `div_prim2_asm` parks values in xmm registers on x86-64 (static code included), and a target
+// with no operating system has SSE off (x86_64-unknown-none).
 #[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
 compile_error!(
     "BigBits' x86-64 kernels need SSE2, which this target has off: build with \
@@ -548,11 +575,20 @@ where
     rayon::join(|| section(a), || section(b))
 }
 
-// NTT and FFT tuning adapters (`section ntt`, `section fft`, `section base` sentinels).
+#[cfg(feature = "std")]
+pub(crate) fn join2<A: Send, B: Send>(
+    par: bool,
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    if par {
+        join(a, b)
+    } else {
+        (a(), b())
+    }
+}
 
-/// Sentinel at or above which an optional `base` SIMD threshold knob disables strips.
-#[doc(hidden)]
-pub const BASE_NEVER: usize = 1 << 30;
+// NTT and FFT tuning adapters (`section ntt`, `section fft`).
 
 /// Sentinel at or above which an optional NTT threshold knob maps to `None`.
 #[doc(hidden)]

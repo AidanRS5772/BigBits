@@ -9,7 +9,7 @@
 //! does not compile with it (`scripts/no_std.sh`), and static code is the same code in both
 //! builds.
 
-use big_bits::utils::consts::consts::{ln2_static, pi_static};
+use big_bits::utils::consts::{ln2_static, pi_static};
 use big_bits::utils::div::{div_rem_static, div_static, rcp_static};
 use big_bits::utils::mul::{
     batch_mul_static, fft_batch_mul_static_at, fft_entry_static_at, fft_mid_mul_static_at,

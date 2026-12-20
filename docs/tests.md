@@ -58,8 +58,8 @@ Each section has a `random_knob_check` that the random-knob test runs under ever
 
 **`test_utils.rs`** — every buffer helper, `utils.rs`'s and the ones only `mul.rs` uses that live
 there (`add_into`, `sub_into`, the split helpers and Toom-3's limb kernels, since 2026-12-07)
-(`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, `split_buf`,
-`split_buf_mut` and `safe_split_buf` against slicing by their sizes; `add_buf` and `sub_buf` against
+(`trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, `shifted`, `bit_len`/`bits`, `mul_u64`, `mul_set`, `split_buf`,
+and `split_buf_mut` against slicing by their sizes; `add_buf` and `sub_buf` against
 a limb loop at every length to 40, so each head of the asm's 4-limb blocks (both architectures)
 under up to nine blocks, lhs up to two limbs longer, with carries and borrows that run the whole
 length (`test_add_buf_sub_buf_every_length`); `add_into` and `sub_into` against a copy then
@@ -84,10 +84,9 @@ against `is_x86_feature_detected!`, which static code cannot name.
 `set4`/`add4` (with poisoned output buffers for `set4`), exact-cancellation/`±1` borrow-ripple `sub`,
 and random inputs with leading/trailing guard limbs and oversized `out` slices (`out.len() > l.len()`)
 against a `u128` oracle.
-`test_rows_inplace_aliasing_all_lengths`: tests in-place (`l == out`) aliasing directly on the
-`x86_base_set_row`, `adx_set_row`, and `adx_set2_row` (x86-64) / `aarch64_set_row` and
-`aarch64_set2_row` (AArch64) assembly kernels across `0..=65, 96, 128, 129` with surrounding
-guard limbs, independent of `k::base::prim_adx()`.
+`test_rows_inplace_aliasing_all_lengths`: tests `Rows::set_c_in_place` and `Rows::set2_in_place`
+directly on `Base`, `PortableBase`, and (on x86-64) `Adx` across `0..=65, 96, 128, 129` with
+surrounding guard limbs, independent of `k::base::prim_adx()`.
 
 **`test_fmath.rs`** — the float functions static code uses in place of `std`'s
 (`utils::utils::fmath` in `utils/utils.rs`), each against `std`'s: `trunc`, `floor`, `ceil` and `round` give its value
@@ -106,7 +105,8 @@ a smooth polynomial's, so it moves slowly with the argument).
 **`test_bit_nums.rs`** — `test_static_display_is_the_decimal_digits`: `UBitIntStatic`'s and
 `BitIntStatic`'s `Display` (on stack rows, no heap) against digits made by dividing the limbs
 by 10, at N = 1, 2, 3, 71, 72 and 150 (each side of a 19-digit chunk and of the two rows'
-room), with 10^19 and 10^38. The static number types have no other unit test:
+room), with 10^19 and 10^38; plus unit tests for `bit_nums::traits::{signed_shl, signed_shr, lsb}`.
+The static number types have no other unit test:
 `tests/no_std.rs` holds the operators that work and names the ones that do not.
 
 **`test_threads.rs`** — the pool's interface (`parallel.md`): `join` on one thread stays on its
@@ -518,7 +518,8 @@ boundary finders for algorithm transitions.
   them: `mul.md`, "Entries and contracts"), to the same bits under every tuning, and the static entry
   to the dynamic one where its guard holds the plan and to schoolbook where it doesn't.
 
-**`test_div.rs`, `test_div_nr.rs`** — `div_prim`/`div_buf_of`, the forced dynamic/static entry
+**`test_div.rs`, `test_div_nr.rs`** — `div_prim`/`div_buf_of`, `shl_top_copy`, `reciprocal_2_1`/
+`reciprocal_3_2`/`reciprocal_3_2_from_2_1`, the forced dynamic/static entry
 matrix, top-level dispatch, BZ blocks, NR's fallbacks, the reciprocal's < B bound.
 - `test_div_2_1_short_quotients`: a 2/1 block at every count of significant quotient limbs.
 - `test_dyn_div_small_table`: the table's lookup at a table made by hand (a pick, a pick that can't
@@ -548,7 +549,7 @@ lower stage's divisor).
 dynamic within one ulp at every cutoff and N up to finalize's N − 2 bound and keep all but a few
 bits of 64N; wide twins (a narrow series scaled by a 70-bit K from some term on) sum what their
 narrow series do, by cross-multiplication; a Chudnovsky-shaped wide series against a naive sum; the
-constant caches; `Node::limbs` within 2× of real node sizes; the constants' series paths match the
+constant caches; `bin_split_extend` preconditions and panic-safety; `Node::limbs` within 2× of real node sizes; the constants' series paths match the
 tables. `test_split_work_gate_keeps_trees_exact` builds one tree under every setting of the off-pool
 gate, from off the pool and from a worker.
 `test_dyn_merges_are_exact_on_each_side_of_the_batch_floor` merges two leaves at the last range

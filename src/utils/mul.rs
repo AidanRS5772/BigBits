@@ -10,6 +10,23 @@ use bigbits_ntt::{Bound, Convolution, Product, Sign, Spectrum, SpectrumPlan, Tun
 use core::arch::asm;
 use core::mem::MaybeUninit;
 
+/// Sentinel at or above which an optional `base` SIMD threshold knob disables strips.
+#[doc(hidden)]
+pub const BASE_NEVER: usize = 1 << 30;
+
+#[inline(always)]
+fn absorb_top(out: &mut [u64], len: usize, top: u64) -> u64 {
+    if out.len() > len {
+        out[len] = top;
+        if out.len() > len + 1 {
+            out[len + 1..].fill(0);
+        }
+        0
+    } else {
+        top
+    }
+}
+
 // Reinterprets an initialized `&mut [u64]` as `&mut [MaybeUninit<u64>]`.
 // SAFETY: caller must never write uninitialized bytes through the returned slice.
 #[inline(always)]
@@ -31,12 +48,6 @@ fn split_uninit_buf<const N: usize>(
 
 // SCHOOLBOOK MULTIPLICATION: O(ls) general, O(l) primitive passes.
 
-#[cfg(all(not(miri), target_arch = "x86_64"))]
-#[target_feature(enable = "bmi2,adx")]
-unsafe fn mul_add_prim_adx(buf: &mut [u64], s: u64, c: u64) -> u64 {
-    adx_set_row(s, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), c)
-}
-
 pub fn mul_prim(buf: &mut [u64], prim: u64) -> u64 {
     if buf.is_empty() {
         return 0;
@@ -49,32 +60,16 @@ pub fn mul_prim(buf: &mut [u64], prim: u64) -> u64 {
 }
 
 // buf = buf * prim + add in place, returning the top carry limb.
-#[inline]
-pub fn mul_add_prim(buf: &mut [u64], prim: u64, add: u64) -> u64 {
+rows_dispatch!(#[inline]
+    pub fn mul_add_prim(buf: &mut [u64], prim: u64, add: u64) -> u64 = mul_add_prim_rows
+    if !buf.is_empty() && buf.len() >= k::base::prim_adx());
+
+#[inline(always)]
+fn mul_add_prim_rows<K: Rows>(buf: &mut [u64], prim: u64, add: u64) -> u64 {
     if buf.is_empty() {
         return add;
     }
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
-    {
-        if buf.len() >= k::base::prim_adx() && adx_available() {
-            return unsafe { mul_add_prim_adx(buf, prim, add) };
-        }
-        unsafe { x86_base_set_row(prim, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), add) }
-    }
-    #[cfg(all(not(miri), target_arch = "aarch64"))]
-    {
-        unsafe { aarch64_set_row(prim, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), add) }
-    }
-    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    {
-        let mut c = add;
-        for e in buf {
-            let t = *e as u128 * prim as u128 + c as u128;
-            *e = t as u64;
-            c = (t >> 64) as u64;
-        }
-        c
-    }
+    unsafe { K::set_c_in_place(prim, buf, add) }
 }
 
 #[inline(always)]
@@ -119,6 +114,15 @@ unsafe fn mul_asm(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: 
     }
 }
 
+rows_dispatch!(
+    fn mul_prim2_dispatch(buf: &mut [u64], p0: u64, p1: u64) -> u128 = mul_prim2_rows
+);
+
+#[inline(always)]
+fn mul_prim2_rows<K: Rows>(buf: &mut [u64], p0: u64, p1: u64) -> u128 {
+    unsafe { K::set2_in_place(p0, p1, buf) }
+}
+
 pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
     if buf.is_empty() {
         return 0;
@@ -131,33 +135,7 @@ pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
     if p1 == 0 {
         return mul_add_prim(buf, p0, 0) as u128;
     }
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
-    if adx_available() {
-        return unsafe { adx_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1) };
-    }
-    #[cfg(all(not(miri), target_arch = "aarch64"))]
-    {
-        unsafe { aarch64_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1) }
-    }
-    #[cfg(not(all(not(miri), target_arch = "aarch64")))]
-    unsafe {
-        let len = buf.len();
-        let (mut acc0, mut acc1, mut acc2) = (0u64, 0u64, 0u64);
-        let mut prev = buf[0];
-        mul_asm(prev, p0, &mut acc0, &mut acc1, &mut acc2);
-        for i in 1..len {
-            let cur = *buf.get_unchecked(i);
-            *buf.get_unchecked_mut(i - 1) = acc0;
-            (acc0, acc1, acc2) = (acc1, acc2, 0);
-            mul_asm(prev, p1, &mut acc0, &mut acc1, &mut acc2);
-            mul_asm(cur, p0, &mut acc0, &mut acc1, &mut acc2);
-            prev = cur;
-        }
-        buf[len - 1] = acc0;
-        (acc0, acc1, acc2) = (acc1, acc2, 0);
-        mul_asm(prev, p1, &mut acc0, &mut acc1, &mut acc2);
-        (acc1 as u128) << 64 | acc0 as u128
-    }
+    mul_prim2_dispatch(buf, p0, p1)
 }
 
 // Dual-chain ADX column dot product: accumulates even terms on CF (`adcx`) and odd terms on OF
@@ -594,7 +572,9 @@ pub(crate) mod strips {
     //!   all four IEEE 754 FP rounding modes)
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    use crate::utils::utils::{absorb_top, add_buf};
+    use super::absorb_top;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    use crate::utils::utils::add_buf;
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use core::mem::MaybeUninit;
 
@@ -1901,24 +1881,13 @@ pub(crate) fn mul_buf_by_four_rows(a: &[u64], b: &[u64], out: &mut [u64]) -> u64
 // top limb (or absorb it into `out[l + s - 1]` if `out` is wider) without copying `long` into
 // `out` first.
 #[inline(always)]
-fn mul_set1_rows<K: Rows>(long: &[u64], s0: u64, out: &mut [u64]) -> u64 {
+fn mul_set1_buf(long: &[u64], s0: u64, out: &mut [u64]) -> u64 {
     assert!(
         out.len() >= long.len(),
         "out is not large enough for multiplication"
     );
-    let top = if s0 == 0 {
-        out[..long.len()].fill(0);
-        0
-    } else {
-        unsafe { K::set(s0, long, out) }
-    };
-    absorb_top(out, long.len(), top)
+    mul_set(out, long, s0)
 }
-
-rows_dispatch!(
-    fn mul_set1_buf(long: &[u64], s0: u64, out: &mut [u64]) -> u64 = mul_set1_rows
-    if long.len() >= k::base::prim_adx()
-);
 
 #[inline(always)]
 fn mul_set2_rows<K: Rows>(long: &[u64], p0: u64, p1: u64, out: &mut [u64]) -> u64 {
@@ -3615,29 +3584,18 @@ pub fn fft_cost(l: usize, s: usize) -> f64 {
     sum * fmath::ln(sum)
 }
 
-// Karatsuba's theoretical work, chunking (s at most half of l) and not. P is whose power it is
-// read with (fmath::Pow): Own for the static models, Std for the fitted equations (MulEq).
-pub fn chunking_karatsuba_cost<P: fmath::Pow>(l: usize, s: usize) -> f64 {
+// Karatsuba's theoretical work, chunking (s at most half of l) and not.
+pub fn chunking_karatsuba_cost(l: usize, s: usize) -> f64 {
     const LOG_2_3: f64 = 1.584962501;
-    let s_pow = P::powf(s as f64, LOG_2_3 - 1.0);
+    let s_pow = fmath::powf(s as f64, LOG_2_3 - 1.0);
     (l as f64) * s_pow
 }
 
-pub fn karatsuba_cost<P: fmath::Pow>(l: usize, s: usize) -> f64 {
+pub fn karatsuba_cost(l: usize, s: usize) -> f64 {
     const LOG_2_3: f64 = 1.584962501;
-    let l_pow = P::powf(l as f64, LOG_2_3);
-    let sum_pow = P::powf((l - s) as f64, LOG_2_3);
+    let l_pow = fmath::powf(l as f64, LOG_2_3);
+    let sum_pow = fmath::powf((l - s) as f64, LOG_2_3);
     l_pow - sum_pow
-}
-
-pub fn is_karatsuba(l: usize, s: usize, chunk: f64, reg: f64) -> bool {
-    let fft_cost = fft_cost(l, s);
-    let half = (l + 1) / 2;
-    if s <= half {
-        chunking_karatsuba_cost::<fmath::Own>(l, s) < chunk * fft_cost
-    } else {
-        karatsuba_cost::<fmath::Own>(l, s) < reg * fft_cost
-    }
 }
 
 // The work of an l x s product in schoolbook limb products, for the static series nodes'
@@ -3656,12 +3614,12 @@ pub fn mul_work(l: usize, s: usize) -> f64 {
     const SCALE: f64 = 2.0 - 1.584962501;
     let (kara, cut, ratio) = if s <= (l + 1) / 2 {
         (
-            chunking_karatsuba_cost::<fmath::Own>(l, s),
+            chunking_karatsuba_cost(l, s),
             k::mul::chunking_karatsuba() as f64,
             5.9,
         )
     } else {
-        (karatsuba_cost::<fmath::Own>(l, s), k::mul::karatsuba(), 5.7)
+        (karatsuba_cost(l, s), k::mul::karatsuba(), 5.7)
     };
     fmath::powf(cut, SCALE) * kara.min(ratio * fft_cost(l, s))
 }

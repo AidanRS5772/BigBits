@@ -122,21 +122,22 @@ replaces it, so **tests must find boundaries with `is_school`, never from defaul
 `mul.chunking_karatsuba` and `mul.karatsuba` scale `mul_work` (the static series model's product count).
 
 **Schoolbook basecase and linear rows (`utils.rs`, `mul::strips`, section `base` v5).** Every scalar
-row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set2`, `sub`, `set4`, `add4`, `diag`)
-lives in `utils.rs`, since Knuth's division and `add_mul`/`sub_mul` run them too (`mul.rs` depends
-on `utils.rs`, never the other way):
-- **x86-64 with ADX (`Adx`):** 8-limb `mulx`/`adcx`/`adox` loops for `add_c`, `set_c`, and `sub`
-  (with swapped CF/OF chains in `sub`), 4-limb rolling 2-row `set2` (`adx_set2_row`, zero-spill
-  12-GPR single-pass, also backing `mul_prim2` and `mul_buf` `s = 2`), four-row write-only `set4`
-  and accumulating `add4` (`adx_row4_impl!`), and 8-limb `diag` (using `dec rcx; adox {b}, {b};
-  jnz` to restore `OF` without `jrcxz` in the hot loop). `mul_col` uses an 8-limb dual-chain
-  `mulx`/`adcx`/`adox` dot product (`mul_col_adx`, `len >= 24`) while short-window column loops
-  keep a leaf `mul`/`add`/`adc` fast path. Runtime detection in `utils/mod.rs` uses `#![no_std]`
-  `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and AVX2+FMA).
-- **x86-64 without ADX (`Base`):** 4-limb staged `mul`/`add`/`adc` loops for `add_c`, `set_c`
-  (shared with `mul_add_prim_base`), and `sub`; Rust `double_add_sqr_diag` default for `diag`.
-- **AArch64 (`Base`):** 4-limb `mul`/`umulh` loops for `add_c`, live-`C` `set_c` (`aarch64_set_row`,
-  shared with `mul_add_prim_base`), `set2` (`aarch64_set2_row`, shared with `mul_prim2`), `sub`
+row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set_c_in_place`, `set2`,
+`set2_in_place`, `sub`, `set4`, `add4`, `diag`) lives in `utils.rs`, since Knuth's division and
+`add_mul`/`sub_mul`/`mul_set` run them too (`mul.rs` depends on `utils.rs`, never the other way):
+- **x86-64 with ADX (`Adx`):** 8-limb `mulx`/`adcx`/`adox` loops for `add_c`, `set_c`/`set_c_in_place`,
+  and `sub` (with swapped CF/OF chains in `sub`), 4-limb rolling 2-row `set2`/`set2_in_place`
+  (private `adx_set2_row`, zero-spill 12-GPR single-pass, backing `mul_prim2` and `mul_buf` `s = 2`),
+  four-row write-only `set4` and accumulating `add4` (`adx_row4_impl!`), and 8-limb `diag` (using
+  `dec rcx; adox {b}, {b}; jnz` to restore `OF` without `jrcxz` in the hot loop). `mul_col` uses an
+  8-limb dual-chain `mulx`/`adcx`/`adox` dot product (`mul_col_adx`, `len >= 24`) while short-window
+  column loops keep a leaf `mul`/`add`/`adc` fast path. Runtime detection in `utils/mod.rs` uses
+  `#![no_std]` `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and AVX2+FMA).
+- **x86-64 without ADX (`Base`):** 4-limb staged `mul`/`add`/`adc` loops for `add_c`,
+  `set_c`/`set_c_in_place` (private `x86_base_set_row`), and `sub`; Rust defaults for
+  `set2`/`set2_in_place` and `diag` (`double_add_sqr_diag`).
+- **AArch64 (`Base`):** 4-limb `mul`/`umulh` loops for `add_c`, live-`C` `set_c`/`set_c_in_place`
+  (private `aarch64_set_row`), `set2`/`set2_in_place` (private `aarch64_set2_row`), `sub`
   (`subs`/`sbcs`/`cinc cc`), register-rotating four-row `add4`, and `diag` (`adcs` + `extr`/`orr`).
   `mul_col` uses a 4-limb tree reduction.
 

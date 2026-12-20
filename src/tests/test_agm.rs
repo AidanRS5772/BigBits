@@ -1,5 +1,5 @@
 use super::{mul_ref, rand_nonzero_vec, rand_vec};
-use crate::utils::consts::consts::{ln2_dyn, pi_dyn};
+use crate::utils::consts::{ln2_dyn, pi_dyn};
 use crate::utils::sqrt::sqrt_only_dyn;
 use crate::utils::trans::{agm_dyn, agm_dyn_at, agm_static, agm_static_at, theta_dyn, AGM_TAIL};
 use crate::utils::utils::{add_buf, buf_len, cmp_buf, inc_buf, shr_buf, sub_buf};

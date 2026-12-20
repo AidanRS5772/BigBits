@@ -1,5 +1,5 @@
 use super::exact_fraction;
-use crate::utils::consts::consts::{
+use crate::utils::consts::{
     ln2_build, ln2_dyn, ln2_end, ln2_static, ln2_static_sum, pi_build, pi_dyn, pi_end, pi_static,
     pi_static_sum, LN2_LIMBS, PI_LIMBS,
 };
@@ -2925,4 +2925,131 @@ fn test_adversarial_bug_series_01_04_05_extra() {
         }
         let _ = series_eval_range::<StaticNodeEngel<8, HighIndexNoZero>>(&ctx, a, b, 0, &mut eout);
     }
+}
+
+// ─── bin_split_extend preconditions ─────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtendRangeNode {
+    a: u64,
+    b: u64,
+    merges: usize,
+}
+
+struct ExtendRangeCtx {
+    panic_at: Option<u64>,
+}
+
+impl Node for ExtendRangeNode {
+    type Ctx = ExtendRangeCtx;
+
+    fn leaf_limbs() -> u64 {
+        u64::MAX
+    }
+
+    fn limbs(_: &Self::Ctx, _: u64, _: u64) -> u64 {
+        1
+    }
+
+    fn range(&self) -> (u64, u64) {
+        (self.a, self.b)
+    }
+
+    fn merge(_: &Self::Ctx, l: Self, r: Self) -> Self {
+        assert_eq!(l.b, r.a);
+        ExtendRangeNode {
+            a: l.a,
+            b: r.b,
+            merges: l.merges + r.merges + 1,
+        }
+    }
+
+    fn leaf(ctx: &Self::Ctx, a: u64, b: u64, _: bool) -> Self {
+        if ctx.panic_at == Some(b) {
+            panic!("simulated leaf panic at {b}");
+        }
+        ExtendRangeNode { a, b, merges: 0 }
+    }
+
+    fn finalize(&self, _: &Self::Ctx, _: usize, _: &mut [u64]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn test_bin_split_extend_valid_and_inner_panic_preserves_old() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let ctx = ExtendRangeCtx { panic_at: Some(20) };
+    let mut node: Option<ExtendRangeNode> = None;
+    let r1 = bin_split_extend(&ctx, &mut node, 0, 5);
+    assert_eq!(r1.range(), (0, 5));
+
+    let r2 = bin_split_extend(&ctx, &mut node, 0, 10);
+    assert_eq!(r2.range(), (0, 10));
+    assert_eq!(r2.merges, 1);
+
+    // If `bin_split_tree` panics while building the extension, `old` stays intact.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        bin_split_extend(&ctx, &mut node, 0, 20);
+    }));
+    assert!(res.is_err());
+    assert_eq!(node.as_ref().map(|n| n.range()), Some((0, 10)));
+
+    // Extending to a non-panicking end still merges onto the preserved `[0, 10)`.
+    let r3 = bin_split_extend(&ctx, &mut node, 0, 15);
+    assert_eq!(r3.range(), (0, 15));
+    assert_eq!(r3.merges, 2);
+}
+
+#[test]
+#[should_panic(expected = "start < end")]
+fn test_bin_split_extend_equal_start_end_panics() {
+    let ctx = ExtendRangeCtx { panic_at: None };
+    let mut node: Option<ExtendRangeNode> = None;
+    bin_split_extend(&ctx, &mut node, 5, 5);
+}
+
+#[test]
+#[should_panic(expected = "start < end")]
+fn test_bin_split_extend_inverted_start_end_panics() {
+    let ctx = ExtendRangeCtx { panic_at: None };
+    let mut node: Option<ExtendRangeNode> = None;
+    bin_split_extend(&ctx, &mut node, 6, 5);
+}
+
+#[test]
+#[should_panic(expected = "cached end")]
+fn test_bin_split_extend_equal_cached_end_panics() {
+    let ctx = ExtendRangeCtx { panic_at: None };
+    let mut node = Some(ExtendRangeNode {
+        a: 0,
+        b: 5,
+        merges: 0,
+    });
+    bin_split_extend(&ctx, &mut node, 0, 5);
+}
+
+#[test]
+#[should_panic(expected = "cached end")]
+fn test_bin_split_extend_shrinking_end_panics() {
+    let ctx = ExtendRangeCtx { panic_at: None };
+    let mut node = Some(ExtendRangeNode {
+        a: 0,
+        b: 8,
+        merges: 0,
+    });
+    bin_split_extend(&ctx, &mut node, 0, 4);
+}
+
+#[test]
+#[should_panic(expected = "cached start")]
+fn test_bin_split_extend_mismatched_start_panics() {
+    let ctx = ExtendRangeCtx { panic_at: None };
+    let mut node = Some(ExtendRangeNode {
+        a: 0,
+        b: 5,
+        merges: 0,
+    });
+    bin_split_extend(&ctx, &mut node, 1, 10);
 }

@@ -302,11 +302,49 @@ fn test_div_reciprocal_seeds_against_bitwise_division() {
             rng.gen()
         };
         let want = u128::MAX / d1 as u128 - (1u128 << 64);
-        assert_eq!(reciprocal_2_1(d1), want as u64, "d1={d1:#x}");
+        let v1 = reciprocal_2_1(d1);
+        assert_eq!(v1, want as u64, "d1={d1:#x}");
         let d = (d1 as u128) << 64 | d0 as u128;
         let (want, _) = div_prim_bitwise_ref(&[u64::MAX; 3], d);
         assert_eq!(reciprocal_3_2(d1, d0), want[0], "d={d:#x}");
+        assert_eq!(reciprocal_3_2_from_2_1(d1, d0, v1), want[0], "d={d:#x}");
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic]
+fn test_reciprocal_3_2_from_2_1_rejects_unnormalized_d1() {
+    let _ = reciprocal_3_2_from_2_1((1 << 63) - 1, 0, 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic]
+fn test_reciprocal_3_2_from_2_1_rejects_mismatched_v1() {
+    let d1 = 1u64 << 63;
+    let _ = reciprocal_3_2_from_2_1(d1, 0, reciprocal_2_1(d1).wrapping_sub(1));
+}
+
+#[test]
+fn test_shl_top_copy_alignment_and_discarded_limb_carry() {
+    let mut short = [u64::MAX; 3];
+    shl_top_copy(&[0x8000_0000_0000_0001], &mut short, 1);
+    assert_eq!(short, [0, 0, 2]);
+
+    let mut equal = [0; 2];
+    shl_top_copy(&[u64::MAX, 1], &mut equal, 1);
+    assert_eq!(equal, [u64::MAX - 1, 3]);
+
+    let mut long = [0; 2];
+    shl_top_copy(&[99, 1 << 63, 5, 6], &mut long, 1);
+    assert_eq!(long, [11, 12]);
+
+    shl_top_copy(&[99, 2, 3, 4], &mut long, 63);
+    assert_eq!(long, [(1 << 63) | 1, 1]);
+
+    shl_top_copy(&[99, 1 << 63, 5, 6], &mut long, 0);
+    assert_eq!(long, [5, 6]);
 }
 
 #[test]

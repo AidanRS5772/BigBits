@@ -4477,27 +4477,26 @@ fn test_find_scratch_sizes() {
 
 #[test]
 fn test_dispatch_cost_helpers() {
+    const LOG_2_3: f64 = 1.584962501;
+    let std_chunking = |l: usize, s: usize| (l as f64) * (s as f64).powf(LOG_2_3 - 1.0);
+    let std_kara = |l: usize, s: usize| (l as f64).powf(LOG_2_3) - ((l - s) as f64).powf(LOG_2_3);
+
     // fft_cost, chunking_karatsuba_cost, karatsuba_cost should return positive values
     assert!(fft_cost(50, 30) > 0.0);
     assert!(fft_cost(1000, 500) > 0.0);
+    assert!(chunking_karatsuba_cost(100, 30) > 0.0);
+    assert!(karatsuba_cost(100, 60) > 0.0);
 
-    use crate::utils::utils::fmath::{Own, Std};
-    assert!(chunking_karatsuba_cost::<Own>(100, 30) > 0.0);
-    assert!(karatsuba_cost::<Own>(100, 60) > 0.0);
-    // The static models' power and the fitted equations' read the same forms: within the
-    // quick power's own error (16 bits), which Karatsuba's difference of two is measured
-    // against.
+    // Within the quick power's own error (16 bits), which Karatsuba's difference of two is
+    // measured against.
     for (l, s) in [(100, 30), (100, 60), (5000, 4999), (70_000, 3), (64, 64)] {
-        let (own, std) = (
-            chunking_karatsuba_cost::<Own>(l, s),
-            chunking_karatsuba_cost::<Std>(l, s),
-        );
+        let (own, std) = (chunking_karatsuba_cost(l, s), std_chunking(l, s));
         assert!(
             (own - std).abs() <= 2e-5 * std,
             "chunking {l} x {s}: {own} for {std}"
         );
-        let (own, std) = (karatsuba_cost::<Own>(l, s), karatsuba_cost::<Std>(l, s));
-        let scale = (l as f64).powf(1.584962501);
+        let (own, std) = (karatsuba_cost(l, s), std_kara(l, s));
+        let scale = (l as f64).powf(LOG_2_3);
         assert!(
             (own - std).abs() <= 6e-5 * scale,
             "{l} x {s}: {own} for {std}"
@@ -4512,21 +4511,13 @@ fn test_dispatch_cost_helpers() {
         .chain((1 << 20) - 3..(1 << 20) + 4)
     {
         for s in 1..=3 {
-            let (own, std) = (karatsuba_cost::<Own>(l, s), karatsuba_cost::<Std>(l, s));
+            let (own, std) = (karatsuba_cost(l, s), std_kara(l, s));
             assert!(
                 (own - std).abs() <= 0.005 * std,
                 "{l} x {s}: {own} for {std}"
             );
         }
     }
-
-    // is_karatsuba at boundary sizes
-    let l = 100;
-    let s_small = 10; // s <= half → chunking branch
-    let s_large = 80; // s > half → regular branch
-                      // Just ensure no panic; actual result depends on cutoffs
-    let _ = is_karatsuba(l, s_small, 5.9, 5.7);
-    let _ = is_karatsuba(l, s_large, 5.9, 5.7);
 }
 
 // Multiplication-stack neural-network dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`,

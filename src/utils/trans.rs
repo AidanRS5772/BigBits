@@ -1,8 +1,6 @@
-use crate::utils::consts::consts::{
-    ln2_static_unguarded, pi_static, shifted, LN2_LIMBS,
-};
+use crate::utils::consts::{ln2_static_unguarded, pi_static, LN2_LIMBS};
 #[cfg(feature = "std")]
-use crate::utils::consts::consts::{ln2_dyn, pi_dyn};
+use crate::utils::consts::{ln2_dyn, pi_dyn};
 use crate::utils::div::{div_rem_static, div_static};
 #[cfg(feature = "std")]
 use crate::utils::div::{div_dyn, div_rem_dyn};
@@ -13,23 +11,23 @@ use crate::utils::mul::{
     HI_MUL_GUARD_LIMBS,
 };
 use crate::utils::series::{
-    bit_len, bits, ratio_to_fraction_static,
-    series_eval_static, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series,
+    ratio_to_fraction_static, series_eval_static, BBPSeries, Bbp, Engel, EngelSeries, Hyper,
+    HyperSeries, Series,
 };
 #[cfg(feature = "std")]
-use crate::utils::series::{join2, ratio_to_fraction_dyn, series_eval_dyn};
+use crate::utils::series::{ratio_to_fraction_dyn, series_eval_dyn};
 use crate::utils::sqrt::sqrt_approx_static;
 #[cfg(feature = "std")]
 use crate::utils::sqrt::sqrt_approx_dyn;
 use self::theta_plan::{ThetaPlan, ThetaPlans, MAX_VALUES};
 use crate::utils::utils::{
-    add_buf, add_prim, buf_len, cmp_buf, fmath, inc_buf, shl_buf, shr_buf, split_sh, sub_buf,
-    twos_comp,
+    add_buf, add_prim, bit_len, bits, buf_len, cmp_buf, fmath, inc_buf, shifted, shl_buf, shr_buf,
+    split_sh, sub_buf, twos_comp,
 };
 use crate::tuning::k;
 use crate::utils::{init_copy, init_zero, CapacityError, StaticScratch, THETA_STATIC_SLOTS};
 #[cfg(feature = "std")]
-use crate::utils::{pool_width, section, split_uninit_off, DynScratch};
+use crate::utils::{join2, pool_width, section, split_uninit_off, DynScratch};
 
 // `$f` called with `$T`, a const generic, set to a usize knob's value `$v`: a const argument in a
 // normal build (where accessors are `const fn`), and in a tune build a match over the knob's valid
@@ -114,13 +112,15 @@ fn capacity<const N: usize>(min_n: usize) -> Result<(), CapacityError> {
 
 pub struct Exp;
 
+pub(crate) const LOG2_PI: f64 = 1.651_496_129_472_318_8;
+
 // A lower bound on log2 m!, m >= 1: Stirling's, less half a bit, read with fmath's quick log2.
 // That log2 is never over the true one but by rounding, so this is a bound whatever its 16
 // bits are worth, and the half bit (0.72 under Stirling's own lower bound) holds the rounding
 // to 10^13 terms. What the 16 bits cost is (m + 1/2) 1.6e-5 of a bit, under one to 60,000
 // terms: now and then a term more than the fewest.
 pub(crate) const fn exp_log2_fact(m: u64) -> u64 {
-    let c = (LOG2_E - fmath::LOG2_PI - 1.0) * 0.5;
+    let c = (LOG2_E - LOG2_PI - 1.0) * 0.5;
     let mf = m as f64;
     ((mf + 0.5) * fmath::log2(mf) - mf * LOG2_E - c) as u64
 }

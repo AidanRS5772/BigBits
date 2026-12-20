@@ -1,5 +1,5 @@
 use super::rand_vec;
-use crate::utils::consts::consts::ln2_dyn;
+use crate::utils::consts::ln2_dyn;
 use crate::utils::div::div_prim;
 use crate::utils::mul::{mul_buf, mul_prim};
 use crate::utils::trans::{
@@ -7,13 +7,20 @@ use crate::utils::trans::{
     exp_static_at, exp_static_entry, ln_agm_dyn_at, ln_agm_serial, ln_agm_static_at,
     ln_agm_uses_par_terms, ln_dyn, ln_dyn_at, ln_dyn_entry, ln_net_inputs, ln_net_pool,
     ln_norm_lead_cancels, ln_static, ln_static_at, ln_static_entry, ln_ways, ExpError, LnAlg,
-    LnError, LnPickKnobs, LN_NET_INPUTS,
+    LnError, LnPickKnobs, LN_NET_INPUTS, LOG2_PI,
 };
 use crate::utils::CapacityError;
 use crate::tuning::{k, resolved};
 use std::cell::Cell;
 use crate::utils::utils::{buf_len, cmp_buf, shl_buf, shr_buf, split_sh, sub_buf, trim_lz};
 use std::cmp::Ordering;
+
+#[test]
+fn test_log2_pi_accuracy() {
+    // Miri intentionally perturbs `f64::log2` by up to a few ULPs.
+    let tol = if cfg!(miri) { 4e-15 } else { 4e-16 };
+    assert!((LOG2_PI - core::f64::consts::PI.log2()).abs() <= tol);
+}
 
 // e^x - 1 as a p-limb fraction by summing x^n / n! directly, with no binary splitting.
 fn exp_oracle(x: &[u64], m: usize, p: usize) -> Vec<u64> {

@@ -1,5 +1,5 @@
 use super::exact_fraction;
-use crate::utils::consts::consts::{Ln2S, Pi};
+use crate::utils::consts::{Ln2S, Pi};
 use crate::utils::mul::mul_work;
 use crate::utils::series::*;
 use crate::utils::trans::{ATanh, Exp};

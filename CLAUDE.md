@@ -113,7 +113,7 @@ harnesses still run in a worktree at `faa9971`.
   gives the same limbs, in a build with the `std` feature and in one without. All of its depth
   is on its caller's stack. An item only the dynamic family uses carries
   `#[cfg(feature = "std")]` where it stands; where shared code must part the two it does so by
-  a type or a trait's default (`Node::fork`, `SeriesNode::decide`, `sqrt::Wrap`, `fmath::Pow`),
+  a type or a trait's default (`Node::fork`, `SeriesNode::decide`, `sqrt::Wrap`),
   never by a `cfg` or a run-time test. Speed is given up where this needs it
   (`docs/parallel.md`, "Without std").
 - **Neither scratch is zeroed.** A kernel writes a scratch limb before reading it; a static function
@@ -212,14 +212,15 @@ harnesses still run in a worktree at `faa9971`.
   functions `core` lacks — `ln`, `log2`, `powf`, `sqrt`, `floor`, `ceil`, `round` — on `core` alone,
   each held to `std`'s by `test_fmath.rs`: `sqrt` and rounding give `std`'s bits; `log2`, `ln`, and
   `powf` are quick, good to 16 bits, no table, `log2` exact at powers of two and never over except by
-  rounding; `Pow` (`Own`, `Std`) selects `powf` in shared cost forms). Its limb loops are asm: inc and dec one loop
+  rounding). Its limb loops are asm: inc and dec one loop
   (`carry_asm`), add and sub one template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a
   block; `add_asm`/`sub_asm` are `pub(crate)` for `mul.rs`'s `add_into`/`sub_into`), and the
   row kernels behind `Rows` (`mod.rs`, alongside `#![no_std]` `CPUID`+`XGETBV(0)` feature detection):
-  `Base` (4-limb AArch64 asm `add_c`/`set_c`/`set2`/`sub`/`add4`/`diag`, 4-limb staged x86-64
-  non-ADX asm `add_c`/`set_c`/`sub`) and `Adx` (8-limb x86-64 `mulx`/`adcx`/`adox` `add_c`/`set_c`/`sub`,
-  4-limb `set2`, `add4`, and `diag`; `double_add_sqr_diag` the Rust default). Schoolbook, the high
-  and middle products, Knuth's division, `add_mul`/`sub_mul` and the tuner run them (in `mul.rs`
+  `Base` (4-limb AArch64 asm `add_c`/`set_c`/`set_c_in_place`/`set2`/`set2_in_place`/`sub`/`add4`/`diag`,
+  4-limb staged x86-64 non-ADX asm `add_c`/`set_c`/`set_c_in_place`/`sub`) and `Adx` (8-limb x86-64
+  `mulx`/`adcx`/`adox` `add_c`/`set_c`/`set_c_in_place`/`sub`, 4-limb `set2`/`set2_in_place`,
+  `add4`, and `diag`; `double_add_sqr_diag` the Rust default). Schoolbook, the high and middle
+  products, Knuth's division, `add_mul`/`sub_mul`/`mul_set` and the tuner run them (in `mul.rs`
   until 2026-12-07).
 - **`mod.rs`** — `CapacityError`, `Rows` trait + `rows_dispatch!`, `#![no_std]` x86-64 CPUID/XGETBV
   feature detection, `DynScratch`/`StaticScratch`, FFT/NTT tuning helpers, and inline `pub mod net`
