@@ -599,7 +599,7 @@ macro_rules! adx_row8_impl {
             $($epilogue)*
             inout("rdx") $s => _,
             inout("rcx") $len / 8 => _,
-            rem = in(reg) $len % 8,
+            rem = inout(reg) $len % 8 => _,
             l = inout(reg) $l => _,
             o = inout(reg) $o => _,
             $($extra)*
@@ -647,10 +647,26 @@ macro_rules! adx_row8_impl {
         adx_row8_impl!(@body sub,
             // OF = 0, ZF = (rcx == 0), then CF = 1 (no-borrow) leaving ZF & OF untouched.
             init: ["xor {h0:e}, {h0:e}", "xor {z:e}, {z:e}", "test rcx, rcx", "stc",],
-            // Fold product OF into h0 <= B - 1; OF = 0.
+            // Fold product OF into h0 <= B - 2; OF = 0.
             blk_fold: ["adox {h0}, {z}",],
-            // Tail len % 8 limbs: CF is live (no-borrow), OF is 0, h0 has product OF folded.
-            mid: ["mov rcx, {rem}", "jrcxz 5f",],
+            // 4-limb tail (len & 4), then len % 4 scalar limbs — stays in 9 caller-saved GPRs
+            // (zero stack frame): `dec` preserves CF, clears OF (lo in -3..=4), and sets SF = (rem < 4).
+            mid: [
+                "lea {lo}, [{rem} - 3]",
+                "dec {lo}",
+                "js 6f",
+                "mov {rem}, {lo}",
+                adx_row8_impl!(@step sub, "", "h0", "h1"),
+                adx_row8_impl!(@step sub, " + 8", "h1", "h0"),
+                adx_row8_impl!(@step sub, " + 16", "h0", "h1"),
+                adx_row8_impl!(@step sub, " + 24", "h1", "h0"),
+                "adox {h0}, {z}",
+                "lea {l}, [{l} + 32]",
+                "lea {o}, [{o} + 32]",
+                "6:",
+                "mov rcx, {rem}",
+                "jrcxz 5f",
+            ],
             tail_fold: ["adox {h1}, {z}",],
             // h0 is the exact top limb of s * l (<= B - 2), CF is 1 - borrow_out.
             epilogue: ["lea {lo}, [{h0} + 1]", "cmovc {lo}, {h0}",],
