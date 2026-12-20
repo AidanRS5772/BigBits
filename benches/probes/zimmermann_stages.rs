@@ -28,26 +28,16 @@ mod measured {
     use crate::utils::div::{div_prepared_dyn, div_rem_prepared_dyn, division_preflight, DivAlg};
     use std::time::Instant;
 
-    // BACKEND overrides only divisors wider than the production Knuth cutoff.
-    // 0 = production dispatch, 1 = Knuth, 2 = BZ, 3 = NR,
-    // 4 = direct all-ones square, 5 = Knuth for remainder divisions up to 257 limbs.
-    pub fn run<const BACKEND: u8, const SKIP_NOOP: bool, const TIMED: bool>(
-        x: &mut [u64],
-        s: &mut [u64],
-        mode: u8,
-        stats: &mut Stats,
-    ) {
-        let output = match mode {
-            0 => SqrtOutput::RootRem,
-            1 => SqrtOutput::Root,
-            2 => SqrtOutput::ApproxRoot,
-            _ => unreachable!(),
-        };
-        assert!(s.len() >= SqrtKnobs::dyn_read(output).top);
-        let x_len = x.len();
-        let sh = x[x_len - 1].leading_zeros() as u8 & !1_u8;
-        shl_buf(x, sh);
-        let mut div = |n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool| {
+    struct ProbeBackend<'a, const BACKEND: u8, const TIMED: bool> {
+        stats: &'a mut Stats,
+    }
+
+    impl<const BACKEND: u8, const TIMED: bool> SqrtBackend for ProbeBackend<'_, BACKEND, TIMED> {
+        fn knobs(output: SqrtOutput) -> SqrtKnobs {
+            SqrtKnobs::read::<true>(output)
+        }
+
+        fn div(&mut self, n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool) -> u64 {
             let start = if TIMED { Some(Instant::now()) } else { None };
             let backend = if BACKEND == 5 {
                 if remainder && d.len() <= 257 {
@@ -60,9 +50,9 @@ mod measured {
             };
             let result = if backend == 0 || backend == 4 || d.len() <= crate::tuning::k::div::bz() {
                 if remainder {
-                    div_rem_dyn(n, d, q)
+                    crate::utils::div::div_rem_dyn(n, d, q)
                 } else {
-                    div_dyn(n, d, q)
+                    crate::utils::div::div_dyn(n, d, q)
                 }
             } else if let Some(request) = division_preflight(n, d, q) {
                 match (backend, remainder) {
@@ -78,12 +68,13 @@ mod measured {
                 0
             };
             if let Some(start) = start {
-                stats.division_ns += start.elapsed().as_nanos();
-                stats.divisions += 1;
+                self.stats.division_ns += start.elapsed().as_nanos();
+                self.stats.divisions += 1;
             }
             result
-        };
-        let mut sqr = |value: &[u64], out: &mut [u64]| {
+        }
+
+        fn sqr(&mut self, value: &[u64], out: &mut [u64]) -> u64 {
             let start = if TIMED { Some(Instant::now()) } else { None };
             let result = if BACKEND == 4 && value.iter().all(|&limb| limb == u64::MAX) {
                 // (B^k - 1)^2 = B^(2k) - 2*B^k + 1. Production already
@@ -97,28 +88,44 @@ mod measured {
                 out[2 * k..].fill(0);
                 0
             } else {
-                sqr_dyn(value, out)
+                crate::utils::mul::sqr_dyn(value, out)
             };
             if let Some(start) = start {
-                stats.square_ns += start.elapsed().as_nanos();
-                stats.squares += 1;
+                self.stats.square_ns += start.elapsed().as_nanos();
+                self.stats.squares += 1;
             }
             result
+        }
+
+        fn with_square_scratch(square_len: usize, f: impl FnOnce(&mut [u64])) {
+            let mut guard = crate::utils::DynScratch::acquire_for(square_len);
+            f(init_zero(guard.get_uninit(square_len)));
+        }
+    }
+
+    // BACKEND overrides only divisors wider than the production Knuth cutoff.
+    // 0 = production dispatch, 1 = Knuth, 2 = BZ, 3 = NR,
+    // 4 = direct all-ones square, 5 = Knuth for remainder divisions up to 257 limbs.
+    pub fn run<const BACKEND: u8, const SKIP_NOOP: bool, const TIMED: bool>(
+        x: &mut [u64],
+        s: &mut [u64],
+        mode: u8,
+        stats: &mut Stats,
+    ) {
+        let output = match mode {
+            0 => SqrtOutput::RootRem,
+            1 => SqrtOutput::Root,
+            2 => SqrtOutput::ApproxRoot,
+            _ => unreachable!(),
         };
-        zimmerman_sqrt_entry(
-            // Classic stages throughout, so the stage timers keep their meaning.
-            &DynWrap { from: usize::MAX },
-            x,
-            s,
-            output,
-            &mut div,
-            &mut sqr,
-            &mut |square_len, finish| {
-                let mut guard = DynScratch::acquire_for(square_len);
-                finish(init_zero(guard.get_uninit(square_len)));
-            },
-            SqrtKnobs::dyn_read(output),
-        );
+        let knobs = SqrtKnobs::read::<true>(output);
+        assert!(s.len() >= knobs.top);
+        let x_len = x.len();
+        let sh = x[x_len - 1].leading_zeros() as u8 & !1_u8;
+        shl_buf(x, sh);
+        // Classic stages throughout (default `with_stage`), so stage timers keep their meaning.
+        let mut backend = ProbeBackend::<BACKEND, TIMED> { stats };
+        zimmermann_sqrt_entry(&mut backend, x, s, output, knobs);
         if output == SqrtOutput::RootRem {
             if !SKIP_NOOP || sh != 0 {
                 sqrt_denormalization(x, s, sh);

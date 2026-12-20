@@ -2462,11 +2462,7 @@ fn test_div_2_1_short_quotients() {
 #[test]
 fn test_bz_top_pick_network() {
     use crate::utils::net::{octave, plog2};
-    const LEN: usize = crate::utils::net::len(
-        crate::tuning::schema::BZ_TOP_NET.0 as usize,
-        crate::tuning::schema::BZ_TOP_NET.1 as usize,
-        crate::tuning::schema::BZ_TOP_NET.2 as usize,
-    );
+    const LEN: usize = crate::tuning::dims::bz_top_pick::NET_LEN;
     let make_net = |prefer: [f32; 2]| -> &'static [f32] {
         let mut w = vec![0f32; LEN];
         w[LEN - 4..LEN - 2].copy_from_slice(&prefer);
@@ -2597,10 +2593,9 @@ fn test_dyn_div_small_table() {
 #[test]
 fn test_dyn_div_pick_network() {
     use crate::utils::net::{octave, plog2};
-    const IN: usize = crate::tuning::schema::DIV_NET.0 as usize;
-    const HIDDEN: usize = crate::tuning::schema::DIV_NET.1 as usize;
-    const OUT: usize = crate::tuning::schema::DIV_NET.2 as usize;
-    const LEN: usize = crate::utils::net::len(IN, HIDDEN, OUT);
+    const IN: usize = crate::tuning::dims::div_pick::NET_IN;
+    const HIDDEN: usize = crate::tuning::dims::div_pick::NET_HIDDEN;
+    const LEN: usize = crate::tuning::dims::div_pick::NET_LEN;
     let net = |set: &dyn Fn(&mut [f32])| -> &'static [f32] {
         let mut w = vec![0f32; LEN];
         set(&mut w);
@@ -2826,6 +2821,8 @@ fn test_dyn_div_table_and_entries() {
         (false, k::div_small::dyn_small()),
         (true, k::div_small::dyn_rem_small()),
     ] {
+        assert_eq!(dyn_div_live(0, 0, rem), DivAlg::Knuth);
+        assert_eq!(dyn_div_live(1, 5000, rem), DivAlg::Knuth);
         for d_len in [1usize, 2, 20, 33, 40, 70, 110] {
             for q_len in [1usize, 7, 8, 40, 300] {
                 let (n, d) = (
@@ -2870,6 +2867,69 @@ fn test_dyn_div_table_and_entries() {
                     assert_eq!(got_n, want_n, "remainder, d {d_len} q {q_len}");
                 }
             }
+        }
+    }
+}
+
+// Tight-capacity static prepared drivers across both `shift == 0` (1N scratch fast path) and
+// `shift > 0` (2N scratch path) for Knuth, BZ, and NR division and reciprocals.
+#[test]
+fn test_static_prepared_normalized_and_shifted_tight_capacity() {
+    const N: usize = 64;
+    for normalized in [true, false] {
+        for d_len in [2usize, 16, 32, 48] {
+            let n_len = N;
+            let q_len = n_len - d_len;
+            let n = rand_nonzero_vec(n_len, 71_000 + d_len as u64 + normalized as u64);
+            let mut d = rand_nonzero_vec(d_len, 72_000 + d_len as u64 + normalized as u64);
+            if normalized {
+                d[d_len - 1] |= 1 << 63;
+            } else {
+                d[d_len - 1] &= (1 << 62) - 1;
+                d[d_len - 1] |= 1;
+            }
+            let (mut want_n, mut want_q) = (n.clone(), vec![0u64; q_len]);
+            let req = division_preflight(&want_n, &d, &mut want_q).unwrap();
+            let want_top = div_rem_prepared_dyn(&mut want_n, &d, &mut want_q, req, DivAlg::Knuth);
+
+            for alg in [DivAlg::Knuth, DivAlg::BZ, DivAlg::NR] {
+                let mut q = vec![0u64; q_len];
+                let r = division_preflight(&n, &d, &mut q).unwrap();
+                let top = div_prepared_static::<N>(&n, &d, &mut q, r, alg);
+                assert_eq!(
+                    (top, &q),
+                    (want_top, &want_q),
+                    "div_prepared_static {alg:?} norm={normalized} d={d_len}"
+                );
+
+                let (mut rn, mut rq) = (n.clone(), vec![0u64; q_len]);
+                let r = division_preflight(&rn, &d, &mut rq).unwrap();
+                let top = div_rem_prepared_static::<N>(&mut rn, &d, &mut rq, r, alg);
+                assert_eq!(
+                    (top, &rq, &rn),
+                    (want_top, &want_q, &want_n),
+                    "div_rem_prepared_static {alg:?} norm={normalized} d={d_len}"
+                );
+            }
+        }
+
+        let mut d_full = rand_nonzero_vec(N, 73_000 + normalized as u64);
+        if normalized {
+            d_full[N - 1] |= 1 << 63;
+        } else {
+            d_full[N - 1] &= (1 << 62) - 1;
+            d_full[N - 1] |= 1;
+        }
+        let exact = exact_rcp_reference(&d_full, N);
+        for alg in [RcpAlg::Knuth, RcpAlg::NR] {
+            let mut rcp = vec![0u64; N];
+            assert!(reciprocal_preflight(&d_full, &rcp));
+            rcp_prepared_static::<N>(&d_full, &mut rcp, alg);
+            assert_rcp_precision(
+                &format!("rcp_prepared_static {alg:?} norm={normalized}"),
+                &rcp,
+                &exact,
+            );
         }
     }
 }

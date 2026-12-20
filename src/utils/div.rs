@@ -127,13 +127,25 @@ pub const BZ_TOP_NET_INPUTS: [&str; 6] = [
 #[cfg(feature = "std")]
 pub const BZ_TOP_NET_GROUPS: [(&str, usize); 3] = [("shape", 4), ("tiers", 1), ("pool", 1)];
 #[cfg(feature = "std")]
-const BZ_TOP_NET_IN: usize = BZ_TOP_NET_INPUTS.len();
+const BZ_TOP_NET_IN: usize = crate::tuning::dims::bz_top_pick::NET_IN;
 #[cfg(feature = "std")]
-const BZ_TOP_NET_HIDDEN: usize = crate::tuning::schema::BZ_TOP_NET.1 as usize;
+const BZ_TOP_NET_HIDDEN: usize = crate::tuning::dims::bz_top_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const BZ_TOP_NET_OUT: usize = crate::tuning::schema::BZ_TOP_NET.2 as usize;
+const BZ_TOP_NET_OUT: usize = crate::tuning::dims::bz_top_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(BZ_TOP_NET_IN == crate::tuning::schema::BZ_TOP_NET.0 as usize);
+const _: () = assert!(BZ_TOP_NET_INPUTS.len() == BZ_TOP_NET_IN);
+
+#[cfg(feature = "std")]
+#[inline]
+fn bz_depth(mut n: usize, bz_leaf: usize) -> u32 {
+    let leaf = bz_leaf.max(2);
+    let mut depth = 0u32;
+    while n > leaf {
+        n = n.div_ceil(2);
+        depth += 1;
+    }
+    depth
+}
 
 /// Everything dynamic BZ's top-block dispatcher reads, once per call (invariant 6).
 #[cfg(feature = "std")]
@@ -175,11 +187,7 @@ pub fn bz_top_net_inputs(
     threads: impl FnOnce() -> usize,
 ) -> [f32; BZ_TOP_NET_IN] {
     use crate::utils::net::{octave, plog2};
-    let (mut n, mut depth) = (d, 0u32);
-    while n > kn.bz_leaf.max(2) {
-        n = n.div_ceil(2);
-        depth += 1;
-    }
+    let depth = bz_depth(d, kn.bz_leaf);
     let log_t = if bz_top_net_pool(d, kn) {
         plog2(threads() as u64)
     } else {
@@ -245,28 +253,7 @@ fn dyn_bz_top_padded(dlen: usize, top: usize) -> bool {
 // quotient width q_len + 1 and the effective divisor width.
 #[cfg(feature = "std")]
 pub(crate) fn dyn_div_alg(r: &DivisionRequest, rem: bool) -> DivAlg {
-    dyn_div_choice(r.q_len + 1, r.d_len, rem)
-}
-
-#[cfg(feature = "std")]
-#[inline(always)]
-fn dyn_div_choice(q: usize, d: usize, rem: bool) -> DivAlg {
-    // Knuth without reading the network where nothing else can run.
-    let leaf = k::div::bz();
-    if !dyn_div_contested(q, d, leaf) {
-        return DivAlg::Knuth;
-    }
-    // A division so small that the network's decision would be past the tuning system's share
-    // of it reads the measured table (as mul.kara's spares small products the comparison).
-    let table = if rem {
-        k::div_small::dyn_rem_small()
-    } else {
-        k::div_small::dyn_small()
-    };
-    match dyn_div_small(table, q, d, leaf) {
-        Some(alg) => alg,
-        None => dyn_div_pick_at(q, d, rem, &DivKnobs::read(), crate::utils::pool_width),
-    }
+    dyn_div_live(r.q_len + 1, r.d_len, rem)
 }
 
 /// The picks of `div_small.dyn_small` and `div_small.dyn_rem_small`, in order: the last hands the
@@ -300,6 +287,7 @@ pub fn dyn_div_small(
 /// with nr_split's room, BZ at a divisor past its leaf.
 #[cfg(feature = "std")]
 #[doc(hidden)]
+#[inline]
 pub fn dyn_div_can(alg: DivAlg, q: usize, d: usize, bz_leaf: usize) -> bool {
     match alg {
         DivAlg::Knuth => true,
@@ -308,18 +296,12 @@ pub fn dyn_div_can(alg: DivAlg, q: usize, d: usize, bz_leaf: usize) -> bool {
     }
 }
 
-/// Whether the dynamic quotient dispatch has a choice at the shape, without reading an equation
-/// (`dyn_div_contested`, for the tuner's table).
+/// Whether the dynamic quotient dispatch has a choice at the shape, without reading an equation:
+/// NR needs `nr_split`'s room (a quotient of 8 limbs or more), and BZ a divisor past its leaf.
 #[cfg(feature = "std")]
 #[doc(hidden)]
+#[inline]
 pub fn dyn_div_has_choice(q: usize, d: usize, bz_leaf: usize) -> bool {
-    dyn_div_contested(q, d, bz_leaf)
-}
-
-// Whether NR or BZ can take the shape at all, without reading an equation: NR needs nr_split's
-// room (a quotient of 8 limbs or more), and BZ a divisor past its leaf.
-#[cfg(feature = "std")]
-fn dyn_div_contested(q: usize, d: usize, bz_leaf: usize) -> bool {
     q > 1 && (nr_split(d + q - 1, q).is_some() || d > bz_leaf)
 }
 
@@ -359,13 +341,13 @@ pub const DIV_NET_GROUPS: [(&str, usize); 7] = [
     ("pool", 1),
 ];
 #[cfg(feature = "std")]
-const DIV_NET_IN: usize = DIV_NET_INPUTS.len();
+const DIV_NET_IN: usize = crate::tuning::dims::div_pick::NET_IN;
 #[cfg(feature = "std")]
-const DIV_NET_HIDDEN: usize = crate::tuning::schema::DIV_NET.1 as usize;
+const DIV_NET_HIDDEN: usize = crate::tuning::dims::div_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const DIV_NET_OUT: usize = crate::tuning::schema::DIV_NET.2 as usize;
+const DIV_NET_OUT: usize = crate::tuning::dims::div_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(DIV_NET_IN == crate::tuning::schema::DIV_NET.0 as usize);
+const _: () = assert!(DIV_NET_INPUTS.len() == DIV_NET_IN);
 
 /// What the division's pick reads besides the shape: the network and the knobs its inputs are
 /// placed against. Read once per call.
@@ -386,9 +368,14 @@ pub struct DivKnobs {
 #[cfg(feature = "std")]
 impl DivKnobs {
     pub fn read() -> Self {
+        Self::read_with_leaf(k::div::bz())
+    }
+
+    #[inline]
+    fn read_with_leaf(bz_leaf: usize) -> Self {
         DivKnobs {
             net: k::div_pick::net(),
-            bz_leaf: k::div::bz(),
+            bz_leaf,
             mid_floor: k::mul::mid_floor(),
             partial_mul: k::mul_floors::dyn_partial_mul(),
             fft_calm: crate::utils::fft_calm_points(),
@@ -427,11 +414,7 @@ pub fn div_net_inputs(
     let (q, d) = (q.max(1), d.max(1));
     let (lq, ld) = (plog2(q as u64), plog2(d as u64));
     let (blocks, top) = ((q - 1) / d, (q - 1) % d + 1);
-    let (mut n, mut depth) = (d, 0u32);
-    while n > kn.bz_leaf.max(2) {
-        n = n.div_ceil(2);
-        depth += 1;
-    }
+    let depth = bz_depth(d, kn.bz_leaf);
     let p = plog2((q / 2 + 3) as u64);
     let log_t = if div_net_pool(q, d, kn) {
         plog2(threads() as u64)
@@ -458,8 +441,26 @@ pub fn div_net_inputs(
 /// The ways that can take a division of logical quotient width q by d limbs, in DIV_WAYS' order.
 #[cfg(feature = "std")]
 #[doc(hidden)]
+#[inline]
 pub fn dyn_div_ways(q: usize, d: usize, bz_leaf: usize) -> [bool; 3] {
     DIV_WAYS.map(|alg| dyn_div_can(alg, q, d, bz_leaf))
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn dyn_div_pick_can(
+    q: usize,
+    d: usize,
+    rem: bool,
+    kn: &DivKnobs,
+    can: [bool; 3],
+    threads: impl FnOnce() -> usize,
+) -> DivAlg {
+    DIV_WAYS[crate::utils::net::pick::<DIV_NET_IN, DIV_NET_HIDDEN, DIV_NET_OUT, 3>(
+        kn.net,
+        &div_net_inputs(q, d, rem, kn, threads),
+        can,
+    )]
 }
 
 /// The network's pick for a division of logical quotient width q by d limbs (`rem`: with the
@@ -475,20 +476,49 @@ pub fn dyn_div_pick_at(
     kn: &DivKnobs,
     threads: impl FnOnce() -> usize,
 ) -> DivAlg {
-    let can = dyn_div_ways(q, d, kn.bz_leaf);
-    DIV_WAYS[crate::utils::net::pick::<DIV_NET_IN, DIV_NET_HIDDEN, DIV_NET_OUT, 3>(
-        kn.net,
-        &div_net_inputs(q, d, rem, kn, threads),
-        can,
-    )]
+    dyn_div_pick_can(q, d, rem, kn, dyn_div_ways(q, d, kn.bz_leaf), threads)
 }
+
+#[cfg(feature = "std")]
+const _: () = {
+    let mut i = 0;
+    while i < DIV_WAYS.len() {
+        let same = matches!(
+            (DIV_SMALL_PICKS[i], DIV_WAYS[i]),
+            (Some(DivAlg::Knuth), DivAlg::Knuth)
+                | (Some(DivAlg::BZ), DivAlg::BZ)
+                | (Some(DivAlg::NR), DivAlg::NR)
+        );
+        assert!(same);
+        i += 1;
+    }
+};
 
 /// The live dispatch's choice for a division of logical quotient width q by d limbs (`rem`: with
 /// the remainder), as `div_dyn` and `div_rem_dyn` make it: for the tuner's record of it.
 #[cfg(feature = "std")]
 #[doc(hidden)]
+#[inline]
 pub fn dyn_div_live(q: usize, d: usize, rem: bool) -> DivAlg {
-    dyn_div_choice(q, d, rem)
+    // Compute algorithm eligibility once and reuse across the fast guard, small table, and net.
+    let leaf = k::div::bz();
+    let can = dyn_div_ways(q, d, leaf);
+    if !(can[1] || can[2]) {
+        return DivAlg::Knuth;
+    }
+    let table = if rem {
+        k::div_small::dyn_rem_small()
+    } else {
+        k::div_small::dyn_small()
+    };
+    let idx = table.pick(d, q);
+    if let Some(alg) = DIV_SMALL_PICKS.get(idx).copied().flatten() {
+        if can[idx] {
+            return alg;
+        }
+    }
+    let kn = DivKnobs::read_with_leaf(leaf);
+    dyn_div_pick_can(q, d, rem, &kn, can, crate::utils::pool_width)
 }
 
 pub(crate) fn rcp_alg_dispatch(precision: usize, knuth_nr_cutoff: usize) -> RcpAlg {
@@ -616,7 +646,14 @@ pub fn div_carry_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: &mut RcpCarry) 
     let Some(r) = division_preflight(n, d, q) else {
         return 0;
     };
-    div_prepared_carry_dyn(n, d, q, r, dyn_div_alg(&r, false), Some(carry))
+    div_prepared(
+        &mut DynBackend::new(Some(carry)),
+        n,
+        d,
+        q,
+        r,
+        dyn_div_alg(&r, false),
+    )
 }
 
 /// [`div_rem_dyn`], reading and leaving `carry`.
@@ -626,7 +663,14 @@ pub fn div_rem_carry_dyn(n: &mut [u64], d: &[u64], q: &mut [u64], carry: &mut Rc
     let Some(r) = division_preflight(n, d, q) else {
         return 0;
     };
-    div_rem_prepared_carry_dyn(n, d, q, r, dyn_div_alg(&r, true), Some(carry))
+    div_rem_prepared(
+        &mut DynBackend::new(Some(carry)),
+        n,
+        d,
+        q,
+        r,
+        dyn_div_alg(&r, true),
+    )
 }
 
 /// Minimum quotient-buffer width for trimmed little-endian operands.
@@ -748,14 +792,290 @@ enum RemainderMode {
     Restore,
 }
 
+// Pure-`core` allocation and kernel backend for prepared division, reciprocal, and NR drivers.
+// StaticScratch guards stay scoped inside `with_scratch` so static stack frames never grow.
+trait DivBackend {
+    // Some(N) for static scratch capacity N; None for dynamic pooled scratch.
+    const CAP: Option<usize>;
+
+    // Full product returning the overflow limb (required by BUG-DIV-03 / nr_exact_correction).
+    fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64;
+    fn mid_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> (u64, u64);
+    fn hi_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64;
+
+    fn bz_div_core(
+        &self,
+        n: &mut [u64],
+        d: &[u64],
+        out: &mut [u64],
+        shift: u8,
+        mode: RemainderMode,
+    ) -> u64;
+
+    fn with_scratch<const K: usize, const EXTRA: usize, const M: usize, R>(
+        lens: [usize; M],
+        f: impl FnOnce([&mut [MaybeUninit<u64>]; M]) -> R,
+    ) -> R;
+
+    fn resume_rcp(
+        &self,
+        _d_work: &[u64],
+        _x: &mut [u64],
+        _rcp_err: &mut [MaybeUninit<u64>],
+        _rcp_cor: &mut [MaybeUninit<u64>],
+        _sizes: &[usize],
+    ) -> bool {
+        false
+    }
+
+    fn nr_rcp_fallback(&self, _d_work: &[u64], _x: &mut [u64], _rcp_err: &mut [u64]) -> bool {
+        false
+    }
+
+    fn keep_rcp(&mut self, _x_norm: &[u64], _good: bool) {}
+
+    // Paired NR refinement hooks (overridable on DynBackend for spectrum reuse across mid/hi).
+    #[inline]
+    fn nr_refine_rcp(
+        &self,
+        d: &[u64],
+        rcp: &mut [u64],
+        err: &mut [u64],
+        cor: &mut [u64],
+        p: usize,
+        trunc: bool,
+    ) -> bool {
+        nr_refine_rcp(
+            d,
+            rcp,
+            err,
+            cor,
+            p,
+            trunc,
+            &mut |a, b, o| self.mid_mul(a, b, o),
+            &mut |a, b, o| self.hi_mul(a, b, o),
+        )
+    }
+
+    // Karp-Markstein refinement from x_norm, the reciprocal of d 2^sh (x, shifted down here, is
+    // d's): the guarded high product hq (its top h + 1 limbs anchored at digit l - 1), the band
+    // err = d q_hi - n, and q from the correction x_norm err. The band uses normalized windows
+    // d_top and n_top so dropped lower-column carries stay below the guard. Failed on a rejected
+    // band or a wrapped quotient; otherwise the top guard limb says whether exact correction runs.
+    #[allow(clippy::too_many_arguments)]
+    fn nr_refine_quo(
+        &self,
+        n: &[u64],
+        d: &[u64],
+        sh: u8,
+        x: &mut [u64],
+        x_norm: &[u64],
+        d_top: &mut [MaybeUninit<u64>],
+        n_top: &mut [MaybeUninit<u64>],
+        hq: &mut [MaybeUninit<u64>],
+        err: &mut [MaybeUninit<u64>],
+        corr: &mut [MaybeUninit<u64>],
+        q: &mut [u64],
+        h: usize,
+        l: usize,
+    ) -> NrEstimate {
+        if shl_buf(x, sh) != 0 {
+            return NrEstimate::Failed;
+        }
+        let d_top = init_shl_top_copy(d, d_top, sh);
+        let n_top = init_shl_top_copy(n, n_top, sh);
+        let hq = {
+            let hq_uninit = &mut hq[..h + 3];
+            let (lo, hi) = hq_uninit.split_at_mut(h + 2);
+            let lo = init_zero(lo);
+            hi[0].write(self.hi_mul(n, x, lo));
+            // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
+            unsafe { assume_init_mut(hq_uninit) }
+        };
+        let y = end_ref(hq, h + 1);
+        let err = init_zero(err);
+        let Some((neg, e_len)) = nr_err_band(d_top, y, n_top, err, h, h + 3, &mut |a, b, o| {
+            self.mid_mul(a, b, o)
+        }) else {
+            return NrEstimate::Failed;
+        };
+
+        // corr[i] is quotient digit i - GUARD; the window top tracks err's top so
+        // k floats with e_len while the digit alignment stays fixed.
+        let k = e_len + l - h + 1;
+        let c = {
+            let c_uninit = &mut corr[..k + 1];
+            let (lo, hi) = c_uninit.split_at_mut(k);
+            let lo = init_zero(lo);
+            hi[0].write(self.hi_mul(x_norm, &err[..e_len], lo));
+            // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
+            unsafe { assume_init_mut(c_uninit) }
+        };
+        // x_norm's limbs below k aren't subtracted, so a |c| under that error comes out positive:
+        // the sign has to come from c. c is narrower than q, so a wrong-signed c wouldn't wrap.
+        let neg = neg && {
+            sub_buf(&mut c[1..], end_ref(x_norm, k));
+            c[k] >> 63 != 0
+        };
+        if neg {
+            twos_comp(c);
+        }
+
+        q[..l - 1].fill(0);
+        q[l - 1] = hq[2];
+        q[l..].copy_from_slice(&hq[3..]);
+        // The estimate is y - c: floor(y + |c|) drops c's fraction, floor(y - c) = y - ceil(c)
+        // borrows it. A c with no fraction reads guard 0 below, so correction restores the extra 1.
+        let wrapped = if neg {
+            add_buf(q, &c[GUARD..])
+        } else {
+            sub_buf(q, &c[GUARD..]) || dec_buf(q)
+        };
+        if wrapped {
+            return NrEstimate::Failed;
+        }
+
+        // Truncated products can be off by a few ulps at the second guard limb, so only the top
+        // guard limb proves the floor: an estimate within B^-1 of an integer boundary is ambiguous.
+        let guard = c[GUARD - 1];
+        if guard == 0 || guard == u64::MAX {
+            NrEstimate::NeedsCorrection
+        } else {
+            NrEstimate::Exact
+        }
+    }
+}
+
+struct StaticBackend<const N: usize>;
+
+impl<const N: usize> DivBackend for StaticBackend<N> {
+    const CAP: Option<usize> = Some(N);
+
+    #[inline]
+    fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+        mul_static::<N>(a, b, out)
+    }
+
+    #[inline]
+    fn mid_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> (u64, u64) {
+        mid_mul_static::<N>(a, b, out)
+    }
+
+    #[inline]
+    fn hi_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+        hi_mul_static::<N>(a, b, out)
+    }
+
+    #[inline]
+    fn bz_div_core(
+        &self,
+        n: &mut [u64],
+        d: &[u64],
+        out: &mut [u64],
+        shift: u8,
+        mode: RemainderMode,
+    ) -> u64 {
+        bz_div_core_static::<N>(n, d, out, shift, mode)
+    }
+
+    #[inline(never)]
+    fn with_scratch<const K: usize, const EXTRA: usize, const M: usize, R>(
+        lens: [usize; M],
+        f: impl FnOnce([&mut [MaybeUninit<u64>]; M]) -> R,
+    ) -> R {
+        let mut scratch = StaticScratch::<N, K, EXTRA>::new();
+        f(scratch.get_splits_uninit(lens))
+    }
+}
+
+#[cfg(feature = "std")]
+struct DynBackend<'a, 'b> {
+    carry: Option<&'a mut RcpCarry<'b>>,
+}
+
+#[cfg(feature = "std")]
+impl<'a, 'b> DynBackend<'a, 'b> {
+    #[inline(always)]
+    fn new(carry: Option<&'a mut RcpCarry<'b>>) -> Self {
+        Self { carry }
+    }
+}
+
+#[cfg(feature = "std")]
+impl DivBackend for DynBackend<'_, '_> {
+    const CAP: Option<usize> = None;
+
+    #[inline]
+    fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+        mul_dyn(a, b, out)
+    }
+
+    #[inline]
+    fn mid_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> (u64, u64) {
+        mid_mul_dyn(a, b, out)
+    }
+
+    #[inline]
+    fn hi_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+        hi_mul_dyn(a, b, out)
+    }
+
+    #[inline]
+    fn bz_div_core(
+        &self,
+        n: &mut [u64],
+        d: &[u64],
+        out: &mut [u64],
+        shift: u8,
+        mode: RemainderMode,
+    ) -> u64 {
+        bz_div_core_dyn(n, d, out, shift, mode)
+    }
+
+    #[inline]
+    fn with_scratch<const K: usize, const EXTRA: usize, const M: usize, R>(
+        lens: [usize; M],
+        f: impl FnOnce([&mut [MaybeUninit<u64>]; M]) -> R,
+    ) -> R {
+        let total = lens.iter().copied().fold(0usize, usize::saturating_add);
+        let mut scratch = DynScratch::acquire_for(total);
+        f(scratch.get_splits_uninit(lens))
+    }
+
+    fn resume_rcp(
+        &self,
+        d_work: &[u64],
+        x: &mut [u64],
+        rcp_err: &mut [MaybeUninit<u64>],
+        rcp_cor: &mut [MaybeUninit<u64>],
+        sizes: &[usize],
+    ) -> bool {
+        self.carry
+            .as_deref()
+            .is_some_and(|c| nr_rcp_resume(self, c, d_work, x, rcp_err, rcp_cor, sizes))
+    }
+
+    fn nr_rcp_fallback(&self, d_work: &[u64], x: &mut [u64], rcp_err: &mut [u64]) -> bool {
+        // Exact normalized quotient plus Newton division's upward bias.
+        knuth_rcp_normalized(d_work, x, &mut rcp_err[..d_work.len()], 1);
+        inc_buf(x);
+        true
+    }
+
+    fn keep_rcp(&mut self, x_norm: &[u64], good: bool) {
+        if let Some(c) = self.carry.as_deref_mut() {
+            c.keep(x_norm, good);
+        }
+    }
+}
+
 // An NR attempt writes the q_len + 1 limb quotient: into q when it has room for the structural
-// top limb, else into the temporary tmp provides (body copied back, top limb returned). None means
-// NR failed with n intact, and the driver retries with BZ.
-fn nr_first(
+// top limb, else into a temporary from B::with_scratch (body copied back, top limb returned).
+// None means NR failed with n intact, and the driver retries with BZ.
+fn nr_first<B: DivBackend>(
     q: &mut [u64],
     q_len: usize,
     mut attempt: impl FnMut(&mut [u64]) -> bool,
-    tmp: impl FnOnce(&mut dyn FnMut(&mut [u64]) -> Option<u64>) -> Option<u64>,
 ) -> Option<u64> {
     let full = q_len + 1;
     if q.len() >= full {
@@ -764,12 +1084,213 @@ fn nr_first(
             0
         });
     }
-    tmp(&mut |t: &mut [u64]| {
-        attempt(&mut t[..full]).then(|| {
+    // The full quotient fits static capacity N too: q_len + 1 <= n.len() <= N.
+    B::with_scratch::<1, 0, 1, _>([full], |[t]| {
+        let t = init_zero(t);
+        attempt(t).then(|| {
             q.copy_from_slice(&t[..q_len]);
             t[q_len]
         })
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_classical_div<B: DivBackend>(
+    backend: &B,
+    n: &mut [u64],
+    d: &[u64],
+    q: &mut [u64],
+    q_tail: &mut [u64],
+    shift: u8,
+    algorithm: DivAlg,
+    mode: RemainderMode,
+) -> u64 {
+    let overflow = match algorithm {
+        DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, mode),
+        _ => backend.bz_div_core(n, d, q, shift, mode),
+    };
+    absorb_div_overflow(q_tail, overflow)
+}
+
+fn div_prepared<B: DivBackend>(
+    backend: &mut B,
+    n: &[u64],
+    d: &[u64],
+    q: &mut [u64],
+    request: DivisionRequest,
+    mut algorithm: DivAlg,
+) -> u64 {
+    let (n, d) = (&n[request.n_start..], &d[request.d_start..]);
+    if let Some(cap) = B::CAP {
+        assert!(
+            n.len() <= cap && d.len() <= cap && q[..request.q_len].len() <= cap,
+            "prepared division operands exceed static capacity"
+        );
+    }
+    if algorithm == DivAlg::NR {
+        let attempt = |q: &mut [u64]| {
+            debug_assert_full_division_shape(n, d, q);
+            match nr_quo_est(backend, n, d, q) {
+                NrEstimate::Exact => true,
+                NrEstimate::Failed => false,
+                NrEstimate::NeedsCorrection => {
+                    B::with_scratch::<2, 0, 2, _>([n.len(), n.len()], |[prod, num]| {
+                        let prod = init_zero(prod);
+                        let num = init_copy(num, n);
+                        nr_exact_correction(num, d, q, prod, &mut |a, b, o| backend.mul(a, b, o))
+                    })
+                }
+            }
+        };
+        if let Some(overflow) = nr_first::<B>(q, request.q_len, attempt) {
+            return overflow;
+        }
+        algorithm = DivAlg::BZ;
+    }
+    let (q, q_tail) = q.split_at_mut(request.q_len);
+    debug_assert_rigid_division_shape(n, d, q);
+    if d.len() == 1 {
+        return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
+    }
+    let shift = request.normalization_shift;
+    if shift == 0 {
+        B::with_scratch::<1, 0, 1, _>([n.len()], |[n_work]| {
+            let n_work = init_copy(n_work, n);
+            finish_classical_div(
+                backend,
+                n_work,
+                d,
+                q,
+                q_tail,
+                0,
+                algorithm,
+                RemainderMode::Discard,
+            )
+        })
+    } else {
+        B::with_scratch::<2, 0, 2, _>([n.len(), d.len()], |[n_work, d_work]| {
+            let n_work = init_copy(n_work, n);
+            let d = init_shl_top_copy(d, d_work, shift);
+            finish_classical_div(
+                backend,
+                n_work,
+                d,
+                q,
+                q_tail,
+                shift,
+                algorithm,
+                RemainderMode::Discard,
+            )
+        })
+    }
+}
+
+fn div_rem_prepared<B: DivBackend>(
+    backend: &mut B,
+    n: &mut [u64],
+    d: &[u64],
+    q: &mut [u64],
+    request: DivisionRequest,
+    mut algorithm: DivAlg,
+) -> u64 {
+    let (n, d) = (&mut n[request.n_start..], &d[request.d_start..]);
+    if let Some(cap) = B::CAP {
+        assert!(
+            n.len() <= cap && d.len() <= cap && q[..request.q_len].len() <= cap,
+            "prepared division operands exceed static capacity"
+        );
+    }
+    if algorithm == DivAlg::NR {
+        let attempt = |q: &mut [u64]| {
+            debug_assert_full_division_shape(n, d, q);
+            if nr_quo_est(backend, n, d, q) == NrEstimate::Failed {
+                return false;
+            }
+            // Even a proven quotient needs the windowed product for the remainder.
+            let w = d.len() + 1;
+            let prod_len = d.len() + q.len().min(w) - 1;
+            B::with_scratch::<2, 0, 2, _>([prod_len, w], |[prod, rem]| {
+                let prod = init_zero(prod);
+                let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
+                    backend.mul(a, b, o);
+                }) else {
+                    return false;
+                };
+                n[..w].copy_from_slice(rem);
+                n[w..].fill(0);
+                true
+            })
+        };
+        if let Some(overflow) = nr_first::<B>(q, request.q_len, attempt) {
+            return overflow;
+        }
+        algorithm = DivAlg::BZ;
+    }
+    let (q, q_tail) = q.split_at_mut(request.q_len);
+    debug_assert_rigid_division_shape(n, d, q);
+    if d.len() == 1 {
+        let (overflow, rem) = div_prim_into(n, d[0], q);
+        n[0] = rem;
+        n[1..].fill(0);
+        return absorb_div_overflow(q_tail, overflow);
+    }
+    let shift = request.normalization_shift;
+    if shift == 0 {
+        finish_classical_div(
+            backend,
+            n,
+            d,
+            q,
+            q_tail,
+            0,
+            algorithm,
+            RemainderMode::Restore,
+        )
+    } else {
+        B::with_scratch::<1, 0, 1, _>([d.len()], |[d_work]| {
+            let d = init_shl_top_copy(d, d_work, shift);
+            finish_classical_div(
+                backend,
+                n,
+                d,
+                q,
+                q_tail,
+                shift,
+                algorithm,
+                RemainderMode::Restore,
+            )
+        })
+    }
+}
+
+fn rcp_prepared<B: DivBackend>(backend: &B, d: &[u64], rcp: &mut [u64], algorithm: RcpAlg) {
+    if let Some(cap) = B::CAP {
+        assert!(d.len() <= cap, "reciprocal divisor exceeds static capacity");
+        assert!(
+            rcp.len() <= cap,
+            "reciprocal output exceeds static capacity"
+        );
+    }
+    let d = reciprocal_divisor_window(d, rcp.len());
+    if algorithm == RcpAlg::NR && nr_rcp_attempt(backend, d, rcp) {
+        return;
+    }
+    if d.len() == 1 {
+        rcp_prim(d[0], rcp);
+        return;
+    }
+
+    let sh = d[d.len() - 1].leading_zeros() as u8;
+    if sh == 0 {
+        B::with_scratch::<1, 0, 1, _>([d.len()], |[win]| {
+            knuth_rcp_normalized_uninit(d, rcp, win, 1);
+        });
+    } else {
+        B::with_scratch::<2, 0, 2, _>([d.len(), d.len()], |[d_work, win]| {
+            let d_work = init_shl_top_copy(d, d_work, sh);
+            knuth_rcp_normalized_uninit(d_work, rcp, win, 1u64 << sh);
+        });
+    }
 }
 
 /// Executes the request returned by preflight for these operands and output.
@@ -782,63 +1303,7 @@ pub fn div_prepared_dyn(
     request: DivisionRequest,
     algorithm: DivAlg,
 ) -> u64 {
-    div_prepared_carry_dyn(n, d, q, request, algorithm, None)
-}
-
-#[cfg(feature = "std")]
-fn div_prepared_carry_dyn(
-    n: &[u64],
-    d: &[u64],
-    q: &mut [u64],
-    request: DivisionRequest,
-    mut algorithm: DivAlg,
-    mut carry: Option<&mut RcpCarry>,
-) -> u64 {
-    let (n, d) = (&n[request.n_start..], &d[request.d_start..]);
-    if algorithm == DivAlg::NR {
-        let attempt = |q: &mut [u64]| {
-            debug_assert_full_division_shape(n, d, q);
-            match nr_quo_est_dyn(n, d, q, carry.as_deref_mut()) {
-                NrEstimate::Exact => true,
-                NrEstimate::Failed => false,
-                NrEstimate::NeedsCorrection => {
-                    let mut scratch = DynScratch::acquire_for(2 * n.len());
-                    let [prod, num] = scratch.get_splits_uninit([n.len(), n.len()]);
-                    let prod = init_zero(prod);
-                    let num = init_copy(num, n);
-                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| mul_dyn(a, b, o))
-                }
-            }
-        };
-        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            let mut scratch = DynScratch::acquire_for(request.q_len + 1);
-            f(init_zero(scratch.get_uninit(request.q_len + 1)))
-        };
-        if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
-            return overflow;
-        }
-        algorithm = DivAlg::BZ;
-    }
-    let (q, q_tail) = q.split_at_mut(request.q_len);
-    debug_assert_rigid_division_shape(n, d, q);
-    if d.len() == 1 {
-        return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
-    }
-    let shift = request.normalization_shift;
-    let d_need = if shift == 0 { 0 } else { d.len() };
-    let mut scratch = DynScratch::acquire_for(n.len() + d_need);
-    let [n_work, d_work] = scratch.get_splits_uninit([n.len(), d_need]);
-    let n_work = init_copy(n_work, n);
-    let d = if shift == 0 {
-        d
-    } else {
-        init_shl_top_copy(d, d_work, shift)
-    };
-    let overflow = match algorithm {
-        DivAlg::Knuth => knuth_div_rem_core(n_work, d, q, shift, RemainderMode::Discard),
-        _ => bz_div_core_dyn(n_work, d, q, shift, RemainderMode::Discard),
-    };
-    absorb_div_overflow(q_tail, overflow)
+    div_prepared(&mut DynBackend::new(None), n, d, q, request, algorithm)
 }
 
 /// Executes a prepared request with the selected algorithm. A failed NR
@@ -851,70 +1316,7 @@ pub fn div_rem_prepared_dyn(
     request: DivisionRequest,
     algorithm: DivAlg,
 ) -> u64 {
-    div_rem_prepared_carry_dyn(n, d, q, request, algorithm, None)
-}
-
-#[cfg(feature = "std")]
-fn div_rem_prepared_carry_dyn(
-    n: &mut [u64],
-    d: &[u64],
-    q: &mut [u64],
-    request: DivisionRequest,
-    mut algorithm: DivAlg,
-    mut carry: Option<&mut RcpCarry>,
-) -> u64 {
-    let (n, d) = (&mut n[request.n_start..], &d[request.d_start..]);
-    if algorithm == DivAlg::NR {
-        let attempt = |q: &mut [u64]| {
-            debug_assert_full_division_shape(n, d, q);
-            if nr_quo_est_dyn(n, d, q, carry.as_deref_mut()) == NrEstimate::Failed {
-                return false;
-            }
-            // Even a proven quotient needs the windowed product for the remainder.
-            let w = d.len() + 1;
-            let prod_len = d.len() + q.len().min(w) - 1;
-            let mut scratch = DynScratch::acquire_for(prod_len + w);
-            let [prod, rem] = scratch.get_splits_uninit([prod_len, w]);
-            let prod = init_zero(prod);
-            let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
-                mul_dyn(a, b, o);
-            }) else {
-                return false;
-            };
-            n[..w].copy_from_slice(rem);
-            n[w..].fill(0);
-            true
-        };
-        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            let mut scratch = DynScratch::acquire_for(request.q_len + 1);
-            f(init_zero(scratch.get_uninit(request.q_len + 1)))
-        };
-        if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
-            return overflow;
-        }
-        algorithm = DivAlg::BZ;
-    }
-    let (q, q_tail) = q.split_at_mut(request.q_len);
-    debug_assert_rigid_division_shape(n, d, q);
-    if d.len() == 1 {
-        let (overflow, rem) = div_prim_into(n, d[0], q);
-        n[0] = rem;
-        n[1..].fill(0);
-        return absorb_div_overflow(q_tail, overflow);
-    }
-    let shift = request.normalization_shift;
-    let mut scratch;
-    let d = if shift == 0 {
-        d
-    } else {
-        scratch = DynScratch::acquire_for(d.len());
-        init_shl_top_copy(d, scratch.get_uninit(d.len()), shift)
-    };
-    let overflow = match algorithm {
-        DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, RemainderMode::Restore),
-        _ => bz_div_core_dyn(n, d, q, shift, RemainderMode::Restore),
-    };
-    absorb_div_overflow(q_tail, overflow)
+    div_rem_prepared(&mut DynBackend::new(None), n, d, q, request, algorithm)
 }
 
 /// Executes a prepared request with the selected algorithm. A failed NR
@@ -924,58 +1326,9 @@ pub fn div_prepared_static<const N: usize>(
     d: &[u64],
     q: &mut [u64],
     request: DivisionRequest,
-    mut algorithm: DivAlg,
+    algorithm: DivAlg,
 ) -> u64 {
-    let (n, d) = (&n[request.n_start..], &d[request.d_start..]);
-    assert!(
-        n.len() <= N && d.len() <= N && q[..request.q_len].len() <= N,
-        "prepared division operands exceed static capacity"
-    );
-    if algorithm == DivAlg::NR {
-        let attempt = |q: &mut [u64]| {
-            debug_assert_full_division_shape(n, d, q);
-            match nr_quo_est_static::<N>(n, d, q) {
-                NrEstimate::Exact => true,
-                NrEstimate::Failed => false,
-                NrEstimate::NeedsCorrection => {
-                    let mut scratch = StaticScratch::<N, 2>::new();
-                    let [prod, num] = scratch.get_splits_uninit([n.len(), n.len()]);
-                    let prod = init_zero(prod);
-                    let num = init_copy(num, n);
-                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| mul_static::<N>(a, b, o))
-                }
-            }
-        };
-        // The full quotient fits too: q_len + 1 <= n.len() <= N.
-        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            let mut scratch = StaticScratch::<N>::new();
-            f(init_zero(scratch.get_uninit(request.q_len + 1)))
-        };
-        if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
-            return overflow;
-        }
-        algorithm = DivAlg::BZ;
-    }
-    let (q, q_tail) = q.split_at_mut(request.q_len);
-    debug_assert_rigid_division_shape(n, d, q);
-    if d.len() == 1 {
-        return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
-    }
-    let shift = request.normalization_shift;
-    let mut scratch = StaticScratch::<N, 2>::new();
-    let [n_work, d_work] =
-        scratch.get_splits_uninit([n.len(), if shift == 0 { 0 } else { d.len() }]);
-    let n_work = init_copy(n_work, n);
-    let d = if shift == 0 {
-        d
-    } else {
-        init_shl_top_copy(d, d_work, shift)
-    };
-    let overflow = match algorithm {
-        DivAlg::Knuth => knuth_div_rem_core(n_work, d, q, shift, RemainderMode::Discard),
-        _ => bz_div_core_static::<N>(n_work, d, q, shift, RemainderMode::Discard),
-    };
-    absorb_div_overflow(q_tail, overflow)
+    div_prepared(&mut StaticBackend::<N>, n, d, q, request, algorithm)
 }
 
 /// Executes a prepared request with the selected algorithm. A failed NR
@@ -985,112 +1338,21 @@ pub fn div_rem_prepared_static<const N: usize>(
     d: &[u64],
     q: &mut [u64],
     request: DivisionRequest,
-    mut algorithm: DivAlg,
+    algorithm: DivAlg,
 ) -> u64 {
-    let (n, d) = (&mut n[request.n_start..], &d[request.d_start..]);
-    assert!(
-        n.len() <= N && d.len() <= N && q[..request.q_len].len() <= N,
-        "prepared division operands exceed static capacity"
-    );
-    if algorithm == DivAlg::NR {
-        let attempt = |q: &mut [u64]| {
-            debug_assert_full_division_shape(n, d, q);
-            if nr_quo_est_static::<N>(n, d, q) == NrEstimate::Failed {
-                return false;
-            }
-            // Even a proven quotient needs the windowed product for the remainder.
-            let w = d.len() + 1;
-            let prod_len = d.len() + q.len().min(w) - 1;
-            let mut scratch = StaticScratch::<N, 2>::new();
-            let [prod, rem] = scratch.get_splits_uninit([prod_len, w]);
-            let prod = init_zero(prod);
-            let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
-                mul_static::<N>(a, b, o);
-            }) else {
-                return false;
-            };
-            n[..w].copy_from_slice(rem);
-            n[w..].fill(0);
-            true
-        };
-        // The full quotient fits too: q_len + 1 <= n.len() <= N.
-        let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            let mut scratch = StaticScratch::<N>::new();
-            f(init_zero(scratch.get_uninit(request.q_len + 1)))
-        };
-        if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
-            return overflow;
-        }
-        algorithm = DivAlg::BZ;
-    }
-    let (q, q_tail) = q.split_at_mut(request.q_len);
-    debug_assert_rigid_division_shape(n, d, q);
-    if d.len() == 1 {
-        let (overflow, rem) = div_prim_into(n, d[0], q);
-        n[0] = rem;
-        n[1..].fill(0);
-        return absorb_div_overflow(q_tail, overflow);
-    }
-    let shift = request.normalization_shift;
-    let mut scratch = StaticScratch::<N>::new();
-    let d = if shift == 0 {
-        d
-    } else {
-        init_shl_top_copy(d, scratch.get_uninit(d.len()), shift)
-    };
-    let overflow = match algorithm {
-        DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, RemainderMode::Restore),
-        _ => bz_div_core_static::<N>(n, d, q, shift, RemainderMode::Restore),
-    };
-    absorb_div_overflow(q_tail, overflow)
+    div_rem_prepared(&mut StaticBackend::<N>, n, d, q, request, algorithm)
 }
 
 /// Executes a nonempty reciprocal request after [`reciprocal_preflight`]; Knuth is
 /// both the classical path and NR's retry.
 #[cfg(feature = "std")]
 pub fn rcp_prepared_dyn(d: &[u64], rcp: &mut [u64], algorithm: RcpAlg) {
-    let d = reciprocal_divisor_window(d, rcp.len());
-    if algorithm == RcpAlg::NR && nr_rcp_attempt_dyn(d, rcp) {
-        return;
-    }
-    if d.len() == 1 {
-        rcp_prim(d[0], rcp);
-        return;
-    }
-
-    let sh = d[d.len() - 1].leading_zeros() as u8;
-    if sh == 0 {
-        let mut scratch = DynScratch::acquire_for(d.len());
-        knuth_rcp_normalized_uninit(d, rcp, scratch.get_uninit(d.len()), 1);
-    } else {
-        let mut scratch = DynScratch::acquire_for(2 * d.len());
-        let [d_work, win] = scratch.get_splits_uninit([d.len(), d.len()]);
-        let d_work = init_shl_top_copy(d, d_work, sh);
-        knuth_rcp_normalized_uninit(d_work, rcp, win, 1u64 << sh);
-    }
+    rcp_prepared(&DynBackend::new(None), d, rcp, algorithm);
 }
+
 /// Static counterpart of [`rcp_prepared_dyn`]; `d` and `rcp` must each fit N limbs.
 pub fn rcp_prepared_static<const N: usize>(d: &[u64], rcp: &mut [u64], algorithm: RcpAlg) {
-    assert!(d.len() <= N, "reciprocal divisor exceeds static capacity");
-    assert!(rcp.len() <= N, "reciprocal output exceeds static capacity");
-    let d = reciprocal_divisor_window(d, rcp.len());
-    if algorithm == RcpAlg::NR && nr_rcp_attempt_static::<N>(d, rcp) {
-        return;
-    }
-    if d.len() == 1 {
-        rcp_prim(d[0], rcp);
-        return;
-    }
-
-    let sh = d[d.len() - 1].leading_zeros() as u8;
-    let mut scratch = StaticScratch::<N, 2>::new();
-    if sh == 0 {
-        knuth_rcp_normalized_uninit(d, rcp, scratch.get_uninit(d.len()), 1);
-    } else {
-        let [d_work, win] = scratch.get_splits_uninit([d.len(), d.len()]);
-        let d_work = init_shl_top_copy(d, d_work, sh);
-        knuth_rcp_normalized_uninit(d_work, rcp, win, 1u64 << sh);
-    }
+    rcp_prepared(&StaticBackend::<N>, d, rcp, algorithm);
 }
 // Algorithm 3's 11-bit first estimates, floor((2^19 - 3 2^8) / d9) for d's top 9 bits d9.
 static RECIPROCAL_TABLE: [u16; 256] = {
@@ -1457,6 +1719,18 @@ fn knuth_div_rem_core(
     }
     quotient_overflow
 }
+// Divides `(top_rem * B^buf.len() + buf) / d` in place for `d > 1`, `top_rem < d`, and nonempty
+// `buf`, returning the remainder.
+#[inline(always)]
+fn div_prim_norm(buf: &mut [u64], d: u64, top_rem: u64) -> u64 {
+    debug_assert!(!buf.is_empty() && d > 1 && top_rem < d);
+    let s = d.leading_zeros();
+    let dn = d << s;
+    let v = reciprocal_2_1(dn);
+    // Two shifts so s = 0 gives 0 rather than a shift by 64.
+    let r = (top_rem << s) | ((buf[buf.len() - 1] >> 1) >> (63 - s));
+    unsafe { div_prim_asm(buf, dn, v, s, r) >> s }
+}
 // n / d for a one-limb d: the low n.len() - 1 quotient limbs into q, returning the top one and
 // the remainder. div_prim's loop runs over q (n's low limbs) from the top limb's remainder.
 fn div_prim_into(n: &[u64], d: u64, q: &mut [u64]) -> (u64, u64) {
@@ -1467,11 +1741,7 @@ fn div_prim_into(n: &[u64], d: u64, q: &mut [u64]) -> (u64, u64) {
     if q.is_empty() || d == 1 {
         return (overflow, r);
     }
-    let s = d.leading_zeros();
-    let dn = d << s;
-    let r = (r << s) | ((q[q.len() - 1] >> 1) >> (63 - s));
-    let rem = unsafe { div_prim_asm(q, dn, reciprocal_2_1(dn), s, r) };
-    (overflow, rem >> s)
+    (overflow, div_prim_norm(q, d, r))
 }
 pub fn div_3_2(
     n: &mut [u64],
@@ -1686,6 +1956,37 @@ pub fn nr_rcp_schedule(p_target: usize, sizes: &mut [usize; 64]) -> usize {
     }
     steps
 }
+
+struct NrRcpPlan {
+    sizes: [usize; 64],
+    steps: usize,
+    pen_p: usize,
+    d_len: usize,
+}
+
+impl NrRcpPlan {
+    #[inline]
+    fn sizes(&self) -> &[usize] {
+        &self.sizes[..self.steps]
+    }
+}
+
+#[inline]
+fn nr_rcp_plan(p_target: usize) -> NrRcpPlan {
+    let mut plan = NrRcpPlan {
+        sizes: [0usize; 64],
+        steps: 0,
+        pen_p: 1,
+        d_len: 3,
+    };
+    plan.steps = nr_rcp_schedule(p_target, &mut plan.sizes);
+    // The widest refinement reads 2p + 1 divisor limbs and may extend its band one past that.
+    if plan.steps >= 2 {
+        plan.pen_p = plan.sizes[1];
+        plan.d_len = 2 * plan.pen_p + 1;
+    }
+    plan
+}
 // The signed error band d y - num around the cancellation point (num[i] aligned with e[i]; an
 // empty num is the reciprocal's B^k), extended up while its limbs are neither 0 nor all ones.
 // None past cap.
@@ -1819,15 +2120,14 @@ pub fn nr_refine_rcp(
 }
 // Knuth seed, then the ceiling-halving refine chain over a normalized divisor window. False when
 // a band bails (rcp then only partly refined).
-fn nr_rcp_chain(
+fn nr_rcp_chain<B: DivBackend>(
+    backend: &B,
     d_work: &[u64],
     rcp: &mut [u64],
     err: &mut [u64],
     cor: &mut [u64],
     seed_n: &mut [MaybeUninit<u64>],
     sizes: &[usize],
-    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
-    short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> bool {
     // Precision-1 seed: floor(B^(seed_r + 2) / top 3 limbs of d) + 1.
     let seed_r = rcp.len().min(2);
@@ -1840,29 +2140,26 @@ fn nr_rcp_chain(
         end_mut(rcp, seed_r),
     );
     inc_buf(end_mut(rcp, seed_r));
-    nr_rcp_steps(d_work, rcp, err, cor, 1, sizes, mid, short)
+    nr_rcp_steps(backend, d_work, rcp, err, cor, 1, sizes)
 }
 // The chain from a precision-p reciprocal at rcp's top.
-fn nr_rcp_steps(
+fn nr_rcp_steps<B: DivBackend>(
+    backend: &B,
     d_work: &[u64],
     rcp: &mut [u64],
     err: &mut [u64],
     cor: &mut [u64],
     mut p: usize,
     sizes: &[usize],
-    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
-    short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> bool {
     for &q in sizes.iter().rev() {
-        if !nr_refine_rcp(
+        if !backend.nr_refine_rcp(
             end_ref(d_work, 2 * p + 1),
             end_mut(rcp, q + 1),
             err,
             cor,
             p,
             q & 1 == 1,
-            mid,
-            short,
         ) {
             return false;
         }
@@ -1921,93 +2218,6 @@ fn nr_exact_correction(
     }
     true
 }
-// Karp-Markstein refinement from x_norm, the reciprocal of d 2^sh (x, shifted down here, is d's):
-// the guarded high product hq (its top h + 1 limbs anchored at digit l - 1), the band
-// err = d q_hi - n, and q from the correction x_norm err. The band uses the normalized windows
-// d_top and n_top: it drops the carries of the columns below it (up to about (h + 1) B), which
-// dividing by an unnormalized top limb would scale past the guard. Failed on a rejected band or a
-// wrapped quotient; otherwise the top guard limb says whether exact correction is needed.
-fn nr_refine_quo(
-    n: &[u64],
-    d: &[u64],
-    sh: u8,
-    x: &mut [u64],
-    x_norm: &[u64],
-    d_top: &mut [MaybeUninit<u64>],
-    n_top: &mut [MaybeUninit<u64>],
-    hq: &mut [MaybeUninit<u64>],
-    err: &mut [MaybeUninit<u64>],
-    corr: &mut [MaybeUninit<u64>],
-    q: &mut [u64],
-    h: usize,
-    l: usize,
-    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
-    short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
-) -> NrEstimate {
-    if shl_buf(x, sh) != 0 {
-        return NrEstimate::Failed;
-    }
-    let d_top = init_shl_top_copy(d, d_top, sh);
-    let n_top = init_shl_top_copy(n, n_top, sh);
-    let hq = {
-        let hq_uninit = &mut hq[..h + 3];
-        let (lo, hi) = hq_uninit.split_at_mut(h + 2);
-        let lo = init_zero(lo);
-        hi[0].write(short(n, x, lo));
-        // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
-        unsafe { assume_init_mut(hq_uninit) }
-    };
-    let y = end_ref(hq, h + 1);
-    let err = init_zero(err);
-    let Some((neg, e_len)) = nr_err_band(d_top, y, n_top, err, h, h + 3, mid) else {
-        return NrEstimate::Failed;
-    };
-
-    // corr[i] is quotient digit i - GUARD; the window top tracks err's top so
-    // k floats with e_len while the digit alignment stays fixed.
-    let k = e_len + l - h + 1;
-    let c = {
-        let c_uninit = &mut corr[..k + 1];
-        let (lo, hi) = c_uninit.split_at_mut(k);
-        let lo = init_zero(lo);
-        hi[0].write(short(x_norm, &err[..e_len], lo));
-        // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
-        unsafe { assume_init_mut(c_uninit) }
-    };
-    // x_norm's limbs below k aren't subtracted, so a |c| under that error comes out positive: the
-    // sign has to come from c. c is narrower than q, so a wrong-signed c wouldn't wrap.
-    let neg = neg && {
-        sub_buf(&mut c[1..], end_ref(x_norm, k));
-        c[k] >> 63 != 0
-    };
-    if neg {
-        twos_comp(c);
-    }
-
-    q[..l - 1].fill(0);
-    q[l - 1] = hq[2];
-    q[l..].copy_from_slice(&hq[3..]);
-    // The estimate is y - c: floor(y + |c|) drops c's fraction, floor(y - c) = y - ceil(c) borrows
-    // it. A c with no fraction reads guard 0 below, so correction restores the extra 1.
-    let wrapped = if neg {
-        add_buf(q, &c[GUARD..])
-    } else {
-        sub_buf(q, &c[GUARD..]) || dec_buf(q)
-    };
-    if wrapped {
-        return NrEstimate::Failed;
-    }
-
-    // Truncated products can be off by a few ulps at the second guard limb, so
-    // only the top guard limb proves the floor: an estimate within B^-1 of an
-    // integer boundary is ambiguous.
-    let guard = c[GUARD - 1];
-    if guard == 0 || guard == u64::MAX {
-        NrEstimate::NeedsCorrection
-    } else {
-        NrEstimate::Exact
-    }
-}
 // NR's split of a q_len-limb quotient into h limbs from the reciprocal and l below, if the shape
 // leaves room for the guard limbs and the quotient's error band.
 fn nr_split(n_len: usize, q_len: usize) -> Option<(usize, usize)> {
@@ -2020,15 +2230,14 @@ fn nr_split(n_len: usize, q_len: usize) -> Option<(usize, usize)> {
 // reciprocal is the one bad seed its band can't see (d 0 has no error limbs); the quotient's band
 // rejects that, and the driver retries through BZ.
 #[cfg(feature = "std")]
-fn nr_rcp_resume(
+fn nr_rcp_resume<B: DivBackend>(
+    backend: &B,
     c: &RcpCarry,
     d_work: &[u64],
     x: &mut [u64],
     err: &mut [MaybeUninit<u64>],
     cor: &mut [MaybeUninit<u64>],
     sizes: &[usize],
-    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
-    short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> bool {
     let Some(i) = sizes.iter().position(|&p| p <= c.p) else {
         return false;
@@ -2039,16 +2248,14 @@ fn nr_rcp_resume(
         let err = init_zero(err);
         let cor = init_zero(cor);
         let first = sizes[i - 1];
-        nr_refine_rcp(
+        backend.nr_refine_rcp(
             end_ref(d_work, 2 * p + 1),
             end_mut(x, first + 1),
             &mut err[..p + 2],
             cor,
             p,
             first & 1 == 1,
-            mid,
-            short,
-        ) && nr_rcp_steps(d_work, x, err, cor, first, &sizes[..i - 1], mid, short)
+        ) && nr_rcp_steps(backend, d_work, x, err, cor, first, &sizes[..i - 1])
     };
     if !done {
         x.fill(0);
@@ -2058,17 +2265,17 @@ fn nr_rcp_resume(
 
 // Newton division's estimate: a half-precision reciprocal and one quotient refinement put q within
 // one of the true quotient.
-#[cfg(feature = "std")]
-fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCarry>) -> NrEstimate {
+fn nr_quo_est<B: DivBackend>(backend: &mut B, n: &[u64], d: &[u64], q: &mut [u64]) -> NrEstimate {
     let Some((h, l)) = nr_split(n.len(), q.len()) else {
         return NrEstimate::Failed;
     };
+    if let Some(cap) = B::CAP {
+        // n.len() <= N by the prepared capacity check and 2h + 1 <= n.len(), so every window fits.
+        debug_assert!(2 * h + 1 <= cap);
+    }
     let x_len = h + 3;
-    let mut sizes = [0usize; 64];
-    let steps = nr_rcp_schedule(x_len - 1, &mut sizes);
-    // The widest refinement reads 2p + 1 divisor limbs and may extend its band one past that.
-    let pen_p = if steps >= 2 { sizes[1] } else { 1 };
-    let d_len = 2 * pen_p + 1;
+    let plan = nr_rcp_plan(x_len - 1);
+    let d_len = plan.d_len;
     let buf_sizes = [
         x_len,
         x_len,
@@ -2082,115 +2289,40 @@ fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCar
         2 * h + 1,
         2 * h + 1,
     ];
-    let mut scratch = DynScratch::acquire_for(
-        buf_sizes
-            .iter()
-            .copied()
-            .fold(0usize, usize::saturating_add),
-    );
-    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] =
-        scratch.get_splits_uninit(buf_sizes);
-    let sh = d[d.len() - 1].leading_zeros() as u8;
-    let x = init_zero(x);
-    let d_work = init_shl_top_copy(d, d_work, sh);
-    let (mut mid, mut short) = (
-        |a: &[u64], b: &[u64], o: &mut [u64]| mid_mul_dyn(a, b, o),
-        |a: &[u64], b: &[u64], o: &mut [u64]| hi_mul_dyn(a, b, o),
-    );
-    let resumed = carry.as_deref().is_some_and(|c| {
-        nr_rcp_resume(
-            c,
-            d_work,
-            x,
-            rcp_err,
-            rcp_cor,
-            &sizes[..steps],
-            &mut mid,
-            &mut short,
-        )
-    });
-    if !resumed {
-        let rcp_err = init_zero(rcp_err);
-        let rcp_cor = init_zero(rcp_cor);
-        if !nr_rcp_chain(
-            d_work,
-            x,
-            rcp_err,
-            rcp_cor,
-            seed_n,
-            &sizes[..steps],
-            &mut mid,
-            &mut short,
-        ) {
-            // Exact normalized quotient plus Newton division's upward bias.
-            knuth_rcp_normalized(d_work, x, &mut rcp_err[..d_len], 1);
-            inc_buf(x);
-        }
-    }
-    let x_norm = init_copy(x_norm, x);
-    let estimate = nr_refine_quo(
-        n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l, &mut mid, &mut short,
-    );
-    if let Some(c) = carry {
-        c.keep(x_norm, estimate != NrEstimate::Failed);
-    }
-    estimate
+    // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 12h + 38 limbs at most.
+    B::with_scratch::<6, 64, 11, _>(
+        buf_sizes,
+        |[x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top]| {
+            let sh = d[d.len() - 1].leading_zeros() as u8;
+            let x = init_zero(x);
+            let d_work = init_shl_top_copy(d, d_work, sh);
+            let resumed = backend.resume_rcp(d_work, x, rcp_err, rcp_cor, plan.sizes());
+            if !resumed {
+                let rcp_err = init_zero(rcp_err);
+                let rcp_cor = init_zero(rcp_cor);
+                if !nr_rcp_chain(backend, d_work, x, rcp_err, rcp_cor, seed_n, plan.sizes())
+                    && !backend.nr_rcp_fallback(d_work, x, rcp_err)
+                {
+                    return NrEstimate::Failed;
+                }
+            }
+            let x_norm = init_copy(x_norm, x);
+            let estimate =
+                backend.nr_refine_quo(n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l);
+            backend.keep_rcp(x_norm, estimate != NrEstimate::Failed);
+            estimate
+        },
+    )
 }
 
-// nr_quo_est_dyn on stack scratch, with no carried reciprocal.
+#[cfg(all(test, feature = "std"))]
+fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCarry>) -> NrEstimate {
+    nr_quo_est(&mut DynBackend::new(carry), n, d, q)
+}
+
+#[cfg(all(test, feature = "std"))]
 fn nr_quo_est_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> NrEstimate {
-    let Some((h, l)) = nr_split(n.len(), q.len()) else {
-        return NrEstimate::Failed;
-    };
-    // n.len() <= N by the prepared capacity check and 2h + 1 <= n.len(), so every window fits.
-    debug_assert!(2 * h + 1 <= N);
-    let x_len = h + 3;
-    let mut sizes = [0usize; 64];
-    let steps = nr_rcp_schedule(x_len - 1, &mut sizes);
-    let pen_p = if steps >= 2 { sizes[1] } else { 1 };
-    let d_len = 2 * pen_p + 1;
-    // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 12h + 38 limbs at most.
-    let mut scratch = StaticScratch::<N, 6, 64>::new();
-    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] = scratch
-        .get_splits_uninit([
-            x_len,
-            x_len,
-            h + 3,
-            h + 4,
-            l + 5,
-            d_len + 1,
-            d_len + 1,
-            4,
-            d_len,
-            2 * h + 1,
-            2 * h + 1,
-        ]);
-    let sh = d[d.len() - 1].leading_zeros() as u8;
-    let x = init_zero(x);
-    let d_work = init_shl_top_copy(d, d_work, sh);
-    let rcp_err = init_zero(rcp_err);
-    let rcp_cor = init_zero(rcp_cor);
-    let (mut mid, mut short) = (
-        |a: &[u64], b: &[u64], o: &mut [u64]| mid_mul_static::<N>(a, b, o),
-        |a: &[u64], b: &[u64], o: &mut [u64]| hi_mul_static::<N>(a, b, o),
-    );
-    // The static seed can't safely outgrow N, so BZ retries instead.
-    if !nr_rcp_chain(
-        d_work,
-        x,
-        rcp_err,
-        rcp_cor,
-        seed_n,
-        &sizes[..steps],
-        &mut mid,
-        &mut short,
-    ) {
-        return NrEstimate::Failed;
-    }
-    let x_norm = init_copy(x_norm, x);
-    nr_refine_quo(
-        n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l, &mut mid, &mut short,
-    )
+    nr_quo_est(&mut StaticBackend::<N>, n, d, q)
 }
 
 // Finishes a div_rem from the +-1 estimate: r = n - d q lies in (-d, 2d), so only the low
@@ -2248,87 +2380,56 @@ fn rcp_prim(d: u64, rcp: &mut [u64]) {
         return;
     }
     rcp.fill(0);
-    let s = d.leading_zeros();
-    let dn = d << s;
-    unsafe { div_prim_asm(rcp, dn, reciprocal_2_1(dn), s, 1 << s) };
+    div_prim_norm(rcp, d, 1);
 }
 // Two low guard limbs past the requested precision absorb the truncated Newton products' error,
 // in place of a verification product and correction pass.
 const NR_RCP_GUARD_LIMBS: usize = 2;
 
-#[cfg(feature = "std")]
-fn nr_rcp_attempt_dyn(d: &[u64], rcp: &mut [u64]) -> bool {
+#[inline(never)]
+fn nr_rcp_attempt<B: DivBackend>(backend: &B, d: &[u64], rcp: &mut [u64]) -> bool {
     let work_len = rcp.len() + NR_RCP_GUARD_LIMBS;
     let sh = d[d.len() - 1].leading_zeros() as u8;
-    let mut sizes = [0usize; 64];
-    let steps = nr_rcp_schedule(work_len - 1, &mut sizes);
-    let d_len = 2 * if steps >= 2 { sizes[1] } else { 1 } + 1;
-    let buf_sizes = [work_len, d_len + 1, d_len + 1, work_len.min(2) + 2, d_len];
-    let mut scratch = DynScratch::acquire_for(
-        buf_sizes
-            .iter()
-            .copied()
-            .fold(0usize, usize::saturating_add),
-    );
-    let [work, err, cor, seed_n, d_work] = scratch.get_splits_uninit(buf_sizes);
-    let work = init_zero(work);
-    let err = init_zero(err);
-    let cor = init_zero(cor);
-    let d_work = init_shl_top_copy(d, d_work, sh);
-    if !nr_rcp_chain(
-        d_work,
-        work,
-        err,
-        cor,
-        seed_n,
-        &sizes[..steps],
-        &mut |a, b, o| mid_mul_dyn(a, b, o),
-        &mut |a, b, o| hi_mul_dyn(a, b, o),
-    ) || shl_buf(work, sh) != 0
-    {
-        return false;
-    }
-    rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
-    true
+    let plan = nr_rcp_plan(work_len - 1);
+    let err_len = match B::CAP {
+        Some(cap) => {
+            // Work and the last divisor window reach up to N + 3 limbs, d's low zero padding past
+            // N. The bands are hi_mul_static's operands, so they stay within N: they stop a couple
+            // of limbs past p + 1, and the cap only rejects bands that never occur, unless N is
+            // tiny, when Knuth retries.
+            debug_assert!(d.len() <= cap);
+            let len = (plan.d_len + 1).min(cap);
+            if plan.pen_p + 2 > len {
+                return false;
+            }
+            len
+        }
+        None => plan.d_len + 1,
+    };
+    let buf_sizes = [work_len, err_len, err_len, work_len.min(2) + 2, plan.d_len];
+    B::with_scratch::<4, 16, 5, _>(buf_sizes, |[work, err, cor, seed_n, d_work]| {
+        let work = init_zero(work);
+        let err = init_zero(err);
+        let cor = init_zero(cor);
+        let d_work = init_shl_top_copy(d, d_work, sh);
+        if !nr_rcp_chain(backend, d_work, work, err, cor, seed_n, plan.sizes())
+            || shl_buf(work, sh) != 0
+        {
+            return false;
+        }
+        rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
+        true
+    })
 }
 
+#[cfg(all(test, feature = "std"))]
+fn nr_rcp_attempt_dyn(d: &[u64], rcp: &mut [u64]) -> bool {
+    nr_rcp_attempt(&DynBackend::new(None), d, rcp)
+}
+
+#[cfg(all(test, feature = "std"))]
 fn nr_rcp_attempt_static<const N: usize>(d: &[u64], rcp: &mut [u64]) -> bool {
-    let work_len = rcp.len() + NR_RCP_GUARD_LIMBS;
-    let sh = d[d.len() - 1].leading_zeros() as u8;
-    let mut sizes = [0usize; 64];
-    let steps = nr_rcp_schedule(work_len - 1, &mut sizes);
-    let pen_p = if steps >= 2 { sizes[1] } else { 1 };
-    let d_len = 2 * pen_p + 1;
-    // Work and the last divisor window reach up to N + 3 limbs, d's low zero padding past N. The
-    // bands are hi_mul_static's operands, so they stay within N: they stop a couple of limbs past
-    // p + 1, and the cap only rejects bands that never occur, unless N is tiny, when Knuth retries.
-    debug_assert!(d.len() <= N);
-    let err_len = (d_len + 1).min(N);
-    if pen_p + 2 > err_len {
-        return false;
-    }
-    let mut scratch = StaticScratch::<N, 4, 16>::new();
-    let [work, err, cor, seed_n, d_work] =
-        scratch.get_splits_uninit([work_len, err_len, err_len, work_len.min(2) + 2, d_len]);
-    let work = init_zero(work);
-    let err = init_zero(err);
-    let cor = init_zero(cor);
-    let d_work = init_shl_top_copy(d, d_work, sh);
-    if !nr_rcp_chain(
-        d_work,
-        work,
-        err,
-        cor,
-        seed_n,
-        &sizes[..steps],
-        &mut |a, b, o| mid_mul_static::<N>(a, b, o),
-        &mut |a, b, o| hi_mul_static::<N>(a, b, o),
-    ) || shl_buf(work, sh) != 0
-    {
-        return false;
-    }
-    rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
-    true
+    nr_rcp_attempt(&StaticBackend::<N>, d, rcp)
 }
 
 // Divides buf in place by a normalized d with v = reciprocal_2_1(d) (Möller and Granlund,
@@ -2521,14 +2622,7 @@ pub fn div_prim(buf: &mut [u64], prim: u64) -> u64 {
     if prim == 1 || buf.is_empty() {
         return 0;
     }
-
-    // Normalize prim and take its reciprocal.
-    let s = prim.leading_zeros();
-    let d = prim << s;
-    let v = reciprocal_2_1(d);
-    // Two shifts, so s = 0 gives 0 rather than a shift by 64.
-    let r = (buf[buf.len() - 1] >> 1) >> (63 - s);
-    unsafe { div_prim_asm(buf, d, v, s, r) >> s }
+    div_prim_norm(buf, prim, 0)
 }
 // div_prim's loop for a normalized two-limb d1 B + d0 with v = reciprocal_3_2 (algorithm 5),
 // returning the remainder << s; r1 r0 starts as the top two limbs of buf << s. Each step folds in
