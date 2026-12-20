@@ -624,6 +624,8 @@ const fn opt_ntt(v: u64) -> Option<usize> {
 #[doc(hidden)]
 pub const NTT_ONE: bigbits_ntt::Tuning = bigbits_ntt::Tuning::preset(1);
 
+const NTT_ONE_OFF_POOL: bigbits_ntt::Tuning = ntt_off_pool(&NTT_ONE);
+
 #[cfg(feature = "std")]
 #[inline(always)]
 const fn unwrap_or_max(v: Option<usize>) -> usize {
@@ -638,6 +640,42 @@ const NTT_POOL_LEAST: usize = unwrap_or_max(bigbits_ntt::Tuning::min_preset_pool
 
 #[cfg(feature = "std")]
 const NTT_POOL_LEAST64: usize = unwrap_or_max(bigbits_ntt::Tuning::min_preset_pool_from64());
+
+#[cfg(feature = "std")]
+#[inline(always)]
+const fn ntt_tier_calm(
+    preset_least: usize,
+    tuned_raw: u64,
+    threads: usize,
+    slope: usize,
+    extra: usize,
+    num: usize,
+    den: usize,
+) -> usize {
+    let tuned = if threads > 1 {
+        unwrap_or_max(opt_ntt(tuned_raw))
+    } else {
+        usize::MAX
+    };
+    let from = if preset_least < tuned {
+        preset_least
+    } else {
+        tuned
+    };
+    let max_points = (from / den) * num + ((from % den) * num) / den;
+    max_points.saturating_sub(extra + 1) / slope
+}
+
+#[cfg(feature = "std")]
+const NTT_CALM_UNTUNED: usize = ntt_tier_calm(
+    NTT_POOL_LEAST,
+    NTT_NEVER,
+    0,
+    bigbits_ntt::SpectrumPlan::TABLE_SLOPE32 / 2,
+    bigbits_ntt::SpectrumPlan::TABLE_EXTRA32,
+    8,
+    27,
+);
 
 /// Section `ntt` knobs, read once per call.
 #[doc(hidden)]
@@ -661,6 +699,7 @@ pub struct NttKnobs {
 }
 
 impl NttKnobs {
+    #[inline(always)]
     pub fn read() -> Self {
         use crate::tuning::k::ntt;
         NttKnobs {
@@ -682,6 +721,7 @@ impl NttKnobs {
     }
 
     /// `bigbits_ntt::Tuning` for `width` threads; falls back to crate preset when untuned.
+    #[inline]
     pub fn at(&self, width: usize) -> bigbits_ntt::Tuning {
         let preset = bigbits_ntt::Tuning::preset(width);
         if self.threads == 0 {
@@ -717,32 +757,9 @@ impl NttKnobs {
     /// Max coefficients an NTT call can take without reaching any pool floor (30-bit `27/8 * points < from`,
     /// and 60-bit `3/2 * points < from64` once `wide` enables the 60-bit tier).
     #[cfg(feature = "std")]
+    #[inline]
     pub fn calm(&self) -> usize {
-        #[inline(always)]
-        const fn tier_calm(
-            preset_least: usize,
-            tuned_raw: u64,
-            threads: usize,
-            slope: usize,
-            extra: usize,
-            num: usize,
-            den: usize,
-        ) -> usize {
-            let tuned = if threads > 1 {
-                unwrap_or_max(opt_ntt(tuned_raw))
-            } else {
-                usize::MAX
-            };
-            let from = if preset_least < tuned {
-                preset_least
-            } else {
-                tuned
-            };
-            let max_points = (from / den) * num + ((from % den) * num) / den;
-            max_points.saturating_sub(extra + 1) / slope
-        }
-
-        let calm32 = tier_calm(
+        let calm32 = ntt_tier_calm(
             NTT_POOL_LEAST,
             self.pool_from as u64,
             self.threads,
@@ -753,7 +770,7 @@ impl NttKnobs {
         );
         if self.threads != 0 {
             if let Some(w) = opt_ntt(self.wide) {
-                let calm64 = tier_calm(
+                let calm64 = ntt_tier_calm(
                     NTT_POOL_LEAST64,
                     self.pool_from64,
                     self.threads,
@@ -779,26 +796,39 @@ impl NttKnobs {
     }
 
     #[cfg(feature = "std")]
+    #[inline(always)]
     pub fn gpu_product_from(&self) -> Option<usize> {
         self.gpu_from(self.device_from)
     }
 
     #[cfg(feature = "std")]
+    #[inline(always)]
     pub fn gpu_spec_from(&self) -> Option<usize> {
         self.gpu_from(self.device_spec_from)
     }
 }
 
 #[cfg(feature = "std")]
+#[inline(always)]
 #[doc(hidden)]
 pub fn ntt_calm() -> usize {
+    if crate::tuning::k::ntt::threads() == 0 {
+        return NTT_CALM_UNTUNED;
+    }
     NttKnobs::read().calm()
 }
 
 /// Dynamic NTT tuning for `coefs` coefficients; stays on 1 thread without starting rayon when calm.
 #[cfg(feature = "std")]
+#[inline]
 #[doc(hidden)]
 pub fn ntt_tuning(coefs: usize) -> bigbits_ntt::Tuning {
+    if crate::tuning::k::ntt::threads() == 0 {
+        if coefs <= NTT_CALM_UNTUNED {
+            return NTT_ONE;
+        }
+        return bigbits_ntt::Tuning::preset(pool_width());
+    }
     let knobs = NttKnobs::read();
     let gpu_near = knobs.gpu_product_from().is_some_and(|from| coefs >= from);
     let width = if !gpu_near && coefs <= knobs.calm() {
@@ -811,9 +841,10 @@ pub fn ntt_tuning(coefs: usize) -> bigbits_ntt::Tuning {
 
 /// Whether a dynamic NTT spectrum/cyclic call of `coefs` coefficients should try GPU offload.
 #[cfg(feature = "std")]
+#[inline]
 #[doc(hidden)]
 pub fn ntt_spec_uses_gpu(coefs: usize) -> bool {
-    if !GPU_ENABLED {
+    if !GPU_ENABLED || crate::tuning::k::ntt::threads() == 0 {
         return false;
     }
     let knobs = NttKnobs::read();
@@ -821,12 +852,17 @@ pub fn ntt_spec_uses_gpu(coefs: usize) -> bool {
 }
 
 /// Static NTT tuning: single-threaded, off pool and GPU.
+#[inline]
 #[doc(hidden)]
 pub fn ntt_tuning_static() -> bigbits_ntt::Tuning {
+    if crate::tuning::k::ntt::threads() == 0 {
+        return NTT_ONE_OFF_POOL;
+    }
     ntt_off_pool(&NttKnobs::read().at(1))
 }
 
 /// Strips pool and GPU dispatch from an NTT tuning (for static single-threaded entries).
+#[inline(always)]
 #[doc(hidden)]
 pub const fn ntt_off_pool(t: &bigbits_ntt::Tuning) -> bigbits_ntt::Tuning {
     t.with_pool_from(None)
@@ -896,6 +932,7 @@ pub struct FftKnobs {
 
 #[cfg(feature = "std")]
 impl FftKnobs {
+    #[inline(always)]
     pub fn read() -> Self {
         use crate::tuning::k::fft;
         FftKnobs {
@@ -909,6 +946,7 @@ impl FftKnobs {
     }
 
     /// `bigbits_fft::Tuning` for `width` threads (`width <= 1` always returns `FFT_ONE`).
+    #[inline]
     pub fn at(&self, width: usize) -> bigbits_fft::Tuning {
         if width <= 1 {
             return FFT_ONE;
@@ -926,6 +964,7 @@ impl FftKnobs {
     }
 
     /// Complex-point count below which `bigbits-fft` never touches rayon (`par_linear_from` scaled by 1/4).
+    #[inline]
     pub fn calm_points(&self) -> usize {
         if !self.enabled {
             return FFT_PRESET_POOL_LEAST;
@@ -940,15 +979,31 @@ impl FftKnobs {
 }
 
 #[cfg(feature = "std")]
+#[inline(always)]
 #[doc(hidden)]
 pub fn fft_calm_points() -> usize {
+    if !crate::tuning::k::fft::enabled() {
+        return FFT_PRESET_POOL_LEAST;
+    }
     FftKnobs::read().calm_points()
 }
 
 /// Dynamic FFT tuning for `points` complex points; stays on `FFT_ONE` without querying rayon when calm.
 #[cfg(feature = "std")]
+#[inline]
 #[doc(hidden)]
 pub fn fft_tuning(points: usize) -> bigbits_fft::Tuning {
+    if !crate::tuning::k::fft::enabled() {
+        if points < FFT_PRESET_POOL_LEAST {
+            return FFT_ONE;
+        }
+        let w = pool_width();
+        return if w <= 1 {
+            FFT_ONE
+        } else {
+            bigbits_fft::Tuning::preset(w)
+        };
+    }
     let knobs = FftKnobs::read();
     if points < knobs.calm_points() {
         return FFT_ONE;
@@ -956,11 +1011,13 @@ pub fn fft_tuning(points: usize) -> bigbits_fft::Tuning {
     knobs.at(pool_width())
 }
 
+#[inline(always)]
 #[doc(hidden)]
 pub const fn fft_tuning_static() -> bigbits_fft::Tuning {
     FFT_ONE
 }
 
+#[inline(always)]
 #[doc(hidden)]
 pub const fn fft_off_pool(_t: &bigbits_fft::Tuning) -> bigbits_fft::Tuning {
     FFT_ONE

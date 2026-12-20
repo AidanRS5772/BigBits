@@ -2572,6 +2572,93 @@ mod sound_scratch_and_net {
         .unwrap();
     }
 
+    #[test]
+    fn test_ntt_and_fft_fast_paths_match_full_knobs() {
+        use crate::utils::{
+            fft_calm_points, fft_tuning, ntt_calm, ntt_off_pool, ntt_spec_uses_gpu, ntt_tuning,
+            ntt_tuning_static, FftKnobs, NttKnobs, FFT_ONE, NTT_NEVER, NTT_ONE,
+        };
+
+        let ntt = NttKnobs::read();
+        let n_calm = ntt.calm();
+        assert_eq!(ntt_calm(), n_calm);
+        assert_eq!(ntt_tuning_static(), ntt_off_pool(&ntt.at(1)));
+        // Calm boundary: `<= calm` stays on 1 thread (when no GPU offload at that size).
+        if ntt.gpu_product_from().is_none_or(|f| f > n_calm) {
+            assert_eq!(ntt_tuning(0), ntt.at(1));
+            assert_eq!(ntt_tuning(n_calm), ntt.at(1));
+        }
+        // Above calm: uses pool width (only run outside Miri to avoid spawning rayon under Miri).
+        #[cfg(not(miri))]
+        {
+            let w = crate::utils::pool_width();
+            assert_eq!(ntt_tuning(n_calm.saturating_add(1)), ntt.at(w));
+            assert_eq!(
+                ntt_spec_uses_gpu(0),
+                ntt.gpu_spec_from().is_some_and(|f| 0 >= f) && w == ntt.threads
+            );
+            assert_eq!(
+                ntt_spec_uses_gpu(usize::MAX),
+                ntt.gpu_spec_from().is_some_and(|f| usize::MAX >= f) && w == ntt.threads
+            );
+        }
+
+        // Untuned `NttKnobs { threads: 0, .. }` always falls back to crate presets and disables GPU.
+        let untuned_ntt = NttKnobs {
+            threads: 0,
+            pool_from: 1,
+            pool_from64: 1,
+            split_from: 1,
+            cut_light: (1, 1),
+            load_top_from: 1,
+            chunk_from: 1,
+            wide: 1,
+            trip: 1,
+            device_from: 0,
+            device_group: 64,
+            device_wide: 0,
+            device_native64: 1,
+            device_spec_from: 0,
+        };
+        assert_eq!(untuned_ntt.at(1), NTT_ONE);
+        assert_eq!(untuned_ntt.at(4), bigbits_ntt::Tuning::preset(4));
+        assert_eq!(untuned_ntt.gpu_product_from(), None);
+        assert_eq!(untuned_ntt.gpu_spec_from(), None);
+        // Untuned `calm()` ignores tuned `pool_from`/`wide` fields.
+        let untuned_ntt_default = NttKnobs {
+            threads: 0,
+            pool_from: usize::MAX,
+            pool_from64: NTT_NEVER,
+            wide: NTT_NEVER,
+            ..untuned_ntt
+        };
+        assert_eq!(untuned_ntt.calm(), untuned_ntt_default.calm());
+
+        let fft = FftKnobs::read();
+        let f_calm = fft.calm_points();
+        assert_eq!(fft_calm_points(), f_calm);
+        if f_calm > 0 {
+            assert_eq!(fft_tuning(0), FFT_ONE);
+            assert_eq!(fft_tuning(f_calm - 1), FFT_ONE);
+        }
+        #[cfg(not(miri))]
+        {
+            let w = crate::utils::pool_width();
+            assert_eq!(fft_tuning(f_calm), fft.at(w));
+            assert_eq!(fft_tuning(usize::MAX), fft.at(w));
+        }
+        let untuned_fft = FftKnobs {
+            enabled: false,
+            par_fft_grain: 1,
+            par_fft_from: 1,
+            par_pair_from: 1,
+            par_chunk_from: 1,
+            par_linear_from: 1,
+        };
+        assert_eq!(untuned_fft.at(1), FFT_ONE);
+        assert_eq!(untuned_fft.at(4), bigbits_fft::Tuning::preset(4));
+    }
+
     #[cfg(all(target_arch = "x86_64", miri))]
     #[test]
     fn test_x86_features_disabled_under_miri() {
