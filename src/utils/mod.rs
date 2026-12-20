@@ -276,7 +276,39 @@ mod x86_probe {
         }
     }
 
-    // Cached x86-64 feature mask: asked of the CPU once, then a single relaxed atomic load.
+    #[cfg(not(miri))]
+    const INIT: u32 = 1 << 31;
+
+    // Raw cached x86-64 feature mask (bit 31 = INIT sentinel set once initialized).
+    // Feature checks (`x86_has!`) test low feature bits directly without masking `& !INIT`.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn raw_cpu_features() -> u32 {
+        #[cfg(miri)]
+        {
+            0
+        }
+        #[cfg(not(miri))]
+        {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static CACHED: AtomicU32 = AtomicU32::new(0);
+            #[cold]
+            #[inline(never)]
+            fn ask() -> u32 {
+                let v = x86_features_on_cpu() | INIT;
+                CACHED.store(v, Ordering::Relaxed);
+                v
+            }
+            let v = CACHED.load(Ordering::Relaxed);
+            if v != 0 {
+                v
+            } else {
+                ask()
+            }
+        }
+    }
+
+    // Cached x86-64 feature mask with the INIT sentinel cleared (exact match with `x86_features_on_cpu`).
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn cpu_features() -> u32 {
@@ -286,22 +318,7 @@ mod x86_probe {
         }
         #[cfg(not(miri))]
         {
-            use core::sync::atomic::{AtomicU32, Ordering};
-            const INIT: u32 = 1 << 31;
-            static CACHED: AtomicU32 = AtomicU32::new(0);
-            #[cold]
-            #[inline(never)]
-            fn ask() -> u32 {
-                let bits = x86_features_on_cpu();
-                CACHED.store(bits | INIT, Ordering::Relaxed);
-                bits
-            }
-            let v = CACHED.load(Ordering::Relaxed);
-            if v != 0 {
-                v & !INIT
-            } else {
-                ask()
-            }
+            raw_cpu_features() & !INIT
         }
     }
 
@@ -320,7 +337,7 @@ mod x86_probe {
                 }
                 #[cfg(all(not(miri), not($cfg)))]
                 {
-                    (cpu_features() & ($mask)) == ($mask)
+                    (raw_cpu_features() & ($mask)) == ($mask)
                 }
             }
         };
@@ -348,40 +365,89 @@ mod x86_probe {
 pub(crate) use x86_probe::*;
 
 // Dispatches `name` to `body::<Adx>` (bmi2,adx) when available (and `cond` holds), else `body::<Base>`.
-// Non-inlined entries keep `base` out-of-line on x86-64 so dispatch tail-calls without saving Base's regs.
+// Runtime-dispatched x86-64 builds keep `base` `#[inline(never)]` so dispatch tail-calls without
+// saving Base's callee-saved registers; static `+bmi2,+adx` builds call `body::<Adx>` directly
+// (without a `#[target_feature]` wrapper so callers can inline freely), and non-x86-64 / Miri
+// calls `body::<Base>` directly without a wrapper function.
 macro_rules! rows_dispatch {
-    (@emit [$($outer:meta)*] [$($base_attr:meta)*] $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
-        = $body:ident $(if $cond:expr)?) => {
-        $(#[$outer])*
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
+        = $body:ident if $cond:expr) => {
+        $(#[$attr])*
         $vis fn $name($($arg: $ty),*) -> $ret {
-            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(miri),
+                target_feature = "bmi2",
+                target_feature = "adx"
+            ))]
+            {
+                if $cond {
+                    return $body::<$crate::utils::Adx>($($arg),*);
+                }
+                $body::<$crate::utils::Base>($($arg),*)
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(miri),
+                not(all(target_feature = "bmi2", target_feature = "adx"))
+            ))]
             {
                 #[target_feature(enable = "bmi2,adx")]
                 fn adx($($arg: $ty),*) -> $ret {
                     $body::<$crate::utils::Adx>($($arg),*)
                 }
-                if true $(&& $cond)? && $crate::utils::adx_available() {
+                if ($cond) && $crate::utils::adx_available() {
                     return unsafe { adx($($arg),*) };
                 }
+                #[inline(never)]
+                fn base($($arg: $ty),*) -> $ret {
+                    $body::<$crate::utils::Base>($($arg),*)
+                }
+                base($($arg),*)
             }
-            $(#[$base_attr])*
-            fn base($($arg: $ty),*) -> $ret {
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            {
                 $body::<$crate::utils::Base>($($arg),*)
             }
-            base($($arg),*)
         }
     };
-    ($(#[$attr:meta])+ $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
-        = $body:ident $(if $cond:expr)?) => {
-        $crate::utils::rows_dispatch!(
-            @emit [$($attr)+] [$($attr)+] $vis fn $name($($arg: $ty),*) -> $ret = $body $(if $cond)?
-        );
-    };
-    ($vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
-        = $body:ident $(if $cond:expr)?) => {
-        $crate::utils::rows_dispatch!(
-            @emit [] [cfg_attr(target_arch = "x86_64", inline(never))] $vis fn $name($($arg: $ty),*) -> $ret = $body $(if $cond)?
-        );
+    ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
+        = $body:ident) => {
+        $(#[$attr])*
+        $vis fn $name($($arg: $ty),*) -> $ret {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(miri),
+                target_feature = "bmi2",
+                target_feature = "adx"
+            ))]
+            {
+                $body::<$crate::utils::Adx>($($arg),*)
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(miri),
+                not(all(target_feature = "bmi2", target_feature = "adx"))
+            ))]
+            {
+                #[target_feature(enable = "bmi2,adx")]
+                fn adx($($arg: $ty),*) -> $ret {
+                    $body::<$crate::utils::Adx>($($arg),*)
+                }
+                if $crate::utils::adx_available() {
+                    return unsafe { adx($($arg),*) };
+                }
+                #[inline(never)]
+                fn base($($arg: $ty),*) -> $ret {
+                    $body::<$crate::utils::Base>($($arg),*)
+                }
+                base($($arg),*)
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            {
+                $body::<$crate::utils::Base>($($arg),*)
+            }
+        }
     };
     ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?)
         = $body:ident $(if $cond:expr)?) => {

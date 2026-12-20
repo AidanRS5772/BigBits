@@ -2659,13 +2659,25 @@ mod sound_scratch_and_net {
         assert_eq!(untuned_fft.at(4), bigbits_fft::Tuning::preset(4));
     }
 
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn test_raw_cpu_features_init_bit_and_mask() {
+        use crate::utils::{cpu_features, raw_cpu_features, x86_features_on_cpu};
+        let raw = raw_cpu_features();
+        assert_ne!(raw & (1u32 << 31), 0, "INIT sentinel bit must be set");
+        assert_eq!(raw & !(1u32 << 31), cpu_features());
+        assert_eq!(cpu_features(), x86_features_on_cpu());
+    }
+
     #[cfg(all(target_arch = "x86_64", miri))]
     #[test]
     fn test_x86_features_disabled_under_miri() {
         use crate::utils::{
-            adx_available, avx2_available, avx2_fma_available, cpu_features, x86_features_on_cpu,
+            adx_available, avx2_available, avx2_fma_available, cpu_features, raw_cpu_features,
+            x86_features_on_cpu,
         };
         assert_eq!(x86_features_on_cpu(), 0);
+        assert_eq!(raw_cpu_features(), 0);
         assert_eq!(cpu_features(), 0);
         assert!(!adx_available());
         assert!(!avx2_available());
