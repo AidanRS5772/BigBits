@@ -1736,6 +1736,292 @@ mod sound_scratch_and_net {
         .unwrap();
     }
 
+    #[test]
+    fn test_rows_default_add_c_and_set_c_match_u128_oracle() {
+        use crate::utils::Rows;
+
+        struct DefaultRows;
+        impl Rows for DefaultRows {
+            unsafe fn sub(_s: u64, _l: &[u64], _out: &mut [u64]) -> u64 {
+                unreachable!("only default add_c/set_c are exercised here")
+            }
+        }
+
+        const GUARD: u64 = 0xA55A_5AA5_A55A_5AA5;
+        const DIRTY: u64 = 0xDEAD_BEEF_CAFE_BABE;
+
+        fn oracle_add_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+            for (o, &x) in out.iter_mut().zip(l) {
+                let t = *o as u128 + s as u128 * x as u128 + c as u128;
+                *o = t as u64;
+                c = (t >> 64) as u64;
+            }
+            c
+        }
+
+        fn oracle_set_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+            for (o, &x) in out.iter_mut().zip(l) {
+                let t = s as u128 * x as u128 + c as u128;
+                *o = t as u64;
+                c = (t >> 64) as u64;
+            }
+            c
+        }
+
+        let scalars = [
+            0u64,
+            1,
+            2,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let carries = [0u64, 1, u64::MAX];
+
+        for len in [0usize, 1, 2, 7, 8, 9] {
+            let patterns: [Vec<u64>; 4] = [
+                vec![0; len],
+                vec![u64::MAX; len],
+                (0..len).map(|i| 1u64 << (i % 64)).collect(),
+                (0..len)
+                    .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5555_AAAA_3333_CCCC)
+                    .collect(),
+            ];
+            for l in &patterns {
+                for &s in &scalars {
+                    for &c in &carries {
+                        // add_c with initial values and oversized output + trailing guard limbs.
+                        let init: Vec<u64> = (0..len)
+                            .map(|i| {
+                                if s == u64::MAX && c == u64::MAX {
+                                    u64::MAX
+                                } else {
+                                    DIRTY.wrapping_add(i as u64 * 17)
+                                }
+                            })
+                            .collect();
+                        let mut got = Vec::with_capacity(len + 2);
+                        got.extend_from_slice(&init);
+                        got.extend_from_slice(&[GUARD, GUARD]);
+                        let mut want = init;
+                        // SAFETY: `got.len() == len + 2 >= l.len()`.
+                        let gc = unsafe { DefaultRows::add_c(s, l, &mut got, c) };
+                        let wc = oracle_add_c(s, l, &mut want, c);
+                        assert_eq!(gc, wc, "add_c carry len={len} s={s:#x} c={c:#x}");
+                        assert_eq!(
+                            &got[..len],
+                            &want[..],
+                            "add_c limbs len={len} s={s:#x} c={c:#x}"
+                        );
+                        assert_eq!(&got[len..], &[GUARD, GUARD], "add_c guard corrupted");
+
+                        // set_c must overwrite dirty output without reading it and leave guards intact.
+                        let mut got_set = vec![DIRTY; len];
+                        got_set.extend_from_slice(&[GUARD, GUARD]);
+                        let mut want_set = vec![0u64; len];
+                        // SAFETY: `got_set.len() == len + 2 >= l.len()`.
+                        let gc = unsafe { DefaultRows::set_c(s, l, &mut got_set, c) };
+                        let wc = oracle_set_c(s, l, &mut want_set, c);
+                        assert_eq!(gc, wc, "set_c carry len={len} s={s:#x} c={c:#x}");
+                        assert_eq!(
+                            &got_set[..len],
+                            &want_set[..],
+                            "set_c limbs len={len} s={s:#x} c={c:#x}"
+                        );
+                        assert_eq!(&got_set[len..], &[GUARD, GUARD], "set_c guard corrupted");
+                    }
+
+                    // Exact-length `out.len() == l.len()` (including empty slices) and `add`/`set`.
+                    let mut got_exact = vec![DIRTY; len];
+                    let mut want_exact = got_exact.clone();
+                    // SAFETY: `got_exact.len() == l.len()`.
+                    let gc = unsafe { DefaultRows::add(s, l, &mut got_exact) };
+                    let wc = oracle_add_c(s, l, &mut want_exact, 0);
+                    assert_eq!(gc, wc, "exact add carry len={len} s={s:#x}");
+                    assert_eq!(got_exact, want_exact, "exact add limbs len={len} s={s:#x}");
+
+                    let mut got_exact_set = vec![DIRTY; len];
+                    let mut want_exact_set = vec![0u64; len];
+                    // SAFETY: `got_exact_set.len() == l.len()`.
+                    let gc = unsafe { DefaultRows::set(s, l, &mut got_exact_set) };
+                    let wc = oracle_set_c(s, l, &mut want_exact_set, 0);
+                    assert_eq!(gc, wc, "exact set carry len={len} s={s:#x}");
+                    assert_eq!(
+                        got_exact_set, want_exact_set,
+                        "exact set limbs len={len} s={s:#x}"
+                    );
+                }
+            }
+        }
+        // Empty slices with non-zero carry must return `c` untouched without dereferencing.
+        let mut empty = [];
+        // SAFETY: `empty.len() == 0 >= [].len()`.
+        assert_eq!(
+            unsafe { DefaultRows::add_c(u64::MAX, &[], &mut empty, 7) },
+            7
+        );
+        assert_eq!(
+            unsafe { DefaultRows::set_c(u64::MAX, &[], &mut empty, 9) },
+            9
+        );
+    }
+
+    #[test]
+    fn test_ntt_knobs_calm_and_gpu_from_boundaries() {
+        use crate::utils::{NttKnobs, GPU_ENABLED, NTT_NEVER};
+        use bigbits_ntt::{SpectrumPlan, Tuning};
+
+        let preset32 = Tuning::min_preset_pool_from().unwrap_or(usize::MAX);
+        let preset64 = Tuning::min_preset_pool_from64().unwrap_or(usize::MAX);
+        let opt = |v: u64| -> Option<usize> {
+            (v < NTT_NEVER && v <= usize::MAX as u64).then_some(v as usize)
+        };
+        let oracle_calm = |kn: &NttKnobs| -> usize {
+            let t32 = if kn.threads > 1 {
+                opt(kn.pool_from as u64).unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
+            let from32 = preset32.min(t32);
+            let mp32 = ((from32 as u128) * 8 / 27) as usize;
+            let c32 = mp32.saturating_sub(SpectrumPlan::TABLE_EXTRA32 + 1)
+                / (SpectrumPlan::TABLE_SLOPE32 / 2);
+            if kn.threads != 0 {
+                if let Some(w) = opt(kn.wide) {
+                    let t64 = if kn.threads > 1 {
+                        opt(kn.pool_from64).unwrap_or(usize::MAX)
+                    } else {
+                        usize::MAX
+                    };
+                    let from64 = preset64.min(t64);
+                    let mp64 = ((from64 as u128) * 2 / 3) as usize;
+                    let c64 = mp64.saturating_sub(SpectrumPlan::TABLE_EXTRA64 + 1)
+                        / (SpectrumPlan::TABLE_SLOPE64 / 2);
+                    return c32.min(c64.max(w.saturating_sub(1)));
+                }
+            }
+            c32
+        };
+
+        let make = |threads, pool_from, pool_from64, wide, dev_p, dev_s| NttKnobs {
+            threads,
+            pool_from,
+            pool_from64,
+            split_from: 4096,
+            cut_light: (4096, 4),
+            load_top_from: 512,
+            chunk_from: 16384,
+            wide,
+            trip: NTT_NEVER,
+            device_from: dev_p,
+            device_group: 128,
+            device_wide: NTT_NEVER,
+            device_native64: 0,
+            device_spec_from: dev_s,
+        };
+
+        let never_usize = usize::try_from(NTT_NEVER).unwrap_or(usize::MAX);
+        for threads in [0usize, 1, 2, 8] {
+            for pool_from in [
+                0usize,
+                1,
+                26,
+                27,
+                28,
+                1000,
+                65536,
+                never_usize.saturating_sub(1),
+                never_usize,
+                usize::MAX,
+            ] {
+                for pool_from64 in [0u64, 1, 2, 3, 4, 1000, NTT_NEVER - 1, NTT_NEVER, u64::MAX] {
+                    for wide in [0u64, 1, 500, NTT_NEVER - 1, NTT_NEVER] {
+                        let kn = make(threads, pool_from, pool_from64, wide, NTT_NEVER, NTT_NEVER);
+                        assert_eq!(
+                            kn.calm(),
+                            oracle_calm(&kn),
+                            "calm mismatch for threads={threads} pool_from={pool_from} pool_from64={pool_from64} wide={wide}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Sweep full `mod 27` (30-bit) and `mod 3` (60-bit) residue periods above `TABLE_EXTRA + 1`
+        // and strictly below `preset32` / `preset64`, plus the exact preset clamp boundaries, so
+        // the `((from % den) * num) / den` remainder term in `tier_calm` is actively exercised.
+        let slope32 = SpectrumPlan::TABLE_SLOPE32 / 2;
+        let base32 = ((SpectrumPlan::TABLE_EXTRA32 + 1 + 4 * slope32) * 27 / 8) + 27;
+        let span32 = (27 * slope32).min(preset32.saturating_sub(base32));
+        let mut lo32 = usize::MAX;
+        let mut hi32 = 0usize;
+        for p in (base32..base32 + span32).chain([
+            preset32.saturating_sub(1),
+            preset32,
+            preset32.saturating_add(1),
+        ]) {
+            let kn = make(2, p, NTT_NEVER, NTT_NEVER, NTT_NEVER, NTT_NEVER);
+            let got = kn.calm();
+            assert_eq!(got, oracle_calm(&kn), "calm32 residue mismatch at p={p}");
+            lo32 = lo32.min(got);
+            hi32 = hi32.max(got);
+        }
+        assert!(
+            hi32 > lo32 && lo32 > 0,
+            "calm32 sweep did not cross non-zero quotient steps (lo32={lo32}, hi32={hi32})"
+        );
+
+        let slope64 = SpectrumPlan::TABLE_SLOPE64 / 2;
+        let base64 = ((SpectrumPlan::TABLE_EXTRA64 + 1 + 4 * slope64) * 3 / 2) + 3;
+        let span64 = (3 * slope64).min(preset64.saturating_sub(base64));
+        let mut lo64 = usize::MAX;
+        let mut hi64 = 0usize;
+        for p64 in (base64..base64 + span64).chain([
+            preset64.saturating_sub(1),
+            preset64,
+            preset64.saturating_add(1),
+        ]) {
+            let kn = make(2, never_usize, p64 as u64, 0, NTT_NEVER, NTT_NEVER);
+            let got = kn.calm();
+            assert_eq!(
+                got,
+                oracle_calm(&kn),
+                "calm64 residue mismatch at p64={p64}"
+            );
+            lo64 = lo64.min(got);
+            hi64 = hi64.max(got);
+        }
+        assert!(
+            hi64 > lo64 && lo64 > 0,
+            "calm64 sweep did not cross non-zero quotient steps (lo64={lo64}, hi64={hi64})"
+        );
+
+        // `gpu_product_from` / `gpu_spec_from` share `gpu_from` semantics.
+        for threads in [0usize, 1, 8] {
+            for (dev_p, dev_s) in [
+                (0u64, 4096u64),
+                (16_384, NTT_NEVER - 1),
+                (NTT_NEVER, NTT_NEVER + 1),
+                (u64::MAX, 128),
+            ] {
+                let kn = make(threads, 49152, 25920, NTT_NEVER, dev_p, dev_s);
+                let expect_p = if GPU_ENABLED && threads != 0 {
+                    opt(dev_p)
+                } else {
+                    None
+                };
+                let expect_s = if GPU_ENABLED && threads != 0 {
+                    opt(dev_s)
+                } else {
+                    None
+                };
+                assert_eq!(kn.gpu_product_from(), expect_p);
+                assert_eq!(kn.gpu_spec_from(), expect_s);
+            }
+        }
+    }
+
     #[cfg(all(target_arch = "x86_64", miri))]
     #[test]
     fn test_x86_features_disabled_under_miri() {
