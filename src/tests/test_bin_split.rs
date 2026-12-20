@@ -1,11 +1,11 @@
 use super::exact_fraction;
-use crate::utils::series::*;
 use crate::utils::consts::consts::{
     ln2_build, ln2_dyn, ln2_end, ln2_static, ln2_static_sum, pi_build, pi_dyn, pi_end, pi_static,
     pi_static_sum, LN2_LIMBS, PI_LIMBS,
 };
 use crate::utils::div::div_dyn;
 use crate::utils::mul::mul_dyn;
+use crate::utils::series::*;
 use crate::utils::utils::{add_buf, add_prim, cmp_buf, sub_buf, trim_lz};
 use crate::utils::CapacityError;
 use std::marker::PhantomData;
@@ -109,9 +109,18 @@ fn test_split_work_gate_keeps_trees_exact() {
     for par_work in [0, 1, 1 << 12, 1 << 20, u64::MAX] {
         let cut = SplitCutoffs { par_work, ..C };
         let got = bin_split_tree_at::<DynNodeBBP<BbpLin>>(&ctx, 1, 3000, true, cut);
-        assert!(got.p == want.p && got.q == want.q, "off the pool, par_work {par_work}");
-        let (l, _) = rayon::join(|| bin_split_tree_at::<DynNodeBBP<BbpLin>>(&ctx, 1, 3000, true, cut), || ());
-        assert!(l.p == want.p && l.q == want.q, "on a worker, par_work {par_work}");
+        assert!(
+            got.p == want.p && got.q == want.q,
+            "off the pool, par_work {par_work}"
+        );
+        let (l, _) = rayon::join(
+            || bin_split_tree_at::<DynNodeBBP<BbpLin>>(&ctx, 1, 3000, true, cut),
+            || (),
+        );
+        assert!(
+            l.p == want.p && l.q == want.q,
+            "on a worker, par_work {par_work}"
+        );
     }
 }
 
@@ -242,7 +251,12 @@ fn test_ln2_static_past_table() {
 #[test]
 fn test_ln2_static_past_table_small_n() {
     let err = ln2_static::<{ LN2_LIMBS + 3 }>(&mut [0; LN2_LIMBS + 1]);
-    assert_eq!(err, Err(CapacityError { min_n: LN2_LIMBS + 4 }));
+    assert_eq!(
+        err,
+        Err(CapacityError {
+            min_n: LN2_LIMBS + 4
+        })
+    );
 }
 
 // The top 32 limbs of floor(pi * B^1023), from Machin's formula.
@@ -359,9 +373,17 @@ fn test_pi_static_past_table() {
 fn test_pi_static_small_n() {
     let mut out = [7; PI_LIMBS + 1];
     let err = pi_static::<{ PI_LIMBS + 3 }>(&mut out);
-    assert_eq!(err, Err(CapacityError { min_n: PI_LIMBS + 4 }));
+    assert_eq!(
+        err,
+        Err(CapacityError {
+            min_n: PI_LIMBS + 4
+        })
+    );
     assert!(out.iter().all(|&l| l == 7));
-    assert_eq!(pi_static_sum::<4>(&mut [0; 2]), Err(CapacityError { min_n: 5 }));
+    assert_eq!(
+        pi_static_sum::<4>(&mut [0; 2]),
+        Err(CapacityError { min_n: 5 })
+    );
 }
 
 // Static finalize up to its out.len() + 2 <= N bound, against the exact quotient
@@ -445,7 +467,8 @@ fn check_static_at<D, S>(
 {
     let (mut want, mut got) = (vec![0u64; len], vec![0u64; len]);
     let want_neg = bin_split_tree_at::<D>(dyn_ctx, a, b, last, C).finalize(dyn_ctx, 0, &mut want);
-    let got_neg = bin_split_tree_at::<S>(static_ctx, a, b, last, cut).finalize(static_ctx, 0, &mut got);
+    let got_neg =
+        bin_split_tree_at::<S>(static_ctx, a, b, last, cut).finalize(static_ctx, 0, &mut got);
     let what = format!("static [{a}, {b}) at {cut:?}, {len} limbs");
     assert_eq!(got_neg, want_neg, "{what} has the wrong sign");
     // Limbs are little-endian, so order them from the top.
@@ -655,12 +678,20 @@ fn merges_at_the_floor<N: Node>(
     }
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        if floored(mid) { lo = mid } else { hi = mid }
+        if floored(mid) {
+            lo = mid
+        } else {
+            hi = mid
+        }
     }
     for b in [lo, hi, hi + 1, hi + (hi - a) / 2, a + 3 * (hi - a)] {
         let (l, r) = halves(b);
         let got = N::merge(ctx, l, r);
-        assert!(same(&got, &N::leaf(ctx, a, b, last)), "{what} [{a}, {b}), floored: {}", floored(b));
+        assert!(
+            same(&got, &N::leaf(ctx, a, b, last)),
+            "{what} [{a}, {b}), floored: {}",
+            floored(b)
+        );
     }
 }
 
@@ -671,31 +702,47 @@ fn test_dyn_merges_are_exact_on_each_side_of_the_batch_floor() {
     for shift in [4u64, 64, 77] {
         let ctx = Shift(shift);
         merges_at_the_floor::<DynNodeBBP<BbpQuad>>(
-            &ctx, 1, true, (3, 6),
+            &ctx,
+            1,
+            true,
+            (3, 6),
             |l, r| len(&[&l.p, &l.q, &r.p, &r.q]),
             |x, y| x.p == y.p && x.q == y.q,
             &format!("BBP shift {shift}"),
         );
         merges_at_the_floor::<DynNodeBBP<SBbp<1, 0>>>(
-            &ctx, 1, true, (3, 6),
+            &ctx,
+            1,
+            true,
+            (3, 6),
             |l, r| len(&[&l.p, &l.q, &r.p, &r.q]),
             |x, y| x.p == y.p && x.q == y.q && (x.p.is_empty() || x.neg == y.neg),
             &format!("signed BBP shift {shift}"),
         );
         merges_at_the_floor::<DynNodeEngel<SEngel<0, 0>>>(
-            &ctx, 1, true, (2, 5),
+            &ctx,
+            1,
+            true,
+            (2, 5),
             |l, r| len(&[&l.p, &l.q, &r.q]),
             |x, y| x.p == y.p && x.q == y.q && (x.p.is_empty() || x.neg == y.neg),
             &format!("signed Engel shift {shift}"),
         );
     }
-    for (x, shift) in [(vec![1u64], 9u64), (vec![12345], 20), (vec![0x9e37_79b9_7f4a_7c15, 0xff_ffff_ffff], 112)] {
+    for (x, shift) in [
+        (vec![1u64], 9u64),
+        (vec![12345], 20),
+        (vec![0x9e37_79b9_7f4a_7c15, 0xff_ffff_ffff], 112),
+    ] {
         let ctx = DynHyperCtx::new(&x, shift);
         for last in [true, false] {
             let what = format!("Hyper x={x:?} shift {shift} last={last}");
             let counts = if last { (3, 7) } else { (4, 9) };
             merges_at_the_floor::<DynNodeHyper<SHyp<1, 0>>>(
-                &ctx, 0, last, counts,
+                &ctx,
+                0,
+                last,
+                counts,
                 |l, r| {
                     let lr = l.r.as_ref().unwrap();
                     let mut parts = vec![&l.p, &l.q, lr, &r.p, &r.q];
@@ -993,10 +1040,14 @@ fn test_static_bbp_shift_past_n() {
         let zeros = (shift / 64) as usize;
         for cut in [leaves(u64::MAX, 1), C] {
             let (mut want, mut got) = (vec![0; N - 2], vec![0; N - 2]);
-            bin_split_tree_at::<DynNodeBBP<Ln2Like>>(&ctx, 1, b, true, C).finalize(&ctx, zeros, &mut want);
+            bin_split_tree_at::<DynNodeBBP<Ln2Like>>(&ctx, 1, b, true, C)
+                .finalize(&ctx, zeros, &mut want);
             let s = bin_split_tree_at::<StaticNodeBBP<N, Ln2Like>>(&ctx, 1, b, true, cut);
             s.finalize(&ctx, zeros, &mut got);
-            assert!(want.iter().any(|&l| l != 0), "shift {shift}: zeros skip the whole sum");
+            assert!(
+                want.iter().any(|&l| l != 0),
+                "shift {shift}: zeros skip the whole sum"
+            );
             let (lo, hi) = if got.iter().rev().le(want.iter().rev()) {
                 (&got, &want)
             } else {
@@ -1047,12 +1098,18 @@ where
 {
     let bits = |x: &[u64]| {
         let x = &x[..x.iter().rposition(|&l| l != 0).map_or(0, |i| i + 1)];
-        x.last().map_or(0, |&t| 64 * x.len() as i64 - t.leading_zeros() as i64)
+        x.last()
+            .map_or(0, |&t| 64 * x.len() as i64 - t.leading_zeros() as i64)
     };
     let l = n + 4;
     let mut want = vec![0; l];
     bin_split_tree_at::<D>(dyn_ctx, a, b, true, C).finalize(dyn_ctx, 0, &mut want);
-    for cut in [C, leaves(0, 2), SplitCutoffs::of::<S>(), leaves(u64::MAX, 1)] {
+    for cut in [
+        C,
+        leaves(0, 2),
+        SplitCutoffs::of::<S>(),
+        leaves(u64::MAX, 1),
+    ] {
         let node = bin_split_tree_at::<S>(static_ctx, a, b, true, cut);
         let (p, q, shift) = node.ratio_of(static_ctx);
         let mut got = vec![0; l];
@@ -1190,11 +1247,15 @@ fn test_signed_series_values() {
     let ctx = Shift(1);
     assert!(!split_sum::<DynNodeBBP<Ln3Over2>>(&ctx, 1, 600, &mut out));
     assert_eq!(top4(&out), LN3_2_TOP);
-    assert!(!split_sum::<StaticNodeBBP<16, Ln3Over2>>(&ctx, 1, 600, &mut out));
+    assert!(!split_sum::<StaticNodeBBP<16, Ln3Over2>>(
+        &ctx, 1, 600, &mut out
+    ));
     assert_eq!(top4(&out), LN3_2_TOP);
     assert!(split_sum::<DynNodeBBP<NegLn3Over2>>(&ctx, 1, 600, &mut out));
     assert_eq!(top4(&out), LN3_2_TOP);
-    assert!(split_sum::<StaticNodeBBP<16, NegLn3Over2>>(&ctx, 1, 600, &mut out));
+    assert!(split_sum::<StaticNodeBBP<16, NegLn3Over2>>(
+        &ctx, 1, 600, &mut out
+    ));
     assert_eq!(top4(&out), LN3_2_TOP);
 
     let ctx = DynHyperCtx::new(&[1], 1);
@@ -1206,7 +1267,9 @@ fn test_signed_series_values() {
     assert!(!split_sum::<DynNodeHyper<ExpHalf>>(&ctx, 0, 200, &mut out));
     assert_eq!(top4(&out), EXP_HALF_TOP);
     let ctx = StaticHyperCtx::<16>::new(&[0, 1], 65);
-    assert!(!split_sum::<StaticNodeHyper<16, ExpHalf>>(&ctx, 0, 200, &mut out));
+    assert!(!split_sum::<StaticNodeHyper<16, ExpHalf>>(
+        &ctx, 0, 200, &mut out
+    ));
     assert_eq!(top4(&out), EXP_HALF_TOP);
 }
 
@@ -1226,7 +1289,11 @@ fn test_leaf_limb_estimates() {
         let ctx = Shift(shift);
         let n = DynNodeBBP::<Ln2Like>::leaf(&ctx, a, b, true);
         let est = DynNodeBBP::<Ln2Like>::limbs(&ctx, a, b);
-        check_estimate(&format!("BBP shift {shift} [{a}, {b})"), est, &[n.p.len(), n.q.len()]);
+        check_estimate(
+            &format!("BBP shift {shift} [{a}, {b})"),
+            est,
+            &[n.p.len(), n.q.len()],
+        );
     }
     let ctx = Shift(4);
     let n = DynNodeBBP::<BbpQuad>::leaf(&ctx, 1, 1000, true);
@@ -1237,10 +1304,16 @@ fn test_leaf_limb_estimates() {
         let ctx = Shift(shift);
         let n = DynNodeEngel::<EngelFact>::leaf(&ctx, a, b, true);
         let est = DynNodeEngel::<EngelFact>::limbs(&ctx, a, b);
-        check_estimate(&format!("Engel shift {shift} [{a}, {b})"), est, &[n.p.len(), n.q.len()]);
+        check_estimate(
+            &format!("Engel shift {shift} [{a}, {b})"),
+            est,
+            &[n.p.len(), n.q.len()],
+        );
     }
 
-    let x8: Vec<u64> = (1..=8u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+    let x8: Vec<u64> = (1..=8u64)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
     let xs: [(&[u64], u64, u64); 4] = [
         (&[1], 8, 2000),
         (&[12345], 20, 2000),
@@ -1642,7 +1715,11 @@ fn test_const_series_match_tables() {
 #[cfg(feature = "tune")]
 pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
     use rand::Rng;
-    let (b, b2, b3) = (rng.gen_range(2..2500), rng.gen_range(3..2500), rng.gen_range(2..1500));
+    let (b, b2, b3) = (
+        rng.gen_range(2..2500),
+        rng.gen_range(3..2500),
+        rng.gen_range(2..1500),
+    );
     let ctx = Shift(4);
     let want = DynNodeBBP::<BbpLin>::leaf(&ctx, 1, b, true);
     let got = bin_split::<DynNodeBBP<BbpLin>>(&ctx, 1, b);
@@ -1650,23 +1727,47 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
     let ctx1 = Shift(1);
     let want = DynNodeEngel::<EngelFact>::leaf(&ctx1, 2, b2, true);
     let got = bin_split::<DynNodeEngel<EngelFact>>(&ctx1, 2, b2);
-    assert!(got.p == want.p && got.q == want.q, "Engel [2, {b2}) differs");
+    assert!(
+        got.p == want.p && got.q == want.q,
+        "Engel [2, {b2}) differs"
+    );
     let x = [0x9e37_79b9_7f4a_7c15, 0xff_ffff_ffff];
     let hctx = DynHyperCtx::new(&x, 112);
     for last in [true, false] {
         let want = DynNodeHyper::<Hyp>::leaf(&hctx, 0, b3, last);
         let got = bin_split_tree::<DynNodeHyper<Hyp>>(&hctx, 0, b3, last);
-        assert!(got.p == want.p && got.q == want.q && got.r == want.r, "Hyper [0, {b3}) differs");
+        assert!(
+            got.p == want.p && got.q == want.q && got.r == want.r,
+            "Hyper [0, {b3}) differs"
+        );
     }
     check_static_at::<DynNodeBBP<BbpLin>, StaticNodeBBP<16, BbpLin>>(
-        &ctx, &ctx, 1, b, 13, true, SplitCutoffs::of::<StaticNodeBBP<16, BbpLin>>(),
+        &ctx,
+        &ctx,
+        1,
+        b,
+        13,
+        true,
+        SplitCutoffs::of::<StaticNodeBBP<16, BbpLin>>(),
     );
     check_static_at::<DynNodeEngel<EngelFact>, StaticNodeEngel<64, EngelFact>>(
-        &ctx1, &ctx1, 2, b2, 40, true, SplitCutoffs::of::<StaticNodeEngel<64, EngelFact>>(),
+        &ctx1,
+        &ctx1,
+        2,
+        b2,
+        40,
+        true,
+        SplitCutoffs::of::<StaticNodeEngel<64, EngelFact>>(),
     );
     let s64 = StaticHyperCtx::<64>::new(&x, 112);
     check_static_at::<DynNodeHyper<Hyp>, StaticNodeHyper<64, Hyp>>(
-        &hctx, &s64, 0, b3, 40, true, SplitCutoffs::of::<StaticNodeHyper<64, Hyp>>(),
+        &hctx,
+        &s64,
+        0,
+        b3,
+        40,
+        true,
+        SplitCutoffs::of::<StaticNodeHyper<64, Hyp>>(),
     );
 }
 
@@ -1686,7 +1787,11 @@ pub(super) fn consts_random_knob_check(rng: &mut rand::rngs::StdRng) {
     assert_eq!(&buf[1..], &want[l2 - l1..], "ln2 series at {l1} limbs");
     buf.clear(); // ln2_build adds its shares into buf
     ln2_build(&mut nodes, &mut buf, l2 + 1);
-    assert_eq!(&buf[1..], &want[..], "ln2 series extended from {l1} to {l2} limbs");
+    assert_eq!(
+        &buf[1..],
+        &want[..],
+        "ln2 series extended from {l1} to {l2} limbs"
+    );
     let mut out = vec![0; l2];
     ln2_static_sum::<1030>(&mut out, 1).unwrap();
     assert_eq!(out, want, "ln2 static series at {l2} limbs");
@@ -1697,7 +1802,1128 @@ pub(super) fn consts_random_knob_check(rng: &mut rand::rngs::StdRng) {
     assert_eq!(&buf[1..], &want[l2 - l1..], "pi series at {l1} limbs");
     buf.clear();
     pi_build(&mut node, &mut buf, l2 + 1);
-    assert_eq!(&buf[1..], &want[..], "pi series extended from {l1} to {l2} limbs");
+    assert_eq!(
+        &buf[1..],
+        &want[..],
+        "pi series extended from {l1} to {l2} limbs"
+    );
     pi_static_sum::<1030>(&mut out).unwrap();
     assert_eq!(out, want, "pi static series at {l2} limbs");
+}
+
+// ─── BUG-SERIES-01..05 regression tests ─────────────────────────────────────
+
+// BUG-SERIES-01: Signed Engel series whose right child cancels to `p_len == 0` with a large `r.ep`,
+// then merges with a left child at small `ep`.
+struct EngelCancelBigEp;
+impl WideEngelSeries for EngelCancelBigEp {
+    no_tail!(0);
+    const SIGNED: bool = true;
+    fn p(n: u128) -> u128 {
+        match n {
+            0 => 0,
+            1 => 1,
+            2 => 1u128 << 64,
+            9 => 7,
+            _ => 0,
+        }
+    }
+    fn q(_: u128) -> u128 {
+        1
+    }
+    fn neg(n: u128) -> bool {
+        n == 2
+    }
+}
+
+fn assert_within_one_ulp(got: &[u64], want: &[u64], what: &str) {
+    let (lo, hi) = if got.iter().rev().le(want.iter().rev()) {
+        (got, want)
+    } else {
+        (want, got)
+    };
+    let mut lo1 = lo.to_vec();
+    add_prim(&mut lo1, 1);
+    assert!(
+        lo == hi || lo1 == hi,
+        "{what}: off by more than 1 ulp\n got {got:x?}\nwant {want:x?}"
+    );
+}
+
+#[test]
+fn test_bug_series_01_static_engel_merge_zero_r_large_ep() {
+    let ctx = Shift(64);
+    // Right child [1, 9): term 1 is +2^-64, term 2 is -(2^64)*2^-128 = -2^-64, terms 3..9 are 0.
+    // Merging [1, 2) and [2, 9) cancels exactly to p_len == 0 while retaining r.ep > 192.
+    let l = StaticNodeEngel::<3, EngelCancelBigEp>::leaf(&ctx, 0, 1, false);
+    let r1 = StaticNodeEngel::<3, EngelCancelBigEp>::leaf(&ctx, 1, 2, false);
+    let r2 = StaticNodeEngel::<3, EngelCancelBigEp>::leaf(&ctx, 2, 9, false);
+    let r = StaticNodeEngel::<3, EngelCancelBigEp>::merge(&ctx, r1, r2);
+    let m09 = StaticNodeEngel::<3, EngelCancelBigEp>::merge(&ctx, l, r);
+    assert!(m09.ratio(&ctx).0.is_empty());
+    let mut out = [u64::MAX; 1];
+    let neg = m09.finalize(&ctx, 0, &mut out);
+    assert!(!neg);
+    assert_eq!(out, [0]);
+
+    // Merge with nonzero term 9 (= 7 * 2^(-10*64)) and check exact node ratio and finalized output.
+    let tail = StaticNodeEngel::<3, EngelCancelBigEp>::leaf(&ctx, 9, 10, true);
+    let full = StaticNodeEngel::<3, EngelCancelBigEp>::merge(&ctx, m09, tail);
+    assert_eq!(full.ratio(&ctx), (&[7u64][..], &[1u64][..], 640));
+    let mut got = [0u64; 1];
+    let got_neg = full.finalize(&ctx, 9, &mut got);
+    let dyn_full =
+        bin_split_tree_at::<DynNodeEngel<EngelCancelBigEp>>(&ctx, 0, 10, true, leaves(0, 1));
+    let mut want = [0u64; 1];
+    let want_neg = dyn_full.finalize(&ctx, 9, &mut want);
+    assert_eq!(got_neg, want_neg);
+    assert_eq!(want, [7]);
+    assert_within_one_ulp(&got, &want, "BUG-SERIES-01 manual merge");
+
+    // Also run the full tree through bin_split_tree_at with single-term leaves.
+    let tree =
+        bin_split_tree_at::<StaticNodeEngel<3, EngelCancelBigEp>>(&ctx, 0, 10, true, leaves(0, 1));
+    assert_eq!(tree.ratio(&ctx), (&[7u64][..], &[1u64][..], 640));
+    let mut tree_out = [0u64; 1];
+    let tree_neg = tree.finalize(&ctx, 9, &mut tree_out);
+    assert!(!tree_neg);
+    assert_within_one_ulp(&tree_out, &want, "BUG-SERIES-01 tree");
+}
+
+// BUG-SERIES-02: `ratio_to_fraction_dyn` and `ratio_to_fraction_static` truncation wrap when
+// S is within B^-(len+1) of 1 and discarded low limbs of q are nonzero.
+#[test]
+fn test_bug_series_02_ratio_to_fraction_truncation_wrap() {
+    // Exact counterexample: len = 1, shift = 0, q = [u64::MAX, 0, 0, 1], p = [u64::MAX - 1, 0, 0, 1].
+    let q = [u64::MAX, 0, 0, 1];
+    let p = [u64::MAX - 1, 0, 0, 1];
+    let mut out = [0u64; 1];
+    ratio_to_fraction_dyn(&p, &q, 0, &mut out);
+    assert_eq!(out, [u64::MAX]);
+    assert_eq!(out, exact_fraction(&p, &q, 0, 1)[..]);
+
+    // Multi-limb len = 2, 4, 8 with nonzero discarded low q limb.
+    for len in [2usize, 4, 8] {
+        let keep = len + 2;
+        let mut q = vec![0u64; keep + 1];
+        q[0] = u64::MAX;
+        q[keep] = 1;
+        let mut p = q.clone();
+        p[0] -= 1;
+        let mut out = vec![0u64; len];
+        ratio_to_fraction_dyn(&p, &q, 0, &mut out);
+        assert_eq!(out, vec![u64::MAX; len], "dyn len={len}");
+        assert_eq!(out, exact_fraction(&p, &q, 0, len));
+    }
+
+    // All-ones q_trunc carry-into-keep case.
+    for len in [1usize, 2, 4, 8] {
+        let keep = len + 2;
+        let mut q = vec![u64::MAX; keep + 1];
+        q[0] = 1;
+        let mut p = vec![u64::MAX; keep + 1];
+        p[0] = 0;
+        let mut out = vec![0u64; len];
+        ratio_to_fraction_dyn(&p, &q, 0, &mut out);
+        assert_eq!(out, vec![u64::MAX; len], "dyn all-ones carry len={len}");
+        assert_eq!(out, exact_fraction(&p, &q, 0, len));
+    }
+
+    // shift > 0 cases: P = Q * 2^shift - 1 < Q * 2^shift.
+    for len in [1usize, 2, 4] {
+        let keep = len + 2;
+        let mut q = vec![0u64; keep + 1];
+        q[0] = 1;
+        q[keep] = 1;
+        for shift in [1i64, 7, 63, 64, 65] {
+            let mut p = shl(&q, shift as u64);
+            // Subtract 1 from p.
+            let mut borrow = true;
+            for l in &mut p {
+                if borrow {
+                    let (v, b) = l.overflowing_sub(1);
+                    *l = v;
+                    borrow = b;
+                }
+            }
+            trim_lz(&mut p);
+            let mut out = vec![0u64; len];
+            ratio_to_fraction_dyn(&p, &q, shift, &mut out);
+            assert_eq!(out, vec![u64::MAX; len], "dyn shift={shift} len={len}");
+            assert_eq!(out, exact_fraction(&p, &q, shift, len));
+        }
+    }
+
+    // S = 1 - B^-(len + 1) control (both with kq == 0 and with kq > 0 zero/nonzero low limbs).
+    for len in [1usize, 2, 4] {
+        let mut q0 = vec![0u64; len + 2];
+        q0[len + 1] = 1;
+        let p0 = vec![u64::MAX; len + 1];
+        let mut out = vec![0u64; len];
+        ratio_to_fraction_dyn(&p0, &q0, 0, &mut out);
+        assert_eq!(
+            out,
+            exact_fraction(&p0, &q0, 0, len),
+            "control kq=0 len={len}"
+        );
+
+        // Same ratio scaled by B^2 (kq > 0, discarded q limbs all zero).
+        let mut q1 = vec![0u64; len + 4];
+        q1[len + 3] = 1;
+        let mut p1 = vec![0u64; len + 3];
+        p1[2..].fill(u64::MAX);
+        ratio_to_fraction_dyn(&p1, &q1, 0, &mut out);
+        assert_eq!(
+            out,
+            exact_fraction(&p1, &q1, 0, len),
+            "control kq>0 zero low len={len}"
+        );
+
+        // Slightly below: add 1 to lowest discarded limb of q.
+        q1[0] = 1;
+        ratio_to_fraction_dyn(&p1, &q1, 0, &mut out);
+        assert_eq!(
+            out,
+            exact_fraction(&p1, &q1, 0, len),
+            "control kq>0 nonzero low len={len}"
+        );
+    }
+
+    // Analogous static truncation-wrap cases in `ratio_to_fraction_static`.
+    let q_s1 = [1u64, 0, 0, 0, 2];
+    let p_s1 = [0u64, 0, 0, 0, 2];
+    let mut out_s = [0u64; 1];
+    ratio_to_fraction_static::<8>(&p_s1, &q_s1, 0, &mut out_s);
+    assert_eq!(out_s, [u64::MAX]);
+
+    let q_s2 = [u64::MAX, 1, 0, 0, 1];
+    let p_s2 = [u64::MAX - 1, 1, 0, 0, 1];
+    ratio_to_fraction_static::<8>(&p_s2, &q_s2, 0, &mut out_s);
+    assert_eq!(out_s, [u64::MAX]);
+
+    // All-ones q_trunc carry in static finalize.
+    let q_s3 = [1u64, u64::MAX, u64::MAX, u64::MAX, u64::MAX];
+    let p_s3 = [0u64, u64::MAX, u64::MAX, u64::MAX, u64::MAX];
+    ratio_to_fraction_static::<8>(&p_s3, &q_s3, 0, &mut out_s);
+    assert_eq!(out_s, [u64::MAX]);
+
+    // shift > 0 in static finalize.
+    let q_s4 = [1u64, 0, 0, 0, 1 << 63];
+    let p_s4 = [0u64, 0, 0, 0, 0, 1];
+    ratio_to_fraction_static::<8>(&p_s4, &q_s4, 1, &mut out_s);
+    assert_eq!(out_s, [u64::MAX]);
+
+    // Negative effective shift (e < 0 path) in ratio_to_fraction_dyn, both exact and truncated-to-zero.
+    let mut out_neg = [u64::MAX; 2];
+    ratio_to_fraction_dyn(&[0x1234_5678, 0x9abc_def0, 1], &[1], 200, &mut out_neg);
+    assert_eq!(
+        out_neg[..],
+        exact_fraction(&[0x1234_5678, 0x9abc_def0, 1], &[1], 200, 2)[..]
+    );
+    ratio_to_fraction_dyn(&[1, 1], &[1], 500, &mut out_neg);
+    assert_eq!(out_neg, [0, 0]);
+
+    // Large static finalize (exercising NR reciprocal path when len + 2 >= static_rcp_knuth_nr).
+    #[cfg(not(miri))]
+    {
+        const BIG_N: usize = 128;
+        let len = 64usize;
+        let keep = len + 3;
+        // Case A: power-of-two kept prefix with nonzero discarded low limb.
+        let mut q = vec![0u64; keep + 2];
+        q[0] = 1;
+        q[keep + 1] = 2;
+        let mut p = q.clone();
+        p[0] = 0;
+        let mut out = vec![0u64; len];
+        ratio_to_fraction_static::<BIG_N>(&p, &q, 0, &mut out);
+        assert_within_one_ulp(&out, &vec![u64::MAX; len], "static NR wrap guard pow2");
+
+        // Case B: non-power-of-two kept prefix with max discarded low limb.
+        let mut q2 = vec![0u64; keep + 2];
+        q2[0] = u64::MAX;
+        q2[2] = 1;
+        q2[keep + 1] = 1;
+        let mut p2 = q2.clone();
+        p2[0] -= 1;
+        ratio_to_fraction_static::<BIG_N>(&p2, &q2, 0, &mut out);
+        assert_within_one_ulp(&out, &vec![u64::MAX; len], "static NR wrap guard general");
+
+        // Case C: all-ones kept prefix carry into keep + 1.
+        let mut q3 = vec![u64::MAX; keep + 1];
+        q3[0] = 1;
+        let mut p3 = vec![u64::MAX; keep + 1];
+        p3[0] = 0;
+        ratio_to_fraction_static::<BIG_N>(&p3, &q3, 0, &mut out);
+        assert_within_one_ulp(&out, &vec![u64::MAX; len], "static NR wrap guard all-ones");
+    }
+}
+
+// BUG-SERIES-03: Hyper zero-r leaf panic in hi_mul_shifted and p-scaling correctness.
+struct HyperZeroRAt<const ZERO_AT: u64, const SIGNED: bool>;
+impl<const ZERO_AT: u64, const SIGNED: bool> HyperSeries for HyperZeroRAt<ZERO_AT, SIGNED> {
+    no_tail!(0);
+    const SIGNED: bool = SIGNED;
+    fn p(n: u64) -> u64 {
+        3 * n + 5
+    }
+    fn q(n: u64) -> u64 {
+        2 * n + 3
+    }
+    fn r(n: u64) -> u64 {
+        if n == ZERO_AT {
+            0
+        } else {
+            n + 2
+        }
+    }
+    fn neg(n: u64) -> bool {
+        SIGNED && n % 2 == 1
+    }
+}
+
+struct WideHyperZeroRAt<const ZERO_AT: u64>;
+impl<const ZERO_AT: u64> WideHyperSeries for WideHyperZeroRAt<ZERO_AT> {
+    no_tail!(0);
+    fn p(n: u128) -> u128 {
+        (1u128 << 65) + 3 * n + 5
+    }
+    fn q(n: u128) -> u128 {
+        (1u128 << 65) + 2 * n + 3
+    }
+    fn r(n: u128) -> u128 {
+        if n == ZERO_AT as u128 {
+            0
+        } else {
+            (1u128 << 64) + n + 2
+        }
+    }
+}
+
+// Independent rational oracle for HyperSeries over [a, b): returns exact (P, Q, neg) with
+// S = (-1)^neg * P / (Q * 2^(shift * (b - a))), computing term by term with plain bignum arithmetic.
+fn hyper_naive_oracle<S: WideHyperSeries>(
+    x: &[u64],
+    shift: u64,
+    a: u64,
+    b: u64,
+) -> (Vec<u64>, Vec<u64>, bool) {
+    let mul_u128 = |v: &[u64], m: u128| {
+        if v.is_empty() || m == 0 {
+            return vec![];
+        }
+        let ml = if m >> 64 == 0 {
+            vec![m as u64]
+        } else {
+            vec![m as u64, (m >> 64) as u64]
+        };
+        prod(v, &ml)
+    };
+    let add_v = |u: &[u64], v: &[u64]| {
+        let mut out = vec![0; u.len().max(v.len()) + 1];
+        out[..u.len()].copy_from_slice(u);
+        add_buf(&mut out, v);
+        trim_lz(&mut out);
+        out
+    };
+    let (mut p, mut neg, mut q, mut t) = (vec![], false, vec![1u64], vec![1u64]);
+    for n in a as u128..b as u128 {
+        p = shl(&mul_u128(&p, S::q(n)), shift);
+        q = mul_u128(&q, S::q(n));
+        t = prod(&t, x);
+        let term = mul_u128(&t, S::p(n));
+        let t_neg = S::SIGNED && S::neg(n);
+        if !term.is_empty() {
+            (p, neg) = if p.is_empty() || neg == t_neg {
+                (add_v(&p, &term), t_neg)
+            } else if neg {
+                signed_diff(&term, &p)
+            } else {
+                signed_diff(&p, &term)
+            };
+        }
+        t = mul_u128(&t, S::r(n));
+    }
+    let is_neg = neg && !p.is_empty();
+    (p, q, is_neg)
+}
+
+#[test]
+fn test_bug_series_03_hyper_zero_r_leaves_and_merges() {
+    // 2-term static Hyper leaf with x != 1, r(0) == 0, both last = true and last = false.
+    let x = [0x1234_5678_9abc_def1u64];
+    let shift = 68u64;
+    let dctx = DynHyperCtx::new(&x, shift);
+    let sctx = StaticHyperCtx::<8>::new(&x, shift);
+    let (op, oq, oneg) = hyper_naive_oracle::<HyperZeroRAt<0, false>>(&x, shift, 0, 2);
+    let want = exact_fraction(&op, &oq, (shift * 2) as i64, 4);
+
+    for last in [true, false] {
+        let dn = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx, 0, 2, last);
+        assert!(
+            dn.r.as_ref().map_or(true, |r| r.is_empty()),
+            "dyn r must be trimmed empty"
+        );
+        assert_eq!(prod(&dn.p, &oq), prod(&op, &dn.q));
+        let sn = StaticNodeHyper::<8, HyperZeroRAt<0, false>>::leaf(&sctx, 0, 2, last);
+        let mut got = [0u64; 4];
+        let gneg = sn.finalize(&sctx, 0, &mut got);
+        assert_eq!(gneg, oneg);
+        assert_within_one_ulp(&got, &want, &format!("2-term last={last}"));
+    }
+
+    // Multi-term leaves and trees (x = 1, 1-limb x, 2-limb x; narrow, wide, signed) where
+    // r(n) == 0 at start or mid-leaf, forcing both single-leaf and deep merges.
+    for x in [vec![1u64], vec![5], vec![0x9e37_79b9_7f4a_7c15, 3]] {
+        let shift = 64 * x.len() as u64 + 6;
+        let dctx = DynHyperCtx::new(&x, shift);
+        let sctx = StaticHyperCtx::<12>::new(&x, shift);
+        for b in [2u64, 5, 11] {
+            for cut in [
+                leaves(0, 1),
+                leaves(0, 2),
+                leaves(0, 4),
+                leaves(u64::MAX, 1),
+            ] {
+                for last in [true, false] {
+                    let (op, oq, oneg) =
+                        hyper_naive_oracle::<HyperZeroRAt<0, false>>(&x, shift, 0, b);
+                    let want = exact_fraction(&op, &oq, (shift * b) as i64, 6);
+                    let dn = bin_split_tree_at::<DynNodeHyper<HyperZeroRAt<0, false>>>(
+                        &dctx, 0, b, last, cut,
+                    );
+                    assert!(dn.r.as_ref().map_or(true, |r| r.is_empty()));
+                    assert_eq!(prod(&dn.p, &oq), prod(&op, &dn.q));
+                    let sn = bin_split_tree_at::<StaticNodeHyper<12, HyperZeroRAt<0, false>>>(
+                        &sctx, 0, b, last, cut,
+                    );
+                    let mut got = [0u64; 6];
+                    let gneg = sn.finalize(&sctx, 0, &mut got);
+                    assert_eq!(gneg, oneg);
+                    assert_within_one_ulp(
+                        &got,
+                        &want,
+                        &format!("r(0)=0 b={b} last={last} x={x:?}"),
+                    );
+
+                    // Mid-leaf r(2) == 0, signed.
+                    let (op, oq, oneg) =
+                        hyper_naive_oracle::<HyperZeroRAt<2, true>>(&x, shift, 0, b);
+                    let want = exact_fraction(&op, &oq, (shift * b) as i64, 6);
+                    let dn = bin_split_tree_at::<DynNodeHyper<HyperZeroRAt<2, true>>>(
+                        &dctx, 0, b, last, cut,
+                    );
+                    if b > 2 {
+                        assert!(dn.r.as_ref().map_or(true, |r| r.is_empty()));
+                    }
+                    assert_eq!(prod(&dn.p, &oq), prod(&op, &dn.q));
+                    let sn = bin_split_tree_at::<StaticNodeHyper<12, HyperZeroRAt<2, true>>>(
+                        &sctx, 0, b, last, cut,
+                    );
+                    let mut got = [0u64; 6];
+                    let gneg = sn.finalize(&sctx, 0, &mut got);
+                    assert_eq!(gneg, oneg);
+                    assert_within_one_ulp(&got, &want, &format!("r(2)=0 signed b={b} last={last}"));
+
+                    // Wide Hyper with r(1) == 0.
+                    let (op, oq, oneg) = hyper_naive_oracle::<WideHyperZeroRAt<1>>(&x, shift, 0, b);
+                    let want = exact_fraction(&op, &oq, (shift * b) as i64, 6);
+                    let dn = bin_split_tree_at::<DynNodeHyper<WideHyperZeroRAt<1>>>(
+                        &dctx, 0, b, last, cut,
+                    );
+                    if b > 1 {
+                        assert!(dn.r.as_ref().map_or(true, |r| r.is_empty()));
+                    }
+                    assert_eq!(prod(&dn.p, &oq), prod(&op, &dn.q));
+                    let sn = bin_split_tree_at::<StaticNodeHyper<12, WideHyperZeroRAt<1>>>(
+                        &sctx, 0, b, last, cut,
+                    );
+                    let mut got = [0u64; 6];
+                    let gneg = sn.finalize(&sctx, 0, &mut got);
+                    assert_eq!(gneg, oneg);
+                    assert_within_one_ulp(&got, &want, &format!("wide r(1)=0 b={b} last={last}"));
+                }
+            }
+        }
+    }
+}
+
+// BUG-SERIES-04: Large shift overflow in StaticNodeBBP::leaf, est_limbs, and adjacent exponents.
+#[test]
+fn test_bug_series_04_large_shift_no_overflow() {
+    for shift in [1u64 << 63, u64::MAX - 10] {
+        let ctx = Shift(shift);
+        // Exercise `est_limbs` (`Node::limbs`) and `StaticNodeBBP::leaf` directly so every preset
+        // hits the saturating overflow guards regardless of `static_bbp_leaf_limbs`.
+        assert_eq!(StaticNodeBBP::<4, BbpLin>::limbs(&ctx, 1, 4), 4);
+        let direct_leaf = StaticNodeBBP::<4, BbpLin>::leaf(&ctx, 1, 4, true);
+        let mut direct_out = [0u64; 2];
+        let zeros = (shift / 64) as usize;
+        let rem_shift = (shift % 64) as i64;
+        assert!(!direct_leaf.finalize(&ctx, zeros, &mut direct_out));
+        let want = exact_fraction(&[1], &[7], rem_shift, 2);
+        assert_within_one_ulp(
+            &direct_out,
+            &want,
+            &format!("BBP direct leaf shift={shift}"),
+        );
+
+        // BBP: term 1 is 1 / (4*1 + 3) * 2^-shift = (1/7) * 2^-shift; later terms are negligible.
+        let node = bin_split::<StaticNodeBBP<4, BbpLin>>(&ctx, 1, 4);
+        let mut out0 = [u64::MAX; 2];
+        assert!(!node.finalize(&ctx, 0, &mut out0));
+        assert_eq!(out0, [0, 0]);
+
+        let mut out = [0u64; 2];
+        assert!(!node.finalize(&ctx, zeros, &mut out));
+        assert_within_one_ulp(&out, &want, &format!("BBP shift={shift}"));
+
+        // Also check Engel and Hyper with huge shifts.
+        // EngelFact term 4: p(4)=1, q(4)=4 -> (1/4) * 2^-shift.
+        let enode = bin_split::<StaticNodeEngel<4, EngelFact>>(&ctx, 4, 7);
+        let mut eout = [0u64; 2];
+        assert!(!enode.finalize(&ctx, zeros, &mut eout));
+        let ewant = exact_fraction(&[1], &[4], rem_shift, 2);
+        assert_within_one_ulp(&eout, &ewant, &format!("Engel shift={shift}"));
+
+        let hctx = StaticHyperCtx::<4>::new(&[1], shift);
+        let hnode = bin_split::<StaticNodeHyper<4, Hyp>>(&hctx, 0, 3);
+        let mut hout = [0u64; 2];
+        assert!(!hnode.finalize(&hctx, zeros, &mut hout));
+        // Hyp term 0: p(0)=1, q(0)=2 -> (1/2) * 2^-shift.
+        let hwant = exact_fraction(&[1], &[2], rem_shift, 2);
+        assert_within_one_ulp(&hout, &hwant, &format!("Hyper shift={shift}"));
+    }
+}
+
+// BUG-SERIES-05: `bin_split_tree_at` `(a + b) / 2` midpoint overflow for a, b >= 2^63.
+struct HighIndexSeries;
+impl BBPSeries for HighIndexSeries {
+    no_tail!(0);
+    fn p(n: u64) -> u64 {
+        (n & 0xf) + 1
+    }
+    fn q(n: u64) -> u64 {
+        (n & 0x1f) + 3
+    }
+}
+impl EngelSeries for HighIndexSeries {
+    no_tail!(0);
+    fn p(n: u64) -> u64 {
+        (n & 0xf) + 1
+    }
+    fn q(n: u64) -> u64 {
+        (n & 0x1f) + 3
+    }
+}
+impl HyperSeries for HighIndexSeries {
+    no_tail!(0);
+    fn p(n: u64) -> u64 {
+        (n & 0xf) + 1
+    }
+    fn q(n: u64) -> u64 {
+        (n & 0x1f) + 5
+    }
+    fn r(n: u64) -> u64 {
+        (n & 0xf) + 2
+    }
+}
+
+#[test]
+fn test_bug_series_05_bin_split_midpoint_overflow() {
+    let split_all = leaves(0, 1);
+    for (a, b) in [(1u64 << 63, (1u64 << 63) + 16), (u64::MAX - 16, u64::MAX)] {
+        let ctx = Shift(4);
+        let want = DynNodeBBP::<HighIndexSeries>::leaf(&ctx, a, b, true);
+        let got = bin_split_tree_at::<DynNodeBBP<HighIndexSeries>>(&ctx, a, b, true, split_all);
+        assert_eq!(
+            (got.a, got.b, &got.p, &got.q),
+            (want.a, want.b, &want.p, &want.q)
+        );
+
+        let mut want_f = [0u64; 4];
+        let mut got_f = [0u64; 4];
+        want.finalize(&ctx, 0, &mut want_f);
+        bin_split_tree_at::<StaticNodeBBP<8, HighIndexSeries>>(&ctx, a, b, true, split_all)
+            .finalize(&ctx, 0, &mut got_f);
+        assert_within_one_ulp(&got_f, &want_f, "BUG-SERIES-05 static BBP");
+
+        let ewant = DynNodeEngel::<HighIndexSeries>::leaf(&ctx, a, b, true);
+        let egot = bin_split_tree_at::<DynNodeEngel<HighIndexSeries>>(&ctx, a, b, true, split_all);
+        assert_eq!(
+            (egot.a, egot.b, egot.p, egot.q),
+            (ewant.a, ewant.b, ewant.p, ewant.q)
+        );
+
+        let hctx = DynHyperCtx::new(&[5], 8);
+        let hwant = DynNodeHyper::<HighIndexSeries>::leaf(&hctx, a, b, true);
+        let hgot = bin_split_tree_at::<DynNodeHyper<HighIndexSeries>>(&hctx, a, b, true, split_all);
+        assert_eq!(
+            (hgot.a, hgot.b, hgot.p, hgot.q),
+            (hwant.a, hwant.b, hwant.p, hwant.q)
+        );
+    }
+}
+
+#[test]
+fn test_adversarial_ratio_static_nr_and_boundaries() {
+    #[cfg(not(miri))]
+    {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        // 1. Adversarial NR reciprocal (len + 2 >= static_rcp_knuth_nr = 36), BOTH kq == 0 and kq > 0.
+        const BIG_N: usize = 256;
+        let mut rng = StdRng::seed_from_u64(0x5eed_cafe_beef_0001);
+        for len in [34usize, 36, 48, 64, 96, 128] {
+            let keep = len + 3;
+            let mut out = vec![0u64; len];
+            let want_max = vec![u64::MAX; len];
+
+            // Structured divisors across kq == 0 (q_len <= keep) and kq > 0 (q_len > keep).
+            for q_len in [len, len + 1, len + 2, keep, keep + 1, keep + 4] {
+                for pattern in 0..8 {
+                    let mut q = vec![0u64; q_len];
+                    match pattern {
+                        0 => {
+                            q[0] = 1;
+                            q[q_len - 1] = 1;
+                        }
+                        1 => {
+                            q[0] = 1;
+                            q[q_len - 1] = 1 << 63;
+                        }
+                        2 => {
+                            q.fill(u64::MAX);
+                        }
+                        3 => {
+                            q.fill(u64::MAX);
+                            q[0] = 1;
+                        }
+                        4 => {
+                            q[0] = u64::MAX;
+                            q[q_len - 1] = 1;
+                        }
+                        5 => {
+                            q[q_len - 1] = 2;
+                            q[0] = 1;
+                        }
+                        6 => {
+                            q[q_len - 1] = (1 << 63) + 1;
+                            q[0] = 1;
+                        }
+                        _ => {
+                            q[q_len - 1] = 3;
+                            q[q_len - 2] = u64::MAX;
+                            q[0] = 1;
+                        }
+                    }
+                    // p = q - 1, shift = 0 (S = 1 - 1/q < 1)
+                    let mut p = q.clone();
+                    let mut borrow = true;
+                    for l in &mut p {
+                        if borrow {
+                            let (v, b) = l.overflowing_sub(1);
+                            *l = v;
+                            borrow = b;
+                        }
+                    }
+                    trim_lz(&mut p);
+                    ratio_to_fraction_static::<BIG_N>(&p, &q, 0, &mut out);
+                    let want = if q_len >= len + 2 {
+                        want_max.clone()
+                    } else {
+                        exact_fraction(&p, &q, 0, len)
+                    };
+                    assert_within_one_ulp(
+                        &out,
+                        &want,
+                        &format!("NR struct len={len} q_len={q_len} pat={pattern}"),
+                    );
+                }
+            }
+
+            // Randomized divisors with kq == 0 and kq > 0, shift = 0, 1, 7, 63, 64.
+            for trial in 0..80 {
+                let q_len = rng.gen_range(len.max(2)..=keep + 6);
+                let mut q: Vec<u64> = (0..q_len).map(|_| rng.gen()).collect();
+                if q[q_len - 1] == 0 {
+                    q[q_len - 1] = 1;
+                }
+                if trial % 4 == 0 {
+                    q[q_len - 1] = rng.gen_range(1..=7);
+                } else if trial % 4 == 1 {
+                    q[q_len - 1] |= 1 << 63;
+                }
+                let shift = [0i64, 1, 7, 63, 64][trial % 5];
+                let mut p = shl(&q, shift as u64);
+                if p.len() > BIG_N {
+                    continue;
+                }
+                let mut borrow = true;
+                for l in &mut p {
+                    if borrow {
+                        let (v, b) = l.overflowing_sub(1);
+                        *l = v;
+                        borrow = b;
+                    }
+                }
+                trim_lz(&mut p);
+                ratio_to_fraction_static::<BIG_N>(&p, &q, shift, &mut out);
+                let want = if q_len >= len + 2 {
+                    want_max.clone()
+                } else {
+                    exact_fraction(&p, &q, shift, len)
+                };
+                assert_within_one_ulp(
+                    &out,
+                    &want,
+                    &format!("NR rand len={len} q_len={q_len} shift={shift} trial={trial}"),
+                );
+            }
+        }
+
+        // 5. Targeted NR reciprocal overshoot attacks:
+        //    For q = B^R + B^(R/2) (sh = 63, even R >= static_rcp_knuth_nr), exact
+        //    B^(2R)/q = (B^R - B^(R/2) + 1) - B^(-R/2) has R/2 limbs of 0xffff_ffff_ffff_ffff
+        //    below rcp[0]; `rcp_static` returns B^R - B^(R/2) + 1 (1 ulp above floor), so
+        //    `ratio_to_fraction_static`'s `dec_buf(x)` on NR is needed to prove `x <= floor(...)`.
+        for len in [34usize, 36, 48, 64, 96] {
+            let r = len + 2;
+            let mut out = vec![0u64; len];
+            let want_max = vec![u64::MAX; len];
+            for k in 1..64u32 {
+                let mut q = vec![0u64; r + 1];
+                q[0] = 1;
+                q[r] = 1u64 << k;
+                let mut p = vec![0u64; r + 1];
+                p[r] = 1u64 << k; // p = q - 1
+                ratio_to_fraction_static::<BIG_N>(&p, &q, 0, &mut out);
+                assert_within_one_ulp(
+                    &out,
+                    &want_max,
+                    &format!("NR overshoot attack len={len} k={k}"),
+                );
+            }
+            // d = B^R + B^(R/2) with p = q * B^(h+1) - 1, shift = 64*(h+1)
+            {
+                let h = r / 2;
+                let mut q = vec![0u64; r + 1];
+                q[h] = 1;
+                q[r] = 1;
+                let sh_limbs = h + 1;
+                if q.len() + sh_limbs <= BIG_N {
+                    let mut p = shl(&q, (64 * sh_limbs) as u64);
+                    let mut borrow = true;
+                    for l in &mut p {
+                        if borrow {
+                            let (v, b) = l.overflowing_sub(1);
+                            *l = v;
+                            borrow = b;
+                        }
+                    }
+                    trim_lz(&mut p);
+                    ratio_to_fraction_static::<BIG_N>(&p, &q, (64 * sh_limbs) as i64, &mut out);
+                    assert_within_one_ulp(
+                        &out,
+                        &want_max,
+                        &format!("NR sh=63 overshoot attack len={len}"),
+                    );
+                }
+            }
+            // d = B^(R+1) - B^2 + 1 with p = d * B - 1, shift = 64
+            {
+                let mut q = vec![u64::MAX; r + 1];
+                q[0] = 1;
+                q[1] = 0;
+                let mut p = shl(&q, 64);
+                let mut borrow = true;
+                for l in &mut p {
+                    if borrow {
+                        let (v, b) = l.overflowing_sub(1);
+                        *l = v;
+                        borrow = b;
+                    }
+                }
+                trim_lz(&mut p);
+                ratio_to_fraction_static::<BIG_N>(&p, &q, 64, &mut out);
+                assert_within_one_ulp(
+                    &out,
+                    &want_max,
+                    &format!("NR exact guard-carry attack len={len}"),
+                );
+            }
+            for k in [32u32, 48, 60, 62, 63] {
+                for delta in [1u64, 2, 3, 7, 15, 255] {
+                    let mut q = vec![0u64; r + 1];
+                    q[0] = delta;
+                    q[r] = 1u64 << k;
+                    let mut p = q.clone();
+                    p[0] -= 1;
+                    ratio_to_fraction_static::<BIG_N>(&p, &q, 0, &mut out);
+                    assert_within_one_ulp(
+                        &out,
+                        &want_max,
+                        &format!("NR overshoot delta len={len} k={k} delta={delta}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Boundary: q.len() == N, len = N - 4 (keep = N - 1, kq = 1), all-ones carry -> keep + 1 == N.
+    {
+        const N: usize = 8;
+        let mut q = [u64::MAX; N];
+        q[0] = 1;
+        let mut p = [u64::MAX; N];
+        p[0] = 0;
+        let mut out = [0u64; 4];
+        ratio_to_fraction_static::<N>(&p, &q, 0, &mut out);
+        assert_within_one_ulp(&out, &[u64::MAX; 4], "q.len()==N carry to N");
+    }
+
+    // 3. Boundary: bits == 64 * full (core == 0) and bits == 64 * full - 1 (core == 1, v == 63).
+    {
+        let mut out = [u64::MAX; 1];
+        ratio_to_fraction_static::<8>(&[1], &[1], 128, &mut out);
+        assert_eq!(out, [0], "bits == 64 * full (core == 0)");
+        ratio_to_fraction_static::<8>(&[u64::MAX], &[1], 127, &mut out);
+        assert_within_one_ulp(&out, &[1], "bits == 64 * full - 1");
+    }
+
+    // 4. Negative shift in ratio_to_fraction_static & ratio_to_fraction_dyn with S < 1.
+    {
+        let mut out_d = [0u64; 2];
+        let mut out_s = [0u64; 2];
+        let q = [1u64, 0, 0, 0, 1];
+        let p = [1u64];
+        for shift in [-256i64, -255, -192, -64, -1] {
+            ratio_to_fraction_dyn(&p, &q, shift, &mut out_d);
+            ratio_to_fraction_static::<8>(&p, &q, shift, &mut out_s);
+            let want = exact_fraction(&p, &q, shift, 2);
+            assert_eq!(out_d[..], want[..], "dyn neg shift={shift}");
+            assert_within_one_ulp(&out_s, &want, &format!("static neg shift={shift}"));
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_adversarial_ln_dyn_at_near_one() {
+    use crate::utils::trans::ln_dyn_at;
+    // CLAUDE.md known issue: ln_dyn_at (series path) for X = 1 + delta with multi-bit delta far below 1
+    // at >= 150 output limbs previously tripped ratio_to_fraction_dyn's "finalize expects S < 1".
+    for len in [150usize, 200, 300] {
+        for delta_limbs in [1usize, 2, 5, 20] {
+            let mut x = vec![0u64; len];
+            x[len - 1] = 1; // integer part = 1
+            for i in 0..delta_limbs {
+                let idx = len - 2 - i;
+                x[idx] = 0x1234_5678_9abc_def1u64.wrapping_mul((i + 1) as u64);
+            }
+            // Also test very small multi-bit delta far below 1 (e.g. near bottom of x)
+            let mut x2 = vec![0u64; len];
+            x2[len - 1] = 1;
+            x2[0] = 0xdead_beef_cafe_babe;
+            x2[1] = 0x0123_4567_89ab_cdef;
+            x2[len / 2] = 0x0000_0000_0000_0003;
+
+            let mut out = vec![0u64; len];
+            let _ = ln_dyn_at(&x, 0, &mut out, 1.0).unwrap();
+            let _ = ln_dyn_at(&x2, 0, &mut out, 1.0).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_adversarial_hyper_zero_r_horner_rect_and_batch_merge() {
+    // 1. Hyper with r(n) == 0 AND p(n) == 0 on Horner (x=1 and x!=1) and Rect (dyn + static).
+    struct HyperZeroRP;
+    impl HyperSeries for HyperZeroRP {
+        no_tail!(0);
+        const SIGNED: bool = true;
+        fn p(n: u64) -> u64 {
+            match n {
+                0 => 0,
+                1 => 3,
+                2 => 0,
+                3 => 5,
+                _ => 1,
+            }
+        }
+        fn q(n: u64) -> u64 {
+            n + 5
+        }
+        fn r(n: u64) -> u64 {
+            match n {
+                2 => 0,
+                _ => n + 2,
+            }
+        }
+        fn neg(n: u64) -> bool {
+            n % 2 == 1
+        }
+    }
+
+    // Check x = 1 and 2-limb x across Horner, Rect, BinSplit (dyn + static).
+    for x in [vec![1u64], vec![5], vec![0x9e37_79b9_7f4a_7c15, 3]] {
+        let shift = 64 * x.len() as u64 + 6;
+        let dctx = DynHyperCtx::new(&x, shift);
+        let sctx = StaticHyperCtx::<16>::new(&x, shift);
+        let (op, oq, oneg) = hyper_naive_oracle::<HyperZeroRP>(&x, shift, 0, 8);
+        let want = exact_fraction(&op, &oq, (shift * 8) as i64, 6);
+
+        let mut out = [0u64; 6];
+        let dn = series_eval_at::<DynNodeHyper<HyperZeroRP>>(
+            &dctx,
+            0,
+            8,
+            0,
+            &mut out,
+            SeriesAlg::Horner,
+        );
+        assert_eq!(dn, oneg);
+        assert_within_one_ulp(&out, &want, &format!("horner dyn zero r+p x={x:?}"));
+
+        let sn = series_eval_at::<StaticNodeHyper<16, HyperZeroRP>>(
+            &sctx,
+            0,
+            8,
+            0,
+            &mut out,
+            SeriesAlg::Horner,
+        );
+        assert_eq!(sn, oneg);
+        assert_within_one_ulp(&out, &want, &format!("horner static zero r+p x={x:?}"));
+
+        if x.len() >= 2 {
+            for m in [1, 2, 4, 8] {
+                let rn = rect_dyn_m::<HyperZeroRP>(&dctx, 0, 8, 0, &mut out, m);
+                assert_eq!(rn, oneg);
+                assert_within_one_ulp(&out, &want, &format!("rect dyn zero r+p m={m}"));
+                let srn = rect_static_m::<16, HyperZeroRP>(&sctx, 0, 8, 0, &mut out, m);
+                assert_eq!(srn, oneg);
+                assert_within_one_ulp(&out, &want, &format!("rect static zero r+p m={m}"));
+            }
+        }
+    }
+
+    // 2. DynNodeHyper::merge PAST the batch floor (>= 150 limbs) with empty lr / rr.
+    #[cfg(not(miri))]
+    {
+        let x_big = vec![0x9e37_79b9_7f4a_7c15u64; 4];
+        let shift_big = 64 * 4 + 8;
+        let dctx_big = DynHyperCtx::new(&x_big, shift_big);
+        // 80 terms with 264-bit shift -> P, Q ~ 330 limbs (well past batch floor 129).
+        let l = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx_big, 0, 40, false);
+        let r = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx_big, 40, 80, false);
+        assert!(l.r.as_ref().unwrap().is_empty());
+        let merged = DynNodeHyper::<HyperZeroRAt<0, false>>::merge(&dctx_big, l, r);
+        let want = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx_big, 0, 80, false);
+        assert_eq!((merged.p, merged.q, merged.r), (want.p, want.q, want.r));
+
+        // Also last = true past batch floor.
+        let l2 = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx_big, 0, 40, false);
+        let r2 = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx_big, 40, 80, true);
+        let merged2 = DynNodeHyper::<HyperZeroRAt<0, false>>::merge(&dctx_big, l2, r2);
+        let want2 = DynNodeHyper::<HyperZeroRAt<0, false>>::leaf(&dctx_big, 0, 80, true);
+        assert_eq!(
+            (merged2.p, merged2.q, merged2.r),
+            (want2.p, want2.q, want2.r)
+        );
+    }
+}
+
+#[test]
+fn test_adversarial_bug_series_01_04_05_extra() {
+    // BUG-SERIES-01 extra: signed cancellation to p_len == 0 in BBP, Engel (l, r, both), and Hyper.
+    {
+        struct CancelAll;
+        impl WideBBPSeries for CancelAll {
+            no_tail!(0);
+            const SIGNED: bool = true;
+            fn p(n: u128) -> u128 {
+                match n {
+                    0 | 2 => 1,
+                    1 | 3 => 1u128 << 64,
+                    4 => 9,
+                    _ => 0,
+                }
+            }
+            fn q(_: u128) -> u128 {
+                1
+            }
+            fn neg(n: u128) -> bool {
+                n == 1 || n == 3
+            }
+        }
+        impl WideEngelSeries for CancelAll {
+            no_tail!(0);
+            const SIGNED: bool = true;
+            fn p(n: u128) -> u128 {
+                <Self as WideBBPSeries>::p(n)
+            }
+            fn q(_: u128) -> u128 {
+                1
+            }
+            fn neg(n: u128) -> bool {
+                <Self as WideBBPSeries>::neg(n)
+            }
+        }
+        impl WideHyperSeries for CancelAll {
+            no_tail!(0);
+            const SIGNED: bool = true;
+            fn p(n: u128) -> u128 {
+                <Self as WideBBPSeries>::p(n)
+            }
+            fn q(_: u128) -> u128 {
+                1
+            }
+            fn r(_: u128) -> u128 {
+                1
+            }
+            fn neg(n: u128) -> bool {
+                <Self as WideBBPSeries>::neg(n)
+            }
+        }
+        let ctx = Shift(64);
+        let hctx = StaticHyperCtx::<4>::new(&[1], 64);
+        let cut = leaves(0, 1);
+        // [0, 2) cancels to 0, [2, 4) cancels to 0, [0, 4) merges two cancelled children, then + term 4 (= 9 * 2^(-5*64)).
+        let bn = bin_split_tree_at::<StaticNodeBBP<4, CancelAll>>(&ctx, 0, 5, true, cut);
+        let en = bin_split_tree_at::<StaticNodeEngel<4, CancelAll>>(&ctx, 0, 5, true, cut);
+        let hn = bin_split_tree_at::<StaticNodeHyper<4, CancelAll>>(&hctx, 0, 5, true, cut);
+        assert_eq!(bn.ratio(&ctx), (&[9u64][..], &[1u64][..], 320));
+        assert_eq!(en.ratio(&ctx), (&[9u64][..], &[1u64][..], 320));
+        assert_eq!(hn.ratio(&hctx), (&[9u64][..], &[1u64][..], 320));
+
+        // Pure cancelled [0, 4) has empty p and clean ep == 0 (ratio shift == 4 * 64 = 256).
+        let bn0 = bin_split_tree_at::<StaticNodeBBP<4, CancelAll>>(&ctx, 0, 4, true, cut);
+        let en0 = bin_split_tree_at::<StaticNodeEngel<4, CancelAll>>(&ctx, 0, 4, true, cut);
+        let hn0 = bin_split_tree_at::<StaticNodeHyper<4, CancelAll>>(&hctx, 0, 4, true, cut);
+        assert_eq!(bn0.ratio(&ctx), (&[][..], &[1u64][..], 256));
+        assert_eq!(en0.ratio(&ctx), (&[][..], &[1u64][..], 256));
+        assert_eq!(hn0.ratio(&hctx), (&[][..], &[1u64][..], 256));
+    }
+
+    // BUG-SERIES-04: shift = u64::MAX (exact max!) and Hyper with x != 1 (1-limb and 2-limb).
+    for shift in [1u64 << 63, u64::MAX - 10, u64::MAX] {
+        let ctx = Shift(shift);
+        let zeros = (shift / 64) as usize;
+        let rem = (shift % 64) as i64;
+
+        let bnode = bin_split::<StaticNodeBBP<4, BbpLin>>(&ctx, 1, 5);
+        let mut out = [0u64; 2];
+        assert!(!bnode.finalize(&ctx, zeros, &mut out));
+        assert_within_one_ulp(
+            &out,
+            &exact_fraction(&[1], &[7], rem, 2),
+            &format!("BBP u64::MAX shift={shift}"),
+        );
+
+        let enode = bin_split::<StaticNodeEngel<4, EngelFact>>(&ctx, 4, 8);
+        assert!(!enode.finalize(&ctx, zeros, &mut out));
+        assert_within_one_ulp(
+            &out,
+            &exact_fraction(&[1], &[4], rem, 2),
+            &format!("Engel u64::MAX shift={shift}"),
+        );
+
+        // Hyper with x != 1 (1-limb and 2-limb)!
+        let hctx1 = StaticHyperCtx::<4>::new(&[3], shift);
+        let hnode1 = bin_split::<StaticNodeHyper<4, Hyp>>(&hctx1, 0, 4);
+        // Term 0: 3 * p(0) / q(0) * 2^-shift = (3/2) * 2^-shift -> wait: 3/2 * 2^-rem might >= 1 if rem == 0!
+        // For shift = 1 << 63, rem = 0, so (3/2) * 2^-shift = 1.5 * 2^(-64*zeros), so zeros - 1 has S < 1!
+        let z1 = if rem == 0 { zeros - 1 } else { zeros };
+        let r1 = if rem == 0 { 64 } else { rem };
+        assert!(!hnode1.finalize(&hctx1, z1, &mut out));
+        assert_within_one_ulp(
+            &out,
+            &exact_fraction(&[3], &[2], r1, 2),
+            &format!("Hyper x=3 shift={shift}"),
+        );
+
+        let x2 = [0x1234_5678u64, 5u64];
+        let hctx2 = StaticHyperCtx::<4>::new(&x2, shift);
+        let hnode2 = bin_split::<StaticNodeHyper<4, Hyp>>(&hctx2, 0, 4);
+        let z2 = zeros - 2;
+        let r2 = rem + 128;
+        assert!(!hnode2.finalize(&hctx2, z2, &mut out));
+        assert_within_one_ulp(
+            &out,
+            &exact_fraction(&x2, &[2], r2, 2),
+            &format!("Hyper x2 shift={shift}"),
+        );
+    }
+
+    // BUG-SERIES-04: Engel & Hyper leaf right at the (i64::MAX / 2) boundary!
+    for shift in [
+        (i64::MAX / 2) as u64 - 1,
+        (i64::MAX / 2) as u64,
+        (i64::MAX / 2) as u64 + 1,
+    ] {
+        let ctx = Shift(shift);
+        let zeros = (shift / 64) as usize;
+        let rem = (shift % 64) as i64;
+        let enode = StaticNodeEngel::<4, EngelFact>::leaf(&ctx, 4, 7, true);
+        let mut out = [0u64; 2];
+        assert!(!enode.finalize(&ctx, zeros, &mut out));
+        assert_within_one_ulp(
+            &out,
+            &exact_fraction(&[1], &[4], rem, 2),
+            &format!("Engel boundary shift={shift}"),
+        );
+
+        let hctx = StaticHyperCtx::<4>::new(&[3], shift);
+        let hnode = StaticNodeHyper::<4, Hyp>::leaf(&hctx, 0, 3, true);
+        let z1 = if rem == 0 { zeros - 1 } else { zeros };
+        let r1 = if rem == 0 { 64 } else { rem };
+        assert!(!hnode.finalize(&hctx, z1, &mut out));
+        assert_within_one_ulp(
+            &out,
+            &exact_fraction(&[3], &[2], r1, 2),
+            &format!("Hyper boundary shift={shift}"),
+        );
+    }
+
+    // BUG-SERIES-05: series_eval_range (including Shape::new, Horner, Rect) at a = u64::MAX - 16, b = u64::MAX!
+    {
+        let (a, b) = (u64::MAX - 16, u64::MAX);
+        let ctx = Shift(4);
+        let mut want = [0u64; 4];
+        let mut got = [0u64; 4];
+        let want_neg =
+            bin_split_tree_at::<DynNodeBBP<HighIndexSeries>>(&ctx, a, b, true, leaves(0, 1))
+                .finalize(&ctx, 0, &mut want);
+        #[cfg(not(miri))]
+        {
+            let got_neg = series_eval_range::<DynNodeBBP<HighIndexSeries>>(&ctx, a, b, 0, &mut got);
+            assert_eq!(got_neg, want_neg);
+            assert_within_one_ulp(&got, &want, "series_eval_range BBP near u64::MAX");
+        }
+        let got_neg2 =
+            series_eval_range::<StaticNodeBBP<8, HighIndexSeries>>(&ctx, a, b, 0, &mut got);
+        assert_eq!(got_neg2, want_neg);
+        assert_within_one_ulp(&got, &want, "series_eval_range static BBP near u64::MAX");
+
+        // Test Engel with q(0) = 0 panic trap if Shape::new wraps (u64::MAX as f64) -> 2^64 -> 0u64!
+        struct HighIndexNoZero;
+        impl EngelSeries for HighIndexNoZero {
+            no_tail!(0);
+            fn p(_: u64) -> u64 {
+                1
+            }
+            fn q(n: u64) -> u64 {
+                assert!(n >= u64::MAX - 16, "q called with out-of-range index {n}!");
+                (n & 0x1f) + 3
+            }
+        }
+        let mut eout = [0u64; 4];
+        let _ = DynNodeEngel::<HighIndexNoZero>::shape(&ctx, a, b, 4, 0);
+        #[cfg(not(miri))]
+        {
+            let _ = series_eval_range::<DynNodeEngel<HighIndexNoZero>>(&ctx, a, b, 0, &mut eout);
+        }
+        let _ = series_eval_range::<StaticNodeEngel<8, HighIndexNoZero>>(&ctx, a, b, 0, &mut eout);
+    }
 }
