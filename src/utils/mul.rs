@@ -1,4 +1,4 @@
-use crate::tuning::k;
+use crate::tuning::{dims, k};
 use crate::utils::{utils::*, *};
 use bigbits_fft::{limb as fft_limb, FftError, Product as FftProduct, Tuning as FftTuning};
 #[cfg(feature = "gpu")]
@@ -752,7 +752,8 @@ pub(crate) mod strips {
         }};
     }
 
-    // Defines `mul_*_strips`, `mid_*_strips`, and `hi_*_strips` for an engine inside its target_feature.
+    // Defines `mul_*_strips`, `mid_*_strips`, `hi_*_strips`, `sqr_*_strips`, and `hi_sqr_*_strips`
+    // for an engine inside its target_feature.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     macro_rules! define_strip_entries {
         (
@@ -761,6 +762,8 @@ pub(crate) mod strips {
             mul = $mul_fn:ident,
             mid = $mid_fn:ident,
             hi = $hi_fn:ident,
+            sqr = $sqr_fn:ident,
+            hi_sqr = $hi_sqr_fn:ident,
             elem = $elem:ty,
             max_s = $max_s:expr,
             w_limbs = $w_limbs:expr,
@@ -771,6 +774,7 @@ pub(crate) mod strips {
             mid_dig = $mid_dig:expr,
             panel = $panel:ident,
             window = $window:ident,
+            sqr_strip = $sqr_strip:ident,
         ) => {
             #[inline(never)]
             $(#[$attr])*
@@ -860,6 +864,74 @@ pub(crate) mod strips {
                     let ts = core::slice::from_raw_parts(t, w + 2);
                     out.copy_from_slice(&ts[1..w + 1]);
                     ts[w + 1]
+                }
+            }
+
+            #[inline(never)]
+            $(#[$attr])*
+            pub(crate) $($uns)* fn $sqr_fn(x: &[u64], out: &mut [u64]) -> u64 {
+                let n = x.len();
+                let len = 2 * n - 1;
+                debug_assert!((1..=$max_s).contains(&n));
+                assert!(out.len() >= len, "out is not large enough for multiplication");
+                #[allow(unused_unsafe)]
+                let top = unsafe {
+                    let mut da_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
+                    let mut db2_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
+                    let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let db2 = (db2_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let p = sqr_setup(x, da, db2);
+                    let mut st = sqr_state();
+                    let mut top = 0u64;
+                    let mut t = MaybeUninit::<[u64; $w_limbs]>::uninit();
+                    let t_ptr = t.as_mut_ptr() as *mut u64;
+                    for (i, at) in (0..2 * n).step_by($w_limbs).enumerate() {
+                        let tail = at + $w_limbs > len;
+                        let dst = if tail {
+                            t_ptr
+                        } else {
+                            out.as_mut_ptr().add(at)
+                        };
+                        $sqr_strip!(da, db2, p, i, st, dst);
+                        if tail {
+                            // SAFETY: `$sqr_strip!` writes all `$w_limbs` limbs into `t`.
+                            store_tail(out.as_mut_ptr(), at, len, &t.assume_init(), &mut top);
+                        }
+                    }
+                    top
+                };
+                absorb_top(out, len, top)
+            }
+
+            #[inline(never)]
+            $(#[$attr])*
+            pub(crate) $($uns)* fn $hi_sqr_fn(x: &[u64], out: &mut [u64]) -> u64 {
+                let (n, w) = (x.len(), out.len());
+                let d = (2 * n - 1) - w;
+                debug_assert!(d >= 1 && (1..=$max_s).contains(&n) && (1..=$max_s).contains(&w));
+                let i0 = (d - 1) / $w_limbs;
+                let at0 = $w_limbs * i0;
+                let off = (d - 1) - at0;
+                let total = 2 * n - at0;
+                #[allow(unused_unsafe)]
+                unsafe {
+                    let mut t_buf = MaybeUninit::<[u64; $max_s + 2 * $w_limbs + 1]>::uninit();
+                    let mut da_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
+                    let mut db2_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
+                    let t = t_buf.as_mut_ptr() as *mut u64;
+                    let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let db2 = (db2_buf.as_mut_ptr() as *mut $elem).add($pad);
+                    let p = sqr_setup(x, da, db2);
+                    let mut st = sqr_state();
+                    let (mut out_at, mut i) = (0usize, i0);
+                    while out_at < total {
+                        $sqr_strip!(da, db2, p, i, st, t.add(out_at));
+                        out_at += $w_limbs;
+                        i += 1;
+                    }
+                    let ts = core::slice::from_raw_parts(t, total);
+                    out.copy_from_slice(&ts[off + 1..off + 1 + w]);
+                    ts[off + 1 + w]
                 }
             }
         };
@@ -1010,12 +1082,56 @@ pub(crate) mod strips {
             }
         }
 
+        struct SqrState {
+            diag: [u32; 32],
+            carry: u64,
+        }
+
+        #[inline(always)]
+        unsafe fn sqr_setup(x: &[u64], da: *mut u32, db2: *mut u32) -> usize {
+            let p = unpack_padded(0, x, da);
+            for i in (0..p).step_by(4) {
+                vst1q_u32(db2.add(i), vshlq_n_u32::<1>(vld1q_u32(da.add(i))));
+            }
+            pad_zeros(db2, p);
+            p
+        }
+
+        #[inline(always)]
+        fn sqr_state() -> SqrState {
+            SqrState {
+                diag: [0u32; 32],
+                carry: 0,
+            }
+        }
+
+        macro_rules! sqr_strip {
+            ($da:expr, $db2:expr, $p:expr, $i:expr, $st:expr, $dst:expr) => {{
+                let (da, db2, p, i, dst) = ($da, $db2, $p, $i, $dst);
+                let (k, h) = (16 * i, 8 * i);
+                let j0 = k.saturating_sub(p);
+                let j1 = h.min(p).max(j0);
+                let mut c = strip(da, db2, k, j0, j1, k >= p && j0 + 12 <= j1, false);
+                if h < p {
+                    let diag_ptr = $st.diag.as_mut_ptr().add(16);
+                    core::ptr::copy_nonoverlapping(da.add(h), diag_ptr, 16);
+                    let dc = strip(diag_ptr, da.add(h), 0, 0, 16, false, true);
+                    for m in 0..8 {
+                        c[m] = vaddq_u64(c[m], dc[m]);
+                    }
+                }
+                $st.carry = pack(&c, $st.carry, dst);
+            }};
+        }
+
         define_strip_entries!(
             attrs = [],
             unsafe = [],
             mul = mul_neon_strips,
             mid = mid_neon_strips,
             hi = hi_neon_strips,
+            sqr = sqr_neon_strips,
+            hi_sqr = hi_sqr_neon_strips,
             elem = u32,
             max_s = STRIP28_MAX_S,
             w_limbs = 7,
@@ -1026,105 +1142,8 @@ pub(crate) mod strips {
             mid_dig = MID_DIG,
             panel = panel,
             window = window,
+            sqr_strip = sqr_strip,
         );
-
-        #[inline(never)]
-        pub(crate) fn sqr_neon_strips(x: &[u64], out: &mut [u64]) -> u64 {
-            let n = x.len();
-            let len = 2 * n - 1;
-            debug_assert!((1..=STRIP28_MAX_S).contains(&n));
-            assert!(
-                out.len() >= len,
-                "out is not large enough for multiplication"
-            );
-            let top = unsafe {
-                let mut da_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
-                let mut db2_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
-                let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
-                let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
-                let p = unpack_padded(0, x, da);
-                for i in (0..p).step_by(4) {
-                    vst1q_u32(db2.add(i), vshlq_n_u32::<1>(vld1q_u32(da.add(i))));
-                }
-                pad_zeros(db2, p);
-
-                let mut diag_a = [0u32; 32];
-                let diag_ptr = diag_a.as_mut_ptr().add(16);
-                let (mut carry, mut top) = (0u64, 0u64);
-                for (i, at) in (0..2 * n).step_by(7).enumerate() {
-                    let (k, h) = (16 * i, 8 * i);
-                    let j0 = k.saturating_sub(p);
-                    let j1 = h.min(p).max(j0);
-                    let mut c = strip(da, db2, k, j0, j1, k >= p && j0 + 12 <= j1, false);
-                    if h < p {
-                        core::ptr::copy_nonoverlapping(da.add(h), diag_ptr, 16);
-                        let dc = strip(diag_ptr, da.add(h), 0, 0, 16, false, true);
-                        for m in 0..8 {
-                            c[m] = vaddq_u64(c[m], dc[m]);
-                        }
-                    }
-                    if at + 7 <= len {
-                        carry = pack(&c, carry, out.as_mut_ptr().add(at));
-                    } else {
-                        let mut t = [0u64; 7];
-                        carry = pack(&c, carry, t.as_mut_ptr());
-                        store_tail(out.as_mut_ptr(), at, len, &t, &mut top);
-                    }
-                }
-                top
-            };
-            absorb_top(out, len, top)
-        }
-
-        #[inline(never)]
-        pub(crate) fn hi_sqr_neon_strips(x: &[u64], out: &mut [u64]) -> u64 {
-            let (n, w) = (x.len(), out.len());
-            let d = (2 * n - 1) - w;
-            debug_assert!(
-                d >= 1 && (1..=STRIP28_MAX_S).contains(&n) && (1..=STRIP28_MAX_S).contains(&w)
-            );
-            let i0 = (d - 1) / 7;
-            let at0 = 7 * i0;
-            let off = (d - 1) - at0;
-            let total = 2 * n - at0;
-            unsafe {
-                let mut t_buf = MaybeUninit::<[u64; STRIP28_MAX_S + 15]>::uninit();
-                let mut da_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
-                let mut db2_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
-                let t = t_buf.as_mut_ptr() as *mut u64;
-                let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
-                let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
-                let p = unpack_padded(0, x, da);
-                for i in (0..p).step_by(4) {
-                    vst1q_u32(db2.add(i), vshlq_n_u32::<1>(vld1q_u32(da.add(i))));
-                }
-                pad_zeros(db2, p);
-
-                let mut diag_a = [0u32; 32];
-                let diag_ptr = diag_a.as_mut_ptr().add(16);
-                let mut carry = 0u64;
-                let (mut out_at, mut i) = (0usize, i0);
-                while out_at < total {
-                    let (k, h) = (16 * i, 8 * i);
-                    let j0 = k.saturating_sub(p);
-                    let j1 = h.min(p).max(j0);
-                    let mut c = strip(da, db2, k, j0, j1, k >= p && j0 + 12 <= j1, false);
-                    if h < p {
-                        core::ptr::copy_nonoverlapping(da.add(h), diag_ptr, 16);
-                        let dc = strip(diag_ptr, da.add(h), 0, 0, 16, false, true);
-                        for m in 0..8 {
-                            c[m] = vaddq_u64(c[m], dc[m]);
-                        }
-                    }
-                    carry = pack(&c, carry, t.add(out_at));
-                    out_at += 7;
-                    i += 1;
-                }
-                let ts = core::slice::from_raw_parts(t, total);
-                out.copy_from_slice(&ts[off + 1..off + 1 + w]);
-                ts[off + 1 + w]
-            }
-        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1276,48 +1295,36 @@ pub(crate) mod strips {
             }
         }
 
-        define_strip_entries!(
-            attrs = [target_feature(enable = "avx2")],
-            unsafe = [unsafe],
-            mul = mul_avx2_strips,
-            mid = mid_avx2_strips,
-            hi = hi_avx2_strips,
-            elem = u32,
-            max_s = STRIP28_MAX_S,
-            w_limbs = 7,
-            w_digs = 16,
-            pad = PAD,
-            dig = DIG,
-            hi_dig = HI_DIG,
-            mid_dig = MID_DIG,
-            panel = panel,
-            window = window,
-        );
+        struct SqrState {
+            ta: [u32; 48],
+            tb: [u32; 18],
+            carry: u64,
+        }
 
-        #[inline(never)]
+        #[inline]
         #[target_feature(enable = "avx2")]
-        pub(crate) unsafe fn sqr_avx2_strips(x: &[u64], out: &mut [u64]) -> u64 {
-            let n = x.len();
-            let len = 2 * n - 1;
-            debug_assert!((1..=STRIP28_MAX_S).contains(&n));
-            assert!(
-                out.len() >= len,
-                "out is not large enough for multiplication"
-            );
-            let mut da_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
-            let mut db2_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
-            let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
-            let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
+        unsafe fn sqr_setup(x: &[u64], da: *mut u32, db2: *mut u32) -> usize {
             let p = unpack_padded(0, x, da);
             for i in (0..p).step_by(4) {
                 let v = _mm_loadu_si128(da.add(i) as *const __m128i);
                 _mm_storeu_si128(db2.add(i) as *mut __m128i, _mm_slli_epi32::<1>(v));
             }
             pad_zeros(db2, p);
+            p
+        }
 
-            let (mut ta, mut tb) = ([0u32; 48], [0u32; 18]);
-            let (mut carry, mut top) = (0u64, 0u64);
-            for (i, at) in (0..2 * n).step_by(7).enumerate() {
+        #[inline(always)]
+        fn sqr_state() -> SqrState {
+            SqrState {
+                ta: [0u32; 48],
+                tb: [0u32; 18],
+                carry: 0,
+            }
+        }
+
+        macro_rules! sqr_strip {
+            ($da:expr, $db2:expr, $p:expr, $i:expr, $st:expr, $dst:expr) => {{
+                let (da, db2, p, i, dst) = ($da, $db2, $p, $i, $dst);
                 let (k, h) = ((16 * i) as isize, 8 * i);
                 let j0 = (k + 1 - p as isize).max(-1);
                 let j1 = (h.min(p) as isize).max(j0);
@@ -1335,78 +1342,34 @@ pub(crate) mod strips {
                     *db2.add(h) = saved;
                 }
                 if h < p {
-                    core::ptr::copy_nonoverlapping(da.add(h), ta.as_mut_ptr().add(16), 16);
-                    core::ptr::copy_nonoverlapping(da.add(h), tb.as_mut_ptr().add(1), 16);
-                    strip_add(ta.as_ptr().add(17), tb.as_ptr(), 16, &mut s);
+                    core::ptr::copy_nonoverlapping(da.add(h), $st.ta.as_mut_ptr().add(16), 16);
+                    core::ptr::copy_nonoverlapping(da.add(h), $st.tb.as_mut_ptr().add(1), 16);
+                    strip_add($st.ta.as_ptr().add(17), $st.tb.as_ptr(), 16, &mut s);
                 }
-                if at + 7 <= len {
-                    carry = pack!(s, carry, out.as_mut_ptr().add(at));
-                } else {
-                    let mut t = [0u64; 7];
-                    carry = pack!(s, carry, t.as_mut_ptr());
-                    store_tail(out.as_mut_ptr(), at, len, &t, &mut top);
-                }
-            }
-            absorb_top(out, len, top)
+                $st.carry = pack!(s, $st.carry, dst);
+            }};
         }
 
-        #[inline(never)]
-        #[target_feature(enable = "avx2")]
-        pub(crate) unsafe fn hi_sqr_avx2_strips(x: &[u64], out: &mut [u64]) -> u64 {
-            let (n, w) = (x.len(), out.len());
-            let d = (2 * n - 1) - w;
-            debug_assert!(
-                d >= 1 && (1..=STRIP28_MAX_S).contains(&n) && (1..=STRIP28_MAX_S).contains(&w)
-            );
-            let i0 = (d - 1) / 7;
-            let at0 = 7 * i0;
-            let off = (d - 1) - at0;
-            let total = 2 * n - at0;
-            let mut t_buf = MaybeUninit::<[u64; STRIP28_MAX_S + 15]>::uninit();
-            let mut da_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
-            let mut db2_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
-            let t = t_buf.as_mut_ptr() as *mut u64;
-            let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
-            let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
-            let p = unpack_padded(0, x, da);
-            for i in (0..p).step_by(4) {
-                let v = _mm_loadu_si128(da.add(i) as *const __m128i);
-                _mm_storeu_si128(db2.add(i) as *mut __m128i, _mm_slli_epi32::<1>(v));
-            }
-            pad_zeros(db2, p);
-
-            let (mut ta, mut tb) = ([0u32; 48], [0u32; 18]);
-            let mut carry = 0u64;
-            let (mut out_at, mut i) = (0usize, i0);
-            while out_at < total {
-                let (k, h) = ((16 * i) as isize, 8 * i);
-                let j0 = (k + 1 - p as isize).max(-1);
-                let j1 = (h.min(p) as isize).max(j0);
-                let mut s = [_mm256_setzero_si256(); 4];
-                if j1 > j0 {
-                    let saved = *db2.add(h);
-                    *db2.add(h) = 0;
-                    strip_add(
-                        da.offset(k - j0),
-                        db2.offset(j0),
-                        (j1 - j0) as usize,
-                        &mut s,
-                    );
-                    *db2.add(h) = saved;
-                }
-                if h < p {
-                    core::ptr::copy_nonoverlapping(da.add(h), ta.as_mut_ptr().add(16), 16);
-                    core::ptr::copy_nonoverlapping(da.add(h), tb.as_mut_ptr().add(1), 16);
-                    strip_add(ta.as_ptr().add(17), tb.as_ptr(), 16, &mut s);
-                }
-                carry = pack!(s, carry, t.add(out_at));
-                out_at += 7;
-                i += 1;
-            }
-            let ts = core::slice::from_raw_parts(t, total);
-            out.copy_from_slice(&ts[off + 1..off + 1 + w]);
-            ts[off + 1 + w]
-        }
+        define_strip_entries!(
+            attrs = [target_feature(enable = "avx2")],
+            unsafe = [unsafe],
+            mul = mul_avx2_strips,
+            mid = mid_avx2_strips,
+            hi = hi_avx2_strips,
+            sqr = sqr_avx2_strips,
+            hi_sqr = hi_sqr_avx2_strips,
+            elem = u32,
+            max_s = STRIP28_MAX_S,
+            w_limbs = 7,
+            w_digs = 16,
+            pad = PAD,
+            dig = DIG,
+            hi_dig = HI_DIG,
+            mid_dig = MID_DIG,
+            panel = panel,
+            window = window,
+            sqr_strip = sqr_strip,
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1660,12 +1623,66 @@ pub(crate) mod strips {
             }
         }
 
+        struct SqrState {
+            ta: AlignedBuf<f64, 24>,
+            prev_h1: __m256i,
+            carry: u64,
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn sqr_setup(x: &[u64], da: *mut f64, db2: *mut f64) -> usize {
+            let p = unpack_padded(0, x, da);
+            let two = _mm256_set1_pd(2.0);
+            for i in (0..p).step_by(4) {
+                _mm256_storeu_pd(db2.add(i), _mm256_mul_pd(_mm256_loadu_pd(da.add(i)), two));
+            }
+            pad_zeros(db2, p);
+            p
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn sqr_state() -> SqrState {
+            SqrState {
+                ta: AlignedBuf([0.0f64; 24]),
+                prev_h1: _mm256_setzero_si256(),
+                carry: Q,
+            }
+        }
+
+        macro_rules! sqr_strip {
+            ($da:expr, $db2:expr, $p:expr, $i:expr, $st:expr, $dst:expr) => {{
+                let (da, db2, p, i, dst) = ($da, $db2, $p, $i, $dst);
+                let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+                let (k, h) = (8 * i, 4 * i);
+                let j0 = (k + 1).saturating_sub(p);
+                let j1 = h.min(p).max(j0);
+                let mut acc = [init_l, init_l, zero, zero];
+                strip_acc(
+                    da.offset(k as isize - j0 as isize),
+                    db2.add(j0),
+                    j1 - j0,
+                    &mut acc,
+                );
+                if h < p {
+                    core::ptr::copy_nonoverlapping(da.add(h), $st.ta.0.as_mut_ptr().add(8), 8);
+                    strip_acc($st.ta.0.as_ptr().add(8), da.add(h), 8, &mut acc);
+                }
+                let (r, nh, nc) = pack(&acc, $st.prev_h1, $st.carry);
+                ($st.prev_h1, $st.carry) = (nh, nc);
+                (dst as *mut [u64; 6]).write(r);
+            }};
+        }
+
         define_strip_entries!(
             attrs = [target_feature(enable = "avx2,fma")],
             unsafe = [unsafe],
             mul = mul_fma48_strips,
             mid = mid_fma48_strips,
             hi = hi_fma48_strips,
+            sqr = sqr_fma48_strips,
+            hi_sqr = hi_sqr_fma48_strips,
             elem = f64,
             max_s = STRIP48_MAX_S,
             w_limbs = 6,
@@ -1676,114 +1693,8 @@ pub(crate) mod strips {
             mid_dig = MID_DIG,
             panel = panel,
             window = window,
+            sqr_strip = sqr_strip,
         );
-
-        #[inline(never)]
-        #[target_feature(enable = "avx2,fma")]
-        pub(crate) unsafe fn sqr_fma48_strips(x: &[u64], out: &mut [u64]) -> u64 {
-            let n = x.len();
-            let len = 2 * n - 1;
-            debug_assert!((1..=STRIP48_MAX_S).contains(&n));
-            assert!(
-                out.len() >= len,
-                "out is not large enough for multiplication"
-            );
-            let mut da_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
-            let mut db2_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
-            let da = (da_buf.as_mut_ptr() as *mut f64).add(PAD);
-            let db2 = (db2_buf.as_mut_ptr() as *mut f64).add(PAD);
-            let p = unpack_padded(0, x, da);
-            let two = _mm256_set1_pd(2.0);
-            for i in (0..p).step_by(4) {
-                _mm256_storeu_pd(db2.add(i), _mm256_mul_pd(_mm256_loadu_pd(da.add(i)), two));
-            }
-            pad_zeros(db2, p);
-
-            let mut ta = AlignedBuf([0.0f64; 24]);
-            let (mut carry, mut top) = (Q, 0u64);
-            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
-            let mut prev_h1 = zero;
-            for (i, at) in (0..2 * n).step_by(6).enumerate() {
-                let (k, h) = (8 * i, 4 * i);
-                let j0 = (k + 1).saturating_sub(p);
-                let j1 = h.min(p).max(j0);
-                let mut acc = [init_l, init_l, zero, zero];
-                strip_acc(
-                    da.offset(k as isize - j0 as isize),
-                    db2.add(j0),
-                    j1 - j0,
-                    &mut acc,
-                );
-                if h < p {
-                    core::ptr::copy_nonoverlapping(da.add(h), ta.0.as_mut_ptr().add(8), 8);
-                    strip_acc(ta.0.as_ptr().add(8), da.add(h), 8, &mut acc);
-                }
-                let (r, nh, nc) = pack(&acc, prev_h1, carry);
-                (prev_h1, carry) = (nh, nc);
-                if at + 6 <= len {
-                    (out.as_mut_ptr().add(at) as *mut [u64; 6]).write(r);
-                } else {
-                    store_tail(out.as_mut_ptr(), at, len, &r, &mut top);
-                }
-            }
-            absorb_top(out, len, top)
-        }
-
-        #[inline(never)]
-        #[target_feature(enable = "avx2,fma")]
-        pub(crate) unsafe fn hi_sqr_fma48_strips(x: &[u64], out: &mut [u64]) -> u64 {
-            let (n, w) = (x.len(), out.len());
-            let d = (2 * n - 1) - w;
-            debug_assert!(
-                d >= 1 && (1..=STRIP48_MAX_S).contains(&n) && (1..=STRIP48_MAX_S).contains(&w)
-            );
-            let i0 = (d - 1) / 6;
-            let at0 = 6 * i0;
-            let off = (d - 1) - at0;
-            let total = 2 * n - at0;
-            let mut t_buf = MaybeUninit::<[u64; STRIP48_MAX_S + 13]>::uninit();
-            let mut da_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
-            let mut db2_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
-            let t = t_buf.as_mut_ptr() as *mut u64;
-            let da = (da_buf.as_mut_ptr() as *mut f64).add(PAD);
-            let db2 = (db2_buf.as_mut_ptr() as *mut f64).add(PAD);
-            let p = unpack_padded(0, x, da);
-            let two = _mm256_set1_pd(2.0);
-            for i in (0..p).step_by(4) {
-                _mm256_storeu_pd(db2.add(i), _mm256_mul_pd(_mm256_loadu_pd(da.add(i)), two));
-            }
-            pad_zeros(db2, p);
-
-            let mut ta = AlignedBuf([0.0f64; 24]);
-            let mut carry = Q;
-            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
-            let mut prev_h1 = zero;
-            let (mut out_at, mut i) = (0usize, i0);
-            while out_at < total {
-                let (k, h) = (8 * i, 4 * i);
-                let j0 = (k + 1).saturating_sub(p);
-                let j1 = h.min(p).max(j0);
-                let mut acc = [init_l, init_l, zero, zero];
-                strip_acc(
-                    da.offset(k as isize - j0 as isize),
-                    db2.add(j0),
-                    j1 - j0,
-                    &mut acc,
-                );
-                if h < p {
-                    core::ptr::copy_nonoverlapping(da.add(h), ta.0.as_mut_ptr().add(8), 8);
-                    strip_acc(ta.0.as_ptr().add(8), da.add(h), 8, &mut acc);
-                }
-                let (r, nh, nc) = pack(&acc, prev_h1, carry);
-                (prev_h1, carry) = (nh, nc);
-                (t.add(out_at) as *mut [u64; 6]).write(r);
-                out_at += 6;
-                i += 1;
-            }
-            let ts = core::slice::from_raw_parts(t, total);
-            out.copy_from_slice(&ts[off + 1..off + 1 + w]);
-            ts[off + 1 + w]
-        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3008,6 +2919,61 @@ fn toom_3_eval(
     neg
 }
 
+// x(2) = x(1) + x1 + 3 x2 into s2[..k + 1] (top at most 6).
+#[inline(always)]
+fn toom_3_eval2(s1: &[u64], x1: &[u64], x2: &[u64], s2: &mut [u64]) {
+    let k = x1.len();
+    debug_assert!(s1.len() == k + 1 && s2.len() == k + 1);
+    s2[k] = s1[k] + add_into(&mut s2[..k], &s1[..k], x1) as u64;
+    add_mul(s2, x2, 3);
+}
+
+// Toom-3 interpolation shared by `toom_33` and `toom_3_sqr_core`: given `v0` in `out[..2k]`,
+// `v1` in `out[2k..4k + 1]`, `|vm1|` in `wm` (negative iff `neg`), and `v2` in `w2`, evaluates
+// `vinf` into `out[4k..]` via `vinf_mul` and recombines all five coefficients into `out`.
+#[inline(always)]
+fn toom_3_interpolate(
+    out: &mut [u64],
+    k: usize,
+    wm: &mut [u64],
+    w2: &mut [u64],
+    vinf_len: usize,
+    neg: bool,
+    vinf_mul: impl FnOnce(&mut [u64]) -> u64,
+) -> u64 {
+    let ([v0, w1], _) = split_buf_mut(&mut *out, [2 * k, 2 * k + 1]);
+    // The interpolation. In brackets, a value's coefficients of (c4, c3, c2, c1, c0).
+    addsub_divexact_by3(w2, wm, neg); // (v2 - vm1) / 3 [5 3 1 1 0], from [15 9 3 3 0]
+    if neg {
+        add_rsh1(wm, w1);
+    } else {
+        rsub_rsh1(wm, w1);
+    } // (v1 - vm1) / 2 [0 1 0 1 0]
+    sub_buf(w1, v0); // [1 1 1 1 0]
+    sub_rsh1(w2, w1); // [2 1 0 0 0]
+    sub_buf(w1, wm); // [1 0 1 0 0]
+
+    // vinf into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
+    let top1 = out[4 * k];
+    let lv = vinf_len.min(out.len() - 4 * k);
+    let mut of = vinf_mul(&mut out[4 * k..]);
+    let (lo, hi) = out.split_at_mut(4 * k);
+    let vinf = &hi[..lv];
+    // c3 = t2 - 2 vinf.
+    sub_twice(w2, vinf);
+    if of != 0 {
+        sub_prim(&mut w2[lv..], of << 1);
+        sub_prim(&mut w2[lv + 1..], of >> 63);
+    }
+    // c2 = t1 - vinf: out[2k..4k], and top1 less what borrows past it (of is 0 where lv = 2k).
+    let c2 = &mut lo[2 * k..];
+    let borrow = sub_buf(c2, vinf) as u64 + sub_prim(&mut c2[lv..], of) as u64;
+    sub_buf(wm, w2); // c1 = tm1 - c3
+    of += add_prim(&mut out[4 * k..], top1 - borrow) as u64;
+    of += add_at(out, k, wm);
+    of + add_at(out, 3 * k, w2)
+}
+
 // Toom-(3,3): a = a0 + a1 X + a2 X^2, b likewise, X = B^k, s > 2k. vm1 and v2 in scratch; v0, v1
 // and vinf in out, v1's top limb under vinf's first. Never inlined, nor toom_32: inlined in
 // toom_3_mul, their asm add and sub loops ran up to half again as long.
@@ -3031,8 +2997,7 @@ fn toom_33(
     let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
     // SAFETY: `toom_3_eval` initialized all `kk` limbs of `as1`.
     let as1 = unsafe { assume_init_ref(as1) };
-    as2[k] = as1[k] + add_into(&mut as2[..k], &as1[..k], a1) as u64; // at 2: s1 + x1 + 3 x2, its top at most 6
-    add_mul(as2, a2, 3);
+    toom_3_eval2(as1, a1, a2, as2);
     // SAFETY: `toom_3_eval` only writes initialized limbs into `bs1`.
     let neg = sa
         != toom_3_eval(
@@ -3041,8 +3006,7 @@ fn toom_33(
             unsafe { as_uninit_mut(bs1) },
             bsm1,
         );
-    bs2[k] = bs1[k] + add_into(&mut bs2[..k], &bs1[..k], b1) as u64;
-    add_mul(bs2, b2, 3);
+    toom_3_eval2(bs1, b1, b2, bs2);
     init_zero(&mut wm[k..]);
     // SAFETY: `wm[..k]` initialized by `toom_3_eval`, `wm[k..]` by `init_zero`.
     let wm = unsafe { assume_init_mut(wm) };
@@ -3056,40 +3020,10 @@ fn toom_33(
     // v1 into out[2k..4k + 1] over as2 and bs2, then v0.
     let ([bs1, _, w1], _) = split_buf_mut(&mut *out, [kk, k - 1, w]);
     toom_3_mul_at(trim_top(as1), trim_top(bs1), w1, rest, leaf);
-    let ([v0, w1], _) = split_buf_mut(&mut *out, [2 * k, w]);
-    toom_3_mul_at(a0, b0, v0, rest, leaf);
-
-    // The interpolation. In brackets, a value's coefficients of (c4, c3, c2, c1, c0).
-    let w2 = &mut mid[..w];
-    addsub_divexact_by3(w2, wm, neg); // (v2 - vm1) / 3 [5 3 1 1 0], from [15 9 3 3 0]
-    if neg {
-        add_rsh1(wm, w1);
-    } else {
-        rsub_rsh1(wm, w1);
-    } // (v1 - vm1) / 2 [0 1 0 1 0]
-    sub_buf(w1, v0); // [1 1 1 1 0]
-    sub_rsh1(w2, w1); // [2 1 0 0 0]
-    sub_buf(w1, wm); // [1 0 1 0 0]
-
-    // vinf = a2 b2 into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
-    let top1 = out[4 * k];
-    let lv = (a2.len() + b2.len()).min(out.len() - 4 * k);
-    let mut of = toom_3_mul_at(a2, b2, &mut out[4 * k..], rest, leaf);
-    let (lo, hi) = out.split_at_mut(4 * k);
-    let vinf = &hi[..lv];
-    // c3 = t2 - 2 vinf.
-    sub_twice(w2, vinf);
-    if of != 0 {
-        sub_prim(&mut w2[lv..], of << 1);
-        sub_prim(&mut w2[lv + 1..], of >> 63);
-    }
-    // c2 = t1 - vinf: out[2k..4k], and top1 less what borrows past it (of is 0 where lv = 2k).
-    let w1 = &mut lo[2 * k..];
-    let borrow = sub_buf(w1, vinf) as u64 + sub_prim(&mut w1[lv..], of) as u64;
-    sub_buf(wm, w2); // c1 = tm1 - c3
-    of += add_prim(&mut out[4 * k..], top1 - borrow) as u64;
-    of += add_at(out, k, wm);
-    of + add_at(out, 3 * k, w2)
+    toom_3_mul_at(a0, b0, &mut out[..2 * k], rest, leaf);
+    toom_3_interpolate(out, k, wm, &mut mid[..w], a2.len() + b2.len(), neg, |o| {
+        toom_3_mul_at(a2, b2, o, rest, leaf)
+    })
 }
 
 // Toom-(3,2): a = a0 + a1 X + a2 X^2, b = b0 + b1 X, X = B^k, l / 2 < s <= 2k (so s > k for l >= 5).
@@ -3309,6 +3243,21 @@ pub fn find_fft_size(n: usize) -> usize {
         .unwrap_or_else(|_| 4 * min_limbs.next_power_of_two())
 }
 
+#[inline(always)]
+fn fft_product_run(
+    plan: &FftProduct<'_>,
+    a: &[u64],
+    b: Option<&[u64]>,
+    out: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
+) -> Result<u64, FftError> {
+    let scratch = init_zero(&mut scratch[..plan.scratch_len()]);
+    match b {
+        Some(b) => plan.mul(a, b, out, scratch),
+        None => plan.sqr(a, out, scratch),
+    }
+}
+
 #[cfg(feature = "std")]
 fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 {
     let la = buf_len(a);
@@ -3327,11 +3276,7 @@ fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 
         let plan = plan.with_verification(FFT_VERIFICATION);
         let need = plan.scratch_len();
         let mut guard = DynScratch::acquire_for(need);
-        let scratch = init_zero(guard.get_uninit(need));
-        match b {
-            Some(b) => plan.mul(a, b, out, scratch),
-            None => plan.sqr(a, out, scratch),
-        }
+        fft_product_run(&plan, a, b, out, guard.get_uninit(need))
     });
     match res {
         Ok(top) => top,
@@ -3420,12 +3365,7 @@ fn fft_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
         let [tables, scratch] = guard.get_splits_uninit([table_len, work]);
         FftProduct::new_in(la, lb, init_zero(tables), t).and_then(|plan| {
             let plan = plan.with_verification(FFT_VERIFICATION);
-            let need = plan.scratch_len();
-            let scratch = init_zero(&mut scratch[..need]);
-            match b {
-                Some(b) => plan.mul(a, b, out, scratch),
-                None => plan.sqr(a, out, scratch),
-            }
+            fft_product_run(&plan, a, b, out, scratch)
         })
     };
     match res {
@@ -3472,17 +3412,30 @@ fn each_task<T: Send>(
     });
 }
 
+#[cfg(feature = "std")]
+#[inline(always)]
+fn pick_wide_or_narrow<T, E>(
+    wide_at: Option<usize>,
+    len: usize,
+    wide: impl FnOnce() -> Result<T, E>,
+    narrow: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if wide_at.is_some_and(|w| len >= w) {
+        wide().or_else(|_| narrow())
+    } else {
+        narrow().or_else(|_| wide())
+    }
+}
+
 #[cfg(feature = "gpu")]
 fn ntt_gpu_spectrum_plan(len: usize, bound: Bound, t: &Tuning) -> Option<SpectrumPlan<'static>> {
-    if t.device_wide().is_some_and(|w| len >= w) {
-        SpectrumPlan::gpu64(len, bound, t)
-            .or_else(|_| SpectrumPlan::gpu32(len, bound, t))
-            .ok()
-    } else {
-        SpectrumPlan::gpu32(len, bound, t)
-            .or_else(|_| SpectrumPlan::gpu64(len, bound, t))
-            .ok()
-    }
+    pick_wide_or_narrow(
+        t.device_wide(),
+        len,
+        || SpectrumPlan::gpu64(len, bound, t),
+        || SpectrumPlan::gpu32(len, bound, t),
+    )
+    .ok()
 }
 
 #[cfg(feature = "gpu")]
@@ -3511,6 +3464,20 @@ pub fn ntt_entry_dyn_at(a: &[u64], b: &[u64], out: &mut [u64], t: &Tuning) -> u6
     ntt_dyn(a, Some(b), out, t)
 }
 
+#[inline(always)]
+fn ntt_product_run(
+    product: &Product<'_>,
+    a: &[u64],
+    b: Option<&[u64]>,
+    out: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
+) -> u64 {
+    match b {
+        Some(b) => product.mul(a, b, out, init_zero(&mut scratch[..product.scratch_len()])),
+        None => product.sqr(a, out, init_zero(&mut scratch[..product.sqr_scratch_len()])),
+    }
+}
+
 #[cfg(feature = "std")]
 fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
     let (la, lb) = (a.len(), b.unwrap_or(a).len());
@@ -3524,11 +3491,7 @@ fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
         None => product.sqr_scratch_len(),
     };
     let mut guard = DynScratch::acquire_for(need);
-    let scratch = init_zero(guard.get_uninit(need));
-    match b {
-        Some(b) => product.mul(a, b, out, scratch),
-        None => product.sqr(a, out, scratch),
-    }
+    ntt_product_run(&product, a, b, out, guard.get_uninit(need))
 }
 
 // Static NTT scratch: tables + serial turn scratch for la + lb <= N + 1.
@@ -3571,10 +3534,7 @@ fn ntt_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
     let mut guard = NttScratch::<N>::new();
     let [tables, scratch] = guard.get_splits_uninit([tables, work]);
     let product = Product::new_in(la, lb, init_zero(tables), t).expect(NTT_REACH);
-    match b {
-        Some(b) => product.mul(a, b, out, init_zero(&mut scratch[..product.scratch_len()])),
-        None => product.sqr(a, out, init_zero(&mut scratch[..product.sqr_scratch_len()])),
-    }
+    ntt_product_run(&product, a, b, out, scratch)
 }
 
 //END NTT MULTIPLICATION
@@ -3624,9 +3584,9 @@ pub fn mul_work(l: usize, s: usize) -> f64 {
     fmath::powf(cut, SCALE) * kara.min(ratio * fft_cost(l, s))
 }
 
-#[cfg(feature = "std")]
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MulDynDispatch {
+pub enum StaticDispatch {
     Prim,
     Prim2,
     School,
@@ -3636,16 +3596,90 @@ pub enum MulDynDispatch {
     NTT,
 }
 
+#[cfg(feature = "std")]
+pub type MulDynDispatch = StaticDispatch;
+
+/// The five engines `mul_static_pick.net` (and `mul_pick.net`) pick among, in logits' order (`no_std`-clean).
+#[doc(hidden)]
+pub const MUL_STATIC_WAYS: [StaticDispatch; 5] = [
+    StaticDispatch::School,
+    StaticDispatch::Karatsuba,
+    StaticDispatch::Toom3,
+    StaticDispatch::FFT,
+    StaticDispatch::NTT,
+];
+
 /// The five engines `mul_pick.net` picks among, in its logits' order.
 #[cfg(feature = "std")]
 #[doc(hidden)]
-pub const MUL_WAYS: [MulDynDispatch; 5] = [
-    MulDynDispatch::School,
-    MulDynDispatch::Karatsuba,
-    MulDynDispatch::Toom3,
-    MulDynDispatch::FFT,
-    MulDynDispatch::NTT,
-];
+pub const MUL_WAYS: [MulDynDispatch; 5] = MUL_STATIC_WAYS;
+
+#[inline(always)]
+fn mul_ways_core(
+    l: usize,
+    s: usize,
+    is_sqr: bool,
+    toom3_leaf: usize,
+    toom3_sqr_leaf: usize,
+) -> [bool; 5] {
+    let toom = if is_sqr {
+        is_toom_3_sqr_at(l, toom3_sqr_leaf)
+    } else {
+        is_toom_3_at(l, s, toom3_leaf)
+    };
+    [true, s >= 4, toom, fft_product_allowed(l, s), true]
+}
+
+#[inline(always)]
+fn mul_fast_dispatch(
+    l: usize,
+    s: usize,
+    kara: &crate::tuning::table::Table2,
+    pick: impl FnOnce() -> StaticDispatch,
+) -> StaticDispatch {
+    if s == 1 {
+        StaticDispatch::Prim
+    } else if s == 2 {
+        StaticDispatch::Prim2
+    } else if school_at(kara, l, s) {
+        StaticDispatch::School
+    } else {
+        pick()
+    }
+}
+
+#[inline(always)]
+fn sqr_small_pick(
+    n: usize,
+    sqr_small: &[u32],
+    model: impl FnOnce() -> StaticDispatch,
+) -> StaticDispatch {
+    match crate::tuning::table::pick1(sqr_small, n as u64) {
+        0 => StaticDispatch::School,
+        1 if n >= 6 => StaticDispatch::Karatsuba,
+        2 if n >= TOOM_3_MIN_LEAF => StaticDispatch::Toom3,
+        3 => model(),
+        _ => StaticDispatch::School,
+    }
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn net_pool_gpu(
+    pooled: bool,
+    ntt_can: bool,
+    gpu_from: Option<usize>,
+    size: usize,
+    ntt_threads: usize,
+    threads: impl FnOnce() -> usize,
+) -> (bool, f32) {
+    if !pooled {
+        return (false, 0.0);
+    }
+    let thr = threads();
+    let gpu = ntt_can && gpu_from.is_some_and(|from| size >= from && ntt_threads == thr);
+    (gpu, crate::utils::net::plog2(thr as u64))
+}
 
 /// The dynamic product/square pick network's inputs (`mul_pick.net`), in groups.
 #[cfg(feature = "std")]
@@ -3678,13 +3712,13 @@ pub const MUL_NET_GROUPS: [(&str, usize); 8] = [
     ("pool", 1),
 ];
 #[cfg(feature = "std")]
-const MUL_NET_IN: usize = MUL_NET_INPUTS.len();
+const MUL_NET_IN: usize = dims::mul_pick::NET_IN;
 #[cfg(feature = "std")]
-const MUL_NET_HIDDEN: usize = crate::tuning::schema::MUL_NET.1 as usize;
+const MUL_NET_HIDDEN: usize = dims::mul_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const MUL_NET_OUT: usize = crate::tuning::schema::MUL_NET.2 as usize;
+const MUL_NET_OUT: usize = dims::mul_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(MUL_NET_IN == crate::tuning::schema::MUL_NET.0 as usize);
+const _: () = assert!(MUL_NET_INPUTS.len() == MUL_NET_IN);
 
 /// Everything `mul_dyn`'s and `sqr_dyn`'s dispatcher reads, once per call (invariant 6).
 #[cfg(feature = "std")]
@@ -3752,12 +3786,7 @@ fn next_smooth_ntt(n: usize) -> usize {
 #[doc(hidden)]
 #[inline]
 pub fn mul_ways(l: usize, s: usize, is_sqr: bool, kn: &MulPickKnobs) -> [bool; 5] {
-    let toom = if is_sqr {
-        is_toom_3_sqr_at(l, kn.toom3_sqr_leaf)
-    } else {
-        is_toom_3_at(l, s, kn.toom3_leaf)
-    };
-    [true, s >= 4, toom, fft_product_allowed(l, s), true]
+    mul_ways_core(l, s, is_sqr, kn.toom3_leaf, kn.toom3_sqr_leaf)
 }
 
 /// Input feature vector for `mul_pick.net` (`MUL_NET_INPUTS`). `threads` and smooth-transform
@@ -3781,12 +3810,10 @@ pub fn mul_net_inputs(
         kn.toom3_leaf
     }
     .max(TOOM_3_MIN_LEAF);
-    let (gpu_can, fft_pad, fft_odd, ntt_pad, ntt_has5, log_t) = if mul_net_pool(l, s, kn) {
-        let thr = threads();
-        let coefs = sum.saturating_sub(1).max(1);
-        let gpu = kn
-            .gpu_from
-            .is_some_and(|from| coefs >= from && kn.ntt_threads == thr);
+    let pooled = mul_net_pool(l, s, kn);
+    let coefs = sum.saturating_sub(1).max(1);
+    let (gpu_can, log_t) = net_pool_gpu(pooled, true, kn.gpu_from, coefs, kn.ntt_threads, threads);
+    let (fft_pad, fft_odd, ntt_pad, ntt_has5) = if pooled {
         let (fp, fo) = if fft_can {
             let base = 2usize.saturating_mul(sum).max(1);
             let fft_pts = FftProduct::new(l, s, &FFT_ONE)
@@ -3802,9 +3829,9 @@ pub fn mul_net_inputs(
         let ntt_odd = ntt_len >> ntt_len.trailing_zeros();
         let np = (ntt_len as f32 / coefs as f32) - 1.0;
         let nh5 = (ntt_odd % 5 == 0) as u8 as f32;
-        (gpu, fp, fo, np, nh5, plog2(thr as u64))
+        (fp, fo, np, nh5)
     } else {
-        (false, 0.0, 0.0, 0.0, 0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0)
     };
     [
         plog2(l as u64),
@@ -3851,15 +3878,9 @@ pub fn dyn_dispatch(l: usize, s: usize) -> MulDynDispatch {
 /// `mul_dyn`'s choice for `l >= s` at explicit knobs (invariant 6).
 #[cfg(feature = "std")]
 pub fn dyn_dispatch_at(l: usize, s: usize, kn: &MulPickKnobs) -> MulDynDispatch {
-    if s == 1 {
-        MulDynDispatch::Prim
-    } else if s == 2 {
-        MulDynDispatch::Prim2
-    } else if school_at(kn.kara, l, s) {
-        MulDynDispatch::School
-    } else {
+    mul_fast_dispatch(l, s, kn.kara, || {
         dyn_mul_pick_at(l, s, false, kn, pool_width)
-    }
+    })
 }
 
 #[cfg(feature = "std")]
@@ -3898,28 +3919,6 @@ pub fn mul_vec(a: &[u64], b: &[u64]) -> (Vec<u64>, u64) {
     (out, of)
 }
 
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaticDispatch {
-    Prim,
-    Prim2,
-    School,
-    Karatsuba,
-    Toom3,
-    FFT,
-    NTT,
-}
-
-/// The five engines `mul_static_pick.net` picks among, in its logits' order (`no_std`-clean).
-#[doc(hidden)]
-pub const MUL_STATIC_WAYS: [StaticDispatch; 5] = [
-    StaticDispatch::School,
-    StaticDispatch::Karatsuba,
-    StaticDispatch::Toom3,
-    StaticDispatch::FFT,
-    StaticDispatch::NTT,
-];
-
 /// The static (`no_std`) product/square pick network's inputs (`mul_static_pick.net`), in groups.
 pub const MUL_STATIC_NET_INPUTS: [&str; 8] = [
     "log2_l",
@@ -3937,9 +3936,10 @@ pub const MUL_STATIC_NET_GROUPS: [(&str, usize); 4] = [
     ("transform position", 2),
     ("toom3", 1),
 ];
-pub(crate) const MUL_STATIC_NET_IN: usize = MUL_STATIC_NET_INPUTS.len();
-pub(crate) const MUL_STATIC_NET_HIDDEN: usize = 32;
-pub(crate) const MUL_STATIC_NET_OUT: usize = 8;
+pub(crate) const MUL_STATIC_NET_IN: usize = dims::mul_static_pick::NET_IN;
+pub(crate) const MUL_STATIC_NET_HIDDEN: usize = dims::mul_static_pick::NET_HIDDEN;
+pub(crate) const MUL_STATIC_NET_OUT: usize = dims::mul_static_pick::NET_OUT;
+const _: () = assert!(MUL_STATIC_NET_INPUTS.len() == MUL_STATIC_NET_IN);
 
 /// Everything `mul_static`'s and `sqr_static`'s dispatcher reads, once per call (pure `core`).
 #[derive(Debug, Clone, Copy)]
@@ -3967,12 +3967,7 @@ impl MulStaticPickKnobs<'static> {
 #[doc(hidden)]
 #[inline]
 pub fn mul_static_ways(l: usize, s: usize, is_sqr: bool, kn: &MulStaticPickKnobs) -> [bool; 5] {
-    let toom = if is_sqr {
-        is_toom_3_sqr_at(l, kn.toom3_sqr_leaf)
-    } else {
-        is_toom_3_at(l, s, kn.toom3_leaf)
-    };
-    [true, s >= 4, toom, fft_product_allowed(l, s), true]
+    mul_ways_core(l, s, is_sqr, kn.toom3_leaf, kn.toom3_sqr_leaf)
 }
 
 /// Input feature vector for `mul_static_pick.net` (`MUL_STATIC_NET_INPUTS`, pure `core`).
@@ -4032,15 +4027,7 @@ pub fn static_dispatch(l: usize, s: usize) -> StaticDispatch {
 /// `mul_static`'s choice for `l >= s` at explicit knobs (invariant 6, pure `core`).
 #[doc(hidden)]
 pub fn static_dispatch_at(l: usize, s: usize, kn: &MulStaticPickKnobs) -> StaticDispatch {
-    if s == 1 {
-        StaticDispatch::Prim
-    } else if s == 2 {
-        StaticDispatch::Prim2
-    } else if school_at(kn.kara, l, s) {
-        StaticDispatch::School
-    } else {
-        static_mul_pick_at(l, s, false, kn)
-    }
+    mul_fast_dispatch(l, s, kn.kara, || static_mul_pick_at(l, s, false, kn))
 }
 
 pub fn mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -4545,36 +4532,14 @@ fn toom_3_sqr_core<const TABLE: bool>(
     // SAFETY: `wm[..k]` and `w2[..kk]` initialized by `toom_3_eval`; tails by `init_zero`.
     let wm = unsafe { assume_init_mut(wm) };
     let w2 = unsafe { assume_init_mut(w2) };
-    w1[k] = v0[k] + add_into(&mut w1[..k], &v0[..k], a1) as u64;
-    add_mul(&mut w1[..kk], a2, 3);
+    toom_3_eval2(&v0[..kk], a1, a2, &mut w1[..kk]);
     toom_3_sqr_step::<TABLE>(trim_top(&w2[..kk]), wm, rest, leaf);
     toom_3_sqr_step::<TABLE>(trim_top(&w1[..kk]), w2, rest, leaf);
-    let w1 = &mut w1[..w];
-    toom_3_sqr_step::<TABLE>(trim_top(&v0[..kk]), w1, rest, leaf);
+    toom_3_sqr_step::<TABLE>(trim_top(&v0[..kk]), &mut w1[..w], rest, leaf);
     toom_3_sqr_step::<TABLE>(a0, v0, rest, leaf);
-    // In brackets, a value's coefficients of (c4..c0).
-    addsub_divexact_by3(w2, wm, false); // (v2 - vm1) / 3 [5 3 1 1 0]
-    rsub_rsh1(wm, w1); // (v1 - vm1) / 2 [0 1 0 1 0]
-    sub_buf(w1, v0); // [1 1 1 1 0]
-    sub_rsh1(w2, w1); // [2 1 0 0 0]
-    sub_buf(w1, wm); // [1 0 1 0 0]
-                     // vinf = a2² into out[4k..] over v1's top limb, kept in top1; it is out[4k..4k + lv] and of.
-    let top1 = out[4 * k];
-    let lv = (2 * a2.len()).min(out.len() - 4 * k);
-    let mut of = toom_3_sqr_step::<TABLE>(a2, &mut out[4 * k..], rest, leaf);
-    let (lo, hi) = out.split_at_mut(4 * k);
-    let vinf = &hi[..lv];
-    // c3 = t2 - 2 vinf.
-    sub_twice(w2, vinf);
-    sub_prim(&mut w2[lv..], of << 1);
-    sub_prim(&mut w2[lv + 1..], of >> 63);
-    // c2 = t1 - vinf: out[2k..4k], and top1 less what borrows past it (of is 0 where lv = 2k).
-    let c2 = &mut lo[2 * k..];
-    let borrow = sub_buf(c2, vinf) as u64 + sub_prim(&mut c2[lv..], of) as u64;
-    sub_buf(wm, w2); // c1 = tm1 - c3
-    of += add_prim(&mut out[4 * k..], top1 - borrow) as u64;
-    of += add_at(out, k, wm);
-    of + add_at(out, 3 * k, w2)
+    toom_3_interpolate(out, k, wm, w2, 2 * a2.len(), false, |o| {
+        toom_3_sqr_step::<TABLE>(a2, o, rest, leaf)
+    })
 }
 
 #[inline(always)]
@@ -4633,7 +4598,8 @@ pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
 }
 
 #[cfg(feature = "std")]
-pub fn toom_3_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
+#[inline(always)]
+fn toom_3_sqr_dyn_with<const TABLE: bool>(buf: &[u64], out: &mut [u64], leaf: usize) -> u64 {
     if buf.is_empty() {
         return 0;
     }
@@ -4642,31 +4608,35 @@ pub fn toom_3_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
         out.len() >= 2 * n - 1,
         "out is not large enough for multiplication"
     );
-    if n < TOOM_3_MIN_LEAF {
+    if TABLE && n < TOOM_3_MIN_LEAF {
         return sqr_buf(buf, out);
     }
     let need = find_toom_3_sqr_scratch(n);
     let mut scratch = DynScratch::acquire_for(need);
-    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), 0)
+    if TABLE {
+        toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), 0)
+    } else {
+        toom_3_sqr_at(buf, out, scratch.get_uninit(need), leaf)
+    }
+}
+
+#[cfg(feature = "std")]
+pub fn toom_3_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
+    toom_3_sqr_dyn_with::<true>(buf, out, 0)
 }
 
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn toom_3_sqr_entry_dyn_at(buf: &[u64], out: &mut [u64], leaf: usize) -> u64 {
-    if buf.is_empty() {
-        return 0;
-    }
-    assert!(
-        out.len() >= 2 * buf.len() - 1,
-        "out is not large enough for multiplication"
-    );
-    let n = find_toom_3_sqr_scratch(buf.len());
-    let mut scratch = DynScratch::acquire_for(n);
-    toom_3_sqr_at(buf, out, scratch.get_uninit(n), leaf)
+    toom_3_sqr_dyn_with::<false>(buf, out, leaf)
 }
 
-// toom_3_sqr_entry_dyn on stack scratch: up to 2N limbs.
-pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
+#[inline(always)]
+fn toom_3_sqr_static_with<const N: usize, const TABLE: bool>(
+    buf: &[u64],
+    out: &mut [u64],
+    leaf: usize,
+) -> u64 {
     if buf.is_empty() {
         return 0;
     }
@@ -4675,7 +4645,7 @@ pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> 
         out.len() >= 2 * n - 1,
         "out is not large enough for multiplication"
     );
-    if n < TOOM_3_MIN_LEAF {
+    if TABLE && n < TOOM_3_MIN_LEAF {
         return sqr_buf(buf, out);
     }
     let need = find_toom_3_sqr_scratch(n);
@@ -4683,7 +4653,16 @@ pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> 
         return karatsuba_sqr_entry_static::<N>(buf, out);
     }
     let mut scratch = StaticScratch::<N, 2>::new();
-    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), 0)
+    if TABLE {
+        toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), 0)
+    } else {
+        toom_3_sqr_at(buf, out, scratch.get_uninit(need), leaf)
+    }
+}
+
+// toom_3_sqr_entry_dyn on stack scratch: up to 2N limbs.
+pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
+    toom_3_sqr_static_with::<N, true>(buf, out, 0)
 }
 
 #[doc(hidden)]
@@ -4692,19 +4671,7 @@ pub fn toom_3_sqr_entry_static_at<const N: usize>(
     out: &mut [u64],
     leaf: usize,
 ) -> u64 {
-    if buf.is_empty() {
-        return 0;
-    }
-    assert!(
-        out.len() >= 2 * buf.len() - 1,
-        "out is not large enough for multiplication"
-    );
-    let n = find_toom_3_sqr_scratch(buf.len());
-    if n > StaticScratch::<N, 2>::LEN {
-        return karatsuba_sqr_entry_static::<N>(buf, out);
-    }
-    let mut scratch = StaticScratch::<N, 2>::new();
-    toom_3_sqr_at(buf, out, scratch.get_uninit(n), leaf)
+    toom_3_sqr_static_with::<N, false>(buf, out, leaf)
 }
 
 //FFT SQUARE
@@ -4798,13 +4765,13 @@ pub const BNM1_NET_INPUTS: [&str; 7] = [
 pub const BNM1_NET_GROUPS: [(&str, usize); 4] =
     [("size", 4), ("cyclic", 1), ("gpu", 1), ("pool", 1)];
 #[cfg(feature = "std")]
-const BNM1_NET_IN: usize = BNM1_NET_INPUTS.len();
+const BNM1_NET_IN: usize = dims::bnm1_pick::NET_IN;
 #[cfg(feature = "std")]
-const BNM1_NET_HIDDEN: usize = crate::tuning::schema::BNM1_NET.1 as usize;
+const BNM1_NET_HIDDEN: usize = dims::bnm1_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const BNM1_NET_OUT: usize = crate::tuning::schema::BNM1_NET.2 as usize;
+const BNM1_NET_OUT: usize = dims::bnm1_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(BNM1_NET_IN == crate::tuning::schema::BNM1_NET.0 as usize);
+const _: () = assert!(BNM1_NET_INPUTS.len() == BNM1_NET_IN);
 
 /// Everything `sqr_mod_bnm1_dyn`'s dispatcher reads, once per call (invariant 6).
 #[cfg(feature = "std")]
@@ -4860,16 +4827,14 @@ fn bnm1_net_inputs_for(
     threads: impl FnOnce() -> usize,
 ) -> [f32; BNM1_NET_IN] {
     use crate::utils::net::{octave, plog2};
-    let (gpu_can, log_t) = if bnm1_net_pool(a_len, m, ntt_can, kn) {
-        let thr = threads();
-        let gpu = ntt_can
-            && kn
-                .gpu_spec_from
-                .is_some_and(|from| m >= from && kn.ntt_threads == thr);
-        (gpu, plog2(thr as u64))
-    } else {
-        (false, 0.0)
-    };
+    let (gpu_can, log_t) = net_pool_gpu(
+        bnm1_net_pool(a_len, m, ntt_can, kn),
+        ntt_can,
+        kn.gpu_spec_from,
+        m,
+        kn.ntt_threads,
+        threads,
+    );
     [
         plog2(a_len.max(1) as u64),
         plog2(m.max(1) as u64),
@@ -4948,6 +4913,18 @@ pub fn fft_sqr_mod_bnm1(a: &[u64], out: &mut [u64]) {
     fft_sqr_mod_bnm1_dyn(a, out);
 }
 
+#[inline(always)]
+fn fft_cyclic_run(
+    plan: &fft_limb::SpectrumPlan<'_>,
+    a: &[u64],
+    spec: &mut [MaybeUninit<u64>],
+    out: &mut [u64],
+) -> Result<i64, FftError> {
+    let mut x = plan.forward(a, init_zero(&mut spec[..plan.spectrum_len()]));
+    x.square();
+    plan.invert_carried(x, 0, out)
+}
+
 /// [`fft_sqr_mod_bnm1_dyn`] under an explicit [`bigbits_fft::Tuning`].
 #[cfg(feature = "std")]
 #[doc(hidden)]
@@ -4963,9 +4940,7 @@ pub fn fft_sqr_mod_bnm1_dyn_at(a: &[u64], out: &mut [u64], t: &FftTuning) {
     let res = fft_limb::SpectrumPlan::cyclic(m, terms, t).and_then(|plan| {
         let spec_len = plan.spectrum_len();
         let mut guard = DynScratch::acquire_for(spec_len);
-        let mut x = plan.forward(a, init_zero(guard.get_uninit(spec_len)));
-        x.square();
-        plan.invert_carried(x, 0, out)
+        fft_cyclic_run(&plan, a, guard.get_uninit(spec_len), out)
     });
     match res {
         Ok(carry) => fft_cyclic_wrap(out, carry),
@@ -5012,9 +4987,7 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
         let mut guard = FftCyclicScratch::<N>::new();
         let [tables, spec] = guard.get_splits_uninit([table_len, spec_max]);
         let plan = fft_limb::SpectrumPlan::cyclic_in(m, terms, init_zero(tables), t)?;
-        let mut x = plan.forward(a, init_zero(&mut spec[..plan.spectrum_len()]));
-        x.square();
-        plan.invert_carried(x, 0, out)
+        fft_cyclic_run(&plan, a, spec, out)
     });
     match res {
         Ok(carry) => fft_cyclic_wrap(out, carry),
@@ -5169,11 +5142,12 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
     let shape = NttShape::Cyclic { n: m };
     #[cfg(feature = "gpu")]
     if ntt_want_gpu_spec(m, t, explicit) {
-        let conv = if t.device_wide().is_some_and(|w| m >= w) {
-            Convolution::gpu64(shape, t).or_else(|_| Convolution::gpu32(shape, t))
-        } else {
-            Convolution::gpu32(shape, t).or_else(|_| Convolution::gpu64(shape, t))
-        };
+        let conv = pick_wide_or_narrow(
+            t.device_wide(),
+            m,
+            || Convolution::gpu64(shape, t),
+            || Convolution::gpu32(shape, t),
+        );
         if let Ok(conv) = conv {
             if run(conv, out) {
                 return;
@@ -5182,11 +5156,12 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
     }
     #[cfg(not(feature = "gpu"))]
     let _ = explicit;
-    let conv = if t.wide().is_some_and(|w| m >= w) {
-        Convolution::cpu64(shape, t).or_else(|_| Convolution::cpu32(shape, t))
-    } else {
-        Convolution::cpu32(shape, t).or_else(|_| Convolution::cpu64(shape, t))
-    };
+    let conv = pick_wide_or_narrow(
+        t.wide(),
+        m,
+        || Convolution::cpu64(shape, t),
+        || Convolution::cpu32(shape, t),
+    );
     if let Ok(conv) = conv {
         assert!(run(conv, out), "a CPU convolution has no device to fault");
         return;
@@ -5204,13 +5179,9 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn dyn_sqr_dispatch_at(n: usize, kn: &MulPickKnobs) -> MulDynDispatch {
-    match crate::tuning::table::pick1(kn.sqr_small, n as u64) {
-        0 => MulDynDispatch::School,
-        1 if n >= 6 => MulDynDispatch::Karatsuba,
-        2 if n >= TOOM_3_MIN_LEAF => MulDynDispatch::Toom3,
-        3 => dyn_mul_pick_at(n, n, true, kn, pool_width),
-        _ => MulDynDispatch::School,
-    }
+    sqr_small_pick(n, kn.sqr_small, || {
+        dyn_mul_pick_at(n, n, true, kn, pool_width)
+    })
 }
 
 /// `sqr_dyn`'s choice at the live knobs.
@@ -5257,13 +5228,7 @@ pub fn sqr_vec(buf: &[u64]) -> (Vec<u64>, u64) {
 /// `sqr_static`'s choice at explicit knobs (invariant 6, pure `core`).
 #[doc(hidden)]
 pub fn static_sqr_dispatch_at(n: usize, kn: &MulStaticPickKnobs) -> StaticDispatch {
-    match crate::tuning::table::pick1(kn.sqr_small, n as u64) {
-        0 => StaticDispatch::School,
-        1 if n >= 6 => StaticDispatch::Karatsuba,
-        2 if n >= TOOM_3_MIN_LEAF => StaticDispatch::Toom3,
-        3 => static_mul_pick_at(n, n, true, kn),
-        _ => StaticDispatch::School,
-    }
+    sqr_small_pick(n, kn.sqr_small, || static_mul_pick_at(n, n, true, kn))
 }
 
 /// `sqr_static`'s choice at the live knobs (pure `core`).
@@ -5371,6 +5336,70 @@ fn add_guard_carry(out: &mut [u64], mut top: u64, acc0: u64, acc1: u64) -> u64 {
     top
 }
 
+// The two guard columns below a high-product window (d - 2 if d >= 2, then d - 1).
+#[inline(always)]
+fn hi_guard_cols(
+    d: usize,
+    mut elem: impl FnMut(usize, &mut u64, &mut u64, &mut u64) -> u64,
+) -> (u64, u64, u64) {
+    let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
+    if d >= 2 {
+        elem(d - 2, &mut acc0, &mut acc1, &mut acc2);
+    }
+    elem(d - 1, &mut acc0, &mut acc1, &mut acc2);
+    (acc0, acc1, acc2)
+}
+
+// Column-wise schoolbook entry: cold `#[inline(never)]` ADX path above cutoff, inline non-ADX below.
+macro_rules! cols_dispatch {
+    (
+        $vis:vis fn $name:ident ($($arg:ident : $ty:ty),+) -> $ret:ty = $inner:ident,
+        long = $long_fn:ident,
+        if $cond:expr $(; pre = $pre:expr)?
+    ) => {
+        #[cold]
+        #[inline(never)]
+        fn $long_fn($($arg: $ty),+) -> $ret {
+            $inner::<true>($($arg),+)
+        }
+
+        $vis fn $name($($arg: $ty),+) -> $ret {
+            $($pre;)?
+            if $cond {
+                return $long_fn($($arg),+);
+            }
+            $inner::<false>($($arg),+)
+        }
+    };
+}
+
+// Single-product static guarded high-window path: checks release bounds unconditionally (even
+// when falling through to the split path) and runs `hi_guarded_window` when `full_len <= N`.
+#[inline(always)]
+fn hi_guarded_static_single<const N: usize>(
+    (a_g, a_t): (&[u64], &[u64]),
+    (b_g, b_t): (&[u64], &[u64]),
+    out: &mut [u64],
+    core: impl FnOnce(&mut [u64]),
+) -> Option<u64> {
+    let full_len = a_g.len() + a_t.len() + b_g.len() + b_t.len();
+    assert!(
+        full_len >= out.len() + 1,
+        "guarded window buffer too short for output"
+    );
+    if full_len > N {
+        return None;
+    }
+    let mut full = StaticScratch::<N>::new();
+    Some(hi_guarded_window(
+        full.get_uninit(full_len),
+        (a_g, a_t),
+        (b_g, b_t),
+        out,
+        core,
+    ))
+}
+
 #[inline(always)]
 fn hi_mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if a.is_empty() || b.is_empty() {
@@ -5383,11 +5412,7 @@ fn hi_mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
 
     // The two columns below the window give the carry into it.
-    let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
-    if d >= 2 {
-        mul_elem(a, b, d - 2, &mut acc0, &mut acc1, &mut acc2);
-    }
-    mul_elem(a, b, d - 1, &mut acc0, &mut acc1, &mut acc2);
+    let (acc0, acc1, _) = hi_guard_cols(d, |n, a0, a1, a2| mul_elem(a, b, n, a0, a1, a2));
     if out.is_empty() {
         return acc0;
     }
@@ -5413,30 +5438,20 @@ fn hi_mul_buf_cols_inner<const ADX: bool>(a: &[u64], b: &[u64], out: &mut [u64])
     if d == 0 {
         return mul_buf(a, b, out);
     }
-    let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
-    if d >= 2 {
-        mul_elem_with::<ADX>(a, b, d - 2, &mut acc0, &mut acc1, &mut acc2);
-    }
-    mul_elem_with::<ADX>(a, b, d - 1, &mut acc0, &mut acc1, &mut acc2);
+    let (mut acc0, mut acc1, mut acc2) =
+        hi_guard_cols(d, |n, a0, a1, a2| mul_elem_with::<ADX>(a, b, n, a0, a1, a2));
     for (n, o) in (d..).zip(out.iter_mut()) {
         *o = mul_elem_with::<ADX>(a, b, n, &mut acc0, &mut acc1, &mut acc2);
     }
     acc0
 }
 
-#[cold]
-#[inline(never)]
-fn hi_mul_buf_cols_long(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    hi_mul_buf_cols_inner::<true>(a, b, out)
-}
-
 // The window by columns: the two guard columns, then one column per limb.
-pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    if out.len() >= 22 {
-        return hi_mul_buf_cols_long(a, b, out);
-    }
-    hi_mul_buf_cols_inner::<false>(a, b, out)
-}
+cols_dispatch!(
+    pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = hi_mul_buf_cols_inner,
+    long = hi_mul_buf_cols_long,
+    if out.len() >= 22
+);
 
 pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if a.is_empty() || b.is_empty() {
@@ -5566,22 +5581,10 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
         hi_guard_split(a, out_len, guard),
         hi_guard_split(b, out_len, guard),
     );
-    let full_len = a_g.len() + a_t.len() + b_g.len() + b_t.len();
-    assert!(
-        full_len >= out_len + 1,
-        "guarded window buffer too short for output"
-    );
-    if full_len <= N {
-        let mut full = StaticScratch::<N>::new();
-        return hi_guarded_window(
-            full.get_uninit(full_len),
-            (a_g, a_t),
-            (b_g, b_t),
-            out,
-            |p| {
-                mul_static::<N>(a_t, b_t, p);
-            },
-        );
+    if let Some(of) = hi_guarded_static_single::<N>((a_g, a_t), (b_g, b_t), out, |p| {
+        mul_static::<N>(a_t, b_t, p);
+    }) {
+        return of;
     }
 
     // Too wide for one N-limb product: the same window from split sub-products.
@@ -5647,11 +5650,7 @@ fn hi_sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
     }
 
     // The two columns below the window give the carry into it.
-    let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
-    if d >= 2 {
-        sqr_elem(buf, d - 2, &mut acc0, &mut acc1, &mut acc2);
-    }
-    sqr_elem(buf, d - 1, &mut acc0, &mut acc1, &mut acc2);
+    let (acc0, acc1, _) = hi_guard_cols(d, |n, a0, a1, a2| sqr_elem(buf, n, a0, a1, a2));
     if out.is_empty() {
         return acc0;
     }
@@ -5693,29 +5692,19 @@ fn hi_sqr_buf_cols_inner<const ADX: bool>(buf: &[u64], out: &mut [u64]) -> u64 {
     if d == 0 {
         return sqr_buf(buf, out);
     }
-    let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
-    if d >= 2 {
-        sqr_elem_with::<ADX>(buf, d - 2, &mut acc0, &mut acc1, &mut acc2);
-    }
-    sqr_elem_with::<ADX>(buf, d - 1, &mut acc0, &mut acc1, &mut acc2);
+    let (mut acc0, mut acc1, mut acc2) =
+        hi_guard_cols(d, |n, a0, a1, a2| sqr_elem_with::<ADX>(buf, n, a0, a1, a2));
     for (n, o) in (d..).zip(out.iter_mut()) {
         *o = sqr_elem_with::<ADX>(buf, n, &mut acc0, &mut acc1, &mut acc2);
     }
     acc0
 }
 
-#[cold]
-#[inline(never)]
-fn hi_sqr_buf_cols_long(buf: &[u64], out: &mut [u64]) -> u64 {
-    hi_sqr_buf_cols_inner::<true>(buf, out)
-}
-
-pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 {
-    if out.len() >= 44 {
-        return hi_sqr_buf_cols_long(buf, out);
-    }
-    hi_sqr_buf_cols_inner::<false>(buf, out)
-}
+cols_dispatch!(
+    pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 = hi_sqr_buf_cols_inner,
+    long = hi_sqr_buf_cols_long,
+    if out.len() >= 44
+);
 
 pub fn hi_sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
     #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -5804,22 +5793,10 @@ pub fn hi_sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
 pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
     let out_len = out.len();
     let (x_g, x_t) = hi_guard_split(buf, out_len, hi_mul_static_guard::<N>(out_len));
-    let full_len = 2 * (x_g.len() + x_t.len());
-    assert!(
-        full_len >= out_len + 1,
-        "guarded window buffer too short for output"
-    );
-    if full_len <= N {
-        let mut full = StaticScratch::<N>::new();
-        return hi_guarded_window(
-            full.get_uninit(full_len),
-            (x_g, x_t),
-            (x_g, x_t),
-            out,
-            |p| {
-                sqr_static::<N>(x_t, p);
-            },
-        );
+    if let Some(of) = hi_guarded_static_single::<N>((x_g, x_t), (x_g, x_t), out, |p| {
+        sqr_static::<N>(x_t, p);
+    }) {
+        return of;
     }
 
     // Too wide for one N-limb square: the same window from split sub-products.
@@ -5951,19 +5928,13 @@ fn mid_mul_buf_cols_inner<const ADX: bool>(
     (acc0, acc1)
 }
 
-#[cold]
-#[inline(never)]
-fn mid_mul_buf_cols_long(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    mid_mul_buf_cols_inner::<true>(long, short, out)
-}
-
-pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    assert_mid_mul_shape(long, short, out);
-    if short.len() >= 24 {
-        return mid_mul_buf_cols_long(long, short, out);
-    }
-    mid_mul_buf_cols_inner::<false>(long, short, out)
-}
+cols_dispatch!(
+    pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64)
+        = mid_mul_buf_cols_inner,
+    long = mid_mul_buf_cols_long,
+    if short.len() >= 24;
+    pre = assert_mid_mul_shape(long, short, out)
+);
 
 pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     assert_mid_mul_shape(long, short, out);
@@ -6014,6 +5985,26 @@ pub fn fft_mid_mul(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     fft_mid_mul_dyn(long, short, out)
 }
 
+#[inline(always)]
+fn fft_mid_run(
+    plan: &fft_limb::SpectrumPlan<'_>,
+    long: &[u64],
+    short: &[u64],
+    out: &mut [u64],
+    s0: &mut [MaybeUninit<u64>],
+    s1: &mut [MaybeUninit<u64>],
+    tmp: &mut [MaybeUninit<u64>],
+) -> Option<(u64, u64)> {
+    let (s, w) = (short.len(), plan.spectrum_len());
+    let mut x = plan.forward(long, init_zero(&mut s0[..w]));
+    let y = plan.forward(short, init_zero(&mut s1[..w]));
+    x.mul_assign(&y);
+    let tmp = init_zero(tmp);
+    plan.invert_carried(x, s - 1, tmp).ok()?;
+    out.copy_from_slice(&tmp[..s]);
+    Some(fft_mid_tail(long, short, tmp))
+}
+
 /// [`fft_mid_mul_dyn`] under an explicit [`bigbits_fft::Tuning`].
 #[cfg(feature = "std")]
 #[doc(hidden)]
@@ -6031,18 +6022,18 @@ pub fn fft_mid_mul_dyn_at(
         return ntt_mid_mul_dyn(long, short, out);
     };
     let words = plan.spectrum_len();
-    let mut guard = DynScratch::acquire_for(2 * words + s + 2);
-    let [s0, s1, tmp] = guard.get_splits_uninit([words, words, s + 2]);
-    let mut x = plan.forward(long, init_zero(s0));
-    let y = plan.forward(short, init_zero(s1));
-    x.mul_assign(&y);
-    let tmp = init_zero(tmp);
-    if plan.invert_carried(x, s - 1, tmp).is_err() {
-        note_reroute();
-        return ntt_mid_mul_dyn(long, short, out);
+    let res = {
+        let mut guard = DynScratch::acquire_for(2 * words + s + 2);
+        let [s0, s1, tmp] = guard.get_splits_uninit([words, words, s + 2]);
+        fft_mid_run(&plan, long, short, out, s0, s1, tmp)
+    };
+    match res {
+        Some(of) => of,
+        None => {
+            note_reroute();
+            ntt_mid_mul_dyn(long, short, out)
+        }
     }
-    out.copy_from_slice(&tmp[..s]);
-    fft_mid_tail(long, short, tmp)
 }
 
 // The static FFT middle product's guard: tables + 2 spectra + (s + 2) limbs for s <= N / 2 + 3
@@ -6113,17 +6104,7 @@ fn fft_mid_static<const N: usize>(
         let [tables, s0, s1, tmp] = guard.get_splits_uninit([tables, words, words, s + 2]);
         let plan = fft_limb::SpectrumPlan::new_in(len, terms, init_zero(tables), &fft_off_pool(t))
             .expect("static_mid_fft_lens found this plan");
-        let w = plan.spectrum_len();
-        let mut x = plan.forward(long, init_zero(&mut s0[..w]));
-        let y = plan.forward(short, init_zero(&mut s1[..w]));
-        x.mul_assign(&y);
-        let tmp = init_zero(tmp);
-        if plan.invert_carried(x, s - 1, tmp).is_ok() {
-            out.copy_from_slice(&tmp[..s]);
-            Some(fft_mid_tail(long, short, tmp))
-        } else {
-            None
-        }
+        fft_mid_run(&plan, long, short, out, s0, s1, tmp)
     };
     match ok {
         Some(of) => of,
@@ -6374,13 +6355,13 @@ pub const MID_NET_GROUPS: [(&str, usize); 5] = [
     ("pool", 1),
 ];
 #[cfg(feature = "std")]
-const MID_NET_IN: usize = MID_NET_INPUTS.len();
+const MID_NET_IN: usize = dims::mid_pick::NET_IN;
 #[cfg(feature = "std")]
-const MID_NET_HIDDEN: usize = crate::tuning::schema::MID_NET.1 as usize;
+const MID_NET_HIDDEN: usize = dims::mid_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const MID_NET_OUT: usize = crate::tuning::schema::MID_NET.2 as usize;
+const MID_NET_OUT: usize = dims::mid_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(MID_NET_IN == crate::tuning::schema::MID_NET.0 as usize);
+const _: () = assert!(MID_NET_INPUTS.len() == MID_NET_IN);
 
 /// Everything `mid_mul_dyn`'s dispatcher reads, once per call (invariant 6).
 #[cfg(feature = "std")]
@@ -6437,16 +6418,14 @@ pub fn mid_net_inputs(
     use crate::utils::net::{octave, plog2};
     let fft_can = s <= FFT_MID_16BIT_CUTOFF;
     let ls = plog2(s.max(1) as u64);
-    let coefs = mid_ntt_len(s);
-    let (gpu_can, log_t) = if mid_net_pool(s, kn) {
-        let thr = threads();
-        let gpu = kn
-            .gpu_spec_from
-            .is_some_and(|from| coefs >= from && kn.ntt_threads == thr);
-        (gpu, plog2(thr as u64))
-    } else {
-        (false, 0.0)
-    };
+    let (gpu_can, log_t) = net_pool_gpu(
+        mid_net_pool(s, kn),
+        true,
+        kn.gpu_spec_from,
+        mid_ntt_len(s),
+        kn.ntt_threads,
+        threads,
+    );
     let headroom = if fft_can {
         plog2(FFT_MID_16BIT_CUTOFF as u64) - ls
     } else {
@@ -6500,9 +6479,10 @@ pub const MID_STATIC_NET_INPUTS: [&str; 4] = [
     "ratio_n", // shape
 ];
 pub const MID_STATIC_NET_GROUPS: [(&str, usize); 2] = [("size", 2), ("shape", 2)];
-pub(crate) const MID_STATIC_NET_IN: usize = MID_STATIC_NET_INPUTS.len();
-pub(crate) const MID_STATIC_NET_HIDDEN: usize = 24;
-pub(crate) const MID_STATIC_NET_OUT: usize = 4;
+pub(crate) const MID_STATIC_NET_IN: usize = dims::mid_static_pick::NET_IN;
+pub(crate) const MID_STATIC_NET_HIDDEN: usize = dims::mid_static_pick::NET_HIDDEN;
+pub(crate) const MID_STATIC_NET_OUT: usize = dims::mid_static_pick::NET_OUT;
+const _: () = assert!(MID_STATIC_NET_INPUTS.len() == MID_STATIC_NET_IN);
 
 /// Everything `mid_mul_static`'s dispatcher reads, once per call (pure `core`).
 #[derive(Debug, Clone, Copy)]
@@ -6732,21 +6712,20 @@ fn batch_lens_of<const I: usize, const O: usize>(
     forms: &[Form<I>; O],
 ) -> [usize; O] {
     let bits = lens.map(|l| 64 * l as u64);
-    core::array::from_fn(|k| batch_form_limbs(&bits, &forms[k]))
+    core::array::from_fn(|k| batch_form_limbs(&bits, forms[k].terms()))
 }
 
-fn batch_form_limbs<const I: usize>(bits: &[u64; I], form: &Form<I>) -> usize {
+fn batch_form_limbs<const I: usize>(
+    bits: &[u64; I],
+    terms: impl Iterator<Item = (usize, usize, Coef)>,
+) -> usize {
     let (mut top, mut live) = (0u64, 0u32);
-    for (a, b, c) in form.terms() {
+    for (a, b, c) in terms {
         if bits[a] != 0 && bits[b] != 0 {
             top = top.max(bits[a] + bits[b] + c.sh);
             live += 1;
         }
     }
-    batch_sum_limbs(top, live)
-}
-
-fn batch_sum_limbs(top: u64, live: u32) -> usize {
     if live == 0 {
         return 0;
     }
@@ -6768,7 +6747,7 @@ pub fn batch_tight_lens<const I: usize, const O: usize>(
             64 * n as u64 - x[n - 1].leading_zeros() as u64
         }
     });
-    core::array::from_fn(|k| batch_form_limbs(&bits, &forms[k]))
+    core::array::from_fn(|k| batch_form_limbs(&bits, forms[k].terms()))
 }
 
 /// Whether every output can hold its form's whole value ([`batch_tight_lens`]).
@@ -6835,13 +6814,8 @@ impl<const I: usize, const O: usize> BatchLive<I, O> {
 
     #[cfg(feature = "std")]
     fn out_lens(&self) -> [usize; O] {
-        core::array::from_fn(|k| {
-            let of = self.of(k);
-            let top = of
-                .iter()
-                .map(|&(a, b, c)| 64 * (self.lens[a] + self.lens[b]) as u64 + c.sh);
-            batch_sum_limbs(top.max().unwrap_or(0), of.len() as u32)
-        })
+        let bits = self.lens.map(|l| 64 * l as u64);
+        core::array::from_fn(|k| batch_form_limbs(&bits, self.of(k).iter().copied()))
     }
 
     #[inline(always)]
@@ -7686,6 +7660,62 @@ fn fft_batch_output_carried<'a, const I: usize, const O: usize>(
     Ok(unsafe { assume_init_mut(acc) })
 }
 
+#[cfg(feature = "std")]
+fn fft_batch_forward<const I: usize, const O: usize>(
+    inputs: &[&[u64]; I],
+    live: &BatchLive<I, O>,
+    shape: &BatchShape<I, O>,
+    out_tasks: usize,
+    t: &FftTuning,
+    weight: impl FnOnce(&[usize; I]) -> u64,
+    run: impl FnOnce(
+        &fft_limb::SpectrumPlan<'static>,
+        usize,
+        usize,
+        &[usize; I],
+        &[Option<fft_limb::Spectrum<'_>>; I],
+    ) -> [Option<bool>; O],
+) -> [Option<bool>; O] {
+    assert!(
+        shape.digits <= FFT_BATCH_MAX_DIGITS,
+        "a batch of 2^28 digits or more"
+    );
+    let fallback = || core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
+    let Some(plan_span) = fft_batch_plan_span(shape.digits) else {
+        return fallback();
+    };
+    let (slot, used) = batch_slots(live);
+    let copy_lens = batch_copy_lens(inputs, &slot, shape);
+    let need_copy: usize = copy_lens.iter().sum();
+    let mut copies = (need_copy > 0).then(|| DynScratch::acquire_for(need_copy));
+    let ys = match copies.as_mut() {
+        Some(copies) => batch_operands(inputs, copies.get_splits_uninit(copy_lens), &shape.pre),
+        None => *inputs,
+    };
+    let limbs: [usize; I] = core::array::from_fn(|i| ys[i].len());
+    let weight = weight(&limbs);
+    let Ok(plan) = fft_limb::SpectrumPlan::new(plan_span, weight, t) else {
+        return fallback();
+    };
+    let words = plan.spectrum_len();
+    let par = t
+        .par_pair_from()
+        .is_some_and(|from| plan.transform_len() >= from);
+    let (fwd_helpers, fwd_plan) = fft_batch_stage_plan(plan, plan_span, weight, t, used, par);
+    let (out_helpers, out_plan) = fft_batch_stage_plan(plan, plan_span, weight, t, out_tasks, par);
+    let mut store = DynScratch::acquire_for(used * words);
+    let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
+    let forwards = spectra
+        .iter_mut()
+        .zip(store.get_uninit(used * words).chunks_exact_mut(words))
+        .zip(batch_read(&slot));
+    each_task(fwd_helpers, forwards, |((spec, buf), i), _| {
+        *spec = Some(fwd_plan.forward(ys[i], init_zero(buf)));
+    });
+    drop(copies);
+    run(&out_plan, words, out_helpers, &slot, &spectra)
+}
+
 // Dynamic FFT batch with each distinct product on its own inverse transform (`BatchPick::Apart`).
 #[cfg(feature = "std")]
 fn fft_batch_apart<const I: usize, const O: usize>(
@@ -7696,96 +7726,77 @@ fn fft_batch_apart<const I: usize, const O: usize>(
     shape: &BatchShape<I, O>,
     t: &FftTuning,
 ) -> [Option<bool>; O] {
-    assert!(
-        shape.digits <= FFT_BATCH_MAX_DIGITS,
-        "a batch of 2^28 digits or more"
-    );
-    let Some(plan_span) = fft_batch_plan_span(shape.digits) else {
-        return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
-    };
-    let (slot, used) = batch_slots(live);
     let (index, products, limbs) = batch_pairs(live);
-    let mut max_w = 0u64;
-    for a in 0..I {
-        for b in a..I {
-            if index[a][b] != usize::MAX {
-                max_w = max_w.max(fft_limb::SpectrumPlan::term_weight(
-                    inputs[a].len(),
-                    inputs[b].len(),
-                ));
-            }
-        }
-    }
-    let Ok(plan) = fft_limb::SpectrumPlan::new(plan_span, max_w, t) else {
-        return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
-    };
-    let words = plan.spectrum_len();
-    let par_stage = t
-        .par_pair_from()
-        .is_some_and(|from| plan.transform_len() >= from);
-    let (fwd_helpers, fwd_plan) = fft_batch_stage_plan(plan, plan_span, max_w, t, used, par_stage);
-    let (prod_helpers, prod_plan) =
-        fft_batch_stage_plan(plan, plan_span, max_w, t, products, par_stage);
-
-    let mut store = DynScratch::acquire_for(used * words);
-    let store = store.get_uninit(used * words);
-    let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
-    let forwards = spectra
-        .iter_mut()
-        .zip(store.chunks_exact_mut(words))
-        .zip(batch_read(&slot));
-    each_task(fwd_helpers, forwards, |((spec, buf), i), _| {
-        *spec = Some(fwd_plan.forward(inputs[i], init_zero(buf)));
-    });
-    let spectra = &spectra;
-
-    let pairs = || {
-        (0..I)
-            .flat_map(|a| (a..I).map(move |b| (a, b)))
-            .filter(|&(a, b)| index[a][b] != usize::MAX)
-    };
-    let mut made = DynScratch::acquire_for(limbs);
-    let mut bufs =
-        made.get_split_vec_uninit(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
-    debug_assert_eq!(bufs.iter().map(|buf| buf.len()).sum::<usize>(), limbs);
-    let mut passed_pair = [[false; I]; I];
-    let tasks = pairs()
-        .zip(bufs.iter_mut().map(|buf| &mut **buf))
-        .zip(passed_pair.as_flattened_mut());
-    each_task(prod_helpers, tasks, |(((a, b), buf), ok), guard| {
-        let sa = spectra[slot[a]].as_ref().expect("input spectrum");
-        let sb = spectra[slot[b]].as_ref().expect("input spectrum");
-        let mut prod = prod_plan.zeroed(init_zero(guard.get_uninit(words)));
-        prod.mul_add(sa, sb);
-        match prod_plan.invert_carried(prod, 0, init_zero(buf)) {
-            Ok(carry) => {
-                debug_assert_eq!(carry, 0, "exact product overflowed la + lb limbs");
-                *ok = true;
-            }
-            Err(_) => *ok = false,
-        }
-    });
-    let pair_ok = |a: usize, b: usize| passed_pair.as_flattened()[index[a][b]];
-    let passed = |k: usize| live.of(k).iter().all(|&(a, b, _)| pair_ok(a, b));
-    let whole: [bool; O] = core::array::from_fn(|k| !live.of(k).is_empty() && passed(k));
-    let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
-    let mut sums = DynScratch::acquire_for(most);
-    let copy = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
-        debug_assert_eq!(from, 0, "an output in full reads its products whole");
-        // SAFETY: `each_task` drained every pair in `tasks` and called `init_zero(buf)` on it.
-        let src = unsafe { assume_init_ref(&bufs[index[a][b]][..prod.len()]) };
-        prod.copy_from_slice(src);
-    };
-    let signs = batch_terms(
+    fft_batch_forward(
         inputs,
-        forms,
-        outputs,
-        &whole,
-        &[0; O],
-        sums.get_uninit(most),
-        copy,
-    );
-    core::array::from_fn(|k| passed(k).then_some(signs[k]))
+        live,
+        shape,
+        products,
+        t,
+        |_| {
+            let mut max_w = 0u64;
+            for a in 0..I {
+                for b in a..I {
+                    if index[a][b] != usize::MAX {
+                        max_w = max_w.max(fft_limb::SpectrumPlan::term_weight(
+                            inputs[a].len(),
+                            inputs[b].len(),
+                        ));
+                    }
+                }
+            }
+            max_w
+        },
+        |prod_plan, words, prod_helpers, slot, spectra| {
+            let pairs = || {
+                (0..I)
+                    .flat_map(|a| (a..I).map(move |b| (a, b)))
+                    .filter(|&(a, b)| index[a][b] != usize::MAX)
+            };
+            let mut made = DynScratch::acquire_for(limbs);
+            let mut bufs =
+                made.get_split_vec_uninit(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
+            debug_assert_eq!(bufs.iter().map(|buf| buf.len()).sum::<usize>(), limbs);
+            let mut passed_pair = [[false; I]; I];
+            let tasks = pairs()
+                .zip(bufs.iter_mut().map(|buf| &mut **buf))
+                .zip(passed_pair.as_flattened_mut());
+            each_task(prod_helpers, tasks, |(((a, b), buf), ok), guard| {
+                let sa = spectra[slot[a]].as_ref().expect("input spectrum");
+                let sb = spectra[slot[b]].as_ref().expect("input spectrum");
+                let mut prod = prod_plan.zeroed(init_zero(guard.get_uninit(words)));
+                prod.mul_add(sa, sb);
+                match prod_plan.invert_carried(prod, 0, init_zero(buf)) {
+                    Ok(carry) => {
+                        debug_assert_eq!(carry, 0, "exact product overflowed la + lb limbs");
+                        *ok = true;
+                    }
+                    Err(_) => *ok = false,
+                }
+            });
+            let pair_ok = |a: usize, b: usize| passed_pair.as_flattened()[index[a][b]];
+            let passed = |k: usize| live.of(k).iter().all(|&(a, b, _)| pair_ok(a, b));
+            let whole: [bool; O] = core::array::from_fn(|k| !live.of(k).is_empty() && passed(k));
+            let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
+            let mut sums = DynScratch::acquire_for(most);
+            let copy = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
+                debug_assert_eq!(from, 0, "an output in full reads its products whole");
+                // SAFETY: `each_task` drained every pair in `tasks` and called `init_zero(buf)` on it.
+                let src = unsafe { assume_init_ref(&bufs[index[a][b]][..prod.len()]) };
+                prod.copy_from_slice(src);
+            };
+            let signs = batch_terms(
+                inputs,
+                forms,
+                outputs,
+                &whole,
+                &[0; O],
+                sums.get_uninit(most),
+                copy,
+            );
+            core::array::from_fn(|k| passed(k).then_some(signs[k]))
+        },
+    )
 }
 
 // Dynamic FFT batch on shared `bigbits_fft::limb::SpectrumPlan` spectra.
@@ -7797,61 +7808,37 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
     shape: &BatchShape<I, O>,
     t: &FftTuning,
 ) -> [Option<bool>; O] {
-    assert!(
-        shape.digits <= FFT_BATCH_MAX_DIGITS,
-        "a batch of 2^28 digits or more"
-    );
-    let Some(plan_span) = fft_batch_plan_span(shape.digits) else {
-        return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
-    };
-    let (slot, used) = batch_slots(live);
-    let copy_lens = batch_copy_lens(inputs, &slot, shape);
-    let mut copies = DynScratch::acquire_for(copy_lens.iter().sum());
-    let bufs = copies.get_splits_uninit(copy_lens);
-    let ys = batch_operands(inputs, bufs, &shape.pre);
-    let limbs: [usize; I] = core::array::from_fn(|i| ys[i].len());
-    let weight = fft_batch_weight(shape, live, &limbs);
-    let Ok(plan) = fft_limb::SpectrumPlan::new(plan_span, weight, t) else {
-        return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
-    };
-    let words = plan.spectrum_len();
-    let par_stage = t
-        .par_pair_from()
-        .is_some_and(|from| plan.transform_len() >= from);
-    let (fwd_helpers, fwd_plan) = fft_batch_stage_plan(plan, plan_span, weight, t, used, par_stage);
-    let (out_helpers, out_plan) =
-        fft_batch_stage_plan(plan, plan_span, weight, t, shape.outs(), par_stage);
-
-    let mut store = DynScratch::acquire_for(used * words);
-    let store = store.get_uninit(used * words);
-    let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
-    let forwards = spectra
-        .iter_mut()
-        .zip(store.chunks_exact_mut(words))
-        .zip(batch_read(&slot));
-    each_task(fwd_helpers, forwards, |((spec, buf), i), _| {
-        *spec = Some(fwd_plan.forward(ys[i], init_zero(buf)));
-    });
-    let spectra = &spectra;
-
-    let mut done: [Option<bool>; O] = [Some(false); O];
-    let tasks = outputs
-        .iter_mut()
-        .zip(&mut done)
-        .zip(shape.base)
-        .enumerate()
-        .filter_map(|(k, ((out, done), base))| base.map(|base| (k, base, &mut **out, done)));
-    each_task(out_helpers, tasks, |(k, base, out, done), guard| {
-        let moves = (base, shape.down[k]);
-        let acc_len = batch_acc_len(out, moves);
-        let [sum, acc] = guard.get_splits_uninit([words, acc_len]);
-        *done = match fft_batch_output_carried(&out_plan, spectra, &slot, shape, live, k, sum, acc)
-        {
-            Ok(acc) => Some(batch_finish(acc, out, moves)),
-            Err(_) => None,
-        };
-    });
-    done
+    fft_batch_forward(
+        inputs,
+        live,
+        shape,
+        shape.outs(),
+        t,
+        |limbs| fft_batch_weight(shape, live, limbs),
+        |out_plan, words, out_helpers, slot, spectra| {
+            let mut done: [Option<bool>; O] = [Some(false); O];
+            let tasks = outputs
+                .iter_mut()
+                .zip(&mut done)
+                .zip(shape.base)
+                .enumerate()
+                .filter_map(|(k, ((out, done), base))| {
+                    base.map(|base| (k, base, &mut **out, done))
+                });
+            each_task(out_helpers, tasks, |(k, base, out, done), guard| {
+                let moves = (base, shape.down[k]);
+                let acc_len = batch_acc_len(out, moves);
+                let [sum, acc] = guard.get_splits_uninit([words, acc_len]);
+                *done = match fft_batch_output_carried(
+                    out_plan, spectra, slot, shape, live, k, sum, acc,
+                ) {
+                    Ok(acc) => Some(batch_finish(acc, out, moves)),
+                    Err(_) => None,
+                };
+            });
+            done
+        },
+    )
 }
 
 // Where an output computed from its limb `floor` up reads a term's product of `full` limbs: from
@@ -8090,6 +8077,37 @@ pub fn batch_mul_dyn<const I: usize, const O: usize>(
     batch_mul_dyn_at(inputs, forms, outputs, None, &BatchKnobs::read()).map(|(neg, _)| neg)
 }
 
+// Runs `f` on the call's trimmed batch, or on its truncated exact sub-batch when outputs are windowed.
+#[cfg(feature = "std")]
+fn batch_with_windows<const I: usize, const O: usize, R>(
+    inputs: &[&[u64]; I],
+    forms: &[Form<I>; O],
+    out_lens: &[usize; O],
+    f: impl FnOnce(
+        &[&[u64]; I],
+        &[Form<I>; O],
+        &BatchLive<I, O>,
+        &[usize; O],
+        Option<(&[usize; O], &BatchWindows<I, O>)>,
+    ) -> R,
+) -> R {
+    let given = inputs.map(|x| x.len());
+    let inputs = inputs.map(|x| &x[..buf_len(x)]);
+    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
+    let cut = batch_call_cuts(&given, &live, forms, out_lens);
+    if cut == [0; O] {
+        return f(&inputs, forms, &live, &[0; O], None);
+    }
+    let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
+    f(
+        &cut_inputs,
+        &win.forms,
+        &cut_live,
+        &win.floor,
+        Some((&cut, &win)),
+    )
+}
+
 // batch_mul_dyn at explicit knobs with per-output route; `forced` routes multi-term components to FFT.
 #[cfg(feature = "std")]
 pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
@@ -8099,49 +8117,40 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
     forced: Option<BatchSplit<I>>,
     kn: &BatchKnobs,
 ) -> [(bool, BatchRoute); O] {
-    let given = inputs.map(|x| x.len());
-    let inputs = inputs.map(|x| &x[..buf_len(x)]);
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let cut = batch_call_cuts(
-        &given,
-        &live,
+    let out_lens = outputs.each_ref().map(|out| out.len());
+    batch_with_windows(
+        &inputs,
         forms,
-        &outputs.each_ref().map(|out| out.len()),
-    );
-    if cut == [0; O] {
-        return batch_run(&inputs, forms, &live, &[0; O], &mut outputs, forced, kn);
-    }
-    let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
-    let cut_lens = cut_live.out_lens();
-    let sizes: [usize; O] = core::array::from_fn(|k| if cut[k] == 0 { 0 } else { cut_lens[k] });
-    let mut guard = DynScratch::acquire_for(sizes.iter().sum());
-    let mut scratch = guard.get_splits_uninit(sizes).map(init_zero);
-    let done = {
-        let mut bufs = scratch.each_mut().into_iter().zip(outputs.each_mut());
-        let mut work: [&mut [u64]; O] = core::array::from_fn(|k| {
-            let (scratch, out) = bufs.next().unwrap();
-            match cut[k] {
-                0 => &mut **out,
-                _ => &mut **scratch,
+        &out_lens,
+        |ins, fms, live, floor, windowed| {
+            let Some((cut, win)) = windowed else {
+                return batch_run(ins, fms, live, floor, &mut outputs, forced, kn);
+            };
+            let cut_lens = live.out_lens();
+            let sizes: [usize; O] =
+                core::array::from_fn(|k| if cut[k] == 0 { 0 } else { cut_lens[k] });
+            let mut guard = DynScratch::acquire_for(sizes.iter().sum());
+            let mut scratch = guard.get_splits_uninit(sizes).map(init_zero);
+            let done = {
+                let mut bufs = scratch.each_mut().into_iter().zip(outputs.each_mut());
+                let mut work: [&mut [u64]; O] = core::array::from_fn(|k| {
+                    let (scratch, out) = bufs.next().unwrap();
+                    match cut[k] {
+                        0 => &mut **out,
+                        _ => &mut **scratch,
+                    }
+                });
+                batch_run(ins, fms, live, floor, &mut work, forced, kn)
+            };
+            for k in (0..O).filter(|&k| cut[k] != 0) {
+                let window = scratch[k].get(cut[k] - win.base[k]..).unwrap_or(&[]);
+                let n = window.len().min(outputs[k].len());
+                outputs[k][..n].copy_from_slice(&window[..n]);
+                outputs[k][n..].fill(0);
             }
-        });
-        batch_run(
-            &cut_inputs,
-            &win.forms,
-            &cut_live,
-            &win.floor,
-            &mut work,
-            forced,
-            kn,
-        )
-    };
-    for k in (0..O).filter(|&k| cut[k] != 0) {
-        let window = scratch[k].get(cut[k] - win.base[k]..).unwrap_or(&[]);
-        let n = window.len().min(outputs[k].len());
-        outputs[k][..n].copy_from_slice(&window[..n]);
-        outputs[k][n..].fill(0);
-    }
-    done
+            done
+        },
+    )
 }
 
 // Truncated exact sub-batch for calls with windowed outputs (floor = cut - HI_MUL_GUARD_LIMBS).
@@ -8259,6 +8268,18 @@ fn batch_group<const I: usize, const O: usize>(
     Some((member, first, single))
 }
 
+fn batch_for_each_component<const I: usize, const O: usize>(
+    live: &BatchLive<I, O>,
+    mut f: impl FnMut([bool; O], usize, bool),
+) {
+    let group = batch_components(live);
+    for c in 0..I {
+        if let Some((member, first, single)) = batch_group(live, &group, c) {
+            f(member, first, single);
+        }
+    }
+}
+
 // A batch's components, each on its way: the call's own batch, or its cut inputs' under windows,
 // where `floor` is the limb each output is computed from (BatchWindows; 0 for one in full).
 // Returns each output's sign and route.
@@ -8272,21 +8293,17 @@ fn batch_run<const I: usize, const O: usize>(
     forced: Option<BatchSplit<I>>,
     kn: &BatchKnobs,
 ) -> [(bool, BatchRoute); O] {
-    let group = batch_components(live);
     let mut done = [(false, BatchRoute::Terms); O];
-    for k in (0..O).filter(|&k| group[k].is_none()) {
+    for k in (0..O).filter(|&k| live.of(k).is_empty()) {
         outputs[k].fill(0);
     }
-    for c in 0..I {
-        let Some((member, first, single)) = batch_group(live, &group, c) else {
-            continue;
-        };
+    batch_for_each_component(live, |member, first, single| {
         // One product in full: straight from the product's entry.
         if single && floor[first] == 0 {
             let term = live.of(first)[0];
             let neg = batch_single(inputs, term, outputs[first], mul_dyn, sqr_dyn);
             done[first] = (neg, BatchRoute::Single);
-            continue;
+            return;
         }
         let ran = live.with_only(&member, |part| {
             let pick = match (single, forced) {
@@ -8321,7 +8338,7 @@ fn batch_run<const I: usize, const O: usize>(
         for k in (0..O).filter(|&k| member[k]) {
             done[k] = ran[k];
         }
-    }
+    });
     done
 }
 
@@ -8387,6 +8404,29 @@ pub(crate) enum BatchRoute {
     NttRedo,
 }
 
+fn batch_redo_outputs<const I: usize, const O: usize>(
+    live: &BatchLive<I, O>,
+    redo: &[bool; O],
+    outputs: &mut [&mut [u64]; O],
+    ran: &mut [(bool, BatchRoute); O],
+    try_ntt: impl FnOnce(&BatchLive<I, O>, &mut [&mut [u64]; O]) -> Option<[bool; O]>,
+    terms: impl FnOnce(&mut [&mut [u64]; O]) -> [bool; O],
+) {
+    if !redo.contains(&true) {
+        return;
+    }
+    live.with_only(redo, |again| {
+        let (signs, route) = match try_ntt(again, outputs) {
+            Some(signs) => (signs, BatchRoute::NttRedo),
+            None => (terms(outputs), BatchRoute::FftRedo),
+        };
+        for k in (0..O).filter(|&k| redo[k]) {
+            note_reroute();
+            ran[k] = (signs[k], route);
+        }
+    });
+}
+
 #[cfg(feature = "std")]
 fn fft_batch_checked<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -8409,44 +8449,40 @@ fn fft_batch_checked<const I: usize, const O: usize>(
         Some(neg) => (neg, good),
     });
     let redo = ran.map(|(_, route)| route != good);
-    if redo.contains(&true) {
-        live.with_only(&redo, |again| {
+    batch_redo_outputs(
+        live,
+        &redo,
+        outputs,
+        &mut ran,
+        |again, outs| {
             let ntt = ntt
                 .then(|| ntt_shape(inputs, again, BatchSplit::Solved))
-                .filter(|ntt| ntt.sound);
-            let signs = match &ntt {
-                Some(ntt) => {
-                    let nt = ntt.ntt_tuning(again);
-                    ntt_batch_dyn(inputs, again, outputs, ntt, &nt, false)
-                }
-                None => batch_terms_dyn(inputs, forms, outputs, &redo, &[0; O]),
-            };
-            for k in (0..O).filter(|&k| redo[k]) {
-                note_reroute();
-                ran[k].0 = signs[k];
-                if ntt.is_some() {
-                    ran[k].1 = BatchRoute::NttRedo;
-                }
-            }
-        });
-    }
+                .filter(|s| s.sound)?;
+            let nt = ntt.ntt_tuning(again);
+            Some(ntt_batch_dyn(inputs, again, outs, &ntt, &nt, false))
+        },
+        |outs| batch_terms_dyn(inputs, forms, outs, &redo, &[0; O]),
+    );
     ran
 }
 
-/// [`fft_batch_mul`] under a forced shift split, optional soundness gate, and optional explicit
-/// [`bigbits_fft::Tuning`], returning each output's route beside its sign (for tests and tuner).
 #[cfg(feature = "std")]
-pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
+fn fft_batch_mul_at_mode<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
     mut outputs: [&mut [u64]; O],
     split: BatchSplit<I>,
     gate: bool,
     t: Option<&FftTuning>,
+    apart: bool,
 ) -> [(bool, BatchRoute); O] {
     let inputs = batch_trimmed(inputs, forms, &outputs);
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let shape = fft_shape(&inputs, &live, split);
+    let shape = if apart {
+        fft_shape_apart(&batch_tops(&inputs, &live.lens), &live)
+    } else {
+        fft_shape(&inputs, &live, split)
+    };
     if shape.digits == 0 || (gate && !shape.sound) {
         let signs = batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], &[0; O]);
         return signs.map(|neg| (neg, BatchRoute::Terms));
@@ -8455,16 +8491,35 @@ pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
     let t = t
         .copied()
         .unwrap_or_else(|| fft_tuning(shape.digits as usize / 2));
+    let route = if apart {
+        BatchRoute::Apart
+    } else {
+        BatchRoute::Fft
+    };
     fft_batch_checked(
         &inputs,
         forms,
         &live,
         &mut outputs,
         &shape,
-        BatchRoute::Fft,
+        route,
         &t,
         false,
     )
+}
+
+/// [`fft_batch_mul`] under a forced shift split, optional soundness gate, and optional explicit
+/// [`bigbits_fft::Tuning`], returning each output's route beside its sign (for tests and tuner).
+#[cfg(feature = "std")]
+pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
+    inputs: [&[u64]; I],
+    forms: &[Form<I>; O],
+    outputs: [&mut [u64]; O],
+    split: BatchSplit<I>,
+    gate: bool,
+    t: Option<&FftTuning>,
+) -> [(bool, BatchRoute); O] {
+    fft_batch_mul_at_mode(inputs, forms, outputs, split, gate, t, false)
 }
 
 /// [`fft_batch_apart`] alone with its redo, returning each output's route beside its sign.
@@ -8472,30 +8527,10 @@ pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
 pub(crate) fn fft_batch_apart_mul_at<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
-    mut outputs: [&mut [u64]; O],
+    outputs: [&mut [u64]; O],
     t: Option<&FftTuning>,
 ) -> [(bool, BatchRoute); O] {
-    let inputs = batch_trimmed(inputs, forms, &outputs);
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let shape = fft_shape_apart(&batch_tops(&inputs, &live.lens), &live);
-    if shape.digits == 0 || !shape.sound {
-        let signs = batch_terms_dyn(&inputs, forms, &mut outputs, &[true; O], &[0; O]);
-        return signs.map(|neg| (neg, BatchRoute::Terms));
-    }
-    batch_clear_empty(&mut outputs, &shape);
-    let t = t
-        .copied()
-        .unwrap_or_else(|| fft_tuning(shape.digits as usize / 2));
-    fft_batch_checked(
-        &inputs,
-        forms,
-        &live,
-        &mut outputs,
-        &shape,
-        BatchRoute::Apart,
-        &t,
-        false,
-    )
+    fft_batch_mul_at_mode(inputs, forms, outputs, BatchSplit::Solved, true, t, true)
 }
 
 // Static (`no_std`-clean) FFT batch guards: tables (`7 N + 56`) and spectra (`5 N + 12`) for a
@@ -8533,6 +8568,40 @@ fn batch_static_prep<'a, const N: usize, const I: usize, const O: usize>(
     Ok((inputs, out_lens, live))
 }
 
+#[inline(always)]
+fn batch_static_prepare_operands<'a, const N: usize, const I: usize, const O: usize>(
+    inputs: &[&'a [u64]; I],
+    live: &BatchLive<I, O>,
+    shape: &BatchShape<I, O>,
+    copies: &'a mut StaticScratch<N, I>,
+) -> ([usize; I], [&'a [u64]; I]) {
+    let (slot, _) = batch_slots(live);
+    let mut left = copies.rows_uninit().into_iter();
+    let bufs = batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
+    let ys = batch_operands(inputs, bufs, &shape.pre);
+    (slot, ys)
+}
+
+#[inline(always)]
+fn batch_static_outputs_loop<const I: usize, const O: usize>(
+    outputs: &mut [&mut [u64]; O],
+    shape: &BatchShape<I, O>,
+    out_lens: &[usize; O],
+    mut f: impl FnMut(usize, &mut [u64], (u64, u8), usize),
+) {
+    for k in 0..O {
+        let Some(base) = shape.base[k] else {
+            continue;
+        };
+        // Past what its form can reach, an output is zero.
+        let (out, tail) = outputs[k].split_at_mut(out_lens[k]);
+        tail.fill(0);
+        let moves = (base, shape.down[k]);
+        let acc_len = batch_acc_len(out, moves);
+        f(k, out, moves, acc_len);
+    }
+}
+
 // Static FFT batch on stack scratch (`no_std`-clean, off-pool); unproven outputs reroute to NTT or terms.
 #[inline(never)]
 fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
@@ -8549,12 +8618,8 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
     let mut ran: [(bool, BatchRoute); O] = [(false, BatchRoute::Fft); O];
     let mut redo = [false; O];
     {
-        let (slot, _) = batch_slots(live);
         let mut copies = StaticScratch::<N, I>::new();
-        let mut left = copies.rows_uninit().into_iter();
-        let bufs =
-            batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
-        let ys = batch_operands(inputs, bufs, &shape.pre);
+        let (slot, ys) = batch_static_prepare_operands(inputs, live, shape, &mut copies);
         let limbs: [usize; I] = core::array::from_fn(|i| ys[i].len());
         let plan_span = fft_batch_plan_span(shape.digits).expect("static span fits N");
         let weight = fft_batch_weight(shape, live, &limbs);
@@ -8571,21 +8636,14 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
             for ((spec, store), i) in spectra.iter_mut().zip(&mut stores).zip(batch_read(&slot)) {
                 *spec = Some(plan.forward(ys[i], init_zero(store.get_uninit(words))));
             }
-            for k in 0..O {
-                let Some(base) = shape.base[k] else {
-                    continue;
-                };
-                let (out, tail) = outputs[k].split_at_mut(out_lens[k]);
-                tail.fill(0);
-                let moves = (base, shape.down[k]);
-                let acc_len = batch_acc_len(out, moves);
+            batch_static_outputs_loop(outputs, shape, out_lens, |k, out, moves, acc_len| {
                 let sum = sum.get_uninit(words);
                 let acc = acc.get_uninit(acc_len);
                 match fft_batch_output_carried(&plan, &spectra, &slot, shape, live, k, sum, acc) {
                     Ok(acc) => ran[k] = (batch_finish(acc, out, moves), BatchRoute::Fft),
                     Err(_) => redo[k] = true,
                 }
-            }
+            });
         } else {
             for k in 0..O {
                 if shape.base[k].is_some() {
@@ -8594,8 +8652,12 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
             }
         }
     }
-    if redo.contains(&true) {
-        live.with_only(&redo, |again| {
+    batch_redo_outputs(
+        live,
+        &redo,
+        outputs,
+        &mut ran,
+        |again, outs| {
             let ntt = ntt_redo
                 .then(|| {
                     batch_shape_tops(
@@ -8606,27 +8668,14 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
                         N as u64,
                     )
                 })
-                .filter(|s| ntt_batch_static_runs::<N, I, O>(s));
-            let signs = match &ntt {
-                Some(ntt) => {
-                    let nt = ntt_tuning_static();
-                    ntt_batch_static::<N, I, O>(inputs, again, outputs, ntt, out_lens, &nt)
-                }
-                None => batch_terms_static::<N, I, O>(inputs, forms, outputs, &redo),
-            };
-            for k in (0..O).filter(|&k| redo[k]) {
-                note_reroute();
-                ran[k] = (
-                    signs[k],
-                    if ntt.is_some() {
-                        BatchRoute::NttRedo
-                    } else {
-                        BatchRoute::FftRedo
-                    },
-                );
-            }
-        });
-    }
+                .filter(|s| ntt_batch_static_runs::<N, I, O>(s))?;
+            let nt = ntt_tuning_static();
+            Some(ntt_batch_static::<N, I, O>(
+                inputs, again, outs, &ntt, out_lens, &nt,
+            ))
+        },
+        |outs| batch_terms_static::<N, I, O>(inputs, forms, outs, &redo),
+    );
     ran
 }
 
@@ -9087,12 +9136,9 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
     out_lens: &[usize; O],
     t: &Tuning,
 ) -> [bool; O] {
-    let (slot, _) = batch_slots(live);
     // A copy is within N: an input a term reads is no longer than the span, which is.
     let mut copies = StaticScratch::<N, I>::new();
-    let mut left = copies.rows_uninit().into_iter();
-    let bufs = batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
-    let ys = batch_operands(inputs, bufs, &shape.pre);
+    let (slot, ys) = batch_static_prepare_operands(inputs, live, shape, &mut copies);
 
     let span = shape.digits as usize;
     let bound = ntt_batch_bound(shape, live, &ys);
@@ -9111,15 +9157,7 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
     for ((spectrum, store), i) in spectra.iter_mut().zip(&mut stores).zip(batch_read(&slot)) {
         *spectrum = Some(plan.forward(ys[i], init_zero(store.get_uninit(words))));
     }
-    for k in 0..O {
-        let Some(base) = shape.base[k] else {
-            continue;
-        };
-        // Past what its form can reach, an output is zero.
-        let (out, tail) = outputs[k].split_at_mut(out_lens[k]);
-        tail.fill(0);
-        let moves = (base, shape.down[k]);
-        let acc_len = batch_acc_len(out, moves);
+    batch_static_outputs_loop(outputs, shape, out_lens, |k, out, moves, acc_len| {
         let reach = span.min(acc_len);
         let sum = init_zero(sum.get_uninit(words));
         let [lo, mid, hi] = band.get_splits_uninit([reach; 3]);
@@ -9129,7 +9167,7 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
         ntt_batch_output(&plan, &spectra, &slot, shape, live, k, sum, limbs);
         let acc = ntt_batch_accumulate(lo, mid, hi, acc);
         negs[k] = batch_finish(acc, out, moves);
-    }
+    });
     negs
 }
 
@@ -9199,9 +9237,10 @@ pub const BATCH_STATIC_NET_GROUPS: [(&str, usize); 5] = [
     ("ntt", 3),
     ("shift", 1),
 ];
-pub(crate) const BATCH_STATIC_NET_IN: usize = BATCH_STATIC_NET_INPUTS.len();
-pub(crate) const BATCH_STATIC_NET_HIDDEN: usize = 32;
-pub(crate) const BATCH_STATIC_NET_OUT: usize = 4;
+pub(crate) const BATCH_STATIC_NET_IN: usize = dims::batch_static_pick::NET_IN;
+pub(crate) const BATCH_STATIC_NET_HIDDEN: usize = dims::batch_static_pick::NET_HIDDEN;
+pub(crate) const BATCH_STATIC_NET_OUT: usize = dims::batch_static_pick::NET_OUT;
+const _: () = assert!(BATCH_STATIC_NET_INPUTS.len() == BATCH_STATIC_NET_IN);
 
 /// Everything `batch_mul_static`'s dispatcher reads, once per call (pure `core`).
 #[derive(Debug, Clone, Copy)]
@@ -9383,20 +9422,16 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
     kn: &BatchStaticKnobs,
 ) -> Result<[(bool, BatchRoute); O], CapacityError> {
     let (inputs, out_lens, live) = batch_static_prep::<N, I, O>(inputs, forms, &outputs)?;
-    let group = batch_components(&live);
     let mut done = [(false, BatchRoute::Terms); O];
-    for k in (0..O).filter(|&k| group[k].is_none()) {
+    for k in (0..O).filter(|&k| live.of(k).is_empty()) {
         outputs[k].fill(0);
     }
-    for c in 0..I {
-        let Some((member, first, single)) = batch_group(&live, &group, c) else {
-            continue;
-        };
+    batch_for_each_component(&live, |member, first, single| {
         if single {
             let (term, mul, sqr) = (live.of(first)[0], mul_static::<N>, sqr_static::<N>);
             let neg = batch_single(&inputs, term, outputs[first], mul, sqr);
             done[first] = (neg, BatchRoute::Single);
-            continue;
+            return;
         }
         let ran = live.with_only(&member, |part| {
             match batch_static_pick::<N, I, O>(&inputs, part, kn) {
@@ -9427,7 +9462,7 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
         for k in (0..O).filter(|&k| member[k]) {
             done[k] = ran[k];
         }
-    }
+    });
     Ok(done)
 }
 
@@ -9462,14 +9497,10 @@ pub(crate) fn batch_static_facts_at<const N: usize, const I: usize, const O: usi
 ) -> Vec<BatchStaticFacts> {
     let inputs = inputs.map(|x| &x[..buf_len(x)]);
     let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let group = batch_components(&live);
     let mut all = Vec::new();
-    for c in 0..I {
-        let Some((member, _, single)) = batch_group(&live, &group, c) else {
-            continue;
-        };
+    batch_for_each_component(&live, |member, _, single| {
         if single {
-            continue;
+            return;
         }
         live.with_only(&member, |part| {
             let ways = batch_static_ways::<N, I, O>(&batch_tops(&inputs, &part.lens), part, kn);
@@ -9485,7 +9516,7 @@ pub(crate) fn batch_static_facts_at<const N: usize, const I: usize, const O: usi
                 longest: ways.longest,
             });
         });
-    }
+    });
     all
 }
 
@@ -9658,22 +9689,9 @@ pub fn batch_pick_at<const I: usize, const O: usize>(
     out_lens: &[usize; O],
     kn: &BatchKnobs,
 ) -> BatchPick<I, O> {
-    let given = inputs.map(|x| x.len());
-    let inputs = inputs.map(|x| &x[..buf_len(x)]);
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let cut = batch_call_cuts(&given, &live, forms, out_lens);
-    if cut == [0; O] {
-        return batch_pick(&inputs, forms, &[true; O], &live, kn, &[0; O]);
-    }
-    let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
-    batch_pick(
-        &cut_inputs,
-        &win.forms,
-        &[true; O],
-        &cut_live,
-        kn,
-        &win.floor,
-    )
+    batch_with_windows(inputs, forms, out_lens, |ins, fms, live, floor, _| {
+        batch_pick(ins, fms, &[true; O], live, kn, floor)
+    })
 }
 
 /// True when a component goes term-by-term unpriced under explicit `(terms_to, sparse_to)` floors.
@@ -9813,13 +9831,13 @@ pub const BATCH_NET_GROUPS: [(&str, usize); 9] = [
     ("pool", 1),
 ];
 #[cfg(feature = "std")]
-const BATCH_NET_IN: usize = BATCH_NET_INPUTS.len();
+const BATCH_NET_IN: usize = dims::batch_pick::NET_IN;
 #[cfg(feature = "std")]
-const BATCH_NET_HIDDEN: usize = crate::tuning::schema::BATCH_NET.1 as usize;
+const BATCH_NET_HIDDEN: usize = dims::batch_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const BATCH_NET_OUT: usize = crate::tuning::schema::BATCH_NET.2 as usize;
+const BATCH_NET_OUT: usize = dims::batch_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(BATCH_NET_IN == crate::tuning::schema::BATCH_NET.0 as usize);
+const _: () = assert!(BATCH_NET_INPUTS.len() == BATCH_NET_IN);
 
 // Whether any way of the component can reach rayon's pool: FFT complex points past
 // `fft_calm_points()`, or NTT coefficients or product span past `ntt_calm()`. Only then is the
@@ -9924,54 +9942,33 @@ pub(crate) fn batch_facts_at<const I: usize, const O: usize>(
     out_lens: &[usize; O],
     kn: &BatchKnobs,
 ) -> Vec<BatchFacts> {
-    let run =
-        |inputs: &[&[u64]; I], forms: &[Form<I>; O], live: &BatchLive<I, O>, floor: &[usize; O]| {
-            let group = batch_components(live);
-            let mut all = Vec::new();
-            for c in 0..I {
-                let Some((member, _, single)) = batch_group(live, &group, c) else {
-                    continue;
-                };
-                if single {
-                    continue;
-                }
-                live.with_only(&member, |part| {
-                    let ways = batch_ways(
-                        &batch_tops(inputs, &part.lens),
-                        forms,
-                        &member,
-                        part,
-                        kn,
-                        floor,
-                    );
-                    let x = if ways.floored {
-                        Vec::new()
-                    } else {
-                        batch_net_inputs(&ways, floor, kn, || 1).to_vec()
-                    };
-                    all.push(BatchFacts {
-                        x,
-                        pool: !ways.floored && batch_net_pool(&ways, kn),
-                        can: [
-                            true,
-                            ways.fft.is_some(),
-                            ways.ntt.is_some(),
-                            ways.apart.is_some(),
-                        ],
-                        floored: ways.floored,
-                        longest: ways.longest,
-                    });
-                });
+    batch_with_windows(inputs, forms, out_lens, |ins, fms, live, floor, _| {
+        let mut all = Vec::new();
+        batch_for_each_component(live, |member, _, single| {
+            if single {
+                return;
             }
-            all
-        };
-    let given = inputs.map(|x| x.len());
-    let inputs = inputs.map(|x| &x[..buf_len(x)]);
-    let live = BatchLive::new(forms, &inputs.map(|x| x.len()));
-    let cut = batch_call_cuts(&given, &live, forms, out_lens);
-    if cut == [0; O] {
-        return run(&inputs, forms, &live, &[0; O]);
-    }
-    let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
-    run(&cut_inputs, &win.forms, &cut_live, &win.floor)
+            live.with_only(&member, |part| {
+                let ways = batch_ways(&batch_tops(ins, &part.lens), fms, &member, part, kn, floor);
+                let x = if ways.floored {
+                    Vec::new()
+                } else {
+                    batch_net_inputs(&ways, floor, kn, || 1).to_vec()
+                };
+                all.push(BatchFacts {
+                    x,
+                    pool: !ways.floored && batch_net_pool(&ways, kn),
+                    can: [
+                        true,
+                        ways.fft.is_some(),
+                        ways.ntt.is_some(),
+                        ways.apart.is_some(),
+                    ],
+                    floored: ways.floored,
+                    longest: ways.longest,
+                });
+            });
+        });
+        all
+    })
 }
