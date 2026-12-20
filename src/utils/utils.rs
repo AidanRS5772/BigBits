@@ -3,6 +3,7 @@ use crate::tuning::k;
 #[cfg(target_arch = "x86_64")]
 use crate::utils::Adx;
 use crate::utils::{rows_dispatch, Base, Rows};
+#[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::arch::asm;
 
 #[cfg(feature = "std")]
@@ -109,7 +110,7 @@ pub fn lsb(val: u64, sh: i32) -> u64 {
 // x86-64's add and sub, one template: 4 limbs a block, counted in rcx, then a limb at a time (mov,
 // lea, dec and jrcxz leave CF alone, so it runs through). CF clear is nothing owed for adc and sbb
 // alike, and the CF it returns is the carry or the borrow out. Any len, 0 included.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 macro_rules! aors_x86 {
     ($op:literal, $d:expr, $l:expr, $r:expr, $len:expr) => {{
         let c: u8;
@@ -163,7 +164,7 @@ macro_rules! aors_x86 {
 }
 
 // aarch64's add/sub template: 1-limb, 2-limb, then 4-limb ldp/stp blocks (`$c0` = 0 for adcs, 1 for sbcs).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 macro_rules! aors_aarch {
     ($op:literal, $c0:expr, $d:expr, $l:expr, $r:expr, $len:expr) => {{
         let c: u64;
@@ -218,18 +219,85 @@ macro_rules! aors_aarch {
     }};
 }
 
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline]
+pub(crate) unsafe fn add_asm_portable(
+    dst: *mut u64,
+    lhs: *const u64,
+    rhs: *const u64,
+    len: usize,
+) -> bool {
+    let mut c = false;
+    for i in 0..len {
+        let (s1, c1) = (*lhs.add(i)).overflowing_add(*rhs.add(i));
+        let (s2, c2) = s1.overflowing_add(c as u64);
+        *dst.add(i) = s2;
+        c = c1 | c2;
+    }
+    c
+}
+
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline]
+pub(crate) unsafe fn sub_asm_portable(
+    dst: *mut u64,
+    lhs: *const u64,
+    rhs: *const u64,
+    len: usize,
+) -> bool {
+    let mut b = false;
+    for i in 0..len {
+        let (d1, b1) = (*lhs.add(i)).overflowing_sub(*rhs.add(i));
+        let (d2, b2) = d1.overflowing_sub(b as u64);
+        *dst.add(i) = d2;
+        b = b1 | b2;
+    }
+    b
+}
+
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline]
+pub(crate) unsafe fn carry_asm_portable<const ADD: bool>(buf: *mut u64, len: usize) -> bool {
+    for i in 0..len {
+        let p = buf.add(i);
+        let (res, c) = if ADD {
+            (*p).overflowing_add(1)
+        } else {
+            (*p).overflowing_sub(1)
+        };
+        *p = res;
+        if !c {
+            return false;
+        }
+    }
+    true
+}
+
 // dst[..len] = lhs[..len] + rhs[..len], returning carry out.
 // SAFETY: dst, lhs, rhs valid for len limbs; dst may equal lhs or rhs but must not otherwise overlap.
 #[cfg_attr(target_arch = "x86_64", inline(never))]
 #[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub(crate) unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         aors_aarch!("adcs", 0u64, dst, lhs, rhs, len)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         aors_x86!("adc", dst, lhs, rhs, len)
+    }
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        add_asm_portable(dst, lhs, rhs, len)
     }
 }
 
@@ -237,59 +305,75 @@ pub(crate) unsafe fn add_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, le
 #[cfg_attr(target_arch = "x86_64", inline(never))]
 #[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub(crate) unsafe fn sub_asm(dst: *mut u64, lhs: *const u64, rhs: *const u64, len: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         aors_aarch!("sbcs", 1u64, dst, lhs, rhs, len)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         aors_x86!("sbb", dst, lhs, rhs, len)
+    }
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        sub_asm_portable(dst, lhs, rhs, len)
     }
 }
 
 // buf[..len] += 1 (ADD) or -= 1 in place (len >= 1), returning carry/borrow out of top limb.
 #[inline]
-unsafe fn carry_asm<const ADD: bool>(buf: *mut u64, len: usize) -> bool {
-    let (step, wrap): (u64, u64) = if ADD { (1, 0) } else { (u64::MAX, u64::MAX) };
-    let last: u64;
-    #[cfg(target_arch = "aarch64")]
-    asm!(
-        "2:",
-        "ldr {t}, [{l}]",
-        "add {t}, {t}, {s}",
-        "str {t}, [{l}], #8",
-        "cmp {t}, {w}",
-        "b.ne 3f",
-        "subs {n}, {n}, #1",
-        "b.ne 2b",
-        "3:",
-        l = inout(reg) buf => _,
-        n = inout(reg) len => _,
-        t = out(reg) last,
-        s = in(reg) step,
-        w = in(reg) wrap,
-        options(nostack),
-    );
-    #[cfg(target_arch = "x86_64")]
-    asm!(
-        "2:",
-        "mov {t}, [{l}]",
-        "add {t}, {s}",
-        "mov [{l}], {t}",
-        "lea {l}, [{l} + 8]",
-        "cmp {t}, {w}",
-        "jne 3f",
-        "dec {n}",
-        "jnz 2b",
-        "3:",
-        l = inout(reg) buf => _,
-        n = inout(reg) len => _,
-        t = out(reg) last,
-        s = in(reg) step,
-        w = in(reg) wrap,
-        options(nostack),
-    );
-    last == wrap
+pub(crate) unsafe fn carry_asm<const ADD: bool>(buf: *mut u64, len: usize) -> bool {
+    debug_assert!(len >= 1);
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    {
+        let (step, wrap): (u64, u64) = if ADD { (1, 0) } else { (u64::MAX, u64::MAX) };
+        let last: u64;
+        asm!(
+            "2:",
+            "ldr {t}, [{l}]",
+            "add {t}, {t}, {s}",
+            "str {t}, [{l}], #8",
+            "cmp {t}, {w}",
+            "b.ne 3f",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            "3:",
+            l = inout(reg) buf => _,
+            n = inout(reg) len => _,
+            t = out(reg) last,
+            s = in(reg) step,
+            w = in(reg) wrap,
+            options(nostack),
+        );
+        last == wrap
+    }
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    {
+        let (step, wrap): (u64, u64) = if ADD { (1, 0) } else { (u64::MAX, u64::MAX) };
+        let last: u64;
+        asm!(
+            "2:",
+            "mov {t}, [{l}]",
+            "add {t}, {s}",
+            "mov [{l}], {t}",
+            "lea {l}, [{l} + 8]",
+            "cmp {t}, {w}",
+            "jne 3f",
+            "dec {n}",
+            "jnz 2b",
+            "3:",
+            l = inout(reg) buf => _,
+            n = inout(reg) len => _,
+            t = out(reg) last,
+            s = in(reg) step,
+            w = in(reg) wrap,
+            options(nostack),
+        );
+        last == wrap
+    }
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        carry_asm_portable::<ADD>(buf, len)
+    }
 }
 
 #[inline]
@@ -398,7 +482,7 @@ pub(crate) fn absorb_top(out: &mut [u64], len: usize, top: u64) -> u64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 macro_rules! adx_row4_impl {
     (add, $a:expr, $b:expr, $out:expr, $init:expr) => {
         adx_row4_impl!(@body "adox {w0}, [{o}]", "adox {w1}, [{o} + 8]", "adox {w2}, [{o} + 16]", "adox {w3}, [{o} + 24]", $a, $b, $out, $init)
@@ -539,7 +623,7 @@ macro_rules! adx_row4_impl {
     }};
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 impl Rows for Adx {
     #[inline(always)]
     unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], c: u64) -> u64 {
@@ -888,10 +972,17 @@ impl Rows for Adx {
     }
 }
 
+#[cfg(all(miri, target_arch = "x86_64"))]
+impl Rows for Adx {
+    unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+        Base::sub(s, l, out)
+    }
+}
+
 // out[..len] = s * l[..len] + c, returning the top limb. out may be l itself:
 // each limb is read before it is stored. Eight limbs per block with macro-fused `dec rcx; jnz`
 // (CF survives `dec rcx`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) unsafe fn adx_set_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) -> u64 {
     let top: u64;
@@ -963,7 +1054,7 @@ pub(crate) unsafe fn adx_set_row(s: u64, l: *const u64, out: *mut u64, len: usiz
 // it works both out-of-place (`Adx::set2`) and in-place (`mul_prim2`, `l == out`). Uses 12 GPRs
 // (zero XMM spills) and macro-fused `dec rcx; jnz`. By induction `w1*B + w0 <= B^2 - 2`, so at
 // every step `T <= B^3 - B - 1` and the final `adox`/`adcx` folds both clear CF and OF.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "bmi2,adx")]
 pub(crate) unsafe fn adx_set2_row(
     l: *const u64,
@@ -1077,7 +1168,7 @@ pub(crate) unsafe fn adx_set2_row(
 // storing. Keeps the carry flag C live across blocks and into the tail, with `h` holding the
 // pending product high word; `sub`, `cbz`, `cbnz`, `add`, `mov`, `mul`, `umulh`, `ldp`, `stp`
 // leave NZCV untouched.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn aarch64_set_row(
     s: u64,
@@ -1150,7 +1241,7 @@ pub(crate) unsafe fn aarch64_set_row(
 // limbs of a block are loaded before storing. Decomposes each 4-limb block as
 // `T = (c0 + A * p0) + B * (c1 + A * p1)` with three 5-word carry chains (no carry out of
 // `c1`: `T <= (B^2 - 1) + (B^4 - 1)(B^2 - 1) = B^6 - 1`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn aarch64_set2_row(
     l: *const u64,
@@ -1253,7 +1344,7 @@ pub(crate) unsafe fn aarch64_set2_row(
 
 // AArch64 has one carry flag, so each pass of four limbs adds/subtracts the low limbs, then
 // the high limbs one up with the carry/borrow in.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 impl Rows for Base {
     #[inline(always)]
     unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], c: u64) -> u64 {
@@ -1690,7 +1781,7 @@ impl Rows for Base {
 
 // out[..len] = s * l[..len] + c, returning the top limb. Alias-safe (`l == out`) because all 4
 // input limbs are multiplied before any store.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) unsafe fn x86_base_set_row(
     s: u64,
@@ -1767,7 +1858,7 @@ pub(crate) unsafe fn x86_base_set_row(
 }
 
 // 4-limb staged x86-64 non-ADX row: out[..len] {+=, -=} s * l[..len] + c.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 macro_rules! x86_base_aors_row {
     ($op:literal, $opc:literal, $s:expr, $l:expr, $out:expr, $c:expr) => {{
         debug_assert!($out.len() >= $l.len());
@@ -1841,7 +1932,7 @@ macro_rules! x86_base_aors_row {
     }};
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 impl Rows for Base {
     #[inline(always)]
     unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], c: u64) -> u64 {
@@ -1860,18 +1951,27 @@ impl Rows for Base {
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline]
+pub(crate) fn base_sub_portable(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+    // Borrow stays below B: s*x + borrow <= (B - 1)*B, so high limb + borrow bit fits in u64.
+    let mut borrow = 0;
+    for (o, &x) in out.iter_mut().zip(l) {
+        let t = s as u128 * x as u128 + borrow as u128;
+        let (r, b) = o.overflowing_sub(t as u64);
+        *o = r;
+        borrow = (t >> 64) as u64 + b as u64;
+    }
+    borrow
+}
+
+#[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
 impl Rows for Base {
-    // Borrow stays below B: s*x + borrow < B^2 - B, so high limb + 1 fits.
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
-        let mut borrow = 0;
-        for (o, &x) in out.iter_mut().zip(l) {
-            let t = s as u128 * x as u128 + borrow as u128;
-            let (r, b) = o.overflowing_sub(t as u64);
-            *o = r;
-            borrow = (t >> 64) as u64 + b as u64;
-        }
-        borrow
+        base_sub_portable(s, l, out)
     }
 }
 
@@ -2208,9 +2308,14 @@ pub mod fmath {
         p * pow2(n / 2) * pow2(n - n / 2)
     }
 
+    /// Approximate `x^y` for non-negative `x`: returns `1.0` when `y == 0.0 || x == 1.0`,
+    /// propagates `NaN` for all other inputs, and returns `NaN` for `x < 0.0` with non-zero `y`.
     pub fn powf(x: f64, y: f64) -> f64 {
         if y == 0.0 || x == 1.0 {
             return 1.0;
+        }
+        if y != y {
+            return y;
         }
         if x == 0.0 {
             return if y > 0.0 { 0.0 } else { f64::INFINITY };

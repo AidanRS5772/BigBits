@@ -1753,7 +1753,7 @@ fn test_decode_x86_features_gates() {
 
 // The x86-64 feature check asks the CPU in core alone (static code has no std to ask): every
 // detected extension matches std's `is_x86_feature_detected!`, both direct and cached.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[test]
 fn test_adx_is_found_as_std_finds_it() {
     use crate::utils::{
@@ -1860,6 +1860,25 @@ fn test_rows_linear_kernels_against_u128_oracle() {
             w[3] = (t3 >> 64) as u64;
         }
         w
+    }
+
+    fn oracle_diag(x: &[u64], out: &mut [u64], bit: u64) -> u64 {
+        let mut carry = bit as u128;
+        for (i, o) in out.iter_mut().enumerate() {
+            let mut sum = ((*o as u128) << 1) + carry;
+            if i % 2 == 0 {
+                let v = x[i / 2] as u128;
+                let sq = v * v;
+                sum += sq as u64 as u128;
+                *o = sum as u64;
+                carry = (sum >> 64) + (sq >> 64);
+            } else {
+                *o = sum as u64;
+                carry = sum >> 64;
+            }
+        }
+        assert!(carry <= u64::MAX as u128, "diag oracle overflow");
+        carry as u64
     }
 
     // Wrap `init` in [GUARD, init..., GUARD, GUARD, GUARD] and pass `&mut buf[1..len + 3]`
@@ -2042,11 +2061,62 @@ fn test_rows_linear_kernels_against_u128_oracle() {
                 }
             }
         }
+
+        // Verify `K::diag` against `oracle_diag` with leading/trailing guards under its
+        // precondition `2 * out + bit + Σ x[k]^2 B^(2k) < B^(2n)`.
+        for n in (1..=33).chain([48, 64, 65]) {
+            let out_len = 2 * n - 1;
+            let x_cases = [
+                vec![0u64; n],
+                vec![u64::MAX; n],
+                vec![1u64 << 63; n],
+                (0..n).map(|_| next()).collect::<Vec<_>>(),
+            ];
+            let mut o_max_valid = vec![u64::MAX; out_len];
+            // Keeps `top_bit + hi(last^2) + carry <= u64::MAX` even when `last == u64::MAX`.
+            o_max_valid[out_len - 1] = (1u64 << 63) - 1;
+            let o_cases = [
+                vec![0u64; out_len],
+                o_max_valid,
+                (0..out_len).map(|_| next()).collect::<Vec<_>>(),
+            ];
+            for x in &x_cases {
+                let top_hi = ((x[n - 1] as u128 * x[n - 1] as u128) >> 64) as u64;
+                for init_o in &o_cases {
+                    let mut valid_o = init_o.clone();
+                    if top_hi == u64::MAX - 1 {
+                        valid_o[out_len - 1] &= (1u64 << 63) - 1;
+                    }
+                    for bit in [0u64, 1u64] {
+                        let mut got = vec![GUARD; out_len + 2];
+                        got[1..1 + out_len].copy_from_slice(&valid_o);
+                        let mut want = valid_o.clone();
+                        let gt = unsafe { K::diag(x, &mut got[1..1 + out_len], bit) };
+                        let wt = oracle_diag(x, &mut want, bit);
+                        assert_eq!(
+                            (&got[1..1 + out_len], gt),
+                            (want.as_slice(), wt),
+                            "{label} diag n={n} bit={bit}"
+                        );
+                        assert_eq!(got[0], GUARD, "{label} diag leading guard n={n}");
+                        assert_eq!(got[1 + out_len], GUARD, "{label} diag trailing guard n={n}");
+                    }
+                }
+            }
+        }
+    }
+
+    struct PortableBase;
+    impl Rows for PortableBase {
+        unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+            base_sub_portable(s, l, out)
+        }
     }
 
     run_backend::<Base>("Base");
+    run_backend::<PortableBase>("PortableBase");
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     if crate::utils::adx_available() {
         #[target_feature(enable = "bmi2,adx")]
         unsafe fn run_adx() {
@@ -2176,7 +2246,7 @@ fn test_rows_inplace_aliasing_all_lengths() {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         unsafe fn call_x86_base_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
             x86_base_set_row(s, l, o, len, c)
@@ -2205,7 +2275,7 @@ fn test_rows_inplace_aliasing_all_lengths() {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         unsafe fn call_aarch64_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
             aarch64_set_row(s, l, o, len, c)
@@ -2223,6 +2293,801 @@ fn test_rows_inplace_aliasing_all_lengths() {
         check_set2_inplace("aarch64_set2_row", call_aarch64_set2);
     }
 
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let _ = (check_set_inplace, check_set2_inplace);
+}
+
+// ─── Portable fallback bit-exact parity against live asm ────────────────────
+
+#[test]
+fn test_add_sub_carry_asm_portable_parity() {
+    use rand::{rngs::StdRng, SeedableRng};
+    const GUARD: u64 = 0xC0FF_EE42_5AA5_A55A;
+    let mut rng = StdRng::seed_from_u64(0x9077_ab1e);
+
+    // Independent u128 reference oracles so this test verifies correctness even under Miri or
+    // non-x86/non-ARM targets where `add_asm`/`sub_asm`/`carry_asm` delegate to `*_portable`.
+    fn oracle_add(lhs: &[u64], rhs: &[u64]) -> (Vec<u64>, bool) {
+        let mut out = Vec::with_capacity(lhs.len());
+        let mut carry = 0u128;
+        for (&a, &b) in lhs.iter().zip(rhs) {
+            let s = a as u128 + b as u128 + carry;
+            out.push(s as u64);
+            carry = s >> 64;
+        }
+        (out, carry != 0)
+    }
+
+    fn oracle_sub(lhs: &[u64], rhs: &[u64]) -> (Vec<u64>, bool) {
+        let mut out = Vec::with_capacity(lhs.len());
+        let mut borrow = 0u128;
+        for (&a, &b) in lhs.iter().zip(rhs) {
+            let need = b as u128 + borrow;
+            if (a as u128) >= need {
+                out.push((a as u128 - need) as u64);
+                borrow = 0;
+            } else {
+                out.push(((1u128 << 64) + a as u128 - need) as u64);
+                borrow = 1;
+            }
+        }
+        (out, borrow != 0)
+    }
+
+    fn oracle_carry(init: &[u64], add: bool) -> (Vec<u64>, bool) {
+        let mut one = vec![0u64; init.len()];
+        one[0] = 1;
+        if add {
+            oracle_add(init, &one)
+        } else {
+            oracle_sub(init, &one)
+        }
+    }
+
+    for len in (0..=65).chain([96, 128]) {
+        let mut one = vec![0u64; len];
+        if len > 0 {
+            one[0] = 1;
+        }
+        let alt0: Vec<u64> = (0..len)
+            .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+            .collect();
+        let alt1: Vec<u64> = (0..len)
+            .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+            .collect();
+        let mut pairs = vec![
+            (vec![0u64; len], vec![0u64; len]),
+            (vec![u64::MAX; len], vec![u64::MAX; len]),
+            (vec![u64::MAX; len], one.clone()),
+            (vec![0u64; len], one.clone()),
+            (alt0, alt1),
+        ];
+        if len > 0 {
+            pairs.push((structured_vec(len, &mut rng), structured_vec(len, &mut rng)));
+            pairs.push((
+                rand_vec(len, len as u64 * 19 + 3),
+                rand_vec(len, len as u64 * 23 + 7),
+            ));
+        }
+
+        for (lhs, rhs) in &pairs {
+            // Out-of-place add_asm and sub_asm
+            for is_add in [true, false] {
+                let (want, want_c) = if is_add {
+                    oracle_add(lhs, rhs)
+                } else {
+                    oracle_sub(lhs, rhs)
+                };
+                let mut hw_buf = vec![GUARD; len + 2];
+                let mut port_buf = vec![GUARD; len + 2];
+                let (hw_c, port_c) = unsafe {
+                    if is_add {
+                        (
+                            add_asm(
+                                hw_buf[1..1 + len].as_mut_ptr(),
+                                lhs.as_ptr(),
+                                rhs.as_ptr(),
+                                len,
+                            ),
+                            add_asm_portable(
+                                port_buf[1..1 + len].as_mut_ptr(),
+                                lhs.as_ptr(),
+                                rhs.as_ptr(),
+                                len,
+                            ),
+                        )
+                    } else {
+                        (
+                            sub_asm(
+                                hw_buf[1..1 + len].as_mut_ptr(),
+                                lhs.as_ptr(),
+                                rhs.as_ptr(),
+                                len,
+                            ),
+                            sub_asm_portable(
+                                port_buf[1..1 + len].as_mut_ptr(),
+                                lhs.as_ptr(),
+                                rhs.as_ptr(),
+                                len,
+                            ),
+                        )
+                    }
+                };
+                assert_eq!(
+                    (&port_buf[1..1 + len], port_c),
+                    (want.as_slice(), want_c),
+                    "oracle out-of-place is_add={is_add} len={len}"
+                );
+                assert_eq!(
+                    (port_buf, port_c),
+                    (hw_buf, hw_c),
+                    "out-of-place is_add={is_add} len={len}"
+                );
+
+                // In-place aliasing: dst == lhs
+                let mut hw_in = vec![GUARD; len + 2];
+                let mut port_in = vec![GUARD; len + 2];
+                hw_in[1..1 + len].copy_from_slice(lhs);
+                port_in[1..1 + len].copy_from_slice(lhs);
+                let (hw_c, port_c) = unsafe {
+                    let hp = hw_in[1..1 + len].as_mut_ptr();
+                    let pp = port_in[1..1 + len].as_mut_ptr();
+                    if is_add {
+                        (
+                            add_asm(hp, hp, rhs.as_ptr(), len),
+                            add_asm_portable(pp, pp, rhs.as_ptr(), len),
+                        )
+                    } else {
+                        (
+                            sub_asm(hp, hp, rhs.as_ptr(), len),
+                            sub_asm_portable(pp, pp, rhs.as_ptr(), len),
+                        )
+                    }
+                };
+                assert_eq!(
+                    (&port_in[1..1 + len], port_c),
+                    (want.as_slice(), want_c),
+                    "oracle dst==lhs is_add={is_add} len={len}"
+                );
+                assert_eq!(
+                    (port_in, port_c),
+                    (hw_in, hw_c),
+                    "dst==lhs is_add={is_add} len={len}"
+                );
+
+                // In-place aliasing: dst == rhs
+                let mut hw_in = vec![GUARD; len + 2];
+                let mut port_in = vec![GUARD; len + 2];
+                hw_in[1..1 + len].copy_from_slice(rhs);
+                port_in[1..1 + len].copy_from_slice(rhs);
+                let (hw_c, port_c) = unsafe {
+                    let hp = hw_in[1..1 + len].as_mut_ptr();
+                    let pp = port_in[1..1 + len].as_mut_ptr();
+                    if is_add {
+                        (
+                            add_asm(hp, lhs.as_ptr(), hp, len),
+                            add_asm_portable(pp, lhs.as_ptr(), pp, len),
+                        )
+                    } else {
+                        (
+                            sub_asm(hp, lhs.as_ptr(), hp, len),
+                            sub_asm_portable(pp, lhs.as_ptr(), pp, len),
+                        )
+                    }
+                };
+                assert_eq!(
+                    (&port_in[1..1 + len], port_c),
+                    (want.as_slice(), want_c),
+                    "oracle dst==rhs is_add={is_add} len={len}"
+                );
+                assert_eq!(
+                    (port_in, port_c),
+                    (hw_in, hw_c),
+                    "dst==rhs is_add={is_add} len={len}"
+                );
+
+                // Full self-aliasing: dst == lhs == rhs (x + x and x - x).
+                let (want_self, want_self_c) = if is_add {
+                    oracle_add(lhs, lhs)
+                } else {
+                    oracle_sub(lhs, lhs)
+                };
+                let mut hw_self = vec![GUARD; len + 2];
+                let mut port_self = vec![GUARD; len + 2];
+                hw_self[1..1 + len].copy_from_slice(lhs);
+                port_self[1..1 + len].copy_from_slice(lhs);
+                let (hw_c, port_c) = unsafe {
+                    let hp = hw_self[1..1 + len].as_mut_ptr();
+                    let pp = port_self[1..1 + len].as_mut_ptr();
+                    if is_add {
+                        (add_asm(hp, hp, hp, len), add_asm_portable(pp, pp, pp, len))
+                    } else {
+                        (sub_asm(hp, hp, hp, len), sub_asm_portable(pp, pp, pp, len))
+                    }
+                };
+                assert_eq!(
+                    (&port_self[1..1 + len], port_c),
+                    (want_self.as_slice(), want_self_c),
+                    "oracle dst==lhs==rhs is_add={is_add} len={len}"
+                );
+                assert_eq!(
+                    (port_self, port_c),
+                    (hw_self, hw_c),
+                    "dst==lhs==rhs is_add={is_add} len={len}"
+                );
+            }
+        }
+
+        // carry_asm::<true> and carry_asm::<false> (len >= 1)
+        if len >= 1 {
+            let mut carry_cases = vec![
+                vec![0u64; len],
+                vec![u64::MAX; len],
+                vec![u64::MAX - 1; len],
+                vec![1u64; len],
+                structured_vec(len, &mut rng),
+                rand_vec(len, len as u64 * 37 + 11),
+            ];
+            let mut partial_inc = vec![u64::MAX; len];
+            partial_inc[len / 2] = 42;
+            carry_cases.push(partial_inc);
+            let mut partial_dec = vec![0u64; len];
+            partial_dec[len / 2] = 1;
+            carry_cases.push(partial_dec);
+
+            for init in &carry_cases {
+                let (want_inc, want_c) = oracle_carry(init, true);
+                let mut hw_inc = vec![GUARD; len + 2];
+                let mut port_inc = vec![GUARD; len + 2];
+                hw_inc[1..1 + len].copy_from_slice(init);
+                port_inc[1..1 + len].copy_from_slice(init);
+                let (hc, pc) = unsafe {
+                    (
+                        carry_asm::<true>(hw_inc[1..1 + len].as_mut_ptr(), len),
+                        carry_asm_portable::<true>(port_inc[1..1 + len].as_mut_ptr(), len),
+                    )
+                };
+                assert_eq!(
+                    (&port_inc[1..1 + len], pc),
+                    (want_inc.as_slice(), want_c),
+                    "oracle carry_asm<true> len={len}"
+                );
+                assert_eq!((port_inc, pc), (hw_inc, hc), "carry_asm<true> len={len}");
+
+                let (want_dec, want_b) = oracle_carry(init, false);
+                let mut hw_dec = vec![GUARD; len + 2];
+                let mut port_dec = vec![GUARD; len + 2];
+                hw_dec[1..1 + len].copy_from_slice(init);
+                port_dec[1..1 + len].copy_from_slice(init);
+                let (hb, pb) = unsafe {
+                    (
+                        carry_asm::<false>(hw_dec[1..1 + len].as_mut_ptr(), len),
+                        carry_asm_portable::<false>(port_dec[1..1 + len].as_mut_ptr(), len),
+                    )
+                };
+                assert_eq!(
+                    (&port_dec[1..1 + len], pb),
+                    (want_dec.as_slice(), want_b),
+                    "oracle carry_asm<false> len={len}"
+                );
+                assert_eq!((port_dec, pb), (hw_dec, hb), "carry_asm<false> len={len}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_div_3_2_limb_portable_parity() {
+    use crate::utils::div::{div_3_2_limb, div_3_2_limb_portable, reciprocal_3_2};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    let mut hit_lt_q0 = 0usize;
+    let mut hit_ge_q0 = 0usize;
+    let mut hit_r1_lt_d1 = 0usize;
+    let mut hit_r1_eq_d1_lt = 0usize;
+    let mut hit_r1_eq_d1_eq = 0usize;
+    let mut hit_r1_eq_d1_gt = 0usize;
+    let mut hit_r1_gt_d1 = 0usize;
+    let mut hit_q_max = 0usize;
+    let mut hit_q_zero = 0usize;
+
+    let mut check = |u2: u64, u1: u64, u0: u64, d1: u64, d0: u64| {
+        assert!(d1 >> 63 == 1);
+        assert!((u2, u1) < (d1, d0));
+        let v = reciprocal_3_2(d1, d0);
+
+        // Track every internal Algorithm 5 branch, including all r1 vs d1 sub-cases.
+        let qq0 = (v as u128 * u2 as u128).wrapping_add(((u2 as u128) << 64) | u1 as u128);
+        let q_init = (qq0 >> 64) as u64;
+        let q0 = qq0 as u64;
+        let d = ((d1 as u128) << 64) | d0 as u128;
+        let u10 = ((u1 as u128) << 64) | u0 as u128;
+        let mut rem = u10.wrapping_sub(((q_init as u128) + 1).wrapping_mul(d));
+        if ((rem >> 64) as u64) < q0 {
+            hit_lt_q0 += 1;
+        } else {
+            hit_ge_q0 += 1;
+            rem = rem.wrapping_add(d);
+        }
+        let (pre_r1, pre_r0) = ((rem >> 64) as u64, rem as u64);
+        match pre_r1.cmp(&d1) {
+            core::cmp::Ordering::Less => hit_r1_lt_d1 += 1,
+            core::cmp::Ordering::Greater => hit_r1_gt_d1 += 1,
+            core::cmp::Ordering::Equal => match pre_r0.cmp(&d0) {
+                core::cmp::Ordering::Less => hit_r1_eq_d1_lt += 1,
+                core::cmp::Ordering::Equal => hit_r1_eq_d1_eq += 1,
+                core::cmp::Ordering::Greater => hit_r1_eq_d1_gt += 1,
+            },
+        }
+
+        let hw = div_3_2_limb(u2, u1, u0, d1, d0, v);
+        let port = div_3_2_limb_portable(u2, u1, u0, d1, d0, v);
+        assert_eq!(
+            port, hw,
+            "div_3_2_limb parity u=({u2:#x},{u1:#x},{u0:#x}) d=({d1:#x},{d0:#x}) v={v:#x}"
+        );
+
+        let (q, r1, r0) = port;
+        if q == u64::MAX {
+            hit_q_max += 1;
+        }
+        if q == 0 {
+            hit_q_zero += 1;
+        }
+        // Independent exact 192-bit check: q * (d1 B + d0) + (r1 B + r0) == (u2 B^2 + u1 B + u0) and r < d.
+        assert!((r1, r0) < (d1, d0), "remainder >= d");
+        let p0 = q as u128 * d0 as u128 + r0 as u128;
+        let p1 = q as u128 * d1 as u128 + r1 as u128 + (p0 >> 64);
+        assert_eq!(p0 as u64, u0, "low limb mismatch");
+        assert_eq!(p1 as u64, u1, "mid limb mismatch");
+        assert_eq!((p1 >> 64) as u64, u2, "high limb mismatch");
+    };
+
+    // Exact algebraic witnesses for every r1 vs d1 outcome before the rare correction step,
+    // using d = (2^63) * B + (2^62 + 1), v = B - 2, and U = (B - 3) * d + delta:
+    //   delta = -1 -> rem = d - 1  (pre_r1 == d1 && pre_r0 < d0, no adjust)
+    //   delta =  0 -> rem = d      (pre_r1 == d1 && pre_r0 == d0, adjust!)
+    //   delta = +5 -> rem = d + 5  (pre_r1 == d1 && pre_r0 > d0, adjust!)
+    //   U = (2^63 - 2, MAX, MAX)   (pre_r1 > d1, adjust!)
+    let (wd1, wd0) = (1u64 << 63, (1u64 << 62) + 1);
+    let (wu2, wu1, wu0) = ((1u64 << 63) - 2, 3u64 << 62, (1u64 << 62) - 3);
+    check(wu2, wu1, wu0 - 1, wd1, wd0);
+    check(wu2, wu1, wu0, wd1, wd0);
+    check(wu2, wu1, wu0 + 5, wd1, wd0);
+    check((1u64 << 63) - 2, u64::MAX, u64::MAX, wd1, wd0);
+
+    // Deterministic edge divisors and targeted branch witnesses.
+    let edge_divisors: [(u64, u64); 10] = [
+        (1 << 63, 0),
+        (1 << 63, 1),
+        (1 << 63, (1 << 62) + 1),
+        (1 << 63, u64::MAX),
+        ((1 << 63) | 1, 0),
+        ((1 << 63) | 1, u64::MAX),
+        (u64::MAX - 1, u64::MAX),
+        (u64::MAX, 0),
+        (u64::MAX, 1),
+        (u64::MAX, u64::MAX),
+    ];
+
+    for (d1, d0) in edge_divisors {
+        for u0 in [0u64, 1, u64::MAX - 1, u64::MAX] {
+            check(0, 0, u0, d1, d0);
+            check(0, u64::MAX, u0, d1, d0);
+            check(d1 - 1, 0, u0, d1, d0);
+            check(d1 - 1, u64::MAX, u0, d1, d0);
+            if d1 >= 2 {
+                check(d1 - 2, u64::MAX, u0, d1, d0);
+            }
+            if d0 > 0 {
+                check(d1, 0, u0, d1, d0);
+                check(d1, d0 - 1, u0, d1, d0);
+            }
+        }
+    }
+
+    // Randomized valid inputs across the full normalized domain.
+    let mut rng = StdRng::seed_from_u64(0xd173_2000);
+    for _ in 0..50_000 {
+        let d1 = rng.r#gen::<u64>() | (1u64 << 63);
+        let d0 = rng.r#gen::<u64>();
+        let d = ((d1 as u128) << 64) | d0 as u128;
+        let u_hi = rng.gen_range(0..d);
+        let u2 = (u_hi >> 64) as u64;
+        let u1 = u_hi as u64;
+        let u0 = rng.r#gen::<u64>();
+        check(u2, u1, u0, d1, d0);
+    }
+
+    assert!(hit_lt_q0 > 0, "did not exercise hi(rem) < q0 branch");
+    assert!(hit_ge_q0 > 0, "did not exercise hi(rem) >= q0 branch");
+    assert!(hit_r1_lt_d1 > 0, "did not exercise r1 < d1 branch");
+    assert!(
+        hit_r1_eq_d1_lt > 0,
+        "did not exercise r1 == d1 && r0 < d0 branch"
+    );
+    assert!(
+        hit_r1_eq_d1_eq > 0,
+        "did not exercise r1 == d1 && r0 == d0 branch"
+    );
+    assert!(
+        hit_r1_eq_d1_gt > 0,
+        "did not exercise r1 == d1 && r0 > d0 branch"
+    );
+    assert!(hit_r1_gt_d1 > 0, "did not exercise r1 > d1 branch");
+    assert!(hit_q_max > 0, "did not exercise q == u64::MAX");
+    assert!(hit_q_zero > 0, "did not exercise q == 0");
+}
+
+#[test]
+fn test_div_prim_asm_portable_parity() {
+    use crate::utils::div::{div_prim, div_prim_asm, div_prim_asm_portable, reciprocal_2_1};
+    use crate::utils::mul::mul_add_prim;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    const GUARD: u64 = 0x5151_5151_A5A5_A5A5;
+    let mut rng = StdRng::seed_from_u64(0xd171_a5a1);
+    let mut hit_rem_gt_q0 = 0usize;
+    let mut hit_rem_ge_d = 0usize;
+    let mut hit_q_wrap = 0usize;
+    let mut hit_q_max = 0usize;
+    let mut hit_q_zero = 0usize;
+
+    let mut check = |init: &[u64], d: u64, s: u32, r_init: u64| {
+        assert!(!init.is_empty() && d >> 63 == 1 && s < 64 && r_init < d);
+        let v = reciprocal_2_1(d);
+
+        // Observe branch hits across every step of the buffer.
+        {
+            let ns = 63 - s;
+            let mut r = r_init;
+            let mut cur = init[init.len() - 1];
+            for i in (0..init.len()).rev() {
+                let nxt = if i > 0 { init[i - 1] } else { 0 };
+                let u0 = (cur << s) | ((nxt >> 1) >> ns);
+                let qq0 = (v as u128 * r as u128).wrapping_add(((r as u128) << 64) | u0 as u128);
+                let q_raw = (qq0 >> 64) as u64;
+                let mut q1 = q_raw.wrapping_add(1);
+                if q_raw == u64::MAX {
+                    hit_q_wrap += 1;
+                }
+                let q0 = qq0 as u64;
+                let mut rem = u0.wrapping_sub(q1.wrapping_mul(d));
+                if rem > q0 {
+                    hit_rem_gt_q0 += 1;
+                    q1 = q1.wrapping_sub(1);
+                    rem = rem.wrapping_add(d);
+                }
+                if rem >= d {
+                    hit_rem_ge_d += 1;
+                    q1 = q1.wrapping_add(1);
+                    rem = rem.wrapping_sub(d);
+                }
+                if q1 == u64::MAX {
+                    hit_q_max += 1;
+                }
+                if q1 == 0 {
+                    hit_q_zero += 1;
+                }
+                r = rem;
+                cur = nxt;
+            }
+        }
+
+        let len = init.len();
+        let mut hw = vec![GUARD; len + 2];
+        let mut port = vec![GUARD; len + 2];
+        hw[1..1 + len].copy_from_slice(init);
+        port[1..1 + len].copy_from_slice(init);
+
+        let hw_r = unsafe { div_prim_asm(&mut hw[1..1 + len], d, v, s, r_init) };
+        let port_r = div_prim_asm_portable(&mut port[1..1 + len], d, v, s, r_init);
+        assert_eq!(
+            (&port, port_r),
+            (&hw, hw_r),
+            "div_prim_asm parity len={len} d={d:#x} s={s} r={r_init:#x}"
+        );
+        assert!(port_r < d, "remainder >= d");
+
+        // Independent check: q * d + port_r == (r_init * B^len + (init << s))
+        // i.e., compute (init << s) with top limb r_init and compare with q * d + port_r.
+        let mut shifted = init.to_vec();
+        let _ = shl_buf(&mut shifted, s as u8);
+        let mut recon = port[1..1 + len].to_vec();
+        let top = mul_add_prim(&mut recon, d, port_r);
+        assert_eq!(recon, shifted, "reconstructed low limbs mismatch");
+        assert_eq!(top, r_init, "reconstructed top limb mismatch");
+    };
+
+    // Targeted edge case: q1 wraps u64::MAX -> 0 -> u64::MAX (d = MAX, v = 1, r = MAX - 1, u0 = MAX).
+    check(&[u64::MAX], u64::MAX, 0, u64::MAX - 1);
+    // Targeted edge case: d = B/2 + k with 4k^2 just below d makes q1 underestimate by 1 so rem >= d fires.
+    let d_rare = (1u64 << 63) + 1_518_500_249;
+    check(&[u64::MAX], d_rare, 0, d_rare - 2);
+    // Also exercise rem > q0 path directly.
+    check(&[4], (1 << 63) + 1, 0, 1);
+
+    // Full shift sweep s = 0..=63 (including both s == 0 and s == 63!).
+    for s in 0..=63u32 {
+        let d_cases = [
+            1u64 << 63,
+            (1u64 << 63) | 1,
+            u64::MAX,
+            rng.r#gen::<u64>() | (1u64 << 63),
+        ];
+        for &d in &d_cases {
+            for len in [1usize, 2, 3, 4, 8, 17] {
+                let bufs = [
+                    vec![0u64; len],
+                    vec![u64::MAX; len],
+                    rand_vec(len, s as u64 * 131 + len as u64),
+                ];
+                for buf in &bufs {
+                    check(buf, d, s, 0);
+                    check(buf, d, s, d - 1);
+                    let r_shift = (buf[len - 1] >> 1) >> (63 - s);
+                    if r_shift < d {
+                        check(buf, d, s, r_shift);
+                    }
+                }
+            }
+        }
+    }
+
+    // Randomized lengths including larger buffers.
+    for &len in &[1usize, 2, 5, 16, 32, 65] {
+        for i in 0..40u64 {
+            let s = rng.gen_range(0..64u32);
+            let d = rng.r#gen::<u64>() | (1u64 << 63);
+            let r = rng.gen_range(0..d);
+            let buf = rand_vec(len, i * 997 + len as u64);
+            check(&buf, d, s, r);
+        }
+    }
+
+    // End-to-end `div_prim` caller coverage for buf.len() = 0..=4 across every leading-zero count.
+    for s in 0..=63u32 {
+        let prim = 1u64 << (63 - s);
+        for len in 0..=4usize {
+            let orig = if len == 0 {
+                vec![]
+            } else {
+                rand_vec(len, s as u64 * 73 + len as u64 + 1)
+            };
+            let mut q = orig.clone();
+            let rem = div_prim(&mut q, prim);
+            assert!(rem < prim);
+            if len > 0 {
+                let mut recon = q.clone();
+                let top = mul_add_prim(&mut recon, prim, rem);
+                assert_eq!(top, 0);
+                assert_eq!(recon, orig);
+            }
+        }
+    }
+
+    assert!(hit_q_wrap > 0, "did not exercise q1 u64::MAX -> 0 wrap");
+    assert!(hit_rem_gt_q0 > 0, "did not exercise rem > q0 branch");
+    assert!(hit_rem_ge_d > 0, "did not exercise rare rem >= d branch");
+    assert!(hit_q_max > 0, "did not exercise q == u64::MAX");
+    assert!(hit_q_zero > 0, "did not exercise q == 0");
+}
+
+#[test]
+fn test_div_prim2_asm_portable_parity() {
+    use crate::utils::div::{div_prim2, div_prim2_asm, div_prim2_asm_portable, reciprocal_3_2};
+    use crate::utils::mul::mul_prim2;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    const GUARD: u64 = 0xCAFE_BABE_1234_5678;
+    let mut rng = StdRng::seed_from_u64(0xd172_a5a2);
+
+    let mut hit_lt_q0 = 0usize;
+    let mut hit_ge_q0 = 0usize;
+    let mut hit_r1_lt_d1 = 0usize;
+    let mut hit_r1_eq_d1_lt = 0usize;
+    let mut hit_r1_eq_d1_eq = 0usize;
+    let mut hit_r1_eq_d1_gt = 0usize;
+    let mut hit_r1_gt_d1 = 0usize;
+    let mut hit_q_max = 0usize;
+    let mut hit_q_zero = 0usize;
+
+    let mut check = |init: &[u64], d1: u64, d0: u64, s: u32, r1: u64, r0: u64| {
+        assert!(!init.is_empty() && d1 >> 63 == 1 && s < 64 && (r1, r0) < (d1, d0));
+        let v = reciprocal_3_2(d1, d0);
+        let len = init.len();
+
+        // Observe every Algorithm 5 branch across every step of the buffer.
+        {
+            let ns = 63 - s;
+            let d = ((d1 as u128) << 64) | d0 as u128;
+            let (mut cr1, mut cr0) = (r1, r0);
+            let mut cur = init[len - 1];
+            for i in (0..len).rev() {
+                let nxt = if i > 0 { init[i - 1] } else { 0 };
+                let u0 = (cur << s) | ((nxt >> 1) >> ns);
+                let qq0 =
+                    (v as u128 * cr1 as u128).wrapping_add(((cr1 as u128) << 64) | cr0 as u128);
+                let mut q = (qq0 >> 64) as u64;
+                let q0 = qq0 as u64;
+                let u10 = ((cr0 as u128) << 64) | u0 as u128;
+                let mut rem = u10.wrapping_sub(((q as u128) + 1).wrapping_mul(d));
+                if ((rem >> 64) as u64) < q0 {
+                    hit_lt_q0 += 1;
+                    q = q.wrapping_add(1);
+                } else {
+                    hit_ge_q0 += 1;
+                    rem = rem.wrapping_add(d);
+                }
+                let (pre_r1, pre_r0) = ((rem >> 64) as u64, rem as u64);
+                match pre_r1.cmp(&d1) {
+                    core::cmp::Ordering::Less => hit_r1_lt_d1 += 1,
+                    core::cmp::Ordering::Greater => hit_r1_gt_d1 += 1,
+                    core::cmp::Ordering::Equal => match pre_r0.cmp(&d0) {
+                        core::cmp::Ordering::Less => hit_r1_eq_d1_lt += 1,
+                        core::cmp::Ordering::Equal => hit_r1_eq_d1_eq += 1,
+                        core::cmp::Ordering::Greater => hit_r1_eq_d1_gt += 1,
+                    },
+                }
+                if rem >= d {
+                    rem -= d;
+                    q = q.wrapping_add(1);
+                }
+                if q == u64::MAX {
+                    hit_q_max += 1;
+                }
+                if q == 0 {
+                    hit_q_zero += 1;
+                }
+                cr1 = (rem >> 64) as u64;
+                cr0 = rem as u64;
+                cur = nxt;
+            }
+        }
+
+        let mut hw = vec![GUARD; len + 2];
+        let mut port = vec![GUARD; len + 2];
+        hw[1..1 + len].copy_from_slice(init);
+        port[1..1 + len].copy_from_slice(init);
+
+        let hw_r = unsafe { div_prim2_asm(&mut hw[1..1 + len], d1, d0, v, s, r1, r0) };
+        let port_r = div_prim2_asm_portable(&mut port[1..1 + len], d1, d0, v, s, r1, r0);
+        assert_eq!(
+            (&port, port_r),
+            (&hw, hw_r),
+            "div_prim2_asm parity len={len} d=({d1:#x},{d0:#x}) s={s} r=({r1:#x},{r0:#x})"
+        );
+        let d = ((d1 as u128) << 64) | d0 as u128;
+        assert!(port_r < d, "remainder >= d");
+
+        // Independent exact check: q * d + port_r == (r1 B^(len+1) + r0 B^len + (init << s)).
+        let mut shifted = init.to_vec();
+        let _ = shl_buf(&mut shifted, s as u8);
+        let mut recon = port[1..1 + len].to_vec();
+        let top = mul_prim2(&mut recon, d);
+        let rem_limbs = [port_r as u64, (port_r >> 64) as u64];
+        let mut full = recon;
+        full.push(top as u64);
+        full.push((top >> 64) as u64);
+        assert!(!add_buf(&mut full, &rem_limbs), "unexpected overflow");
+        assert_eq!(&full[..len], shifted.as_slice(), "low limbs mismatch");
+        assert_eq!(full[len], r0, "r0 mismatch");
+        assert_eq!(full[len + 1], r1, "r1 mismatch");
+    };
+
+    // Targeted witnesses exercising every r1 vs d1 sub-branch inside div_prim2_asm:
+    //   r1 == d1 && r0 < d0 (no adjust), r1 == d1 && r0 == d0 (adjust),
+    //   r1 == d1 && r0 > d0 (adjust), and r1 > d1 (adjust).
+    let (wd1, wd0) = (1u64 << 63, (1u64 << 62) + 1);
+    let (wr1, wr0, wu0) = ((1u64 << 63) - 2, 3u64 << 62, (1u64 << 62) - 3);
+    check(&[wu0 - 1], wd1, wd0, 0, wr1, wr0);
+    check(&[wu0], wd1, wd0, 0, wr1, wr0);
+    check(&[wu0 + 5], wd1, wd0, 0, wr1, wr0);
+    check(&[u64::MAX], wd1, wd0, 0, (1 << 63) - 2, u64::MAX);
+    // Max-quotient boundary cases.
+    check(
+        &[u64::MAX, u64::MAX],
+        1 << 63,
+        0,
+        0,
+        (1 << 63) - 1,
+        u64::MAX,
+    );
+    check(
+        &[u64::MAX, u64::MAX],
+        u64::MAX,
+        u64::MAX,
+        0,
+        u64::MAX,
+        u64::MAX - 1,
+    );
+
+    // Full shift sweep s = 0..=63 (including s == 0 and s == 63).
+    for s in 0..=63u32 {
+        let d_cases = [
+            (1u64 << 63, 0u64),
+            (1u64 << 63, (1u64 << 62) + 1),
+            (u64::MAX, u64::MAX),
+            (rng.r#gen::<u64>() | (1u64 << 63), rng.r#gen::<u64>()),
+        ];
+        for &(d1, d0) in &d_cases {
+            for len in [1usize, 2, 3, 4, 9] {
+                let bufs = [
+                    vec![0u64; len],
+                    vec![u64::MAX; len],
+                    rand_vec(len, s as u64 * 257 + len as u64),
+                ];
+                for buf in &bufs {
+                    check(buf, d1, d0, s, 0, 0);
+                    let (rmax1, rmax0) = if d0 > 0 {
+                        (d1, d0 - 1)
+                    } else {
+                        (d1 - 1, u64::MAX)
+                    };
+                    check(buf, d1, d0, s, rmax1, rmax0);
+                }
+            }
+        }
+    }
+
+    // Randomized buffers including longer slices.
+    for &len in &[1usize, 2, 5, 16, 32, 65] {
+        for i in 0..40u64 {
+            let s = rng.gen_range(0..64u32);
+            let d1 = rng.r#gen::<u64>() | (1u64 << 63);
+            let d0 = rng.r#gen::<u64>();
+            let d = ((d1 as u128) << 64) | d0 as u128;
+            let r = rng.gen_range(0..d);
+            let buf = rand_vec(len, i * 1009 + len as u64);
+            check(&buf, d1, d0, s, (r >> 64) as u64, r as u64);
+        }
+    }
+
+    // End-to-end `div_prim2` caller coverage for buf.len() = 0..=4 across every shift s = 0..=63.
+    for s in 0..=63u32 {
+        let prim = (1u128 << (127 - s)) | (rng.r#gen::<u64>() as u128);
+        assert!(prim > u64::MAX as u128 && prim.leading_zeros() == s);
+        for len in 0..=4usize {
+            let orig = if len == 0 {
+                vec![]
+            } else {
+                rand_vec(len, s as u64 * 193 + len as u64 + 1)
+            };
+            let mut q = orig.clone();
+            let rem = div_prim2(&mut q, prim);
+            assert!(rem < prim);
+            if len >= 2 {
+                assert_eq!(q[len - 1], 0, "div_prim2 must zero top limb");
+                let mut recon = q[..len - 1].to_vec();
+                let top = mul_prim2(&mut recon, prim);
+                recon.push(top as u64);
+                recon.push((top >> 64) as u64);
+                assert!(!add_buf(&mut recon, &[rem as u64, (rem >> 64) as u64]));
+                assert_eq!(&recon[..len], orig.as_slice());
+                assert_eq!(recon[len], 0);
+            } else if len == 1 {
+                assert_eq!(q[0], 0);
+                assert_eq!(rem, orig[0] as u128);
+            }
+        }
+    }
+
+    assert!(hit_lt_q0 > 0, "did not exercise hi(rem) < q0 branch");
+    assert!(hit_ge_q0 > 0, "did not exercise hi(rem) >= q0 branch");
+    assert!(hit_r1_lt_d1 > 0, "did not exercise r1 < d1 branch");
+    assert!(
+        hit_r1_eq_d1_lt > 0,
+        "did not exercise r1 == d1 && r0 < d0 branch"
+    );
+    assert!(
+        hit_r1_eq_d1_eq > 0,
+        "did not exercise r1 == d1 && r0 == d0 branch"
+    );
+    assert!(
+        hit_r1_eq_d1_gt > 0,
+        "did not exercise r1 == d1 && r0 > d0 branch"
+    );
+    assert!(hit_r1_gt_d1 > 0, "did not exercise r1 > d1 branch");
+    assert!(hit_q_max > 0, "did not exercise q == u64::MAX");
+    assert!(hit_q_zero > 0, "did not exercise q == 0");
 }
