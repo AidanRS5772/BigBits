@@ -97,9 +97,15 @@ fn net_now(j: usize) -> &'static [f32] {
 #[cfg(feature = "tune")]
 #[inline(always)]
 pub fn net_cell(j: usize) -> &'static [f32] {
+    *net_cell_ref(j)
+}
+
+#[cfg(feature = "tune")]
+#[inline(always)]
+fn net_cell_ref(j: usize) -> &'static &'static [f32] {
     // SAFETY: every pointer stored in NET_CELLS points at a `&'static [f32]` that is never freed
     // (NET_INIT's entries, or a leaked one from `prepare`).
-    unsafe { *NET_CELLS[j].load(core::sync::atomic::Ordering::Acquire) }
+    unsafe { &*NET_CELLS[j].load(core::sync::atomic::Ordering::Acquire) }
 }
 
 #[cfg(all(feature = "std", not(feature = "tune")))]
@@ -198,38 +204,109 @@ pub fn apply(spec: &str) -> Result<(), KnobError> {
     Ok(())
 }
 
-/// Every live value, to put back with `restore`: scalar cells, and table and network pointers (as
-/// addresses).
+/// Every live value, to put back with `restore`: scalar cells, and table and network slices.
+/// Compares by value (slice contents, not pointer addresses) so reinstalling equal tables or
+/// networks compares equal.
 #[cfg(feature = "tune")]
-#[derive(Clone, Debug, PartialEq)]
-pub struct Snapshot(Vec<u64>, Vec<usize>, Vec<usize>);
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    scalars: Vec<u64>,
+    tables: Vec<&'static table::Table2>,
+    nets: Vec<&'static &'static [f32]>,
+}
+
+#[cfg(feature = "tune")]
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        if self.scalars.len() != other.scalars.len()
+            || self.tables.len() != other.tables.len()
+            || self.nets.len() != other.nets.len()
+        {
+            return false;
+        }
+        for i in 0..self.scalars.len() {
+            if TABLE_OF[i] == usize::MAX
+                && NET_OF[i] == usize::MAX
+                && self.scalars[i] != other.scalars[i]
+            {
+                return false;
+            }
+        }
+        if self.tables != other.tables {
+            return false;
+        }
+        self.nets.iter().zip(&other.nets).all(|(a, b)| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        })
+    }
+}
+
+#[cfg(feature = "tune")]
+impl Eq for Snapshot {}
 
 #[cfg(feature = "tune")]
 pub fn snapshot() -> Snapshot {
-    let tables = TABLE_CELLS.iter().map(|c| c.load(core::sync::atomic::Ordering::Acquire) as usize).collect();
-    let nets = NET_CELLS.iter().map(|c| c.load(core::sync::atomic::Ordering::Acquire) as usize).collect();
-    Snapshot((0..NKNOBS).map(cell_bits).collect(), tables, nets)
+    let scalars = (0..NKNOBS)
+        .map(|i| {
+            if TABLE_OF[i] == usize::MAX && NET_OF[i] == usize::MAX {
+                cell_bits(i)
+            } else {
+                0
+            }
+        })
+        .collect();
+    let tables = (0..NTABLES).map(table_cell).collect();
+    let nets = (0..NNETS).map(net_cell_ref).collect();
+    Snapshot {
+        scalars,
+        tables,
+        nets,
+    }
 }
 
 #[cfg(feature = "tune")]
 pub fn restore(s: &Snapshot) {
-    for (c, &b) in CELLS.iter().zip(&s.0) {
-        c.store(b, core::sync::atomic::Ordering::Relaxed);
+    for (i, (c, &b)) in CELLS.iter().zip(&s.scalars).enumerate() {
+        if TABLE_OF[i] == usize::MAX && NET_OF[i] == usize::MAX {
+            c.store(b, core::sync::atomic::Ordering::Relaxed);
+        }
     }
-    for (c, &p) in TABLE_CELLS.iter().zip(&s.1) {
-        c.store(p as *mut table::Table2, core::sync::atomic::Ordering::Release);
+    for (c, &p) in TABLE_CELLS.iter().zip(&s.tables) {
+        c.store(
+            p as *const table::Table2 as *mut table::Table2,
+            core::sync::atomic::Ordering::Release,
+        );
     }
-    for (c, &p) in NET_CELLS.iter().zip(&s.2) {
-        c.store(p as *mut &'static [f32], core::sync::atomic::Ordering::Release);
+    for (c, &p) in NET_CELLS.iter().zip(&s.nets) {
+        c.store(
+            p as *const &'static [f32] as *mut &'static [f32],
+            core::sync::atomic::Ordering::Release,
+        );
     }
 }
 
 /// Puts every live value back to its resolved value.
 #[cfg(feature = "tune")]
 pub fn reset() {
-    let tables = (0..NTABLES).map(|j| &TABLE_INIT[j] as *const table::Table2 as usize).collect();
-    let nets = (0..NNETS).map(|j| &NET_INIT[j] as *const &[f32] as usize).collect();
-    restore(&Snapshot(RESOLVED_BITS.to_vec(), tables, nets));
+    let scalars = (0..NKNOBS)
+        .map(|i| {
+            if TABLE_OF[i] == usize::MAX && NET_OF[i] == usize::MAX {
+                RESOLVED_BITS[i]
+            } else {
+                0
+            }
+        })
+        .collect();
+    let tables = (0..NTABLES).map(|j| &TABLE_INIT[j]).collect();
+    let nets = (0..NNETS).map(|j| &NET_INIT[j]).collect();
+    restore(&Snapshot {
+        scalars,
+        tables,
+        nets,
+    });
 }
 
 /// The tuner's entry point (`cargo tune`): docs/tuning_system.md, "The command line".
@@ -238,26 +315,31 @@ pub fn cli() {
     tuner::cli()
 }
 
-/// A knob value ready to install with one store. `prepare` looks its path up (and leaks a copy
-/// of a table) on every call, so code that switches between values many times prepares each once.
 #[cfg(feature = "tune")]
 #[derive(Clone, Copy)]
-pub enum Handle {
+enum HandleInner {
     Scalar(usize, u64),
     Table(usize, &'static table::Table2),
     Net(usize, &'static &'static [f32]),
 }
+
+/// A knob value ready to install with one store. `prepare` looks its path up (and leaks a copy
+/// of a table) on every call, so code that switches between values many times prepares each once.
+/// Opaque: can only be constructed by [`prepare`], which validates the knob path and value.
+#[cfg(feature = "tune")]
+#[derive(Clone, Copy)]
+pub struct Handle(HandleInner);
 
 /// Checks `v` as the value of the knob at `path` and prepares it for `install`.
 #[cfg(feature = "tune")]
 pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
     let (i, k) = index(path).zip(knob(path)).ok_or_else(|| KnobError::Unknown(path.into()))?;
     resolve::check_value(k, v).map_err(|msg| KnobError::Invalid { path: path.into(), msg })?;
-    Ok(match v {
+    Ok(Handle(match v {
         Value::Table(t) => {
             let two = matches!(k.ty, schema_types::Ty::Table { inputs: 2, .. });
             let rows = if two { resolve::row_index(t) } else { Vec::new() };
-            Handle::Table(
+            HandleInner::Table(
                 TABLE_OF[i],
                 Box::leak(Box::new(table::Table2 {
                     t: Box::leak(t.clone().into_boxed_slice()),
@@ -265,23 +347,26 @@ pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
                 })),
             )
         }
-        Value::Net(w) => Handle::Net(NET_OF[i], Box::leak(Box::new(&*Box::leak(w.clone().into_boxed_slice())))),
+        Value::Net(w) => HandleInner::Net(
+            NET_OF[i],
+            Box::leak(Box::new(&*Box::leak(w.clone().into_boxed_slice()))),
+        ),
         v => {
             let bits = v
                 .bits()
                 .ok_or_else(|| KnobError::Invalid { path: path.into(), msg: "step functions arrive later".into() })?;
-            Handle::Scalar(i, bits)
+            HandleInner::Scalar(i, bits)
         }
-    })
+    }))
 }
 
 /// Makes a prepared value the live one: one store.
 #[cfg(feature = "tune")]
 #[inline]
 pub fn install(h: Handle) {
-    match h {
-        Handle::Scalar(i, bits) => CELLS[i].store(bits, core::sync::atomic::Ordering::Relaxed),
-        Handle::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, core::sync::atomic::Ordering::Release),
-        Handle::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, core::sync::atomic::Ordering::Release),
+    match h.0 {
+        HandleInner::Scalar(i, bits) => CELLS[i].store(bits, core::sync::atomic::Ordering::Relaxed),
+        HandleInner::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, core::sync::atomic::Ordering::Release),
+        HandleInner::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, core::sync::atomic::Ordering::Release),
     }
 }

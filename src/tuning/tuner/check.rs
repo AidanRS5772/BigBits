@@ -56,7 +56,8 @@ pub fn in_gate(schema: &[Section], tuned: &str, item_section: &str) -> bool {
 }
 
 /// Whether an item's outputs are the same under any valid knob values: full products, squares,
-/// residues and divisions. The rest are specified to within their error, which the algorithm moves.
+/// residues, divisions and exact square roots. The rest are specified to within their error, which
+/// the algorithm moves.
 pub fn exact(name: &str) -> bool {
     [
         "batch_mul_dyn",
@@ -70,6 +71,10 @@ pub fn exact(name: &str) -> bool {
         "div_rem_dyn",
         "div_static",
         "div_rem_static",
+        "sqrt_dyn",
+        "sqrt_static",
+        "sqrt_only_dyn",
+        "sqrt_only_static",
         "ntt_entry_dyn",
         "ntt_entry_static",
         "ntt_sqr_entry_dyn",

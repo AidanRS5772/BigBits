@@ -112,9 +112,21 @@ fn main() {
         .map(PathBuf::from)
     {
         let name = path.display().to_string();
+        // Watch the configured tuning path (and its parent directory when absent) before reading
+        // so Cargo re-runs build.rs as soon as a newly tuned file is created or updated.
+        println!("cargo:rerun-if-changed={name}");
+        if !path.exists() {
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor.filter(|d| !d.as_os_str().is_empty()) {
+                if dir.exists() {
+                    println!("cargo:rerun-if-changed={}", dir.display());
+                    break;
+                }
+                ancestor = dir.parent();
+            }
+        }
         match fs::read_to_string(&path) {
             Ok(text) => {
-                println!("cargo:rerun-if-changed={name}");
                 let file = file::parse(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
                 match resolve::layer_target_ok(&file, &target) {
                     Ok(()) => {
@@ -126,7 +138,7 @@ fn main() {
                     Err(why) => println!("cargo:warning={name}: {why}; the file is ignored"),
                 }
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // No file yet. Inside presets/ (this checkout's local.toml) or a default project
                 // file (`bigbits-tuning.toml` written by `cargo bigbits init`), a machine that has
                 // not tuned yet falls back to the preset or defaults silently. Any other missing
@@ -138,6 +150,9 @@ fn main() {
                 if !in_presets && !is_default_name {
                     println!("cargo:warning=BIGBITS_TUNING names {name}, which doesn't exist; the preset or the defaults apply");
                 }
+            }
+            Err(e) => {
+                panic!("failed to read BIGBITS_TUNING file {name}: {e}");
             }
         }
     }

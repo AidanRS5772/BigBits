@@ -288,20 +288,29 @@ fn div_items(r: &mut Rng, v: &mut Vec<Item>) {
 
 fn sqrt_items(r: &mut Rng, v: &mut Vec<Item>) {
     type F = fn(&mut [u64], &mut [u64]);
-    let modes: [(&str, F, F); 3] = [
-        ("sqrt", sqrt_dyn, sqrt_static::<4096>),
-        ("sqrt_only", sqrt_only_dyn, sqrt_only_static::<4096>),
-        ("sqrt_approx", sqrt_approx_dyn, sqrt_approx_static::<4096>),
+    let modes: [(&str, bool, F, F); 3] = [
+        ("sqrt", true, sqrt_dyn, sqrt_static::<4096>),
+        ("sqrt_only", false, sqrt_only_dyn, sqrt_only_static::<4096>),
+        (
+            "sqrt_approx",
+            false,
+            sqrt_approx_dyn,
+            sqrt_approx_static::<4096>,
+        ),
     ];
     for xl in [16, 22, 32, 200, 700, 2000, 4000] {
-        for (name, dynf, statf) in modes {
+        for (name, has_rem, dynf, statf) in modes {
             let x0 = r.vec(xl);
             let (mut x, mut s) = (x0.clone(), vec![0; xl.div_ceil(2)]);
             v.push(item("sqrt", format!("{name}_dyn {xl}"), move |hs| {
                 x.copy_from_slice(&x0);
                 dynf(&mut x, &mut s);
                 if hs {
-                    h(&[&x, &s])
+                    if has_rem {
+                        h(&[&x, &s])
+                    } else {
+                        h(&[&s])
+                    }
                 } else {
                     black_box(s[0])
                 }
@@ -315,7 +324,11 @@ fn sqrt_items(r: &mut Rng, v: &mut Vec<Item>) {
                     y.copy_from_slice(&x1);
                     statf(&mut y, &mut t);
                     if hs {
-                        h(&[&y, &t])
+                        if has_rem {
+                            h(&[&y, &t])
+                        } else {
+                            h(&[&t])
+                        }
                     } else {
                         black_box(t[0])
                     }

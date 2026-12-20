@@ -42,7 +42,7 @@ pub(crate) fn decide_probe<C: Series + 'static>(
     let (net, len_net, threads) = (
         crate::tuning::k::series::pick_net(),
         crate::tuning::k::rect_len::net(),
-        rayon::current_num_threads(),
+        crate::utils::pool_width(),
     );
     Probe::new("decide", move || {
         let shape = <C::Dyn as SeriesNode>::shape(black_box(&node), a, b, len, zeros);

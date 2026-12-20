@@ -74,7 +74,7 @@ impl Visit for Look {
             b - a,
             shape.rect_rung_at(
                 crate::tuning::k::rect_len::net(),
-                rayon::current_num_threads(),
+                crate::utils::pool_width(),
             ),
         );
     }
