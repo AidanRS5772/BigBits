@@ -1,25 +1,13 @@
-#[cfg(feature = "std")]
-use core::cell::Cell;
-#[cfg(feature = "std")]
-use core::mem;
 use core::mem::MaybeUninit;
 #[cfg(feature = "std")]
-use core::sync::atomic::{AtomicU8, Ordering};
-#[cfg(feature = "std")]
-use std::sync::{Condvar, Mutex, PoisonError, RwLock};
-
-#[cfg(feature = "std")]
-use crate::tuning::k;
-#[cfg(feature = "std")]
-use crate::utils::div::div_dyn;
-#[cfg(feature = "std")]
-use crate::utils::mul::mul_dyn;
-#[cfg(feature = "std")]
-use crate::utils::series::{
-    bin_split_extend, ratio_to_fraction_dyn, DynHyperCtx, DynNodeBBP, DynNodeHyper, Node,
+use core::{
+    cell::Cell,
+    mem,
+    sync::atomic::{AtomicU8, Ordering},
 };
 #[cfg(feature = "std")]
-use crate::utils::sqrt::sqrt_approx_dyn;
+use std::sync::{Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
 use crate::utils::{
     assume_init_ref, init_copy, init_zero,
     mul::{hi_mul_static, mul_prim},
@@ -32,7 +20,20 @@ use crate::utils::{
     CapacityError, StaticScratch,
 };
 #[cfg(feature = "std")]
-use crate::utils::{join2, section, DynScratch};
+use crate::{
+    tuning::k,
+    utils::{
+        div::div_dyn,
+        join2,
+        mul::mul_dyn,
+        section,
+        series::{
+            bin_split_extend, ratio_to_fraction_dyn, DynHyperCtx, DynNodeBBP, DynNodeHyper, Node,
+        },
+        sqrt::sqrt_approx_dyn,
+        DynScratch,
+    },
+};
 
 // Whether a cache extension builds in parallel: new * (cached^2 + half^2) >= cutoff * half^2, in
 // output limbs (`consts.dyn_<ln2|pi>_par` and `_par_half`). Saturating, so every knob value is
@@ -174,6 +175,35 @@ impl<T> DynCache<T> {
 }
 
 #[cfg(feature = "std")]
+fn read_cache<T>(cache: &DynCache<T>) -> RwLockReadGuard<'_, DynCacheState<T>> {
+    cache.state.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(feature = "std")]
+fn write_cache<T>(cache: &DynCache<T>) -> RwLockWriteGuard<'_, DynCacheState<T>> {
+    cache.state.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+macro_rules! const_cache {
+    ($limbs:ident, $table:ident, $file:literal, $dyn_fn:ident, $cache_ty:ty, $init:expr, $build:path) => {
+        pub(crate) const $limbs: usize = include_bytes!($file).len() / 8;
+        static $table: [u64; $limbs] = {
+            const BIN: &[u8] = include_bytes!($file);
+            assert!(
+                BIN.len() % 8 == 0,
+                concat!($file, " must hold whole u64 limbs")
+            );
+            limbs(BIN)
+        };
+        #[cfg(feature = "std")]
+        pub fn $dyn_fn(out: &mut [u64]) {
+            static CACHE: DynCache<$cache_ty> = DynCache::new($init);
+            cached(&$table, &CACHE, out, $build);
+        }
+    };
+}
+
+#[cfg(feature = "std")]
 fn cached<T: CacheNodes>(
     table: &[u64],
     cache: &DynCache<T>,
@@ -196,12 +226,7 @@ fn cached<T: CacheNodes>(
                 let can_restore =
                     self.prev_range.is_some() && self.nodes.consistent_range() == self.prev_range;
                 if can_restore {
-                    let mut c = self
-                        .cache
-                        .state
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    c.nodes = mem::take(&mut self.nodes);
+                    write_cache(self.cache).nodes = mem::take(&mut self.nodes);
                 }
             }
             // Release the build slot only after `cache.state` is committed or restored so no
@@ -217,19 +242,10 @@ fn cached<T: CacheNodes>(
         }
     }
 
-    let get = |c: &DynCacheState<T>, out: &mut [u64]| {
-        let hit = out.len() < c.buf.len();
-        if hit {
-            out.copy_from_slice(&c.buf[c.buf.len() - out.len()..]);
-        }
-        hit
-    };
-    if from_table(table, out)
-        || get(
-            &cache.state.read().unwrap_or_else(PoisonError::into_inner),
-            out,
-        )
-    {
+    let get =
+        |c: &DynCacheState<T>, out: &mut [u64]| c.buf.get(1..).is_some_and(|b| from_table(b, out));
+    let read_hit = |out: &mut [u64]| get(&read_cache(cache), out);
+    if from_table(table, out) || read_hit(out) {
         return;
     }
 
@@ -252,12 +268,7 @@ fn cached<T: CacheNodes>(
                 if !matches!(yield_on_pool_tracked(), Some(rayon::Yield::Executed)) {
                     std::thread::yield_now();
                 }
-                if cache.owner_flag.load(Ordering::Acquire) == BUILD_IDLE
-                    && get(
-                        &cache.state.read().unwrap_or_else(PoisonError::into_inner),
-                        out,
-                    )
-                {
+                if cache.owner_flag.load(Ordering::Acquire) == BUILD_IDLE && read_hit(out) {
                     return;
                 }
                 continue;
@@ -270,7 +281,7 @@ fn cached<T: CacheNodes>(
             .unwrap_or_else(PoisonError::into_inner);
         if *owner == BUILD_IDLE {
             let prev_nodes = {
-                let mut c = cache.state.write().unwrap_or_else(PoisonError::into_inner);
+                let mut c = write_cache(cache);
                 if get(&c, out) {
                     return;
                 }
@@ -293,37 +304,28 @@ fn cached<T: CacheNodes>(
             };
         }
 
-        if on_pool {
-            if *owner == BUILD_ON_POOL && CACHED_YIELD_DEPTH.get() >= MAX_ON_POOL_YIELD_DEPTH {
-                let _owner = cache
-                    .built
-                    .wait_while(owner, |o| *o == BUILD_ON_POOL)
-                    .unwrap_or_else(PoisonError::into_inner);
-                drop(_owner);
-                if get(
-                    &cache.state.read().unwrap_or_else(PoisonError::into_inner),
-                    out,
-                ) {
-                    return;
-                }
-            } else {
-                drop(owner);
-                if !matches!(yield_on_pool_tracked(), Some(rayon::Yield::Executed)) {
-                    std::thread::yield_now();
-                }
+        if on_pool
+            && !(*owner == BUILD_ON_POOL && CACHED_YIELD_DEPTH.get() >= MAX_ON_POOL_YIELD_DEPTH)
+        {
+            drop(owner);
+            if !matches!(yield_on_pool_tracked(), Some(rayon::Yield::Executed)) {
+                std::thread::yield_now();
             }
+            continue;
+        }
+        let pred = if on_pool {
+            |o: &mut u8| *o == BUILD_ON_POOL
         } else {
-            let _owner = cache
+            |o: &mut u8| *o != BUILD_IDLE
+        };
+        drop(
+            cache
                 .built
-                .wait_while(owner, |o| *o != BUILD_IDLE)
-                .unwrap_or_else(PoisonError::into_inner);
-            drop(_owner);
-            if get(
-                &cache.state.read().unwrap_or_else(PoisonError::into_inner),
-                out,
-            ) {
-                return;
-            }
+                .wait_while(owner, pred)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if read_hit(out) {
+            return;
         }
     };
 
@@ -338,7 +340,7 @@ fn cached<T: CacheNodes>(
     let nodes = mem::take(&mut guard.nodes);
     let buf = mem::take(&mut guard.buf);
     {
-        let mut c = cache.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut c = write_cache(cache);
         if buf.len() > c.buf.len() {
             if nodes.is_consistent() {
                 c.nodes = nodes;
@@ -373,8 +375,26 @@ impl<const A: u64, const B: u64> BBPSeries for Ln2S<A, B> {
     }
 }
 
-// Each series' weight 2^-k / d, as (d, k).
-const LN2_W: [(u64, i64); 4] = [(3, -1), (3, 3), (9, 3), (3, 7)];
+// Each series' weight 2^-k / d, as (d, k), bound to its `Ln2S` type so the four
+// shares cannot drift out of sync across dynamic and static paths.
+trait Ln2Weight: BBPSeries {
+    const WEIGHT: (u64, i64);
+}
+
+macro_rules! ln2_weights {
+    ($(($a:literal, $b:literal) => ($d:literal, $k:expr)),+ $(,)?) => {
+        $(impl Ln2Weight for Ln2S<$a, $b> {
+            const WEIGHT: (u64, i64) = ($d, $k);
+        })+
+    };
+}
+
+ln2_weights!(
+    (6, 1) => (3, -1),
+    (6, 5) => (3, 3),
+    (2, 1) => (9, 3),
+    (1, 1) => (3, 7),
+);
 
 // The four series' terms [0, n) for len limbs: the most any of their tail bounds needs to
 // reach a limb past len, which covers the shares' weights (at most 2^7 / 3 on a node's S).
@@ -420,10 +440,9 @@ pub(crate) type Ln2Nodes = (
 // node and finalizing in its own task.
 #[cfg(feature = "std")]
 pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
-    fn share<'a, S: BBPSeries>(
+    fn share<'a, S: Ln2Weight>(
         node: &mut Option<DynNodeBBP<S>>,
         n: u64,
-        w: (u64, i64),
         t: &'a mut [MaybeUninit<u64>],
     ) -> &'a mut [u64] {
         let s = match node {
@@ -435,7 +454,7 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
         let mut scratch = DynScratch::acquire_for(dq_len);
         let dq = scratch.get_uninit(dq_len);
         let t = init_zero(t);
-        ln2_share((&s.p, &s.q, sh), w, dq, t, ratio_to_fraction_dyn);
+        ln2_share((&s.p, &s.q, sh), S::WEIGHT, dq, t, ratio_to_fraction_dyn);
         t
     }
 
@@ -478,11 +497,10 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
     let [t1, t2, t3, t4] = scratch.get_splits_uninit([len; 4]);
     let guard = ConsistentGuard(nodes);
     let (s1, s2, s3, s4) = &mut *guard.0;
-    let [w1, w2, w3, w4] = LN2_W;
     let ((t1, t2), (t3, t4)) = join2(
         par,
-        || join2(par, || share(s1, n, w1, t1), || share(s2, n, w2, t2)),
-        || join2(par, || share(s3, n, w3, t3), || share(s4, n, w4, t4)),
+        || join2(par, || share(s1, n, t1), || share(s2, n, t2)),
+        || join2(par, || share(s3, n, t3), || share(s4, n, t4)),
     );
     buf.clear();
     buf.extend_from_slice(t1);
@@ -492,25 +510,24 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
     }
 }
 
-const LN2_BIN: &[u8] = include_bytes!("ln2.bin");
-pub(crate) const LN2_LIMBS: usize = LN2_BIN.len() / 8;
-const _: () = assert!(LN2_BIN.len() % 8 == 0, "ln2.bin must hold whole u64 limbs");
-static LN2_TABLE: [u64; LN2_LIMBS] = limbs(LN2_BIN);
-
-#[cfg(feature = "std")]
-pub fn ln2_dyn(out: &mut [u64]) {
-    static LN2: DynCache<Ln2Nodes> = DynCache::new((None, None, None, None));
-    cached(&LN2_TABLE, &LN2, out, ln2_build);
-}
+const_cache!(
+    LN2_LIMBS,
+    LN2_TABLE,
+    "ln2.bin",
+    ln2_dyn,
+    Ln2Nodes,
+    (None, None, None, None),
+    ln2_build
+);
 
 #[inline(never)]
-fn ln2_share_static<const N: usize, S: BBPSeries>(n: u64, w: (u64, i64), len: usize) -> [u64; N] {
+fn ln2_share_static<const N: usize, S: Ln2Weight>(n: u64, len: usize) -> [u64; N] {
     let s = bin_split::<StaticNodeBBP<N, S>>(&LN2_CTX, 0, n);
     let (mut dq, mut t) = (StaticScratch::<N>::new(), [0; N]);
     let dq = dq.get_uninit((len + 3).min(N));
     ln2_share(
         s.ratio(&LN2_CTX),
-        w,
+        S::WEIGHT,
         dq,
         &mut t[..len],
         ratio_to_fraction_static::<N>,
@@ -538,20 +555,20 @@ pub(crate) fn ln2_static_sum<const N: usize>(
     }
 
     let n = ln2_end(len);
-    let [w1, w2, w3, w4] = LN2_W;
     let mut buf = StaticScratch::<N>::new();
     let buf = init_copy(
         buf.get_uninit(len),
-        &ln2_share_static::<N, Ln2S<6, 1>>(n, w1, len)[..len],
+        &ln2_share_static::<N, Ln2S<6, 1>>(n, len)[..len],
     );
     // The remaining three shares in turn, each summed as it comes.
-    let mut add = |share: [u64; N]| {
-        let carry = add_buf(buf, &share[..len]);
+    for share in [
+        ln2_share_static::<N, Ln2S<6, 5>>,
+        ln2_share_static::<N, Ln2S<2, 1>>,
+        ln2_share_static::<N, Ln2S<1, 1>>,
+    ] {
+        let carry = add_buf(buf, &share(n, len)[..len]);
         debug_assert!(!carry, "ln(2) < 1");
-    };
-    add(ln2_share_static::<N, Ln2S<6, 5>>(n, w2, len));
-    add(ln2_share_static::<N, Ln2S<2, 1>>(n, w3, len));
-    add(ln2_share_static::<N, Ln2S<1, 1>>(n, w4, len));
+    }
     out.copy_from_slice(&buf[guard..]);
     Ok(())
 }
@@ -740,16 +757,15 @@ pub fn pi_build(node: &mut Option<DynNodeHyper<Pi>>, buf: &mut Vec<u64>, len: us
     pi_build_with(node, buf, len, sqrt_approx_dyn);
 }
 
-const PI_BIN: &[u8] = include_bytes!("pi.bin");
-pub(crate) const PI_LIMBS: usize = PI_BIN.len() / 8;
-const _: () = assert!(PI_BIN.len() % 8 == 0, "pi.bin must hold whole u64 limbs");
-static PI_TABLE: [u64; PI_LIMBS] = limbs(PI_BIN);
-
-#[cfg(feature = "std")]
-pub fn pi_dyn(out: &mut [u64]) {
-    static PI: DynCache<Option<DynNodeHyper<Pi>>> = DynCache::new(None);
-    cached(&PI_TABLE, &PI, out, pi_build);
-}
+const_cache!(
+    PI_LIMBS,
+    PI_TABLE,
+    "pi.bin",
+    pi_dyn,
+    Option<DynNodeHyper<Pi>>,
+    None,
+    pi_build
+);
 
 #[inline(never)]
 fn pi_ratio_static<const N: usize>(f: usize) -> [u64; N] {

@@ -2081,9 +2081,10 @@ impl<const ZERO_AT: u64, const SIGNED: bool> HyperSeries for HyperZeroRAt<ZERO_A
     }
 }
 
-struct WideHyperZeroRAt<const ZERO_AT: u64>;
-impl<const ZERO_AT: u64> WideHyperSeries for WideHyperZeroRAt<ZERO_AT> {
+struct WideHyperZeroRAt<const ZERO_AT: u64, const SIGNED: bool = false>;
+impl<const ZERO_AT: u64, const SIGNED: bool> WideHyperSeries for WideHyperZeroRAt<ZERO_AT, SIGNED> {
     no_tail!(0);
+    const SIGNED: bool = SIGNED;
     fn p(n: u128) -> u128 {
         (1u128 << 65) + 3 * n + 5
     }
@@ -2096,6 +2097,9 @@ impl<const ZERO_AT: u64> WideHyperSeries for WideHyperZeroRAt<ZERO_AT> {
         } else {
             (1u128 << 64) + n + 2
         }
+    }
+    fn neg(n: u128) -> bool {
+        SIGNED && n % 2 == 1
     }
 }
 
@@ -2224,7 +2228,7 @@ fn test_bug_series_03_hyper_zero_r_leaves_and_merges() {
                     assert_eq!(gneg, oneg);
                     assert_within_one_ulp(&got, &want, &format!("r(2)=0 signed b={b} last={last}"));
 
-                    // Wide Hyper with r(1) == 0.
+                    // Wide Hyper with r(1) == 0 (unsigned) and r(2) == 0 (signed, mid-leaf).
                     let (op, oq, oneg) = hyper_naive_oracle::<WideHyperZeroRAt<1>>(&x, shift, 0, b);
                     let want = exact_fraction(&op, &oq, (shift * b) as i64, 6);
                     let dn = bin_split_tree_at::<DynNodeHyper<WideHyperZeroRAt<1>>>(
@@ -2241,6 +2245,28 @@ fn test_bug_series_03_hyper_zero_r_leaves_and_merges() {
                     let gneg = sn.finalize(&sctx, 0, &mut got);
                     assert_eq!(gneg, oneg);
                     assert_within_one_ulp(&got, &want, &format!("wide r(1)=0 b={b} last={last}"));
+
+                    let (op, oq, oneg) =
+                        hyper_naive_oracle::<WideHyperZeroRAt<2, true>>(&x, shift, 0, b);
+                    let want = exact_fraction(&op, &oq, (shift * b) as i64, 6);
+                    let dn = bin_split_tree_at::<DynNodeHyper<WideHyperZeroRAt<2, true>>>(
+                        &dctx, 0, b, last, cut,
+                    );
+                    if b > 2 {
+                        assert!(dn.r.as_ref().map_or(true, |r| r.is_empty()));
+                    }
+                    assert_eq!(prod(&dn.p, &oq), prod(&op, &dn.q));
+                    let sn = bin_split_tree_at::<StaticNodeHyper<12, WideHyperZeroRAt<2, true>>>(
+                        &sctx, 0, b, last, cut,
+                    );
+                    let mut got = [0u64; 6];
+                    let gneg = sn.finalize(&sctx, 0, &mut got);
+                    assert_eq!(gneg, oneg);
+                    assert_within_one_ulp(
+                        &got,
+                        &want,
+                        &format!("wide signed r(2)=0 b={b} last={last}"),
+                    );
                 }
             }
         }

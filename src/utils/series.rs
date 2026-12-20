@@ -272,26 +272,73 @@ fn mul_shl_wide(buf: &mut [u64], len: &mut usize, e: &mut u64, u: u128, sh: u64)
     }
 }
 
-// add_term for a wide w and x 2^ex, one limb of w at a time. Callers make room first.
+// A term's own numerator, p(n) 2^d at the term's bit.
+const ONE: &[u64] = &[1];
+
+// p += w x 2^(ex - *e) for a two-limb w, rounding the bits below p's bit 0. Callers with a
+// growing *e pass the absolute exponent ex (Horner/rect have *e == 0, so ex == d) and make room
+// first. A term's own numerator (x = ONE) goes in as one two-limb vector, a general x one limb
+// of w at a time (re-reading *e between limbs in case the low limb shifts p).
 fn add_term_wide(
     p: &mut [u64],
-    len: &mut usize,
-    e: &mut u64,
-    pn: &mut bool,
-    (x, ex): (&[u64], u64),
+    (len, e, pn): (&mut usize, &mut u64, &mut bool),
+    (x, ex): (&[u64], i64),
     w: u128,
     neg: bool,
     signed: bool,
 ) {
-    let lo = (x, ex as i64 - *e as i64);
-    add_term(p, len, e, pn, lo, w as u64, neg, signed);
+    if x == ONE {
+        let limbs = [w as u64, (w >> 64) as u64];
+        let x = (&limbs[..buf_len(&limbs)], ex - *e as i64);
+        return add_term(p, len, e, pn, x, 1, neg, signed);
+    }
+    add_term(p, len, e, pn, (x, ex - *e as i64), w as u64, neg, signed);
     if w >> 64 != 0 {
-        let hi = (x, (ex + 64) as i64 - *e as i64);
-        add_term(p, len, e, pn, hi, (w >> 64) as u64, neg, signed);
+        add_term(
+            p,
+            len,
+            e,
+            pn,
+            (x, ex + 64 - *e as i64),
+            (w >> 64) as u64,
+            neg,
+            signed,
+        );
     }
 }
 
-fn bbp_leaf_terms<S: BBPSeries>(
+// Attempts to pack one narrow term into `(q_acc, r_acc, p_acc, sign)` (pass `1, 1` for
+// `r_acc, rn` when unused): `q_acc *= qn`, `r_acc *= rn`, and `p_acc = (p_acc * qn << shift) ± term`.
+// Returns `None` if any intermediate overflows u64.
+#[inline(always)]
+fn pack_step(
+    (q_acc, r_acc, p_acc, sign): (u64, u64, u64, bool),
+    (qn, rn, term, t_neg): (u64, u64, u128, bool),
+    shift: u64,
+    signed: bool,
+) -> Option<(u64, u64, u64, bool)> {
+    let (uq, vr, pq) = (
+        q_acc as u128 * qn as u128,
+        r_acc as u128 * rn as u128,
+        p_acc as u128 * qn as u128,
+    );
+    if (uq >> 64 | vr >> 64 | pq >> 64) != 0 || (pq as u64).leading_zeros() < shift as u32 {
+        return None;
+    }
+    let (pw, flip) = add_or_sub(
+        ((pq as u64) << shift) as u128,
+        term,
+        signed && t_neg != sign,
+    );
+    if pw >> 64 != 0 {
+        return None;
+    }
+    Some((uq as u64, vr as u64, pw as u64, sign ^ flip))
+}
+
+// Narrow (`!WIDE`) leaves pack multiple terms into u64 when shift < 64; wide (`WIDE`) leaves
+// take one term per step since wide coefficients seldom leave room to pack two.
+fn bbp_leaf_terms<S: WideBBPSeries, const WIDE: bool>(
     a: u64,
     b: u64,
     shift: u64,
@@ -302,39 +349,51 @@ fn bbp_leaf_terms<S: BBPSeries>(
     let (mut p_len, mut q_len, mut e, mut pn) = (0, 1, 0, false);
     let mut n = a;
     while n < b {
-        debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-        let mut vn = S::SIGNED && S::neg(n);
-        let (mut u, mut v, mut j) = (S::q(n), S::p(n), 1);
+        let ni = n as u128;
+        debug_assert!(S::SIGNED || !S::neg(ni), "negative terms need SIGNED");
+        let mut vn = S::SIGNED && S::neg(ni);
+        let (mut u, mut v, mut j) = (S::q(ni), S::p(ni), 1u64);
         n += 1;
-        while shift < 64 && n < b {
-            debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-            let w = S::q(n) as u128;
-            let (uw, vw) = (u as u128 * w, v as u128 * w);
-            if (uw >> 64 | vw >> 64) != 0 || (vw as u64).leading_zeros() < shift as u32 {
-                break;
+        if !WIDE {
+            let (mut u64, mut v64) = (u as u64, v as u64);
+            while shift < 64 && n < b {
+                let m = n as u128;
+                debug_assert!(S::SIGNED || !S::neg(m), "negative terms need SIGNED");
+                let term = u64 as u128 * (S::p(m) as u64) as u128;
+                let Some((nu, _, nv, sign)) = pack_step(
+                    (u64, 1, v64, vn),
+                    (S::q(m) as u64, 1, term, S::neg(m)),
+                    shift,
+                    S::SIGNED,
+                ) else {
+                    break;
+                };
+                (u64, v64, vn, j) = (nu, nv, sign, j + 1);
+                n += 1;
             }
-            let (vw, flip) = add_or_sub(
-                ((vw as u64) << shift) as u128,
-                u as u128 * S::p(n) as u128,
-                S::SIGNED && S::neg(n) != vn,
-            );
-            if vw >> 64 != 0 {
-                break;
-            }
-            (u, v, j) = (uw as u64, vw as u64, j + 1);
-            vn ^= flip;
-            n += 1;
+            (u, v) = (u64 as u128, v64 as u128);
         }
-        mul_shl(p, &mut p_len, &mut e, u, shift * j, 0);
-        let qv = (0, &q[..q_len], v);
-        add_pass(p, &mut p_len, &mut e, &mut pn, qv, vn, S::SIGNED);
-        let c = mul_prim(&mut q[..q_len], u);
-        push(q, &mut q_len, c);
+        if WIDE {
+            mul_shl_wide(p, &mut p_len, &mut e, u, shift);
+            add_term_wide(
+                p,
+                (&mut p_len, &mut e, &mut pn),
+                (&q[..q_len], 0),
+                v,
+                vn,
+                S::SIGNED,
+            );
+        } else {
+            mul_shl(p, &mut p_len, &mut e, u as u64, shift * j, 0);
+            let qv = (0, &q[..q_len], v as u64);
+            add_pass(p, &mut p_len, &mut e, &mut pn, qv, vn, S::SIGNED);
+        }
+        mul_acc(q, &mut q_len, u);
     }
     (buf_len(&p[..p_len]), q_len, e, pn)
 }
 
-fn engel_leaf_terms<S: EngelSeries>(
+fn engel_leaf_terms<S: WideEngelSeries, const WIDE: bool>(
     a: u64,
     b: u64,
     shift: u64,
@@ -346,55 +405,59 @@ fn engel_leaf_terms<S: EngelSeries>(
     let (mut p_len, mut q_len, mut e, mut pn) = (0, 1, 0, false);
     let mut n = a;
     while n < b {
-        debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-        let mut vn = S::SIGNED && S::neg(n);
-        let (mut u, mut v, mut j) = (S::q(n), S::p(n), 1);
+        let ni = n as u128;
+        debug_assert!(S::SIGNED || !S::neg(ni), "negative terms need SIGNED");
+        let mut vn = S::SIGNED && S::neg(ni);
+        let (mut u, mut v, mut j) = (S::q(ni), S::p(ni), 1u64);
         n += 1;
-        while shift < 64 && n < b {
-            debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-            let w = S::q(n) as u128;
-            let (uw, vw) = (u as u128 * w, v as u128 * w);
-            if (uw >> 64 | vw >> 64) != 0 || (vw as u64).leading_zeros() < shift as u32 {
-                break;
+        if !WIDE {
+            let (mut u64, mut v64) = (u as u64, v as u64);
+            while shift < 64 && n < b {
+                let m = n as u128;
+                debug_assert!(S::SIGNED || !S::neg(m), "negative terms need SIGNED");
+                let Some((nu, _, nv, sign)) = pack_step(
+                    (u64, 1, v64, vn),
+                    (S::q(m) as u64, 1, (S::p(m) as u64) as u128, S::neg(m)),
+                    shift,
+                    S::SIGNED,
+                ) else {
+                    break;
+                };
+                (u64, v64, vn, j) = (nu, nv, sign, j + 1);
+                n += 1;
             }
-            let (vw, flip) = add_or_sub(
-                ((vw as u64) << shift) as u128,
-                S::p(n) as u128,
-                S::SIGNED && S::neg(n) != vn,
-            );
-            if vw >> 64 != 0 {
-                break;
-            }
-            (u, v, j) = (uw as u64, vw as u64, j + 1);
-            vn ^= flip;
-            n += 1;
+            (u, v) = (u64 as u128, v64 as u128);
         }
-        let sh = shift * j;
         if p_len == 0 {
-            e = 0;
-            pn = S::SIGNED && vn;
+            (e, pn) = (0, vn);
         }
-        let opposite = S::SIGNED && vn != pn;
-        let fused = !opposite && (p_len == 0 || (sh < 64 && u.leading_zeros() as u64 >= sh));
-        // v lands at P's exponent, before the shift when fused and after it otherwise.
-        let add = if fused { shr(v, e) } else { 0 };
-        mul_shl(p, &mut p_len, &mut e, u, sh, add);
-        let v = shr(v, e);
-        if !fused && v != 0 {
-            let c = if opposite {
-                sub_mul_flip(p, &mut p_len, 0, &[v], 1, &mut pn)
-            } else {
-                add_prim(&mut p[..p_len], v) as u64
-            };
-            push_or_drop(p, &mut p_len, &mut e, c);
+        if WIDE {
+            mul_shl_wide(p, &mut p_len, &mut e, u, shift);
+            make_room(p, &mut p_len, &mut e, bit_len128(v));
+            add_term_wide(p, (&mut p_len, &mut e, &mut pn), (ONE, 0), v, vn, S::SIGNED);
+        } else {
+            let (u64, v64, sh) = (u as u64, v as u64, shift * j);
+            let opposite = S::SIGNED && vn != pn;
+            let fused = !opposite && (p_len == 0 || (sh < 64 && u64.leading_zeros() as u64 >= sh));
+            // v lands at P's exponent, before the shift when fused and after it otherwise.
+            let add = if fused { shr(v64, e) } else { 0 };
+            mul_shl(p, &mut p_len, &mut e, u64, sh, add);
+            let v64 = shr(v64, e);
+            if !fused && v64 != 0 {
+                let c = if opposite {
+                    sub_mul_flip(p, &mut p_len, 0, &[v64], 1, &mut pn)
+                } else {
+                    add_prim(&mut p[..p_len], v64) as u64
+                };
+                push_or_drop(p, &mut p_len, &mut e, c);
+            }
         }
-        let c = mul_prim(&mut q[..q_len], u);
-        push(q, &mut q_len, c);
+        mul_acc(q, &mut q_len, u);
     }
     (buf_len(&p[..p_len]), q_len, e, pn)
 }
 
-fn hyper_leaf_terms<S: HyperSeries>(
+fn hyper_leaf_terms<S: WideHyperSeries, const WIDE: bool>(
     a: u64,
     b: u64,
     shift: u64,
@@ -406,48 +469,60 @@ fn hyper_leaf_terms<S: HyperSeries>(
     let (mut p_len, mut q_len, mut r_len, mut e, mut pn) = (0, 1, 1, 0, false);
     let mut n = a;
     while n < b {
-        debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-        let mut wn = S::SIGNED && S::neg(n);
-        let (mut u, mut v, mut w, mut j) = (S::q(n), S::r(n), S::p(n), 1);
+        let ni = n as u128;
+        debug_assert!(S::SIGNED || !S::neg(ni), "negative terms need SIGNED");
+        let mut wn = S::SIGNED && S::neg(ni);
+        let (mut u, mut v, mut w, mut j) = (S::q(ni), S::r(ni), S::p(ni), 1u64);
         n += 1;
-        while shift < 64 && n < b {
-            debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-            let (x, y) = (S::q(n) as u128, S::r(n) as u128);
-            let (ux, vy, wx) = (u as u128 * x, v as u128 * y, w as u128 * x);
-            if (ux >> 64 | vy >> 64 | wx >> 64) != 0 || (wx as u64).leading_zeros() < shift as u32 {
-                break;
+        if !WIDE {
+            let (mut u64, mut v64, mut w64) = (u as u64, v as u64, w as u64);
+            while shift < 64 && n < b {
+                let m = n as u128;
+                debug_assert!(S::SIGNED || !S::neg(m), "negative terms need SIGNED");
+                let term = v64 as u128 * (S::p(m) as u64) as u128;
+                let Some((nu, nv, nw, sign)) = pack_step(
+                    (u64, v64, w64, wn),
+                    (S::q(m) as u64, S::r(m) as u64, term, S::neg(m)),
+                    shift,
+                    S::SIGNED,
+                ) else {
+                    break;
+                };
+                (u64, v64, w64, wn, j) = (nu, nv, nw, sign, j + 1);
+                n += 1;
             }
-            let (wx, flip) = add_or_sub(
-                ((wx as u64) << shift) as u128,
-                v as u128 * S::p(n) as u128,
-                S::SIGNED && S::neg(n) != wn,
-            );
-            if wx >> 64 != 0 {
-                break;
-            }
-            (u, v, w, j) = (ux as u64, vy as u64, wx as u64, j + 1);
-            wn ^= flip;
-            n += 1;
+            (u, v, w) = (u64 as u128, v64 as u128, w64 as u128);
         }
         if p_len == 0 {
             e = 0;
         }
-        mul_shl(p, &mut p_len, &mut e, u, shift * j, 0);
-        if r_len != 0 {
-            if e % 64 != 0 {
-                make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len(w));
-            }
-            let rs = (&r[..r_len], -(e as i64));
-            add_term(p, &mut p_len, &mut e, &mut pn, rs, w, wn, S::SIGNED);
-            if v == 0 {
-                r_len = 0;
-            } else {
-                let c = mul_prim(&mut r[..r_len], v);
-                push(r, &mut r_len, c);
-            }
+        if WIDE {
+            mul_shl_wide(p, &mut p_len, &mut e, u, shift);
+        } else {
+            mul_shl(p, &mut p_len, &mut e, u as u64, shift * j, 0);
         }
-        let c = mul_prim(&mut q[..q_len], u);
-        push(q, &mut q_len, c);
+        if r_len != 0 {
+            if WIDE {
+                make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len128(w));
+                add_term_wide(
+                    p,
+                    (&mut p_len, &mut e, &mut pn),
+                    (&r[..r_len], 0),
+                    w,
+                    wn,
+                    S::SIGNED,
+                );
+            } else {
+                if e % 64 != 0 {
+                    make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len(w as u64));
+                }
+                let rs = (&r[..r_len], -(e as i64));
+                add_term(p, &mut p_len, &mut e, &mut pn, rs, w as u64, wn, S::SIGNED);
+            }
+            // BUG-SERIES-03: v == 0 clears and trims r_len to 0 (handled inside mul_acc).
+            mul_acc(r, &mut r_len, v);
+        }
+        mul_acc(q, &mut q_len, u);
     }
     (buf_len(&p[..p_len]), q_len, r_len, e, pn)
 }
@@ -484,8 +559,15 @@ fn hyper_x_leaf_terms<'t, S: WideHyperSeries, const WIDE: bool>(
             (t_len, et) = t_mul(&t[..t_len], x, et, e, tmp);
             core::mem::swap(&mut t, &mut tmp);
             if t_len != 0 {
-                let ts = (&t[..t_len], et);
-                add_term_wide(p, &mut p_len, &mut e, &mut pn, ts, w, S::neg(n), S::SIGNED);
+                let ts = (&t[..t_len], et as i64);
+                add_term_wide(
+                    p,
+                    (&mut p_len, &mut e, &mut pn),
+                    ts,
+                    w,
+                    S::neg(n),
+                    S::SIGNED,
+                );
                 let r = S::r(n);
                 if r == 0 {
                     t_len = 0;
@@ -500,91 +582,10 @@ fn hyper_x_leaf_terms<'t, S: WideHyperSeries, const WIDE: bool>(
     let mut q_len = 1;
     q[0] = 1;
     for n in a as u128..b as u128 {
-        let c = mul_prim2(&mut q[..q_len], S::q(n));
-        push2(q, &mut q_len, c);
+        mul_acc(q, &mut q_len, S::q(n));
     }
     let t: &'t [u64] = t;
     (buf_len(&p[..p_len]), q_len, e, &t[..t_len], et, pn)
-}
-
-// The wide kernels take one term per step: wide values seldom leave room to pack two.
-fn bbp_leaf_terms_wide<S: WideBBPSeries>(
-    a: u64,
-    b: u64,
-    shift: u64,
-    p: &mut [u64],
-    q: &mut [u64],
-) -> (usize, usize, u64, bool) {
-    q[0] = 1;
-    let (mut p_len, mut q_len, mut e, mut pn) = (0, 1, 0, false);
-    for n in a as u128..b as u128 {
-        debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-        let (u, v) = (S::q(n), S::p(n));
-        mul_shl_wide(p, &mut p_len, &mut e, u, shift);
-        let qs = (&q[..q_len], 0);
-        add_term_wide(p, &mut p_len, &mut e, &mut pn, qs, v, S::neg(n), S::SIGNED);
-        let c = mul_prim2(&mut q[..q_len], u);
-        push2(q, &mut q_len, c);
-    }
-    (buf_len(&p[..p_len]), q_len, e, pn)
-}
-
-fn engel_leaf_terms_wide<S: WideEngelSeries>(
-    a: u64,
-    b: u64,
-    shift: u64,
-    p: &mut [u64],
-    q: &mut [u64],
-) -> (usize, usize, u64, bool) {
-    q[0] = 1;
-    let (mut p_len, mut q_len, mut e, mut pn) = (0, 1, 0, false);
-    for n in a as u128..b as u128 {
-        debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-        let (u, v, vn) = (S::q(n), S::p(n), S::SIGNED && S::neg(n));
-        if p_len == 0 {
-            (e, pn) = (0, vn);
-        }
-        mul_shl_wide(p, &mut p_len, &mut e, u, shift);
-        make_room(p, &mut p_len, &mut e, bit_len128(v));
-        add_term_wide(p, &mut p_len, &mut e, &mut pn, (&[1], 0), v, vn, S::SIGNED);
-        let c = mul_prim2(&mut q[..q_len], u);
-        push2(q, &mut q_len, c);
-    }
-    (buf_len(&p[..p_len]), q_len, e, pn)
-}
-
-fn hyper_leaf_terms_wide<S: WideHyperSeries>(
-    a: u64,
-    b: u64,
-    shift: u64,
-    p: &mut [u64],
-    q: &mut [u64],
-    r: &mut [u64],
-) -> (usize, usize, usize, u64, bool) {
-    (q[0], r[0]) = (1, 1);
-    let (mut p_len, mut q_len, mut r_len, mut e, mut pn) = (0, 1, 1, 0, false);
-    for n in a as u128..b as u128 {
-        debug_assert!(S::SIGNED || !S::neg(n), "negative terms need SIGNED");
-        let (u, v, w) = (S::q(n), S::r(n), S::p(n));
-        if p_len == 0 {
-            e = 0;
-        }
-        mul_shl_wide(p, &mut p_len, &mut e, u, shift);
-        if r_len != 0 {
-            make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len128(w));
-            let rs = (&r[..r_len], 0);
-            add_term_wide(p, &mut p_len, &mut e, &mut pn, rs, w, S::neg(n), S::SIGNED);
-            if v == 0 {
-                r_len = 0;
-            } else {
-                let c = mul_prim2(&mut r[..r_len], v);
-                push2(r, &mut r_len, c);
-            }
-        }
-        let c = mul_prim2(&mut q[..q_len], u);
-        push2(q, &mut q_len, c);
-    }
-    (buf_len(&p[..p_len]), q_len, r_len, e, pn)
 }
 
 fn fits_u64(a: u64, b: u64, f: impl Fn(u128) -> u128) -> bool {
@@ -753,15 +754,180 @@ fn sub_u128_to_i128(a: u128, b: u128) -> i128 {
     }
 }
 
-fn finalize_static<const N: usize>(p: &[u64], q: &[u64], shift: i128, out: &mut [u64]) {
+// A static binary-splitting node's P 2^ep, Q 2^eq (exponents in bits), and P's sign.
+// Canonical invariant (BUG-SERIES-01): `p_len == 0 => ep == 0`.
+// Kept private so `p`/`q` storage is isolated in one type.
+#[derive(Debug, Clone)]
+struct StaticPQ<const N: usize> {
+    p: [u64; N],
+    p_len: usize,
+    ep: u128,
+    q: [u64; N],
+    q_len: usize,
+    eq: u128,
+    neg: bool,
+}
+
+impl<const N: usize> StaticPQ<N> {
+    fn zeroed() -> Self {
+        StaticPQ {
+            p: [0; N],
+            p_len: 0,
+            ep: 0,
+            q: [0; N],
+            q_len: 0,
+            eq: 0,
+            neg: false,
+        }
+    }
+
+    // Records leaf lengths/exponents/sign while enforcing canonical `p_len == 0 => ep == 0`.
+    fn set_leaf(&mut self, p_len: usize, ep: u128, q_len: usize, neg: bool) {
+        self.p_len = p_len;
+        self.ep = if p_len == 0 { 0 } else { ep };
+        self.q_len = q_len;
+        self.eq = 0;
+        self.neg = neg;
+    }
+
+    fn shift_for(&self, shift: u64, terms: u64, zeros: usize) -> i128 {
+        let total = (shift as u128 * terms as u128).saturating_add(self.eq);
+        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
+    }
+
+    // (P, Q, shift) with S = P / (Q 2^shift).
+    fn ratio(&self, shift: u64, terms: u64) -> (&[u64], &[u64], i64) {
+        let shift = self
+            .shift_for(shift, terms, 0)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        (&self.p[..self.p_len], &self.q[..self.q_len], shift)
+    }
+
+    fn is_neg(&self, signed: bool) -> bool {
+        signed && self.neg && self.p_len != 0
+    }
+}
+
+fn static_finalize<const N: usize>(
+    pq: &StaticPQ<N>,
+    shift: u64,
+    terms: u64,
+    zeros: usize,
+    signed: bool,
+    out: &mut [u64],
+) -> bool {
     let len = out.len();
     assert!(len + 2 <= N, "finalize output needs out.len() + 2 <= N");
-    if p.is_empty() || len == 0 || shift > 64 * (p.len() + len + 1) as i128 {
+    let sh = pq.shift_for(shift, terms, zeros);
+    if pq.p_len == 0 || len == 0 || sh > 64 * (pq.p_len + len + 1) as i128 {
         out.fill(0);
-        return;
+    } else {
+        debug_assert!(sh >= i64::MIN as i128 && sh <= i64::MAX as i128);
+        ratio_to_fraction_static::<N>(&pq.p[..pq.p_len], &pq.q[..pq.q_len], sh as i64, out);
     }
-    debug_assert!(shift >= i64::MIN as i128 && shift <= i64::MAX as i128);
-    ratio_to_fraction_static::<N>(p, q, shift as i64, out);
+    pq.is_neg(signed)
+}
+
+enum MergeU<'a> {
+    LeftQ,
+    RightP,
+    RightFactor(&'a [u64], u128),
+}
+
+struct MergedMeta {
+    p_len: usize,
+    ep: u128,
+    q_len: usize,
+    eq: u128,
+    neg: bool,
+}
+
+// Merges two static nodes' (P, Q) in place without passing `[u64; N]` arrays by value:
+// - LeftQ (BBP):             P = lp rq 2^sh + lq rp, Q = lq rq
+// - RightP (Engel):          P = lp rq 2^sh + rp,    Q = lq rq
+// - RightFactor(lr, ler):    P = lp rq 2^sh + rp lr, Q = lq rq
+// Writes merged `P` into `p_out`, writes merged `Q` into `r.p` for all three families, and leaves
+// `l.p` spare so `StaticNodeHyper::merge` reuses it for `R` with zero extra stack arrays.
+// Enforces canonical `p_len == 0 => ep == 0` (BUG-SERIES-01).
+fn static_merge_pq<const N: usize>(
+    l: &mut StaticPQ<N>,
+    r: &mut StaticPQ<N>,
+    sh: u128,
+    u_kind: MergeU<'_>,
+    signed: bool,
+    p_out: &mut [u64; N],
+) -> MergedMeta {
+    const { assert!(N >= 2) };
+    let ea = l.ep.saturating_add(r.eq).saturating_add(sh);
+    let ta = term_top(&l.p[..l.p_len], &r.q[..r.q_len], ea);
+    let (eu, tu) = match u_kind {
+        MergeU::LeftQ => {
+            let eu = l.eq.saturating_add(r.ep);
+            (eu, term_top(&l.q[..l.q_len], &r.p[..r.p_len], eu))
+        }
+        MergeU::RightP => {
+            let tu = if r.p_len == 0 {
+                0
+            } else {
+                r.ep.saturating_add(bits(&r.p[..r.p_len]) as u128)
+            };
+            (r.ep, tu)
+        }
+        MergeU::RightFactor(lr, ler) => {
+            let eu = r.ep.saturating_add(ler);
+            (eu, term_top(&r.p[..r.p_len], lr, eu))
+        }
+    };
+    let ep = p_exponent::<N>(ta, ea, tu, eu, !signed || l.neg == r.neg);
+
+    let (off, n) = product_at::<N>(&l.p[..l.p_len], &r.q[..r.q_len], ea, ep, p_out);
+    let (p_len, neg) = match u_kind {
+        MergeU::RightP => {
+            // rp moves to P's exponent in place, dropping its bits below it.
+            let (uo, un) = if r.p_len == 0 {
+                (0, 0)
+            } else if r.ep >= ep {
+                let (off, s) = split_sh((r.ep - ep) as u64);
+                (off, shl_bits(&mut r.p, r.p_len, s))
+            } else if ep - r.ep >= bits(&r.p[..r.p_len]) as u128 {
+                (0, 0)
+            } else {
+                (0, shr_bits(&mut r.p, r.p_len, 0, (ep - r.ep) as u64))
+            };
+            p_sum(
+                p_out,
+                off + n,
+                (uo, &r.p[..un]),
+                (l.neg, r.neg),
+                ta == 0,
+                signed,
+            )
+        }
+        MergeU::LeftQ | MergeU::RightFactor(_, _) => {
+            let (ua, ub) = match u_kind {
+                MergeU::LeftQ => (&l.q[..l.q_len], &r.p[..r.p_len]),
+                MergeU::RightFactor(lr, _) => (&r.p[..r.p_len], lr),
+                MergeU::RightP => unreachable!(),
+            };
+            let (uo, un) = product_at::<N>(ua, ub, eu, ep, &mut l.p);
+            p_sum(
+                p_out,
+                off + n,
+                (uo, &l.p[uo..uo + un]),
+                (l.neg, r.neg),
+                ta == 0,
+                signed,
+            )
+        }
+    };
+    let (q_len, e) = hi_mul_norm::<N>(&l.q[..l.q_len], &r.q[..r.q_len], &mut r.p);
+    MergedMeta {
+        p_len,
+        ep: if p_len == 0 { 0 } else { ep },
+        q_len,
+        eq: l.eq.saturating_add(r.eq).saturating_add(e as u128),
+        neg,
+    }
 }
 
 // P = T + U, with T in p[..len] (zero when t_zero) and U at limb offset off, each with
@@ -1045,9 +1211,7 @@ fn dyn_merge(
     let (mut p, mut q) = (vec![0; tl.max(u.len()) + 1], vec![0; ql]);
     batch_mul_dyn(parts, &forms, [&mut p, &mut q]);
     trim_lz(&mut q);
-    let n = p.len();
-    let (len, neg) = p_sum(&mut p, n, (0, u), (ln, un), false, signed);
-    p.truncate(len);
+    let (p, neg) = dyn_p(p, None, u, (ln, un), signed);
     (p, q, neg)
 }
 
@@ -1065,22 +1229,24 @@ fn dyn_merge_own(
     let mut p = vec![0; (sl + pl + 1).max(u.len()) + 1];
     mul_dyn(lp, rq, &mut p[sl..sl + pl]);
     let q = product(lq, rq);
-    let (p, neg) = dyn_p(p, pl, u, (ln, un), sh, signed);
+    let (p, neg) = dyn_p(p, Some((pl, sh)), u, (ln, un), signed);
     (p, q, neg)
 }
 
-// A merge's P = t 2^sh + u, from the `tl` limbs of t in `p` at the shift's limbs, and its sign.
+// A merge's P = t 2^sh + u (`shift = Some((tl, sh))` finishes shifting `tl` limbs of t at
+// limb `sh / 64` in `p`, `None` when `p` is already shifted), and its sign.
 #[cfg(feature = "std")]
 fn dyn_p(
     mut p: Vec<u64>,
-    tl: usize,
+    shift: Option<(usize, u64)>,
     u: &[u64],
     signs: (bool, bool),
-    sh: u64,
     signed: bool,
 ) -> (Vec<u64>, bool) {
-    let (sl, sb) = split_sh(sh);
-    p[sl + tl] = shl_buf(&mut p[sl..sl + tl], sb);
+    if let Some((tl, sh)) = shift {
+        let (sl, sb) = split_sh(sh);
+        p[sl + tl] = shl_buf(&mut p[sl..sl + tl], sb);
+    }
     let n = p.len();
     let (len, neg) = p_sum(&mut p, n, (0, u), signs, false, signed);
     p.truncate(len);
@@ -1259,9 +1425,8 @@ fn split_leaf<T: Node>(ctx: &T::Ctx, a: u64, b: u64, last: bool) -> T {
 }
 
 // A narrow series trait (u64 coefficients) and its wide twin (u128). Every narrow series is
-// a wide one, and Narrow<S> views a wide series whose values fit u64 as a narrow one, for the
-// narrow kernels. A type implements one of the two, and calling p or q on a concrete narrow
-// series with both in scope needs <T as BBPSeries>::q.
+// a wide one; a type implements one of the two, and calling p or q on a concrete narrow series
+// with both in scope needs <T as BBPSeries>::q.
 macro_rules! series_traits {
     ($narrow:ident, $wide:ident, $($f:ident),+) => {
         pub trait $narrow {
@@ -1301,24 +1466,68 @@ macro_rules! series_traits {
                 <S as $narrow>::neg(n as u64)
             }
         }
-
-        impl<S: $wide> $narrow for Narrow<S> {
-            const SIGNED: bool = <S as $wide>::SIGNED;
-            const START: u64 = <S as $wide>::START;
-            fn tail_bits(n: u64, s: i64) -> u64 {
-                <S as $wide>::tail_bits(n, s)
-            }
-            $(fn $f(n: u64) -> u64 {
-                <S as $wide>::$f(n as u128) as u64
-            })+
-            fn neg(n: u64) -> bool {
-                <S as $wide>::neg(n as u128)
-            }
-        }
     };
 }
 
-struct Narrow<S>(PhantomData<fn() -> S>);
+// Common `Node` methods for Shift-context nodes (BBP and Engel), keeping `std` and `core` separate.
+macro_rules! impl_shift_node_common {
+    (@dyn $node:ident, $leaf_limbs:ident, $kernel:ident) => {
+        type Ctx = Shift;
+        fn leaf_limbs() -> u64 {
+            k::bin_split::$leaf_limbs()
+        }
+        fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
+        where
+            L: FnOnce() -> Self + Send,
+            R: FnOnce() -> Self + Send,
+        {
+            pool_fork(cut, limbs, terms, l, r)
+        }
+        fn range(&self) -> (u64, u64) {
+            (self.a, self.b)
+        }
+        // P, about Q 2^(shift t).
+        fn limbs(ctx: &Shift, a: u64, b: u64) -> u64 {
+            est_limbs(a, b, S::q, ctx.0)
+        }
+        fn leaf(ctx: &Shift, a: u64, b: u64, _: bool) -> Self {
+            let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
+            let k: LeafKernel = if narrow {
+                $kernel::<S, false>
+            } else {
+                $kernel::<S, true>
+            };
+            let (p, q, neg) = dyn_leaf(a, b, ctx.0, narrow, k);
+            $node {
+                a,
+                b,
+                p,
+                q,
+                neg,
+                _s: PhantomData,
+            }
+        }
+        fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
+            let bits = ctx.0 * (self.b - self.a);
+            dyn_finalize(&self.p, &self.q, S::SIGNED && self.neg, bits, zeros, out)
+        }
+    };
+    (@static $leaf_limbs:ident) => {
+        type Ctx = Shift;
+        fn leaf_limbs() -> u64 {
+            k::bin_split::$leaf_limbs()
+        }
+        fn range(&self) -> (u64, u64) {
+            (self.a, self.b)
+        }
+        fn limbs(ctx: &Shift, a: u64, b: u64) -> u64 {
+            est_limbs(a, b, S::q, ctx.0).min(N as u64)
+        }
+        fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
+            static_finalize(&self.pq, ctx.0, self.b - self.a, zeros, S::SIGNED, out)
+        }
+    };
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Shift(pub u64);
@@ -1341,44 +1550,7 @@ pub struct DynNodeBBP<S: WideBBPSeries> {
 
 #[cfg(feature = "std")]
 impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
-    type Ctx = Shift;
-    fn leaf_limbs() -> u64 {
-        k::bin_split::dyn_bbp_leaf_limbs()
-    }
-    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
-    where
-        L: FnOnce() -> Self + Send,
-        R: FnOnce() -> Self + Send,
-    {
-        pool_fork(cut, limbs, terms, l, r)
-    }
-
-    fn range(&self) -> (u64, u64) {
-        (self.a, self.b)
-    }
-
-    // P, about Q 2^(shift t).
-    fn limbs(ctx: &Shift, a: u64, b: u64) -> u64 {
-        est_limbs(a, b, S::q, ctx.0)
-    }
-
-    fn leaf(ctx: &Shift, a: u64, b: u64, _: bool) -> Self {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let k: LeafKernel = if narrow {
-            bbp_leaf_terms::<Narrow<S>>
-        } else {
-            bbp_leaf_terms_wide::<S>
-        };
-        let (p, q, neg) = dyn_leaf(a, b, ctx.0, narrow, k);
-        DynNodeBBP {
-            a,
-            b,
-            p,
-            q,
-            neg,
-            _s: PhantomData,
-        }
-    }
+    impl_shift_node_common!(@dyn DynNodeBBP, dyn_bbp_leaf_limbs, bbp_leaf_terms);
 
     // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq: one batch, P's two products fused.
     fn merge(ctx: &Shift, l: Self, r: Self) -> Self {
@@ -1401,81 +1573,44 @@ impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
             _s: PhantomData,
         }
     }
-
-    fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
-        let bits = ctx.0 * (self.b - self.a);
-        dyn_finalize(&self.p, &self.q, S::SIGNED && self.neg, bits, zeros, out)
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct StaticNodeBBP<const N: usize, S: WideBBPSeries> {
     a: u64,
     b: u64,
-    // P 2^ep and Q 2^eq, with exponents in bits.
-    p: [u64; N],
-    p_len: usize,
-    ep: u128,
-    q: [u64; N],
-    q_len: usize,
-    eq: u128,
-    neg: bool,
+    pq: StaticPQ<N>,
     _s: PhantomData<fn() -> S>,
 }
 
 impl<const N: usize, S: WideBBPSeries> StaticNodeBBP<N, S> {
     #[inline(never)]
     fn exact_leaf(shift: u64, a: u64, b: u64) -> Self {
-        let (mut p, mut q) = ([0; N], [0; N]);
+        let mut pq = StaticPQ::zeroed();
         let k: LeafKernel = if fits_u64(a, b, |n| S::p(n) | S::q(n)) {
-            bbp_leaf_terms::<Narrow<S>>
+            bbp_leaf_terms::<S, false>
         } else {
-            bbp_leaf_terms_wide::<S>
+            bbp_leaf_terms::<S, true>
         };
-        let (p_len, q_len, e, neg) = k(a, b, shift, &mut p, &mut q);
+        let (p_len, q_len, e, neg) = k(a, b, shift, &mut pq.p, &mut pq.q);
         debug_assert_eq!(e, 0, "leaf checks that P stays exact");
-
+        pq.set_leaf(p_len, 0, q_len, neg);
         StaticNodeBBP {
             a,
             b,
-            p,
-            p_len,
-            ep: 0,
-            q,
-            q_len,
-            eq: 0,
-            neg,
+            pq,
             _s: PhantomData,
         }
     }
 
-    fn shift_for(&self, ctx: &Shift, zeros: usize) -> i128 {
-        let total = (ctx.0 as u128 * (self.b - self.a) as u128).saturating_add(self.eq);
-        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
-    }
-
     // (P, Q, shift) with S = P / (Q 2^shift).
     pub(crate) fn ratio(&self, ctx: &Shift) -> (&[u64], &[u64], i64) {
-        let shift = self
-            .shift_for(ctx, 0)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        (&self.p[..self.p_len], &self.q[..self.q_len], shift)
+        self.pq.ratio(ctx.0, self.b - self.a)
     }
 }
 
 impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
-    type Ctx = Shift;
-    fn leaf_limbs() -> u64 {
-        k::bin_split::static_bbp_leaf_limbs()
-    }
-
-    fn range(&self) -> (u64, u64) {
-        (self.a, self.b)
-    }
-
-    fn limbs(ctx: &Shift, a: u64, b: u64) -> u64 {
-        est_limbs(a, b, S::q, ctx.0).min(N as u64)
-    }
+    impl_shift_node_common!(@static static_bbp_leaf_limbs);
 
     // A leaf's exact P, at most prod q 2^(shift (t - 1)) t max p, must fit N limbs.
     fn leaf(ctx: &Shift, a: u64, b: u64, last: bool) -> Self {
@@ -1492,51 +1627,25 @@ impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
         Self::exact_leaf(ctx.0, a, b)
     }
 
-    // P = lp rq 2^(shift (b - m)) + lq rp from lp rq in p and lq rp in l.p, then
-    // Q = lq rq in r.p.
+    // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq.
     fn merge(ctx: &Shift, mut l: Self, mut r: Self) -> Self {
-        const { assert!(N >= 2) };
         let sh = ctx.0 as u128 * (r.b - r.a) as u128;
-        let (lq, rq) = (&l.q[..l.q_len], &r.q[..r.q_len]);
-
-        let (lp, rp) = (&l.p[..l.p_len], &r.p[..r.p_len]);
-        let (ea, eu, signs) = (
-            l.ep.saturating_add(r.eq).saturating_add(sh),
-            l.eq.saturating_add(r.ep),
-            (l.neg, r.neg),
-        );
-        let (ta, tu) = (term_top(lp, rq, ea), term_top(lq, rp, eu));
-        let ep = p_exponent::<N>(ta, ea, tu, eu, !S::SIGNED || l.neg == r.neg);
-
         let mut p = [0; N];
-        let (off, n) = product_at::<N>(lp, rq, ea, ep, &mut p);
-        let (uo, un) = product_at::<N>(lq, rp, eu, ep, &mut l.p);
-        let u = (uo, &l.p[uo..uo + un]);
-        let (p_len, neg) = p_sum(&mut p, off + n, u, signs, ta == 0, S::SIGNED);
-        let (q_len, e) = hi_mul_norm::<N>(lq, rq, &mut r.p);
-
+        let m = static_merge_pq(&mut l.pq, &mut r.pq, sh, MergeU::LeftQ, S::SIGNED, &mut p);
         StaticNodeBBP {
             a: l.a,
             b: r.b,
-            p,
-            p_len,
-            ep: if p_len == 0 { 0 } else { ep },
-            q: r.p,
-            q_len,
-            eq: l.eq.saturating_add(r.eq).saturating_add(e as u128),
-            neg,
+            pq: StaticPQ {
+                p,
+                p_len: m.p_len,
+                ep: m.ep,
+                q: r.pq.p,
+                q_len: m.q_len,
+                eq: m.eq,
+                neg: m.neg,
+            },
             _s: PhantomData,
         }
-    }
-
-    fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
-        finalize_static::<N>(
-            &self.p[..self.p_len],
-            &self.q[..self.q_len],
-            self.shift_for(ctx, zeros),
-            out,
-        );
-        S::SIGNED && self.neg && self.p_len != 0
     }
 }
 
@@ -1558,44 +1667,7 @@ pub struct DynNodeEngel<S: WideEngelSeries> {
 
 #[cfg(feature = "std")]
 impl<S: WideEngelSeries> Node for DynNodeEngel<S> {
-    type Ctx = Shift;
-    fn leaf_limbs() -> u64 {
-        k::bin_split::dyn_engel_leaf_limbs()
-    }
-    fn fork<L, R>(cut: &SplitCutoffs, limbs: u64, terms: u64, l: L, r: R) -> (Self, Self)
-    where
-        L: FnOnce() -> Self + Send,
-        R: FnOnce() -> Self + Send,
-    {
-        pool_fork(cut, limbs, terms, l, r)
-    }
-
-    fn range(&self) -> (u64, u64) {
-        (self.a, self.b)
-    }
-
-    // P, about Q 2^(shift t).
-    fn limbs(ctx: &Shift, a: u64, b: u64) -> u64 {
-        est_limbs(a, b, S::q, ctx.0)
-    }
-
-    fn leaf(ctx: &Shift, a: u64, b: u64, _: bool) -> Self {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let k: LeafKernel = if narrow {
-            engel_leaf_terms::<Narrow<S>>
-        } else {
-            engel_leaf_terms_wide::<S>
-        };
-        let (p, q, neg) = dyn_leaf(a, b, ctx.0, narrow, k);
-        DynNodeEngel {
-            a,
-            b,
-            p,
-            q,
-            neg,
-            _s: PhantomData,
-        }
-    }
+    impl_shift_node_common!(@dyn DynNodeEngel, dyn_engel_leaf_limbs, engel_leaf_terms);
 
     // P = lp rq 2^(shift (b - m)) + rp, Q = lq rq.
     fn merge(ctx: &Shift, l: Self, r: Self) -> Self {
@@ -1610,80 +1682,44 @@ impl<S: WideEngelSeries> Node for DynNodeEngel<S> {
             _s: PhantomData,
         }
     }
-
-    fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
-        let bits = ctx.0 * (self.b - self.a);
-        dyn_finalize(&self.p, &self.q, S::SIGNED && self.neg, bits, zeros, out)
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct StaticNodeEngel<const N: usize, S: WideEngelSeries> {
     a: u64,
     b: u64,
-    // P 2^ep and Q 2^eq, with exponents in bits.
-    p: [u64; N],
-    p_len: usize,
-    ep: u128,
-    q: [u64; N],
-    q_len: usize,
-    eq: u128,
-    neg: bool,
+    pq: StaticPQ<N>,
     _s: PhantomData<fn() -> S>,
 }
 
 impl<const N: usize, S: WideEngelSeries> StaticNodeEngel<N, S> {
     #[inline(never)]
     fn exact_leaf(shift: u64, a: u64, b: u64) -> Self {
-        let (mut p, mut q) = ([0; N], [0; N]);
+        let mut pq = StaticPQ::zeroed();
         let k: LeafKernel = if fits_u64(a, b, |n| S::p(n) | S::q(n)) {
-            engel_leaf_terms::<Narrow<S>>
+            engel_leaf_terms::<S, false>
         } else {
-            engel_leaf_terms_wide::<S>
+            engel_leaf_terms::<S, true>
         };
-        let (p_len, q_len, ep, neg) = k(a, b, shift, &mut p, &mut q);
+        let (p_len, q_len, ep, neg) = k(a, b, shift, &mut pq.p, &mut pq.q);
+        pq.set_leaf(p_len, ep as u128, q_len, neg);
         StaticNodeEngel {
             a,
             b,
-            p,
-            p_len,
-            ep: if p_len == 0 { 0 } else { ep as u128 },
-            q,
-            q_len,
-            eq: 0,
-            neg,
+            pq,
             _s: PhantomData,
         }
-    }
-
-    fn shift_for(&self, ctx: &Shift, zeros: usize) -> i128 {
-        let total = (ctx.0 as u128 * (self.b - self.a) as u128).saturating_add(self.eq);
-        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
     }
 
     // (P, Q, shift) with S = P / (Q 2^shift).
     #[cfg(all(test, feature = "std"))]
     pub(crate) fn ratio(&self, ctx: &Shift) -> (&[u64], &[u64], i64) {
-        let shift = self
-            .shift_for(ctx, 0)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        (&self.p[..self.p_len], &self.q[..self.q_len], shift)
+        self.pq.ratio(ctx.0, self.b - self.a)
     }
 }
 
 impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
-    type Ctx = Shift;
-    fn leaf_limbs() -> u64 {
-        k::bin_split::static_engel_leaf_limbs()
-    }
-
-    fn range(&self) -> (u64, u64) {
-        (self.a, self.b)
-    }
-
-    fn limbs(ctx: &Shift, a: u64, b: u64) -> u64 {
-        est_limbs(a, b, S::q, ctx.0).min(N as u64)
-    }
+    impl_shift_node_common!(@static static_engel_leaf_limbs);
 
     // P drops bits on its own, but a leaf's exact Q must fit N limbs and its exponent must
     // stay within a leaf kernel's i64 range.
@@ -1697,62 +1733,25 @@ impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
         Self::exact_leaf(ctx.0, a, b)
     }
 
-    // P = lp rq 2^(shift (b - m)) + rp from lp rq in p and rp in place, then
-    // Q = lq rq in l.p.
+    // P = lp rq 2^(shift (b - m)) + rp, Q = lq rq.
     fn merge(ctx: &Shift, mut l: Self, mut r: Self) -> Self {
-        const { assert!(N >= 2) };
         let sh = ctx.0 as u128 * (r.b - r.a) as u128;
-        let (lq, rq) = (&l.q[..l.q_len], &r.q[..r.q_len]);
-
-        let lp = &l.p[..l.p_len];
-        let ea = l.ep.saturating_add(r.eq).saturating_add(sh);
-        let ta = term_top(lp, rq, ea);
-        let tu = if r.p_len == 0 {
-            0
-        } else {
-            r.ep.saturating_add(bits(&r.p[..r.p_len]) as u128)
-        };
-        let ep = p_exponent::<N>(ta, ea, tu, r.ep, !S::SIGNED || l.neg == r.neg);
-
         let mut p = [0; N];
-        let (off, n) = product_at::<N>(lp, rq, ea, ep, &mut p);
-        // rp moves to P's exponent in place, dropping its bits below it.
-        let (uo, un) = if r.p_len == 0 {
-            (0, 0)
-        } else if r.ep >= ep {
-            let (off, s) = split_sh((r.ep - ep) as u64);
-            (off, shl_bits(&mut r.p, r.p_len, s))
-        } else if ep - r.ep >= bits(&r.p[..r.p_len]) as u128 {
-            (0, 0)
-        } else {
-            (0, shr_bits(&mut r.p, r.p_len, 0, (ep - r.ep) as u64))
-        };
-        let u = (uo, &r.p[..un]);
-        let (p_len, neg) = p_sum(&mut p, off + n, u, (l.neg, r.neg), ta == 0, S::SIGNED);
-        let (q_len, e) = hi_mul_norm::<N>(lq, rq, &mut l.p);
-
+        let m = static_merge_pq(&mut l.pq, &mut r.pq, sh, MergeU::RightP, S::SIGNED, &mut p);
         StaticNodeEngel {
             a: l.a,
             b: r.b,
-            p,
-            p_len,
-            ep: if p_len == 0 { 0 } else { ep },
-            q: l.p,
-            q_len,
-            eq: l.eq.saturating_add(r.eq).saturating_add(e as u128),
-            neg,
+            pq: StaticPQ {
+                p,
+                p_len: m.p_len,
+                ep: m.ep,
+                q: r.pq.p,
+                q_len: m.q_len,
+                eq: m.eq,
+                neg: m.neg,
+            },
             _s: PhantomData,
         }
-    }
-
-    fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
-        finalize_static::<N>(
-            &self.p[..self.p_len],
-            &self.q[..self.q_len],
-            self.shift_for(ctx, zeros),
-            out,
-        );
-        S::SIGNED && self.neg && self.p_len != 0
     }
 }
 
@@ -1864,9 +1863,9 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
             None => {
                 let (mut p, mut r) = (vec![0; pl], vec![0; ql]);
                 let (p_len, q_len, r_len, e, neg) = if narrow {
-                    hyper_leaf_terms::<Narrow<S>>(a, b, ctx.shift, &mut p, &mut q, &mut r)
+                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, &mut p, &mut q, &mut r)
                 } else {
-                    hyper_leaf_terms_wide::<S>(a, b, ctx.shift, &mut p, &mut q, &mut r)
+                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, &mut p, &mut q, &mut r)
                 };
                 debug_assert_eq!(e, 0);
                 p.truncate(p_len);
@@ -1958,15 +1957,8 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
 pub struct StaticNodeHyper<const N: usize, S: WideHyperSeries> {
     a: u64,
     b: u64,
-    // P 2^ep, Q 2^eq and R 2^er, with exponents in bits.
-    p: [u64; N],
-    p_len: usize,
-    ep: u128,
-    q: [u64; N],
-    q_len: usize,
-    eq: u128,
+    pq: StaticPQ<N>,
     r: Option<([u64; N], usize, u128)>,
-    neg: bool,
     _s: PhantomData<fn() -> S>,
 }
 
@@ -2008,54 +2000,40 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
 
     #[inline(never)]
     fn exact_leaf(ctx: &StaticHyperCtx<N>, a: u64, b: u64, last: bool) -> Self {
-        let (mut p, mut q, mut r) = ([0; N], [0; N], [0; N]);
+        let (mut pq, mut r) = (StaticPQ::zeroed(), [0; N]);
         let (p_len, q_len, r_len, ep, er, neg) = match &ctx.x {
             None => {
-                let (p, q, r) = (&mut p, &mut q, &mut r);
                 let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
                 let (p_len, q_len, r_len, ep, neg) = if narrow {
-                    hyper_leaf_terms::<Narrow<S>>(a, b, ctx.shift, p, q, r)
+                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, &mut pq.p, &mut pq.q, &mut r)
                 } else {
-                    hyper_leaf_terms_wide::<S>(a, b, ctx.shift, p, q, r)
+                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, &mut pq.p, &mut pq.q, &mut r)
                 };
                 (p_len, q_len, r_len, ep, 0, neg)
             }
             Some((x, len)) => {
                 let x = (ctx.shift, &x[..*len], last);
-                Self::x_leaf(a, b, x, &mut p, &mut q, &mut r)
+                Self::x_leaf(a, b, x, &mut pq.p, &mut pq.q, &mut r)
             }
         };
+        pq.set_leaf(p_len, ep as u128, q_len, neg);
         StaticNodeHyper {
             a,
             b,
-            p,
-            p_len,
-            ep: if p_len == 0 { 0 } else { ep as u128 },
-            q,
-            q_len,
-            eq: 0,
+            pq,
             r: (!last).then_some((r, r_len, if r_len == 0 { 0 } else { er as u128 })),
-            neg,
             _s: PhantomData,
         }
     }
 
-    fn shift_for(&self, ctx: &StaticHyperCtx<N>, zeros: usize) -> i128 {
-        let total = (ctx.shift as u128 * (self.b - self.a) as u128).saturating_add(self.eq);
-        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
-    }
-
     // (P, Q, shift) with S = P / (Q 2^shift).
     pub(crate) fn ratio(&self, ctx: &StaticHyperCtx<N>) -> (&[u64], &[u64], i64) {
-        let shift = self
-            .shift_for(ctx, 0)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        (&self.p[..self.p_len], &self.q[..self.q_len], shift)
+        self.pq.ratio(ctx.shift, self.b - self.a)
     }
 
     // Whether S is negative.
     pub(crate) fn is_neg(&self) -> bool {
-        S::SIGNED && self.neg && self.p_len != 0
+        self.pq.is_neg(S::SIGNED)
     }
 }
 
@@ -2092,68 +2070,51 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
         Self::exact_leaf(ctx, a, b, last)
     }
 
-    // P = lp rq 2^(shift (b - m)) + rp lr from lp rq in p and rp lr in left.p, then
-    // Q = lq rq in right.p and R = lr rr in left.p.
+    // P = lp rq 2^(shift (b - m)) + rp lr, Q = lq rq, R = lr rr (reusing left.p).
     fn merge(ctx: &StaticHyperCtx<N>, mut left: Self, mut right: Self) -> Self {
-        const { assert!(N >= 2) };
         let sh = ctx.shift as u128 * (right.b - right.a) as u128;
-        let (lq, rq) = (&left.q[..left.q_len], &right.q[..right.q_len]);
         let (lr, ler) = left
             .r
             .as_ref()
             .map(|(r, len, e)| (&r[..*len], *e))
             .expect("a node that ends the sum can't merge as a left child");
-
-        let (lp, rp) = (&left.p[..left.p_len], &right.p[..right.p_len]);
-        let (ea, eu) = (
-            left.ep.saturating_add(right.eq).saturating_add(sh),
-            right.ep.saturating_add(ler),
-        );
-        let (ta, tu) = (term_top(lp, rq, ea), term_top(rp, lr, eu));
-        let same = !S::SIGNED || left.neg == right.neg;
-        let ep = p_exponent::<N>(ta, ea, tu, eu, same);
-
         let mut p = [0; N];
-        let (off, n) = product_at::<N>(lp, rq, ea, ep, &mut p);
-        let (uo, un) = product_at::<N>(rp, lr, eu, ep, &mut left.p);
-        let u = (uo, &left.p[uo..uo + un]);
-        let signs = (left.neg, right.neg);
-        let (p_len, neg) = p_sum(&mut p, off + n, u, signs, ta == 0, S::SIGNED);
-        let (q_len, e) = hi_mul_norm::<N>(lq, rq, &mut right.p);
-
+        let m = static_merge_pq(
+            &mut left.pq,
+            &mut right.pq,
+            sh,
+            MergeU::RightFactor(lr, ler),
+            S::SIGNED,
+            &mut p,
+        );
         let r = right.r.as_ref().map(|(rr, len, er)| {
-            let (r_len, k) = hi_mul_norm::<N>(lr, &rr[..*len], &mut left.p);
+            let (r_len, k) = hi_mul_norm::<N>(lr, &rr[..*len], &mut left.pq.p);
             let er_out = if r_len == 0 {
                 0
             } else {
                 ler.saturating_add(*er).saturating_add(k as u128)
             };
-            (left.p, r_len, er_out)
+            (left.pq.p, r_len, er_out)
         });
-
         StaticNodeHyper {
             a: left.a,
             b: right.b,
-            p,
-            p_len,
-            ep: if p_len == 0 { 0 } else { ep },
-            q: right.p,
-            q_len,
-            eq: left.eq.saturating_add(right.eq).saturating_add(e as u128),
+            pq: StaticPQ {
+                p,
+                p_len: m.p_len,
+                ep: m.ep,
+                q: right.pq.p,
+                q_len: m.q_len,
+                eq: m.eq,
+                neg: m.neg,
+            },
             r,
-            neg,
             _s: PhantomData,
         }
     }
 
     fn finalize(&self, ctx: &StaticHyperCtx<N>, zeros: usize, out: &mut [u64]) -> bool {
-        finalize_static::<N>(
-            &self.p[..self.p_len],
-            &self.q[..self.q_len],
-            self.shift_for(ctx, zeros),
-            out,
-        );
-        self.is_neg()
+        static_finalize(&self.pq, ctx.shift, self.b - self.a, zeros, S::SIGNED, out)
     }
 }
 
@@ -2194,16 +2155,22 @@ pub trait SeriesNode: Node + Send {
     // r(n) <= q(n) and k >= bits(x), and static kernels need room for their accumulators.
     #[doc(hidden)]
     fn eligible(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Eligible;
-    // What the cost model sees of the range.
+    // What the static cost model sees of the range.
     #[doc(hidden)]
-    fn shape(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> Shape;
+    fn core_shape(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> CoreShape;
+    // What a dynamic node's dispatch networks see of the range (overridden only on dynamic nodes).
+    #[cfg(feature = "std")]
+    #[doc(hidden)]
+    fn shape(_: &Self::Ctx, _: u64, _: u64, _: usize, _: usize) -> Shape {
+        unreachable!("only dynamic nodes have Shape")
+    }
     // A static node's predicted ns for each eligible algorithm, rect's at block length m (None:
     // its model's). A dynamic node has no cost model (it panics): its pick and rect's block
     // length are networks'.
     #[doc(hidden)]
     fn costs(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize, m: Option<usize>) -> Costs {
         let ok = Self::eligible(ctx, a, b, len, zeros);
-        Self::shape(ctx, a, b, len, zeros).costs(ok, m)
+        Self::core_shape(ctx, a, b, len, zeros).costs(ok, m)
     }
     // Whether the node reads the small-series table: the dynamic nodes. A static node has no
     // table (its model is approximate) and keeps `horner_first` in its place.
@@ -2248,20 +2215,19 @@ pub trait SeriesNode: Node + Send {
             return None;
         }
         // Rect's block length is its network's, as wherever a dynamic rect runs without one.
-        let m =
-            (alg == SeriesAlg::Rect).then(|| Self::rect_len(&Self::shape(ctx, a, b, len, zeros)));
+        let m = (alg == SeriesAlg::Rect).then(|| Self::rect_len(ctx, a, b, len, zeros));
         Some((alg, m))
     }
-    // Rect's block length where a run is given none: the model's (`Shape::rect_model_len`). A
-    // dynamic node with a rect kernel takes its network's instead.
+    // Rect's block length where a run is given none: the model's (`CoreShape::rect_model_len`). A
+    // dynamic node with a rect kernel overrides it with its network's (`Shape::rect_net_len`).
     #[doc(hidden)]
-    fn rect_len(shape: &Shape) -> usize {
-        shape.rect_model_len()
+    fn rect_len(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> usize {
+        Self::core_shape(ctx, a, b, len, zeros).rect_model_len()
     }
     // The algorithm the range runs where no table (or, for a static node, horner_first) has
     // settled it, and rect's block length: the eligible algorithm of the least predicted time
-    // (`Shape::decide_model`), which is a static node's. A dynamic node takes its network's pick
-    // among the algorithms that can sum the range instead (`Shape::decide_net`).
+    // (`CoreShape::decide_model`), which is a static node's. A dynamic node takes its network's
+    // pick among the algorithms that can sum the range instead (`Shape::decide_net`).
     #[doc(hidden)]
     fn decide(
         ctx: &Self::Ctx,
@@ -2271,19 +2237,31 @@ pub trait SeriesNode: Node + Send {
         zeros: usize,
     ) -> (SeriesAlg, Option<usize>) {
         let ok = Self::eligible(ctx, a, b, len, zeros);
-        Self::shape(ctx, a, b, len, zeros).decide_model(ok)
+        Self::core_shape(ctx, a, b, len, zeros).decide_model(ok)
+    }
+    // The small-series table's pick where it has one, Horner when horner_first, otherwise
+    // `decide`'s, together with rect's block length when picked.
+    #[doc(hidden)]
+    fn pick(
+        ctx: &Self::Ctx,
+        a: u64,
+        b: u64,
+        len: usize,
+        zeros: usize,
+    ) -> (SeriesAlg, Option<usize>) {
+        if let Some(pick) = Self::small(ctx, a, b, len, zeros) {
+            return pick;
+        }
+        if Self::horner_first(ctx, a, b, len, zeros) {
+            return (SeriesAlg::Horner, None);
+        }
+        Self::decide(ctx, a, b, len, zeros)
     }
     // The small-series table's algorithm where it has one, Horner when horner_first, otherwise
     // `decide`'s.
     #[doc(hidden)]
     fn dispatch(ctx: &Self::Ctx, a: u64, b: u64, len: usize, zeros: usize) -> SeriesAlg {
-        if let Some((alg, _)) = Self::small(ctx, a, b, len, zeros) {
-            return alg;
-        }
-        if Self::horner_first(ctx, a, b, len, zeros) {
-            return SeriesAlg::Horner;
-        }
-        Self::decide(ctx, a, b, len, zeros).0
+        Self::pick(ctx, a, b, len, zeros).0
     }
     #[doc(hidden)]
     fn horner(ctx: &Self::Ctx, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool;
@@ -2302,6 +2280,26 @@ fn horner_first(small: bool, len: usize, eligible: impl FnOnce() -> Eligible) ->
     small && len <= k::series::horner_limbs() && eligible().horner
 }
 
+fn eval_alg<N>(
+    ctx: &N::Ctx,
+    a: u64,
+    b: u64,
+    zeros: usize,
+    out: &mut [u64],
+    alg: SeriesAlg,
+    m: Option<usize>,
+) -> bool
+where
+    N: SeriesNode,
+    N::Ctx: Sync,
+{
+    match alg {
+        SeriesAlg::Horner => N::horner(ctx, a, b, zeros, out),
+        SeriesAlg::Rect => N::rect(ctx, a, b, zeros, out, m),
+        SeriesAlg::BinSplit => bin_split::<N>(ctx, a, b).finalize(ctx, zeros, out),
+    }
+}
+
 // Node::finalize's output for the terms [a, b) by dispatch's pick, for tests and tuning.
 // Horner and rect are within one unit of out's last limb, not bit-identical to bin_split.
 #[doc(hidden)]
@@ -2311,18 +2309,8 @@ where
     N::Ctx: Sync,
 {
     debug_assert!(a < b);
-    // A short series by the table, which costs next to nothing to read (a static node: the
-    // ranges horner_first takes); then the network (a static node: its cost model).
-    let small = N::small(ctx, a, b, out.len(), zeros);
-    if small.is_none() && N::horner_first(ctx, a, b, out.len(), zeros) {
-        return N::horner(ctx, a, b, zeros, out);
-    }
-    // Either decision has checked eligibility and found rect's block length.
-    match small.unwrap_or_else(|| N::decide(ctx, a, b, out.len(), zeros)) {
-        (SeriesAlg::Horner, _) => N::horner(ctx, a, b, zeros, out),
-        (SeriesAlg::Rect, m) => N::rect(ctx, a, b, zeros, out, m),
-        (SeriesAlg::BinSplit, _) => bin_split::<N>(ctx, a, b).finalize(ctx, zeros, out),
-    }
+    let (alg, m) = N::pick(ctx, a, b, out.len(), zeros);
+    eval_alg::<N>(ctx, a, b, zeros, out, alg, m)
 }
 
 // series_eval_range with the algorithm forced, for tests and tuning.
@@ -2342,14 +2330,10 @@ where
     debug_assert!(a < b);
     let ok = N::eligible(ctx, a, b, out.len(), zeros).allows(alg);
     assert!(ok, "{alg:?} can't sum this range");
-    match alg {
-        SeriesAlg::Horner => N::horner(ctx, a, b, zeros, out),
-        SeriesAlg::Rect => {
-            assert!(N::RECT, "only a RECT kind has a rect kernel");
-            N::rect(ctx, a, b, zeros, out, None)
-        }
-        SeriesAlg::BinSplit => bin_split::<N>(ctx, a, b).finalize(ctx, zeros, out),
+    if alg == SeriesAlg::Rect {
+        assert!(N::RECT, "only a RECT kind has a rect kernel");
     }
+    eval_alg::<N>(ctx, a, b, zeros, out, alg, None)
 }
 
 // A series with its shift, and x for Hyper. The context's type picks the series kind, so its
@@ -2651,8 +2635,6 @@ const HORNER_GUARD: usize = 1;
 const RECT_MAX_M: usize = 16;
 // At most this many terms share one division.
 const GROUP_MAX: usize = 32;
-// A term's own numerator, p(n) 2^d at the term's bit.
-const ONE: &[u64] = &[1];
 
 // Horner's accumulator: out, its guard limb and 2 limbs before division by q(n), plus one for
 // wide coefficients and carries.
@@ -2711,7 +2693,7 @@ fn mul_frac(acc: &mut [u64], len: usize, x: &[u64], tmp: &mut [u64], hi_mul: HiM
 }
 
 // x shifted so its top bit is set, in out: x' = xn 2^(-64 x.len()) = x 2^(-bits(x)).
-pub(crate) fn normalize<'x>(x: &[u64], out: &'x mut [MaybeUninit<u64>]) -> &'x [u64] {
+fn normalize<'x>(x: &[u64], out: &'x mut [MaybeUninit<u64>]) -> &'x [u64] {
     let out = init_copy(&mut out[..x.len()], x);
     shl_buf(out, x[x.len() - 1].leading_zeros() as u8);
     out
@@ -2791,27 +2773,6 @@ fn div_acc(acc: &mut [u64], len: &mut usize, q: u128) {
     *len = buf_len(&acc[..*len]);
 }
 
-// p += w x 2^d for a two-limb w, rounding the bits below p's bit 0. A term's own numerator
-// (x = ONE) goes in as one two-limb vector, a power of x' a limb of w at a time.
-fn add_weighted(
-    p: &mut [u64],
-    (len, e, pn): (&mut usize, &mut u64, &mut bool),
-    (x, d): (&[u64], i64),
-    w: u128,
-    neg: bool,
-    signed: bool,
-) {
-    if x == ONE {
-        let limbs = [w as u64, (w >> 64) as u64];
-        let x = (&limbs[..buf_len(&limbs)], d);
-        return add_term(p, len, e, pn, x, 1, neg, signed);
-    }
-    add_term(p, len, e, pn, (x, d), w as u64, neg, signed);
-    if w >> 64 != 0 {
-        add_term(p, len, e, pn, (x, d + 64), (w >> 64) as u64, neg, signed);
-    }
-}
-
 // One group's steps acc = (r acc + p x 2^d) / q, terms j = n - 1 - k for k < m, as one
 // product and one division: acc = (R acc + Σ_k W_k p_k x_k 2^(d_k)) / Q with W_k =
 // ∏_{i<k} q_i ∏_{i>k} r_i. term(j) is term j's (x, d); rs holds the group's r from group.
@@ -2832,7 +2793,7 @@ fn fold_group<'x, S: WideHyperSeries>(
         debug_assert!(S::SIGNED || !S::neg(i), "negative terms need SIGNED");
         let sub = S::SIGNED && S::neg(i);
         let w = S::p(i) * pre * suf;
-        add_weighted(acc, (len, e, neg), term(j), w, sub, S::SIGNED);
+        add_term_wide(acc, (len, e, neg), term(j), w, sub, S::SIGNED);
         pre *= S::q(i);
     }
     div_acc(acc, len, q_all);
@@ -2899,7 +2860,7 @@ fn horner_bbp<S: WideBBPSeries>(
             debug_assert!(S::SIGNED || !S::neg(i), "negative terms need SIGNED");
             let sub = S::SIGNED && S::neg(i);
             let st = (&mut tl, &mut te, &mut tn);
-            add_weighted(t, st, (ONE, bit(j)), w, sub, S::SIGNED);
+            add_term_wide(t, st, (ONE, bit(j)), w, sub, S::SIGNED);
         }
         debug_assert_eq!(te, 0, "Horner's term overflowed");
         div_acc(t, &mut tl, q_all);
@@ -2940,7 +2901,7 @@ fn horner_hyper<S: WideHyperSeries>(
                     let sub = S::SIGNED && S::neg(i);
                     mul_acc(acc, st.0, r);
                     let w = S::p(i) * pre;
-                    add_weighted(acc, (st.0, st.1, st.2), (ONE, bit(j)), w, sub, S::SIGNED);
+                    add_term_wide(acc, (st.0, st.1, st.2), (ONE, bit(j)), w, sub, S::SIGNED);
                     *st.0 = mul_frac(acc, *st.0, xn, tmp, *hi_mul);
                     pre *= S::q(i);
                 }
@@ -3160,6 +3121,34 @@ fn hyper_eligible<S: WideHyperSeries>(a: u64, b: u64, k: u64, x_bits: u64) -> El
     }
 }
 
+fn bbp_horner<S: WideBBPSeries>(
+    shift: u64,
+    a: u64,
+    b: u64,
+    zeros: usize,
+    out: &mut [u64],
+    acc: &mut [MaybeUninit<u64>],
+    t: &mut [MaybeUninit<u64>],
+) -> bool {
+    let t = init_zero(t);
+    let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
+    horner_run((shift, a, zeros), out, acc, S::SIGNED, kernel)
+}
+
+fn engel_horner<S: WideEngelSeries>(
+    shift: u64,
+    a: u64,
+    b: u64,
+    zeros: usize,
+    out: &mut [u64],
+    acc: &mut [MaybeUninit<u64>],
+) -> bool {
+    let kernel = |bit: Bit, budget, acc: &mut [u64]| {
+        horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
+    };
+    horner_run((shift, a, zeros), out, acc, S::SIGNED, kernel)
+}
+
 // acc and tmp hold horner_room limbs, and xs x.len().
 fn hyper_horner<S: WideHyperSeries>(
     (k, x): (u64, Option<&[u64]>),
@@ -3193,7 +3182,7 @@ fn hyper_rect<S: WideHyperSeries>(
     powers(normalize(x, xs), pw, zs, tmp);
     let kernel = |bit: Bit, budget, acc: &mut [u64]| {
         let p = (&*pw, &*zs);
-        rect_hyper::<Narrow<S>>(a, b, bit, budget, p, acc, tmp, hi_mul)
+        rect_hyper::<S>(a, b, bit, budget, p, acc, tmp, hi_mul)
     };
     horner_run((k - bits(x), a, zeros), out, acc, S::SIGNED, kernel)
 }
@@ -3215,13 +3204,16 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     );
     let x = ctx.x.as_deref().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
-    let mut scratch = DynScratch::acquire_for(2 * n + x.len() + m);
-    let [acc, tmp, xs, zs] = scratch.get_splits_uninit([n, n, x.len(), m]);
-    let mut powers = DynScratch::acquire_for(n.saturating_mul(m));
-    let mut pw: Vec<&mut [u64]> = powers
-        .get_split_vec_uninit(core::iter::repeat(n).take(m))
-        .into_iter()
-        .map(init_zero)
+    let pw_len = n.checked_mul(m).expect("scratch split size overflow");
+    let total = (2 * n)
+        .checked_add(x.len())
+        .and_then(|s| s.checked_add(m))
+        .and_then(|s| s.checked_add(pw_len))
+        .expect("scratch split size overflow");
+    let mut scratch = DynScratch::acquire_for(total);
+    let [acc, tmp, xs, zs, mut pw_raw] = scratch.get_splits_uninit([n, n, x.len(), m, pw_len]);
+    let mut pw: Vec<&mut [u64]> = (0..m)
+        .map(|_| init_zero(split_uninit_off(&mut pw_raw, n)))
         .collect();
     let (bufs, p) = ((acc, init_zero(tmp), xs), (&mut pw[..], init_zero(zs)));
     hyper_rect::<S>(
@@ -3464,13 +3456,13 @@ pub fn small_pick(
 
 // The pick network's widths (`series.pick_net`): its inputs are `Shape::inputs`.
 #[cfg(feature = "std")]
-const NET_IN: usize = Shape::INPUTS.len();
+const NET_IN: usize = crate::tuning::dims::series::PICK_NET_IN;
 #[cfg(feature = "std")]
-const NET_HIDDEN: usize = crate::tuning::schema::SERIES_NET.1 as usize;
+const NET_HIDDEN: usize = crate::tuning::dims::series::PICK_NET_HIDDEN;
 #[cfg(feature = "std")]
-const NET_OUT: usize = crate::tuning::schema::SERIES_NET.2 as usize;
+const NET_OUT: usize = crate::tuning::dims::series::PICK_NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(NET_IN == crate::tuning::schema::SERIES_NET.0 as usize);
+const _: () = assert!(NET_IN == Shape::INPUTS.len());
 
 /// Rect's block lengths for a dynamic node, a logit of `rect_len.net` each: round(√2^i) for i
 /// from 0 to 20, 1 to 1,024 (√2 rounds to 1 again: 20 rungs; docs/series.md, "Rect's block
@@ -3486,13 +3478,13 @@ pub const RECT_LADDER: [usize; 20] = [
 // The block length network's widths (`rect_len.net`): `Shape::inputs()[3..]` (dropping the three
 // constant family flags since only Hyper uses rect), a logit a rung.
 #[cfg(feature = "std")]
-const LEN_IN: usize = crate::tuning::schema::RECT_LEN_NET.0 as usize;
+const LEN_IN: usize = crate::tuning::dims::rect_len::NET_IN;
 #[cfg(feature = "std")]
-const LEN_HIDDEN: usize = crate::tuning::schema::RECT_LEN_NET.1 as usize;
+const LEN_HIDDEN: usize = crate::tuning::dims::rect_len::NET_HIDDEN;
 #[cfg(feature = "std")]
-const LEN_OUT: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
+const LEN_OUT: usize = crate::tuning::dims::rect_len::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(LEN_IN == NET_IN - 3 && LEN_OUT == RECT_LADDER.len());
+const _: () = assert!(LEN_IN == Shape::RECT_INPUTS.len() && LEN_OUT == RECT_LADDER.len());
 
 /// The rungs of `RECT_LADDER` a range of `terms` allows: those under it, and the first at or past
 /// it, which runs at `terms` (every term in one block, which needs no block product).
@@ -3514,9 +3506,10 @@ pub fn rect_rung_len(i: usize, terms: u64) -> usize {
     RECT_LADDER[i].min(usize::try_from(terms).unwrap_or(usize::MAX))
 }
 
-// What the cost model sees of a call, O(1) from the series at its midpoint.
+// What the static cost model sees of a call, O(1) from the series at its midpoint.
+// Pure `core`: no `log2`, Gauss-point, or Stirling math.
 #[doc(hidden)]
-pub struct Shape {
+pub struct CoreShape {
     family: Family,
     t: u64,
     len: usize,
@@ -3529,27 +3522,6 @@ pub struct Shape {
     // q(n)'s and p(n)'s bits at the midpoint.
     qb: u64,
     pb: u64,
-    // r(n)'s bits there, x's bits, and log2 of q(n) and of r(n): the bits a term adds to Q and
-    // (with x's) to R. rb, lq, lr and the three after them are read by the networks' inputs
-    // alone (Shape::inputs), which a static node's model has none of: hence the allows, for a
-    // build without std.
-    #[allow(dead_code)]
-    rb: u64,
-    xb: u64,
-    #[allow(dead_code)]
-    lq: f64,
-    #[allow(dead_code)]
-    lr: f64,
-    // log2 of q(n) at the range's two Gauss points, whose mean is lq: what a group of Horner's
-    // holds is a whole number of terms at each.
-    #[allow(dead_code)]
-    gq: [f64; 2],
-    // The bits of the range's ∏q, which Horner's groups divide among them.
-    #[allow(dead_code)]
-    qs: f64,
-    // Whether the first term's q is 1: a group that holds that term alone divides by nothing.
-    #[allow(dead_code)]
-    q1: bool,
     // The range's P (Node::limbs before N's cap), Q and R, in limbs.
     p: u64,
     q: u64,
@@ -3558,6 +3530,27 @@ pub struct Shape {
     cap: usize,
     // Node::leaf_limbs() and leaf_terms().
     leaf: (u64, u64),
+}
+
+// What a dynamic node's dispatch networks see of a call: `CoreShape` plus the `std`-only NN
+// features (`rb, xb, lq, lr, gq, qs, q1`).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub struct Shape {
+    core: CoreShape,
+    // r(n)'s bits at the midpoint, x's bits, and log2 of q(n) and of r(n): the bits a term adds
+    // to Q and (with x's) to R.
+    rb: u64,
+    xb: u64,
+    lq: f64,
+    lr: f64,
+    // log2 of q(n) at the range's two Gauss points, whose mean is lq: what a group of Horner's
+    // holds is a whole number of terms at each.
+    gq: [f64; 2],
+    // The bits of the range's ∏q, which Horner's groups divide among them.
+    qs: f64,
+    // Whether the first term's q is 1: a group that holds that term alone divides by nothing.
+    q1: bool,
 }
 
 // A pass by a `limbs`-limb scalar, per limb: mul_prim2 costs about four mul_prim passes.
@@ -3579,9 +3572,9 @@ fn coef_limbs(bits: u64) -> usize {
     1 + usize::from(bits > 64)
 }
 
-impl Shape {
-    // A range's Shape: the frame shifts k = shift - bits(x) a term, and P (the tree's width) is
-    // the larger of Q 2^(shift t) and R x^t, as Node::limbs estimates it. BBP and Engel have
+impl CoreShape {
+    // A range's CoreShape: the frame shifts k = shift - bits(x) a term, and P (the tree's width)
+    // is the larger of Q 2^(shift t) and R x^t, as Node::limbs estimates it. BBP and Engel have
     // no x and r = 0.
     fn new<N: Node>(
         family: Family,
@@ -3594,62 +3587,10 @@ impl Shape {
             impl Fn(u128) -> u128,
         ),
         cap: usize,
-    ) -> Shape {
+    ) -> CoreShape {
         let mid = (a + (b - a) / 2) as u128;
-        let rm = r(mid);
-        // The mean of log2 f over the range, from the two Gauss points (the midpoint alone is
-        // half a bit high for a coefficient that grows like n).
-        // log2 to within 0.01, without libm: the bit length and a parabola across the top bits.
-        let log2 = |v: u128| {
-            if v <= 1 {
-                return 0.0;
-            }
-            let b = 127 - v.leading_zeros();
-            let f = (v << (127 - b) >> 75) as f64 / (1u64 << 52) as f64 - 1.0;
-            b as f64 + f + 0.344 * f * (1.0 - f)
-        };
-        let at = |x: f64| a as u128 + (((b - a) as f64 * x) as u128).min((b - a - 1) as u128);
-        let (lo, hi) = (at(0.211_324_865), at(0.788_675_135));
-        let gq = [log2(q(lo)), log2(q(hi))];
-        let (lq, lr) = ((gq[0] + gq[1]) / 2.0, (log2(r(lo)) + log2(r(hi))) / 2.0);
         let rl = est_limbs(a, b, r, x_bits);
-        // The bits of ∏q over the range. For a q that grows, as c n^d through the two Gauss
-        // points, summed by Stirling's formula: their mean alone is 2-3.5% high for q(n) = n
-        // from n = 1 (the sum of a logarithm from near its singularity), and whether a range
-        // makes one group or two turns on less.
-        let qs = {
-            let t = (b - a) as f64;
-            let (l0, l1) = if (gq[1] - gq[0]).abs() <= 0.02 * lq.max(1.0) {
-                (0.0, 0.0)
-            } else {
-                (log2(lo), log2(hi))
-            };
-            // A q of one size needs none of it (and the dispatch pays for every logarithm).
-            if l1 <= l0 {
-                t * lq
-            } else {
-                let d = (gq[1] - gq[0]) / (l1 - l0);
-                // log2 n!, to a hundredth of a bit from n = 1.
-                let lf = |n: u64| {
-                    if n <= 1 {
-                        return 0.0;
-                    }
-                    let (x, l) = (n as f64, log2(n as u128));
-                    x * (l - core::f64::consts::LOG2_E) + 0.5 * (2.651_496_129 + l) + 0.120_224 / x
-                };
-                let (most, least) = (t * gq[0].max(gq[1]), t * gq[0].min(gq[1]));
-                (t * (gq[0] - d * l0) + d * (lf(b - 1) - lf(a.saturating_sub(1))))
-                    .clamp(least, most)
-            }
-        };
-        Shape {
-            qs,
-            rb: bit_len128(rm),
-            xb: x_bits,
-            lq,
-            lr,
-            gq,
-            q1: q(a as u128) == 1,
+        CoreShape {
             family,
             t: b - a,
             len,
@@ -3668,239 +3609,10 @@ impl Shape {
         }
     }
 
-    /// rho: x's bits over the bits a term fixes (the frame's bits over the terms). It is what
-    /// rect against Horner turns on: once a block's power fills the frame, rect's products by x
-    /// come to about 2 / sqrt(rho) of Horner's. 0 without an x.
-    pub fn rho(&self) -> f64 {
-        self.xb as f64 * self.t as f64 / (64.0 * self.len as f64)
-    }
-
-    /// x's limbs (0 without an x).
-    pub fn x_limbs(&self) -> usize {
-        self.xl
-    }
-
-    /// beta: the exact fraction's width, the tree's P, over the frame. Binary splitting's
-    /// numbers are that fraction's, so its work follows beta where Horner's and rect's follow
-    /// the frame. (P carries the shift as well as x and the coefficients, so this is at most 1
-    /// above (x's bits + the coefficients') over the bits a term fixes.)
-    pub fn beta(&self) -> f64 {
-        self.p as f64 / self.len as f64
-    }
-
-    /// The names of `dials`' numbers.
-    #[cfg(feature = "std")]
-    pub const DIALS: [&'static str; 13] = [
-        "family", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits",
-        "lq", "lr", "p_limbs",
-    ];
-
-    /// The shape's own numbers, for the tuner's dumps (`DIALS`): the family (0 BBP, 1 Engel,
-    /// 2 Hyper), the terms, the output's limbs and the zero limbs above it, the frame's and the
-    /// leaves' shift a term, x's bits and limbs, q's and r's bits at the midpoint and log2 of
-    /// each, and P's limbs.
-    #[cfg(feature = "std")]
-    pub fn dials(&self) -> [f64; 13] {
-        [
-            self.family as u8 as f64,
-            self.t as f64,
-            self.len as f64,
-            self.zeros as f64,
-            self.k as f64,
-            self.shift as f64,
-            self.xb as f64,
-            self.xl as f64,
-            self.qb as f64,
-            self.rb as f64,
-            self.lq,
-            self.lr,
-            self.p as f64,
-        ]
-    }
-
-    /// The names of `inputs`' numbers, and their groups in order: (name, how many).
-    #[cfg(feature = "std")]
-    pub const INPUTS: [&'static str; 26] = [
-        "bbp",
-        "engel",
-        "hyper",
-        "terms",
-        "len",
-        "zeros",
-        "k",
-        "shift",
-        "x_bits",
-        "x_limbs",
-        "q_bits",
-        "r_bits",
-        "p_bits",
-        "lq",
-        "lr",
-        "gq0",
-        "gq1",
-        "qs",
-        "q1",
-        "p_limbs",
-        "q_limbs",
-        "r_limbs",
-        "signed",
-        "len_octave",
-        "p_octave",
-        "threads",
-    ];
-    #[cfg(feature = "std")]
-    pub const INPUT_GROUPS: [(&'static str, usize); 10] = [
-        ("kind", 3),
-        ("call", 3),
-        ("shifts", 2),
-        ("x", 2),
-        ("coefficients", 5),
-        ("growth of q", 4),
-        ("exact fraction", 3),
-        ("sign", 1),
-        ("transform position", 2),
-        ("pool", 1),
-    ];
-    /// Inputs of `rect_len.net`: `INPUTS[3..]` (omitting the three constant family flags since
-    /// only Hyper is eligible for rectangular splitting).
-    #[cfg(feature = "std")]
-    pub const RECT_INPUTS: [&'static str; 23] = [
-        "terms",
-        "len",
-        "zeros",
-        "k",
-        "shift",
-        "x_bits",
-        "x_limbs",
-        "q_bits",
-        "r_bits",
-        "p_bits",
-        "lq",
-        "lr",
-        "gq0",
-        "gq1",
-        "qs",
-        "q1",
-        "p_limbs",
-        "q_limbs",
-        "r_limbs",
-        "signed",
-        "len_octave",
-        "p_octave",
-        "threads",
-    ];
-    #[cfg(feature = "std")]
-    pub const RECT_INPUT_GROUPS: [(&'static str, usize); 9] = [
-        ("call", 3),
-        ("shifts", 2),
-        ("x", 2),
-        ("coefficients", 5),
-        ("growth of q", 4),
-        ("exact fraction", 3),
-        ("sign", 1),
-        ("transform position", 2),
-        ("pool", 1),
-    ];
-
-    /// What a dispatch network sees of the shape on a pool of `threads` (docs/nn_dispatch.md):
-    /// the family as three flags, sizes as `plog2(v + 1)`, the logarithms as they are, the
-    /// frame's and P's places in their octaves, and the thread count. A dynamic node's.
-    #[cfg(feature = "std")]
-    pub fn inputs(&self, threads: usize) -> [f32; Self::INPUTS.len()] {
-        use crate::utils::net::{octave, plog2};
-        let size = |v: u64| plog2(v.saturating_add(1));
-        let flag = |b: bool| b as u8 as f32;
-        [
-            flag(self.family == Family::BBP),
-            flag(self.family == Family::Engel),
-            flag(self.family == Family::Hyper),
-            size(self.t),
-            size(self.len as u64),
-            size(self.zeros as u64),
-            size(self.k),
-            size(self.shift),
-            size(self.xb),
-            size(self.xl as u64),
-            size(self.qb),
-            size(self.rb),
-            size(self.pb),
-            self.lq as f32,
-            self.lr as f32,
-            self.gq[0] as f32,
-            self.gq[1] as f32,
-            size(self.qs as u64),
-            flag(self.q1),
-            size(self.p),
-            size(self.q),
-            size(self.r),
-            flag(self.signed),
-            octave(self.len as u64),
-            octave(self.p),
-            plog2(threads as u64),
-        ]
-    }
-
     // A static node's algorithm and rect's block length: the least of its model's predictions.
     fn decide_model(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
         let costs = self.costs(ok, None);
         (costs.pick(), costs.rect.map(|r| r.0))
-    }
-
-    // A dynamic node's algorithm and rect's block length: by its networks (`series.pick_net`,
-    // `rect_len.net`) on the pool the call is on.
-    #[cfg(feature = "std")]
-    fn decide_net(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
-        self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), pool_width())
-    }
-
-    /// A dynamic node's decision at explicit networks and thread count (invariant 6): the
-    /// greatest logit of `net` among the algorithms that can sum the range, and where that is
-    /// rect, its block length by `len_net` from the same inputs (`rect_len_at`), whatever the
-    /// weights are.
-    #[cfg(feature = "std")]
-    pub fn decide_at(
-        &self,
-        ok: Eligible,
-        net: &[f32],
-        len_net: &[f32],
-        threads: usize,
-    ) -> (SeriesAlg, Option<usize>) {
-        let x = self.inputs(threads);
-        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(
-            net,
-            &x,
-            [ok.horner, ok.rect, true],
-        );
-        let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
-        (
-            alg,
-            (alg == SeriesAlg::Rect).then(|| rect_rung_len(self.rung_of(len_net, &x), self.t)),
-        )
-    }
-
-    /// A dynamic node's rect block length at an explicit network and thread count (invariant
-    /// 6): the rung of `RECT_LADDER` of the greatest logit among those the range allows
-    /// (`rect_rungs`), whatever the weights are, so within 1 and the range's terms.
-    #[cfg(feature = "std")]
-    pub fn rect_len_at(&self, net: &[f32], threads: usize) -> usize {
-        rect_rung_len(self.rect_rung_at(net, threads), self.t)
-    }
-
-    /// The rung `rect_len_at` takes.
-    #[cfg(feature = "std")]
-    pub fn rect_rung_at(&self, net: &[f32], threads: usize) -> usize {
-        self.rung_of(net, &self.inputs(threads))
-    }
-
-    #[cfg(feature = "std")]
-    fn rung_of(&self, net: &[f32], x: &[f32; NET_IN]) -> usize {
-        let n = rect_rungs(self.t);
-        let rx: &[f32; LEN_IN] = (&x[3..]).try_into().expect("rect_len drops family flags");
-        crate::utils::net::pick::<LEN_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(
-            net,
-            rx,
-            core::array::from_fn(|i| i < n),
-        )
     }
 
     // A static node's prediction of every eligible algorithm, rect's at block length m (None: its
@@ -3926,12 +3638,6 @@ impl Shape {
     // Rect's block length, as a static run takes it when none is given: its model's.
     fn rect_model_len(&self) -> usize {
         self.rect_best().0
-    }
-
-    // The same for a dynamic run: its network's, on the pool the call is on.
-    #[cfg(feature = "std")]
-    fn rect_net_len(&self) -> usize {
-        self.rect_len_at(k::rect_len::net(), pool_width())
     }
 
     fn stat(&self) -> bool {
@@ -4193,174 +3899,409 @@ impl Shape {
 }
 
 #[cfg(feature = "std")]
-impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
-    const TABLED: bool = true;
-
-    fn decide(
-        ctx: &Self::Ctx,
-        a: u64,
-        b: u64,
-        len: usize,
-        zeros: usize,
-    ) -> (SeriesAlg, Option<usize>) {
-        Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
-    }
-
-    fn eligible(_: &Shift, _: u64, _: u64, _: usize, _: usize) -> Eligible {
-        Eligible {
-            horner: true,
-            rect: false,
+impl Shape {
+    // A dynamic range's Shape: CoreShape plus Gauss/Stirling/log2 NN features.
+    fn new<N: Node>(
+        family: Family,
+        (a, b): (u64, u64),
+        (len, zeros): (usize, usize),
+        (shift, x_bits, xl, signed): (u64, u64, usize, bool),
+        (p, q, r): (
+            impl Fn(u128) -> u128,
+            impl Fn(u128) -> u128,
+            impl Fn(u128) -> u128,
+        ),
+    ) -> Shape {
+        let mid = (a + (b - a) / 2) as u128;
+        let rm = r(mid);
+        let core = CoreShape::new::<N>(
+            family,
+            (a, b),
+            (len, zeros),
+            (shift, x_bits, xl, signed),
+            (p, &q, &r),
+            0,
+        );
+        // The mean of log2 f over the range, from the two Gauss points (the midpoint alone is
+        // half a bit high for a coefficient that grows like n).
+        // log2 to within 0.01, without libm: the bit length and a parabola across the top bits.
+        let log2 = |v: u128| {
+            if v <= 1 {
+                return 0.0;
+            }
+            let b = 127 - v.leading_zeros();
+            let f = (v << (127 - b) >> 75) as f64 / (1u64 << 52) as f64 - 1.0;
+            b as f64 + f + 0.344 * f * (1.0 - f)
+        };
+        let at = |x: f64| a as u128 + (((b - a) as f64 * x) as u128).min((b - a - 1) as u128);
+        let (lo, hi) = (at(0.211_324_865), at(0.788_675_135));
+        let gq = [log2(q(lo)), log2(q(hi))];
+        let (lq, lr) = ((gq[0] + gq[1]) / 2.0, (log2(r(lo)) + log2(r(hi))) / 2.0);
+        // The bits of ∏q over the range. For a q that grows, as c n^d through the two Gauss
+        // points, summed by Stirling's formula: their mean alone is 2-3.5% high for q(n) = n
+        // from n = 1 (the sum of a logarithm from near its singularity), and whether a range
+        // makes one group or two turns on less.
+        let qs = {
+            let t = (b - a) as f64;
+            let (l0, l1) = if (gq[1] - gq[0]).abs() <= 0.02 * lq.max(1.0) {
+                (0.0, 0.0)
+            } else {
+                (log2(lo), log2(hi))
+            };
+            // A q of one size needs none of it (and the dispatch pays for every logarithm).
+            if l1 <= l0 {
+                t * lq
+            } else {
+                let d = (gq[1] - gq[0]) / (l1 - l0);
+                // log2 n!, to a hundredth of a bit from n = 1.
+                let lf = |n: u64| {
+                    if n <= 1 {
+                        return 0.0;
+                    }
+                    let (x, l) = (n as f64, log2(n as u128));
+                    x * (l - core::f64::consts::LOG2_E) + 0.5 * (2.651_496_129 + l) + 0.120_224 / x
+                };
+                let (most, least) = (t * gq[0].max(gq[1]), t * gq[0].min(gq[1]));
+                (t * (gq[0] - d * l0) + d * (lf(b - 1) - lf(a.saturating_sub(1))))
+                    .clamp(least, most)
+            }
+        };
+        Shape {
+            core,
+            rb: bit_len128(rm),
+            xb: x_bits,
+            lq,
+            lr,
+            gq,
+            qs,
+            q1: q(a as u128) == 1,
         }
     }
 
-    fn small_class(_: &Shift, a: u64, b: u64) -> Option<usize> {
-        small_class(0, bit_len128(S::q((a + (b - a) / 2) as u128)), 0)
+    /// rho: x's bits over the bits a term fixes (the frame's bits over the terms). It is what
+    /// rect against Horner turns on: once a block's power fills the frame, rect's products by x
+    /// come to about 2 / sqrt(rho) of Horner's. 0 without an x.
+    pub fn rho(&self) -> f64 {
+        self.xb as f64 * self.core.t as f64 / (64.0 * self.core.len as f64)
     }
 
-    fn shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
-        let coefs = (S::p, S::q, |_| 0);
-        let k = (ctx.0, 0, 0, S::SIGNED);
-        Shape::new::<Self>(Family::BBP, (a, b), (len, zeros), k, coefs, 0)
+    /// x's limbs (0 without an x).
+    pub fn x_limbs(&self) -> usize {
+        self.core.xl
     }
+
+    /// beta: the exact fraction's width, the tree's P, over the frame. Binary splitting's
+    /// numbers are that fraction's, so its work follows beta where Horner's and rect's follow
+    /// the frame. (P carries the shift as well as x and the coefficients, so this is at most 1
+    /// above (x's bits + the coefficients') over the bits a term fixes.)
+    pub fn beta(&self) -> f64 {
+        self.core.p as f64 / self.core.len as f64
+    }
+
+    /// The names of `dials`' numbers.
+    pub const DIALS: [&'static str; 13] = [
+        "family", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits",
+        "lq", "lr", "p_limbs",
+    ];
+
+    /// The shape's own numbers, for the tuner's dumps (`DIALS`): the family (0 BBP, 1 Engel,
+    /// 2 Hyper), the terms, the output's limbs and the zero limbs above it, the frame's and the
+    /// leaves' shift a term, x's bits and limbs, q's and r's bits at the midpoint and log2 of
+    /// each, and P's limbs.
+    pub fn dials(&self) -> [f64; 13] {
+        let c = &self.core;
+        [
+            c.family as u8 as f64,
+            c.t as f64,
+            c.len as f64,
+            c.zeros as f64,
+            c.k as f64,
+            c.shift as f64,
+            self.xb as f64,
+            c.xl as f64,
+            c.qb as f64,
+            self.rb as f64,
+            self.lq,
+            self.lr,
+            c.p as f64,
+        ]
+    }
+
+    /// The names of `inputs`' numbers, and their groups in order: (name, how many).
+    pub const INPUTS: [&'static str; 26] = [
+        "bbp",
+        "engel",
+        "hyper",
+        "terms",
+        "len",
+        "zeros",
+        "k",
+        "shift",
+        "x_bits",
+        "x_limbs",
+        "q_bits",
+        "r_bits",
+        "p_bits",
+        "lq",
+        "lr",
+        "gq0",
+        "gq1",
+        "qs",
+        "q1",
+        "p_limbs",
+        "q_limbs",
+        "r_limbs",
+        "signed",
+        "len_octave",
+        "p_octave",
+        "threads",
+    ];
+    pub const INPUT_GROUPS: [(&'static str, usize); 10] = [
+        ("kind", 3),
+        ("call", 3),
+        ("shifts", 2),
+        ("x", 2),
+        ("coefficients", 5),
+        ("growth of q", 4),
+        ("exact fraction", 3),
+        ("sign", 1),
+        ("transform position", 2),
+        ("pool", 1),
+    ];
+    /// Inputs of `rect_len.net`: `INPUTS[3..]` (omitting the three constant family flags since
+    /// only Hyper is eligible for rectangular splitting).
+    pub const RECT_INPUTS: [&'static str; Self::INPUTS.len() - 3] = {
+        let mut out = [""; Self::INPUTS.len() - 3];
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = Self::INPUTS[i + 3];
+            i += 1;
+        }
+        out
+    };
+    pub const RECT_INPUT_GROUPS: [(&'static str, usize); Self::INPUT_GROUPS.len() - 1] = {
+        let mut out = [("", 0); Self::INPUT_GROUPS.len() - 1];
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = Self::INPUT_GROUPS[i + 1];
+            i += 1;
+        }
+        out
+    };
+
+    /// What a dispatch network sees of the shape on a pool of `threads` (docs/nn_dispatch.md):
+    /// the family as three flags, sizes as `plog2(v + 1)`, the logarithms as they are, the
+    /// frame's and P's places in their octaves, and the thread count. A dynamic node's.
+    pub fn inputs(&self, threads: usize) -> [f32; Self::INPUTS.len()] {
+        use crate::utils::net::{octave, plog2};
+        let c = &self.core;
+        let size = |v: u64| plog2(v.saturating_add(1));
+        let flag = |b: bool| b as u8 as f32;
+        [
+            flag(c.family == Family::BBP),
+            flag(c.family == Family::Engel),
+            flag(c.family == Family::Hyper),
+            size(c.t),
+            size(c.len as u64),
+            size(c.zeros as u64),
+            size(c.k),
+            size(c.shift),
+            size(self.xb),
+            size(c.xl as u64),
+            size(c.qb),
+            size(self.rb),
+            size(c.pb),
+            self.lq as f32,
+            self.lr as f32,
+            self.gq[0] as f32,
+            self.gq[1] as f32,
+            size(self.qs as u64),
+            flag(self.q1),
+            size(c.p),
+            size(c.q),
+            size(c.r),
+            flag(c.signed),
+            octave(c.len as u64),
+            octave(c.p),
+            plog2(threads as u64),
+        ]
+    }
+
+    // A dynamic node's algorithm and rect's block length: by its networks (`series.pick_net`,
+    // `rect_len.net`) on the pool the call is on.
+    fn decide_net(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
+        self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), pool_width())
+    }
+
+    /// A dynamic node's decision at explicit networks and thread count (invariant 6): the
+    /// greatest logit of `net` among the algorithms that can sum the range, and where that is
+    /// rect, its block length by `len_net` from the same inputs (`rect_len_at`), whatever the
+    /// weights are.
+    pub fn decide_at(
+        &self,
+        ok: Eligible,
+        net: &[f32],
+        len_net: &[f32],
+        threads: usize,
+    ) -> (SeriesAlg, Option<usize>) {
+        let x = self.inputs(threads);
+        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(
+            net,
+            &x,
+            [ok.horner, ok.rect, true],
+        );
+        let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
+        (
+            alg,
+            (alg == SeriesAlg::Rect).then(|| rect_rung_len(self.rung_of(len_net, &x), self.core.t)),
+        )
+    }
+
+    /// A dynamic node's rect block length at an explicit network and thread count (invariant
+    /// 6): the rung of `RECT_LADDER` of the greatest logit among those the range allows
+    /// (`rect_rungs`), whatever the weights are, so within 1 and the range's terms.
+    pub fn rect_len_at(&self, net: &[f32], threads: usize) -> usize {
+        rect_rung_len(self.rect_rung_at(net, threads), self.core.t)
+    }
+
+    /// The rung `rect_len_at` takes.
+    pub fn rect_rung_at(&self, net: &[f32], threads: usize) -> usize {
+        self.rung_of(net, &self.inputs(threads))
+    }
+
+    fn rung_of(&self, net: &[f32], x: &[f32; NET_IN]) -> usize {
+        let n = rect_rungs(self.core.t);
+        let rx: &[f32; LEN_IN] = (&x[3..]).try_into().expect("rect_len drops family flags");
+        crate::utils::net::pick::<LEN_IN, LEN_HIDDEN, LEN_OUT, LEN_OUT>(
+            net,
+            rx,
+            core::array::from_fn(|i| i < n),
+        )
+    }
+
+    // Rect's block length for a dynamic run: its network's, on the pool the call is on.
+    fn rect_net_len(&self) -> usize {
+        self.rect_len_at(k::rect_len::net(), pool_width())
+    }
+}
+
+#[cfg(feature = "std")]
+macro_rules! impl_dyn_decide {
+    () => {
+        const TABLED: bool = true;
+
+        fn decide(
+            ctx: &Self::Ctx,
+            a: u64,
+            b: u64,
+            len: usize,
+            zeros: usize,
+        ) -> (SeriesAlg, Option<usize>) {
+            Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
+        }
+    };
+}
+
+macro_rules! impl_shift_series_common {
+    (@dyn $family:expr, $kind:literal) => {
+        impl_dyn_decide!();
+
+        fn eligible(_: &Shift, _: u64, _: u64, _: usize, _: usize) -> Eligible {
+            Eligible {
+                horner: true,
+                rect: false,
+            }
+        }
+
+        fn small_class(_: &Shift, a: u64, b: u64) -> Option<usize> {
+            small_class($kind, bit_len128(S::q((a + (b - a) / 2) as u128)), 0)
+        }
+
+        fn core_shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> CoreShape {
+            let coefs = (S::p, S::q, |_| 0);
+            let k = (ctx.0, 0, 0, S::SIGNED);
+            CoreShape::new::<Self>($family, (a, b), (len, zeros), k, coefs, 0)
+        }
+
+        fn shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
+            let coefs = (S::p, S::q, |_| 0);
+            let k = (ctx.0, 0, 0, S::SIGNED);
+            Shape::new::<Self>($family, (a, b), (len, zeros), k, coefs)
+        }
+    };
+    (@static $family:expr) => {
+        fn eligible(_: &Shift, a: u64, b: u64, len: usize, _: usize) -> Eligible {
+            let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
+            let horner = horner_acc_len(len, narrow) <= N;
+            Eligible {
+                horner,
+                rect: false,
+            }
+        }
+
+        fn core_shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> CoreShape {
+            let coefs = (S::p, S::q, |_| 0);
+            let k = (ctx.0, 0, 0, S::SIGNED);
+            CoreShape::new::<Self>($family, (a, b), (len, zeros), k, coefs, N)
+        }
+    };
+}
+
+#[cfg(feature = "std")]
+impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
+    impl_shift_series_common!(@dyn Family::BBP, 0);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, usize::MAX);
         let mut scratch = DynScratch::acquire_for(2 * n);
         let [acc, t] = scratch.get_splits_uninit([n, n]);
-        let t = init_zero(t);
-        let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
-        horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
+        bbp_horner::<S>(ctx.0, a, b, zeros, out, acc, t)
     }
 }
 
 impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
-    fn eligible(_: &Shift, a: u64, b: u64, len: usize, _: usize) -> Eligible {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let horner = horner_acc_len(len, narrow) <= N;
-        Eligible {
-            horner,
-            rect: false,
-        }
-    }
-
-    fn shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
-        let coefs = (S::p, S::q, |_| 0);
-        let k = (ctx.0, 0, 0, S::SIGNED);
-        Shape::new::<Self>(Family::BBP, (a, b), (len, zeros), k, coefs, N)
-    }
+    impl_shift_series_common!(@static Family::BBP);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, N);
         let mut scratch = StaticScratch::<N, 2>::new();
         let [acc, t] = scratch.get_splits_uninit([n, n]);
-        let t = init_zero(t);
-        let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
-        horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
+        bbp_horner::<S>(ctx.0, a, b, zeros, out, acc, t)
     }
 }
 
 #[cfg(feature = "std")]
 impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
-    const TABLED: bool = true;
-
-    fn decide(
-        ctx: &Self::Ctx,
-        a: u64,
-        b: u64,
-        len: usize,
-        zeros: usize,
-    ) -> (SeriesAlg, Option<usize>) {
-        Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
-    }
-
-    fn eligible(_: &Shift, _: u64, _: u64, _: usize, _: usize) -> Eligible {
-        Eligible {
-            horner: true,
-            rect: false,
-        }
-    }
-
-    fn small_class(_: &Shift, a: u64, b: u64) -> Option<usize> {
-        small_class(1, bit_len128(S::q((a + (b - a) / 2) as u128)), 0)
-    }
-
-    fn shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
-        let coefs = (S::p, S::q, |_| 0);
-        let k = (ctx.0, 0, 0, S::SIGNED);
-        Shape::new::<Self>(Family::Engel, (a, b), (len, zeros), k, coefs, 0)
-    }
+    impl_shift_series_common!(@dyn Family::Engel, 1);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, usize::MAX);
         let mut scratch = DynScratch::acquire_for(n);
-        let acc = scratch.get_uninit(n);
-        let kernel = |bit: Bit, budget, acc: &mut [u64]| {
-            horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
-        };
-        horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
+        engel_horner::<S>(ctx.0, a, b, zeros, out, scratch.get_uninit(n))
     }
 }
 
 impl<const N: usize, S: WideEngelSeries> SeriesNode for StaticNodeEngel<N, S> {
-    fn eligible(_: &Shift, a: u64, b: u64, len: usize, _: usize) -> Eligible {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let horner = horner_acc_len(len, narrow) <= N;
-        Eligible {
-            horner,
-            rect: false,
-        }
-    }
-
-    fn shape(ctx: &Shift, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
-        let coefs = (S::p, S::q, |_| 0);
-        let k = (ctx.0, 0, 0, S::SIGNED);
-        Shape::new::<Self>(Family::Engel, (a, b), (len, zeros), k, coefs, N)
-    }
+    impl_shift_series_common!(@static Family::Engel);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let mut scratch = StaticScratch::<N>::new();
         let acc = scratch.get_uninit(horner_room(out.len(), narrow, N));
-        let kernel = |bit: Bit, budget, acc: &mut [u64]| {
-            horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
-        };
-        horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
-    }
-}
-
-#[cfg(feature = "std")]
-impl<S: WideHyperSeries> DynNodeHyper<S> {
-    fn shape_of(ctx: &DynHyperCtx, ab: (u64, u64), lz: (usize, usize)) -> Shape {
-        let k = (
-            ctx.shift,
-            ctx.x_bits,
-            ctx.x.as_ref().map_or(0, Vec::len),
-            S::SIGNED,
-        );
-        Shape::new::<Self>(Family::Hyper, ab, lz, k, (S::p, S::q, S::r), 0)
+        engel_horner::<S>(ctx.0, a, b, zeros, out, acc)
     }
 }
 
 #[cfg(feature = "std")]
 impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
     const RECT: bool = true;
-    const TABLED: bool = true;
+    impl_dyn_decide!();
 
-    fn decide(
-        ctx: &Self::Ctx,
-        a: u64,
-        b: u64,
-        len: usize,
-        zeros: usize,
-    ) -> (SeriesAlg, Option<usize>) {
-        Self::shape(ctx, a, b, len, zeros).decide_net(Self::eligible(ctx, a, b, len, zeros))
-    }
-
-    fn rect_len(shape: &Shape) -> usize {
-        shape.rect_net_len()
+    fn rect_len(ctx: &DynHyperCtx, a: u64, b: u64, len: usize, zeros: usize) -> usize {
+        Self::shape(ctx, a, b, len, zeros).rect_net_len()
     }
 
     fn eligible(ctx: &DynHyperCtx, a: u64, b: u64, _: usize, _: usize) -> Eligible {
@@ -4378,8 +4319,31 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
         )
     }
 
+    fn core_shape(ctx: &DynHyperCtx, a: u64, b: u64, len: usize, zeros: usize) -> CoreShape {
+        let k = (
+            ctx.shift,
+            ctx.x_bits,
+            ctx.x.as_ref().map_or(0, Vec::len),
+            S::SIGNED,
+        );
+        CoreShape::new::<Self>(
+            Family::Hyper,
+            (a, b),
+            (len, zeros),
+            k,
+            (S::p, S::q, S::r),
+            0,
+        )
+    }
+
     fn shape(ctx: &DynHyperCtx, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
-        Self::shape_of(ctx, (a, b), (len, zeros))
+        let k = (
+            ctx.shift,
+            ctx.x_bits,
+            ctx.x.as_ref().map_or(0, Vec::len),
+            S::SIGNED,
+        );
+        Shape::new::<Self>(Family::Hyper, (a, b), (len, zeros), k, (S::p, S::q, S::r))
     }
 
     fn horner(ctx: &DynHyperCtx, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
@@ -4408,20 +4372,8 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
         out: &mut [u64],
         m: Option<usize>,
     ) -> bool {
-        let m = m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_net_len());
+        let m = m.unwrap_or_else(|| Self::rect_len(ctx, a, b, out.len(), zeros));
         rect_dyn_m::<S>(ctx, a, b, zeros, out, m)
-    }
-}
-
-impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
-    fn shape_of(ctx: &StaticHyperCtx<N>, ab: (u64, u64), lz: (usize, usize)) -> Shape {
-        let k = (
-            ctx.shift,
-            ctx.x_bits,
-            ctx.x.as_ref().map_or(0, |x| x.1),
-            S::SIGNED,
-        );
-        Shape::new::<Self>(Family::Hyper, ab, lz, k, (S::p, S::q, S::r), N)
     }
 }
 
@@ -4440,8 +4392,21 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         horner_first(xl == 1, len, || Self::eligible(ctx, a, b, len, zeros))
     }
 
-    fn shape(ctx: &StaticHyperCtx<N>, a: u64, b: u64, len: usize, zeros: usize) -> Shape {
-        Self::shape_of(ctx, (a, b), (len, zeros))
+    fn core_shape(ctx: &StaticHyperCtx<N>, a: u64, b: u64, len: usize, zeros: usize) -> CoreShape {
+        let k = (
+            ctx.shift,
+            ctx.x_bits,
+            ctx.x.as_ref().map_or(0, |x| x.1),
+            S::SIGNED,
+        );
+        CoreShape::new::<Self>(
+            Family::Hyper,
+            (a, b),
+            (len, zeros),
+            k,
+            (S::p, S::q, S::r),
+            N,
+        )
     }
 
     fn horner(ctx: &StaticHyperCtx<N>, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
@@ -4472,8 +4437,7 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         out: &mut [u64],
         m: Option<usize>,
     ) -> bool {
-        let m =
-            m.unwrap_or_else(|| Self::shape_of(ctx, (a, b), (out.len(), zeros)).rect_model_len());
+        let m = m.unwrap_or_else(|| Self::rect_len(ctx, a, b, out.len(), zeros));
         rect_static_m::<N, S>(ctx, a, b, zeros, out, m)
     }
 }
