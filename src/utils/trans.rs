@@ -6,12 +6,12 @@ use crate::utils::consts::consts::{ln2_dyn, pi_dyn};
 use crate::utils::div::{div_rem_static, div_static};
 #[cfg(feature = "std")]
 use crate::utils::div::{div_dyn, div_rem_dyn};
-use crate::utils::mul::{
-    batch_floored, batch_out_lens, hi_mul_static,
-    hi_sqr_static, mul_prim2, sqr_static, Coef, Form, HI_MUL_GUARD_LIMBS,
-};
+use crate::utils::mul::{hi_mul_static, hi_sqr_static, mul_prim2, sqr_static};
 #[cfg(feature = "std")]
-use crate::utils::mul::{batch_mul_dyn, hi_mul_dyn, hi_sqr_dyn, sqr_dyn};
+use crate::utils::mul::{
+    batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_sqr_dyn, sqr_dyn, Coef, Form,
+    HI_MUL_GUARD_LIMBS,
+};
 use crate::utils::series::{
     bit_len, bits, ratio_to_fraction_static,
     series_eval_static, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series,
@@ -27,9 +27,9 @@ use crate::utils::utils::{
     twos_comp,
 };
 use crate::tuning::k;
-use crate::utils::{CapacityError, StaticScratch, THETA_STATIC_SLOTS};
+use crate::utils::{init_copy, init_zero, CapacityError, StaticScratch, THETA_STATIC_SLOTS};
 #[cfg(feature = "std")]
-use crate::utils::{section, DynScratch};
+use crate::utils::{pool_width, section, split_uninit_off, DynScratch};
 
 // `$f` called with `$T`, a const generic, set to a usize knob's value `$v`: a const argument in a
 // normal build (where accessors are `const fn`), and in a tune build a match over the knob's valid
@@ -55,6 +55,7 @@ macro_rules! knob_generic {
 use core::cmp::Ordering;
 use core::f64::consts::LOG2_E;
 use core::fmt;
+use core::mem::MaybeUninit;
 #[cfg(feature = "std")]
 use rayon::prelude::*;
 #[cfg(feature = "std")]
@@ -291,7 +292,7 @@ fn exp_frame(x: &[u64], m: u64, o: usize) -> (u64, u64, Frame, u64) {
 // Whether a dynamic entry sums n chunks of v limbs side by side on the pool.
 #[cfg(feature = "std")]
 fn chunks_par(n: usize, v: usize, work: usize) -> bool {
-    n >= 2 && n * v >= work && rayon::current_num_threads() > 1
+    n >= 2 && n.saturating_mul(v) >= work && pool_width() > 1
 }
 
 // x's chunk [s, s + width) into out as an odd r with its bit offset k, or None when it's 0.
@@ -300,13 +301,13 @@ fn chunk_bits<'r>(
     e: u64,
     s: u64,
     width: u64,
-    out: &'r mut [u64],
+    out: &'r mut [MaybeUninit<u64>],
 ) -> Option<(&'r [u64], u64)> {
     let (l, sh) = split_sh(e - s - width);
     let n = width.div_ceil(64) as usize;
     let c = (n + 1).min(x.len() - l);
-    out[..c].copy_from_slice(&x[l..l + c]);
-    shr_buf(&mut out[..c], sh);
+    let out = init_copy(&mut out[..c], &x[l..l + c]);
+    shr_buf(out, sh);
     out[n - 1] &= u64::MAX >> (64 * n as u64 - width);
     let skip = out[..n].iter().position(|&l| l != 0)?;
     let tz = out[skip].trailing_zeros();
@@ -358,16 +359,35 @@ fn exp_series<V: Eval>(r: &[u64], k: u64, w: usize, out: &mut [u64]) -> usize {
 }
 
 #[cfg(feature = "std")]
-fn for_each_slot<T: Sync>(
+fn for_each_slot<'a, T: Sync>(
     par: bool,
     items: &[T],
-    slots: &mut [&mut [u64]],
+    slots: Vec<&'a mut [MaybeUninit<u64>]>,
     f: impl Fn(&T, &mut [u64]) + Sync + Send,
-) {
+) -> Vec<&'a mut [u64]> {
+    debug_assert_eq!(items.len(), slots.len());
     if par {
-        items.par_iter().zip(slots).for_each(|(t, s)| section(|| f(t, s)));
+        items
+            .par_iter()
+            .zip(slots.into_par_iter())
+            .map(|(t, s)| {
+                section(|| {
+                    let s = init_zero(s);
+                    f(t, s);
+                    s
+                })
+            })
+            .collect()
     } else {
-        items.iter().zip(slots).for_each(|(t, s)| f(t, s));
+        items
+            .iter()
+            .zip(slots)
+            .map(|(t, s)| {
+                let s = init_zero(s);
+                f(t, s);
+                s
+            })
+            .collect()
     }
 }
 
@@ -389,13 +409,15 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     let (e, s, f, end) = exp_frame(x, m, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let slot = |width: u64| width.div_ceil(64) as usize + 1;
-    let chunks = || exp_chunks(s + 1, end, k::exp::dyn_chunk_min_bits());
-    let mut scratch = DynScratch::acquire();
-    let [a, c, mut rs] = scratch.get_splits([v, v + 1, chunks().map(|(_, wd)| slot(wd)).sum()]);
+    let min = k::exp::dyn_chunk_min_bits();
+    let chunks = || exp_chunks(s + 1, end, min);
+    let rs_len: usize = chunks().map(|(_, wd)| slot(wd)).sum();
+    let mut scratch = DynScratch::acquire_for(v + (v + 1) + rs_len);
+    let [a, c, mut rs] = scratch.get_splits_uninit([v, v + 1, rs_len]);
+    let (a, c) = (init_zero(a), init_zero(c));
     let mut parts = Vec::new();
     for (s, width) in chunks() {
-        let (r, rest) = core::mem::take(&mut rs).split_at_mut(slot(width));
-        rs = rest;
+        let r = split_uninit_off(&mut rs, slot(width));
         parts.extend(chunk_bits(x, e, s, width, r));
     }
 
@@ -404,14 +426,15 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         [1] => Engel::<Exp>::new(k).zeros(),
         _ => Hyper::<Exp>::new(r, k).expect(EXP_CHUNK).zeros(),
     };
-    let mut results = DynScratch::acquire();
-    let mut bs = results.get_split_vec(parts.iter().map(|&(r, k)| w - zeros(r, k)));
+    let bs_total: usize = parts.iter().map(|&(r, k)| w - zeros(r, k)).sum();
+    let mut results = DynScratch::acquire_for(bs_total);
+    let bs = results.get_split_vec_uninit(parts.iter().map(|&(r, k)| w - zeros(r, k)));
     // The top bit's series beside the chunks'.
-    let (top, _) = join2(
+    let (top, bs) = join2(
         par,
         || exp_series::<DynEval>(&[1], s + 1, w, a),
         || {
-            for_each_slot(par, &parts, &mut bs, |&(r, k), b| {
+            for_each_slot(par, &parts, bs, |&(r, k), b| {
                 exp_series::<DynEval>(r, k, w, b);
             })
         },
@@ -539,8 +562,9 @@ pub fn exp_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<u64, ExpError> {
 pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u64, ExpError> {
     let o = out.len();
     let fs = exp_sqr(o, sqr_bits);
-    let mut scratch = DynScratch::acquire();
-    let bufs = scratch.get_splits([o + 3, (o + 2).max(fs + 1), (o + 1).max(fs + 3)]);
+    let sizes = [o + 3, (o + 2).max(fs + 1), (o + 1).max(fs + 3)];
+    let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
+    let bufs = scratch.get_splits_uninit(sizes).map(init_zero);
     exp_reduced(
         x,
         m,
@@ -572,8 +596,8 @@ fn exp_chunk_static<const N: usize>(
     w: usize,
 ) -> Option<([u64; N], usize)> {
     let mut r = StaticScratch::<N>::new();
-    // SAFETY: chunk_bits copies x's limbs in before it reads them.
-    let (r, k) = chunk_bits(x, e, s, width, unsafe { r.get(N) })?;
+    let need = (width.div_ceil(64) as usize + 1).min(N);
+    let (r, k) = chunk_bits(x, e, s, width, r.get_uninit(need))?;
     let mut b = [0; N];
     let bl = exp_series::<StaticEval<N>>(r, k, w, &mut b);
     Some((b, bl))
@@ -589,9 +613,7 @@ pub fn exp_static_entry<const N: usize>(
     let (e, s, f, end) = exp_frame(x, m, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: the top series writes a's low limbs and the rest is zeroed below; exp_combine writes
-    // c before reading it.
-    let [a, c] = unsafe { scratch.get_splits([v, N]) };
+    let [a, c] = scratch.get_splits_uninit([v, v + 1]).map(init_zero);
     // The top bit's series, then each chunk's in turn.
     let top = exp_series::<StaticEval<N>>(&[1], s + 1, w, a);
     a[top..].fill(0);
@@ -616,9 +638,15 @@ pub fn exp_static_at<const N: usize>(
 ) -> Result<u64, ExpError> {
     let o = out.len();
     capacity::<N>(o + 3 + (o + 2 > LN2_LIMBS) as usize)?;
+    let fs = exp_sqr(o, sqr_bits);
     let mut scratch = StaticScratch::<N, 3>::new();
-    // SAFETY: exp_reduced writes each before reading it, as exp_dyn_at's pooled buffers need too.
-    let bufs = unsafe { scratch.get_splits([o + 3, N, N]) };
+    let bufs = scratch
+        .get_splits_uninit([
+            o + 3,
+            (o + 2).max(fs + 1).min(N),
+            (o + 1).max(fs + 3).min(N),
+        ])
+        .map(init_zero);
     exp_reduced(
         x,
         m,
@@ -685,8 +713,8 @@ pub(crate) fn pair_shr_dyn(
             mul_shr(a, b[1], sh[1], o1, hi_mul_dyn),
         ];
     }
-    let mut guard = DynScratch::acquire();
-    let [w0, w1] = guard.get_splits(kept);
+    let mut guard = DynScratch::acquire_for(kept[0] + kept[1]);
+    let [w0, w1] = guard.get_splits_uninit(kept).map(init_zero);
     batch_mul_dyn([a, b[0], b[1]], &PAIR, [&mut *w0, &mut *w1]);
     // A window's limbs under its top, and its top limb, as hi_mul hands them to shr_prod.
     let read = |w: &[u64], low: &mut [u64]| {
@@ -996,10 +1024,10 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let (f, _, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let cq = 2 * ((end + 64).div_ceil(64) as usize + 1) + 3;
-    let mut scratch = DynScratch::acquire();
-    let [nb, db, acc, qn, qd, qq] = scratch.get_splits([v, v, v, cq, cq.max(v + 1), cq.max(v + 1)]);
+    let sizes = [v, v, v, cq, cq.max(v + 1), cq.max(v + 1)];
+    let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
+    let [nb, db, acc, qn, qd, qq] = scratch.get_splits_uninit(sizes).map(init_zero);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
-    acc.fill(0);
 
     let (mut pool, mut chunks, mut carry) = (Vec::new(), Vec::new(), false);
     let bufs = [qn, qd, &mut *qq];
@@ -1014,16 +1042,17 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     });
 
     let par = chunks_par(chunks.len(), v, k::ln::dyn_chunk_par_work());
-    let mut results = DynScratch::acquire();
-    let mut bs = results.get_split_vec(chunks.iter().map(|_| v + 1));
+    let mut results = DynScratch::acquire_for(chunks.len() * (v + 1));
+    let bs = results.get_split_vec_uninit(chunks.iter().map(|_| v + 1));
     let (nb, db) = (&*nb, &*db);
     // The tail reuses qq, which the chain is done with.
-    let (_, tl) = join2(
+    let (bs, tl) = join2(
         par,
         || {
-            for_each_slot(par, &chunks, &mut bs, |&(i, l, k, c), b| {
-                let mut sc = DynScratch::acquire();
-                let [sq, s] = sc.get_splits([2 * l, c.0 - c.1]);
+            for_each_slot(par, &chunks, bs, |&(i, l, k, c), b| {
+                let [l_sq, l_s] = [2 * l, c.0 - c.1];
+                let mut sc = DynScratch::acquire_for(l_sq + l_s);
+                let [sq, s] = sc.get_splits_uninit([l_sq, l_s]).map(init_zero);
                 ln_chunk_sum::<DynEval>(&pool[i..i + l], k, c, [sq, s, b], (sqr_dyn, hi_mul_dyn));
             })
         },
@@ -1039,8 +1068,9 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
 #[inline(never)]
 fn ln_chunk_static<const N: usize>(a: &[u64], k: u64, c: LnChunk, v: usize) -> ([u64; N], usize) {
     let (mut scratch, mut t) = (StaticScratch::<N, 2>::new(), [0; N]);
-    // SAFETY: the sum writes both before reading them, as ln_dyn_entry's pooled pair needs too.
-    let [sq, s] = unsafe { scratch.rows() };
+    let [sq, s] = scratch
+        .get_splits_uninit([2 * a.len(), c.0 - c.1])
+        .map(init_zero);
     let l = ln_chunk_sum::<StaticEval<N>>(
         a,
         k,
@@ -1061,12 +1091,13 @@ pub fn ln_static_entry<const N: usize>(
     capacity::<N>(out.len() + 3)?;
     let (f, _, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
+    let cq = (2 * ((end + 64).div_ceil(64) as usize + 1) + 3).min(N);
+    let q_side = cq.max(v + 1);
     let mut scratch = StaticScratch::<N, 6>::new();
-    // SAFETY: ln_init writes nb and db, acc is zeroed below, and the chain writes qn, qd and qq
-    // before reading them, as ln_dyn_entry's pooled buffers need too.
-    let [nb, db, acc, qn, qd, qq] = unsafe { scratch.get_splits([v, v, v, N, N, N]) };
+    let [nb, db, acc, qn, qd, qq] = scratch
+        .get_splits_uninit([v, v, v, cq, q_side, q_side])
+        .map(init_zero);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
-    acc.fill(0);
 
     let ops = (pair_shr_static::<N> as PairShr, div_static::<N> as BinOp);
     let (min, mut carry) = (k::ln::static_chunk_min_bits(), false);
@@ -1531,12 +1562,13 @@ pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64
     let o = out.len();
     // ln_sqrt's widest frame.
     let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
-    let mut scratch = DynScratch::acquire();
-    let bufs = scratch.get_splits([
+    let sizes = [
         (o + 4).max(fl + 1),
         (o + 3).max(fl + 2),
         o + 2 + t.div_ceil(64) as usize,
-    ]);
+    ];
+    let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
+    let bufs = scratch.get_splits_uninit(sizes).map(init_zero);
     ln_reduced(
         x,
         m,
@@ -1577,9 +1609,16 @@ pub fn ln_static_at<const N: usize>(
     sqrt_a: f64,
 ) -> Result<(i64, bool), LnError> {
     capacity::<N>(out.len() + 4)?;
+    let o = out.len();
+    let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
     let mut scratch = StaticScratch::<N, 3>::new();
-    // SAFETY: ln_reduced writes each before reading it, as ln_dyn_at's pooled buffers need too.
-    let bufs = unsafe { scratch.rows() };
+    let bufs = scratch
+        .get_splits_uninit([
+            (o + 4).max(fl + 1).min(N),
+            (o + 3).max(fl + 2).min(N),
+            (o + 2 + t.div_ceil(64) as usize).min(N),
+        ])
+        .map(init_zero);
     ln_reduced(
         x,
         m,
@@ -2065,14 +2104,14 @@ pub enum ThetaMode {
 
 // Dynamic theta's plan of T for g-limb frames, and its workers when threaded (at least 2 when
 // forced): the gate takes the parallel plan from cutoff limbs if it fits, threaded on two or more
-// workers.
+// workers. `cpus` is queried only when a thread count is actually needed.
 #[cfg(feature = "std")]
-fn theta_plan<const T: usize>(
+pub(crate) fn theta_plan<const T: usize>(
     mode: ThetaMode,
     g: usize,
     cutoff: usize,
     fits: bool,
-    cpus: usize,
+    cpus: impl FnOnce() -> usize,
 ) -> (&'static ThetaPlan, Option<usize>) {
     let par = match mode {
         ThetaMode::Auto => fits && g >= cutoff,
@@ -2086,11 +2125,14 @@ fn theta_plan<const T: usize>(
         return (const { &ThetaPlans::<T>::SERIAL }, None);
     }
     let p = const { &ThetaPlans::<T>::PARALLEL };
-    let w = cpus.min(p.width);
     let workers = match mode {
-        ThetaMode::Parallel { threads } => threads.then_some(w.max(2)),
-        ThetaMode::Levels { .. } => None,
-        _ => (w > 1).then_some(w),
+        ThetaMode::Parallel { threads: true } => Some(cpus().min(p.width).max(2)),
+        ThetaMode::Parallel { threads: false } | ThetaMode::Levels { .. } => None,
+        ThetaMode::Auto => {
+            let w = if p.width > 1 { cpus().min(p.width) } else { 1 };
+            (w > 1).then_some(w)
+        }
+        ThetaMode::Serial => unreachable!(),
     };
     (p, workers)
 }
@@ -2328,23 +2370,45 @@ impl Theta<'_> {
     }
 }
 
-// The dataflow's equal slots. SAFETY: each running op owns its output slot, starts only after its
-// operands completed under the scheduler's lock, and a slot frees only after its last reader.
+// The dataflow's equal slots. SAFETY: each running op owns its output slot exclusively (`get`),
+// starts only after its operands completed under the scheduler's lock, reads operands exclusively
+// via shared `get_ref`, and a slot frees only after its last reader completes under that lock.
 #[cfg(feature = "std")]
-struct SlotPool {
+struct SlotPool<'a> {
     base: *mut u64,
     len: usize,
+    slots: usize,
+    _buf: core::marker::PhantomData<&'a mut [u64]>,
 }
 
 #[cfg(feature = "std")]
-unsafe impl Sync for SlotPool {}
+unsafe impl Sync for SlotPool<'_> {}
 
 #[cfg(feature = "std")]
-impl SlotPool {
-    // SAFETY: see SlotPool; slot i must be one the pool was built with room for.
+impl<'a> SlotPool<'a> {
+    fn new(buf: &'a mut [u64], len: usize, slots: usize) -> Self {
+        assert_eq!(slots.checked_mul(len), Some(buf.len()));
+        SlotPool {
+            base: buf.as_mut_ptr(),
+            len,
+            slots,
+            _buf: core::marker::PhantomData,
+        }
+    }
+
+    // SAFETY: caller has exclusive access to slot `i` (`i < self.slots`); no concurrent `get`
+    // or `get_ref` on slot `i` exists for the lifetime of the returned slice.
     #[allow(clippy::mut_from_ref)]
     unsafe fn get(&self, i: u8) -> &mut [u64] {
+        debug_assert!((i as usize) < self.slots);
         core::slice::from_raw_parts_mut(self.base.add(i as usize * self.len), self.len)
+    }
+
+    // SAFETY: slot `i` (`i < self.slots`) is complete and read-only; no concurrent `get` on
+    // slot `i` exists for the lifetime of the returned slice.
+    unsafe fn get_ref(&self, i: u8) -> &[u64] {
+        debug_assert!((i as usize) < self.slots);
+        core::slice::from_raw_parts(self.base.add(i as usize * self.len), self.len)
     }
 }
 
@@ -2360,13 +2424,20 @@ struct Job {
 
 #[cfg(feature = "std")]
 impl Job {
-    fn run(self, t: &Theta, pool: &SlotPool) -> u64 {
+    fn run(self, t: &Theta, pool: &SlotPool<'_>) -> u64 {
+        if self.v == 0 {
+            // SAFETY: v == 0 has no operands; `self.out` is exclusively owned by this job.
+            let out = unsafe { pool.get(self.out) };
+            return t.value(0, (&[], 0), (&[], 0), out);
+        }
         let w = |v: u8| t.w[v as usize];
         let o = t.p.op[self.v as usize];
-        // SAFETY: the operands are complete and read-only until this op completes; out is ours.
+        // SAFETY: both operands completed before this job was dispatched and stay read-only until
+        // it completes (`get_ref` allows squares `o.a == o.b` and concurrent sibling reads);
+        // `self.out` is disjoint from both operands and exclusively owned by this job.
         unsafe {
-            let a = &pool.get(self.a.0)[..w(o.a)];
-            let b = &pool.get(self.b.0)[..w(o.b)];
+            let a = &pool.get_ref(self.a.0)[..w(o.a)];
+            let b = &pool.get_ref(self.b.0)[..w(o.b)];
             t.value(
                 self.v as usize,
                 (a, self.a.1),
@@ -2397,6 +2468,7 @@ struct Flow<'a> {
 #[cfg(feature = "std")]
 impl<'a> Flow<'a> {
     fn new(t: &Theta, slots: usize, acc: Acc<'a>) -> Self {
+        assert!(slots <= MAX_VALUES);
         let mut f = Flow {
             next: 0,
             head: 0,
@@ -2448,12 +2520,17 @@ impl<'a> Flow<'a> {
         }
         let v = self.head;
         self.head += 1;
-        let (a, b) = (t.p.op[v].a as usize, t.p.op[v].b as usize);
+        let (a, b) = if v == 0 {
+            ((0, 0), (0, 0))
+        } else {
+            let (ia, ib) = (t.p.op[v].a as usize, t.p.op[v].b as usize);
+            ((self.slot[ia], self.exp[ia]), (self.slot[ib], self.exp[ib]))
+        };
         Some(Job {
             v: v as u8,
             out: self.slot[v],
-            a: (self.slot[a], self.exp[a]),
-            b: (self.slot[b], self.exp[b]),
+            a,
+            b,
         })
     }
 
@@ -2467,13 +2544,16 @@ impl<'a> Flow<'a> {
 
     // Job's value is in its slot with exponent e: sum its term, release it and its operands,
     // and dispatch what that allows.
-    fn complete(&mut self, t: &Theta, pool: &SlotPool, j: Job, e: u64) {
+    fn complete(&mut self, t: &Theta, pool: &SlotPool<'_>, j: Job, e: u64) {
         let v = j.v as usize;
         (self.exp[v], self.done[v]) = (e, true);
         self.left -= 1;
-        // SAFETY: v is complete and nothing writes its slot until its readers finish.
-        let m = unsafe { &pool.get(j.out)[..t.w[v]] };
-        t.place(v, m, e, &mut self.acc);
+        // SAFETY: v is complete and nothing writes its slot until its readers finish; this
+        // shared borrow ends before `release(v)` can return the slot to `free`.
+        {
+            let m = unsafe { &pool.get_ref(j.out)[..t.w[v]] };
+            t.place(v, m, e, &mut self.acc);
+        }
         if v > 0 {
             let o = t.p.op[v];
             self.release(o.a as usize);
@@ -2493,8 +2573,13 @@ fn lock<'m, T>(m: &'m Mutex<T>) -> std::sync::MutexGuard<'m, T> {
 
 // The dataflow on rayon: each finished op dispatches and spawns its successors in one scope.
 #[cfg(feature = "std")]
-fn theta_flow_dyn(t: &Theta, pool: &SlotPool, flow: &Mutex<Flow>) {
-    fn spawn<'s>(sc: &rayon::Scope<'s>, t: &'s Theta, pool: &'s SlotPool, flow: &'s Mutex<Flow>) {
+fn theta_flow_dyn(t: &Theta, pool: &SlotPool<'_>, flow: &Mutex<Flow>) {
+    fn spawn<'s, 'p>(
+        sc: &rayon::Scope<'s>,
+        t: &'s Theta,
+        pool: &'s SlotPool<'p>,
+        flow: &'s Mutex<Flow>,
+    ) {
         let mut f = lock(flow);
         while let Some(j) = f.pop(t) {
             sc.spawn(move |sc| {
@@ -2506,6 +2591,158 @@ fn theta_flow_dyn(t: &Theta, pool: &SlotPool, flow: &Mutex<Flow>) {
     }
     lock(flow).dispatch(t);
     rayon::scope(|sc| spawn(sc, t, pool, flow));
+    debug_assert_eq!(lock(flow).left, 0, "all active theta ops must complete");
+}
+
+// Test-only driver for `SlotPool` + `Flow` + `Job::run` over `std::thread::scope` (zero rayon /
+// crossbeam-epoch dependency) so Miri can verify Stacked Borrows, Strict Provenance, and Tree
+// Borrows with genuine multi-threading and zero leak suppression.
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn theta_dyn_flow_scoped<const T: usize>(
+    x: &[u64],
+    shift: u64,
+    th2: &mut [u64],
+    th3: &mut [u64],
+    workers: usize,
+) -> usize {
+    fn spawn_std<'s, 't, 'p, 'f>(
+        sc: &'s std::thread::Scope<'s, '_>,
+        t: &'s Theta<'t>,
+        pool: &'s SlotPool<'p>,
+        flow: &'s Mutex<Flow<'f>>,
+    ) {
+        let mut f = lock(flow);
+        while let Some(j) = f.pop(t) {
+            sc.spawn(move || {
+                let e = j.run(t, pool);
+                lock(flow).complete(t, pool, j, e);
+                spawn_std(sc, t, pool, flow);
+            });
+        }
+    }
+
+    let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
+    let (g2, g3) = (s.g2, s.g3);
+    let p = const { &ThetaPlans::<T>::PARALLEL };
+    let t = Theta::new(s, p, x, (hi_mul_dyn, hi_sqr_dyn));
+    let wq = t.w[0];
+    let pool_slots = (p.slots + workers.max(1) - 1).min(p.values);
+    let sizes = [g2, g3, wq, pool_slots * wq];
+    let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
+    let [a2, a3, tmp, slot_buf] = scratch.get_splits_uninit(sizes).map(init_zero);
+    let mut acc: Acc = [a2, a3, tmp];
+    {
+        let pool = SlotPool::new(slot_buf, wq, pool_slots);
+        let flow = Mutex::new(Flow::new(
+            &t,
+            pool_slots,
+            acc.each_mut().map(|a| &mut **a),
+        ));
+        lock(&flow).dispatch(&t);
+        std::thread::scope(|sc| spawn_std(sc, &t, &pool, &flow));
+        debug_assert_eq!(lock(&flow).left, 0, "all active theta ops must complete");
+    }
+    t.out(th2, th3, &acc)
+}
+
+// Test-only barrier-synchronized harness for `SlotPool` aliasing, provenance, protector, and
+// slot-reuse invariants under Miri (Stacked Borrows, Strict Provenance, and Tree Borrows).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn verify_slot_pool_concurrent_aliasing_and_reuse(buf: &mut [u64], len: usize) {
+    use std::sync::Barrier;
+
+    assert_eq!(buf.len(), 3 * len);
+    assert!(len >= 2);
+    {
+        let pool = SlotPool::new(buf, len, 3);
+        // Phase 1: exclusive write to slot 0.
+        {
+            // SAFETY: exclusive ownership of slot 0 before spawning readers.
+            let s0 = unsafe { pool.get(0) };
+            for (i, v) in s0.iter_mut().enumerate() {
+                *v = 0x1000 + i as u64;
+            }
+        }
+
+        // Phase 2: 3 threads simultaneously hold `get_ref(0)` (including duplicate `get_ref(0)`
+        // on one thread for `o.a == o.b` squares) while writing disjoint slots 1 and 2 via `get`.
+        let b_enter = Barrier::new(3);
+        let b_hold = Barrier::new(3);
+        let b_phase3_ready = Barrier::new(3);
+        let b_phase3_hold = Barrier::new(3);
+        std::thread::scope(|sc| {
+            let p = &pool;
+            let (be, bh, bp3, bp3h) = (&b_enter, &b_hold, &b_phase3_ready, &b_phase3_hold);
+
+            // Thread 1: read slot 0 in Phase 2, then reuse slot 0 for exclusive write in Phase 3.
+            sc.spawn(move || {
+                {
+                    // SAFETY: slot 0 is read-only throughout Phase 2.
+                    let r0 = unsafe { p.get_ref(0) };
+                    be.wait();
+                    for (i, &v) in r0.iter().enumerate() {
+                        assert_eq!(v, 0x1000 + i as u64);
+                    }
+                    bh.wait();
+                }
+                bp3.wait();
+                // SAFETY: all Phase 2 readers of slot 0 dropped before `bp3`; Phase 3 readers only
+                // touch slots 1 and 2.
+                let w0 = unsafe { p.get(0) };
+                for (i, v) in w0.iter_mut().enumerate() {
+                    *v = 0x9000 + i as u64;
+                }
+                bp3h.wait();
+            });
+
+            // Thread 2: duplicate `get_ref(0)` (square case) + exclusive `get(1)` in Phase 2,
+            // then read slot 1 in Phase 3.
+            sc.spawn(move || {
+                {
+                    // SAFETY: slot 0 is read-only; slot 1 is exclusive to Thread 2 in Phase 2.
+                    let (ra, rb, w1) = unsafe { (p.get_ref(0), p.get_ref(0), p.get(1)) };
+                    be.wait();
+                    for i in 0..len {
+                        w1[i] = ra[i].wrapping_add(rb[i]);
+                    }
+                    bh.wait();
+                }
+                bp3.wait();
+                // SAFETY: slot 1 is read-only throughout Phase 3.
+                let r1 = unsafe { p.get_ref(1) };
+                for (i, &v) in r1.iter().enumerate() {
+                    assert_eq!(v, 2 * (0x1000 + i as u64));
+                }
+                bp3h.wait();
+            });
+
+            // Thread 3: `get_ref(0)` + exclusive `get(2)` in Phase 2, then read slot 2 in Phase 3.
+            sc.spawn(move || {
+                {
+                    // SAFETY: slot 0 is read-only; slot 2 is exclusive to Thread 3 in Phase 2.
+                    let (r0, w2) = unsafe { (p.get_ref(0), p.get(2)) };
+                    be.wait();
+                    for i in 0..len {
+                        w2[i] = r0[i] ^ 0x55AA;
+                    }
+                    bh.wait();
+                }
+                bp3.wait();
+                // SAFETY: slot 2 is read-only throughout Phase 3.
+                let r2 = unsafe { p.get_ref(2) };
+                for (i, &v) in r2.iter().enumerate() {
+                    assert_eq!(v, (0x1000 + i as u64) ^ 0x55AA);
+                }
+                bp3h.wait();
+            });
+        });
+    }
+    // Phase 4: `pool` is dropped; verify `buf` directly (checks `&mut [u64]` protector survived).
+    for i in 0..len {
+        assert_eq!(buf[i], 0x9000 + i as u64);
+        assert_eq!(buf[len + i], 2 * (0x1000 + i as u64));
+        assert_eq!(buf[2 * len + i], (0x1000 + i as u64) ^ 0x55AA);
+    }
 }
 
 // θ2(q⁴) and θ3(q⁴) for q = x 2^-shift < 1/4 (x trimmed, nonzero), θ3 over k = 1..T and θ2 over
@@ -2527,8 +2764,8 @@ pub fn theta_dyn_at<const T: usize>(
 ) -> usize {
     let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
     let (g2, g3) = (s.g2, s.g3);
-    let cpus = rayon::current_num_threads();
-    let (p, workers) = theta_plan::<T>(mode, g2.max(g3), k::theta::dyn_par_limbs(), true, cpus);
+    let (p, workers) =
+        theta_plan::<T>(mode, g2.max(g3), k::theta::dyn_par_limbs(), true, pool_width);
     let t = Theta::new(s, p, x, (hi_mul_dyn, hi_sqr_dyn));
     let wq = t.w[0];
     // A level a batch: where the plan would run in order on a frame past the batch dispatcher's
@@ -2541,41 +2778,41 @@ pub fn theta_dyn_at<const T: usize>(
     // θ2, θ3 and a temp, then the pool's slots of q's width, a buffer a value for the levels, or
     // the plan's slots at their widest.
     let mut lens = [0; MAX_VALUES];
-    let slots = match workers {
+    let (slots, pool_slots) = match workers {
         Some(k) => {
-            lens[0] = (p.slots + k - 1) * wq;
-            1
+            let nslots = (p.slots + k - 1).min(p.values);
+            lens[0] = nslots * wq;
+            (1, nslots)
         }
         None if by_levels => {
             lens[..p.values].copy_from_slice(&t.w[..p.values]);
-            p.values
+            (p.values, 0)
         }
         None => {
             for v in 0..p.values {
                 let s = p.slot[v] as usize;
                 lens[s] = lens[s].max(t.w[v]);
             }
-            p.slots
+            (p.slots, 0)
         }
     };
-    let mut scratch = DynScratch::acquire();
     let sizes = [g2, g3, wq]
         .into_iter()
         .chain(lens[..slots].iter().copied());
-    let mut bufs = scratch.get_split_vec(sizes);
+    let mut scratch = DynScratch::acquire_for(sizes.clone().sum());
+    let mut bufs: Vec<&mut [u64]> = scratch
+        .get_split_vec_uninit(sizes)
+        .into_iter()
+        .map(init_zero)
+        .collect();
     let (acc, rest) = bufs.split_at_mut(3);
     let acc: &mut Acc = acc.try_into().expect("three buffers");
-    acc[0].fill(0);
-    acc[1].fill(0);
     match workers {
-        Some(k) => {
-            let pool = SlotPool {
-                base: rest[0].as_mut_ptr(),
-                len: wq,
-            };
+        Some(_) => {
+            let pool = SlotPool::new(rest[0], wq, pool_slots);
             let flow = Mutex::new(Flow::new(
                 &t,
-                p.slots + k - 1,
+                pool_slots,
                 acc.each_mut().map(|a| &mut **a),
             ));
             theta_flow_dyn(&t, &pool, &flow);
@@ -2624,14 +2861,20 @@ pub fn theta_static_at<const N: usize, const T: usize>(
         _ => const { &ThetaPlans::<T>::SERIAL },
     };
     let t = Theta::new(s, p, x, (hi_mul_static::<N>, hi_sqr_static::<N>));
-    let (mut arena, mut accs) =
-        (StaticScratch::<N, THETA_STATIC_SLOTS>::new(), StaticScratch::<N, 3>::new());
-    // SAFETY: the two sums are zeroed here, as theta_dyn_at's are; the plan writes the third buffer
-    // and every slot before reading it.
-    let mut acc: Acc = unsafe { accs.rows() };
-    acc[0].fill(0);
-    acc[1].fill(0);
-    t.serial(&mut unsafe { arena.rows() }, &mut acc);
+    let mut lens = [0; THETA_STATIC_SLOTS];
+    for v in 0..p.values {
+        let s = p.slot[v] as usize;
+        lens[s] = lens[s].max(t.w[v]);
+    }
+    let (mut arena, mut accs) = (
+        StaticScratch::<N, THETA_STATIC_SLOTS>::new(),
+        StaticScratch::<N, 3>::new(),
+    );
+    let mut acc: Acc = accs
+        .get_splits_uninit([t.s.g2, t.s.g3, t.w[0]])
+        .map(init_zero);
+    let mut slots = arena.get_splits_uninit(lens).map(init_zero);
+    t.serial(&mut slots, &mut acc);
     Ok(t.out(th2, th3, &acc))
 }
 
@@ -2889,8 +3132,8 @@ pub fn agm_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
 #[doc(hidden)]
 pub fn agm_dyn_at(a: &[u64], b: &[u64], max_terms: usize, out: &mut [u64]) -> (usize, usize) {
     let l = out.len();
-    let mut scratch = DynScratch::acquire();
-    let bufs = scratch.get_splits([l + 2; 5]);
+    let mut scratch = DynScratch::acquire_for(5 * (l + 2));
+    let bufs = scratch.get_splits_uninit([l + 2; 5]).map(init_zero);
     agm_core(
         a,
         b,
@@ -2926,14 +3169,14 @@ pub fn agm_static_at<const N: usize>(
     out: &mut [u64],
 ) -> Result<(usize, usize), CapacityError> {
     capacity::<N>(out.len() + 2)?;
+    let l = out.len();
     let mut bufs = StaticScratch::<N, 5>::new();
     Ok(agm_core(
         a,
         b,
         max_terms,
         out,
-        // SAFETY: the AGM writes each before reading it, as agm_dyn_at's pooled buffers need too.
-        unsafe { bufs.rows() },
+        bufs.get_splits_uninit([l + 2; 5]).map(init_zero),
         (
             hi_mul_static::<N>,
             hi_sqr_static::<N>,
@@ -3033,8 +3276,9 @@ pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mu
         return agm_first_by(th2, th3, b1, s, hi_mul_dyn);
     }
     let full = batch_out_lens(&[th2, &*th3], &AGM_FIRST);
-    let mut guard = DynScratch::acquire();
-    let [w0, w1] = guard.get_splits(full.map(|n| n - g));
+    let sizes = full.map(|n| n - g);
+    let mut guard = DynScratch::acquire_for(sizes[0] + sizes[1]);
+    let [w0, w1] = guard.get_splits_uninit(sizes).map(init_zero);
     batch_mul_dyn([th2, &*th3], &AGM_FIRST, [&mut *w0, &mut *w1]);
     // θ2 θ3 < 1: the window's limb past b1 is zero.
     shr_prod(full[0], 64 * g as u64, b1, |low| {
@@ -3111,12 +3355,12 @@ pub fn ln_agm_dyn_at<const T: usize>(
         return Ok((0, false));
     }
     let (f, k, frame) = agm_frame(&nx, out.len(), T);
-    let mut scratch = DynScratch::acquire();
+    let mut scratch = DynScratch::acquire_for(4 * k);
     Ok(ln_agm_core(
         &nx,
         (f, frame),
         out,
-        scratch.get_splits([k; 4]),
+        scratch.get_splits_uninit([k; 4]).map(init_zero),
         theta_dyn::<T>,
         (agm_first_dyn, agm_dyn),
         (pi_dyn, ln2_dyn, ratio_to_fraction_dyn),
@@ -3142,8 +3386,7 @@ pub fn ln_agm_static_at<const N: usize, const T: usize>(
         &nx,
         (f, frame),
         out,
-        // SAFETY: the core writes each before reading it, as ln_agm_dyn's pooled buffers need too.
-        unsafe { bufs.get_splits([k; 4]) },
+        bufs.get_splits_uninit([k; 4]).map(init_zero),
         |x, s, a, b| theta_static::<N, T>(x, s, a, b).expect("ln_agm checks N"),
         (agm_first_static::<N>, |a, b, o| {
             agm_static::<N>(a, b, o).expect("ln_agm checks N")

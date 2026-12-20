@@ -1642,3 +1642,126 @@ fn test_exp_tail_bound_is_under_the_factorial() {
     assert_eq!(<Exp as EngelSeries>::tail_bits(1, 16), 15);
     assert_eq!(<Exp as EngelSeries>::tail_bits(0, 16), 15);
 }
+
+// Fast Miri-friendly smoke tests for migrated `StaticScratch`/`DynScratch` uninit paths in
+// `exp_static`, `exp_dyn`, `ln_static`, `ln_dyn`, and `ln_agm_*` (including with
+// `debug_assertions=off`).
+#[test]
+fn test_exp_miri_small() {
+    let x = [0x9e37_79b9_7f4a_7c15u64, 0x31b5_4a32_d192_ed03];
+    // `exp_static_entry` & `exp_dyn_entry` directly (chunk_bits + init_copy + split_uninit_off).
+    check(&x, 0, 2, |x, m, out| exp_static_entry::<8>(x, m, out).unwrap());
+    check(&x, 0, 2, exp_dyn_entry);
+    check(&[1 << 62], 1, 2, |x, m, out| exp_static_entry::<8>(x, m, out).unwrap());
+
+    // `exp_static_at` with squaring off (0) and on (8), plus `exp_static` and `exp_dyn`.
+    check_full(&x, 0, 2, &|x, m, out| exp_static_at::<8>(x, m, out, 0));
+    check_full(&x, 0, 2, &|x, m, out| exp_static_at::<8>(x, m, out, 8));
+    check_full(&x, -1, 2, &exp_static::<8>);
+    check_full(&x, 0, 2, &exp_dyn);
+    check_full(&x, -1, 2, &|x, m, out| exp_dyn_at(x, m, out, 8));
+}
+
+#[test]
+fn test_ln_miri_small() {
+    let x = [0x9e37_79b9_7f4a_7c15u64, 0x31b5_4a32_d192_ed03];
+    // `ln_static_entry` & `ln_dyn_entry` directly.
+    check_ln_entry(&x, 0, false, 2, &|x, m, neg, out| {
+        ln_static_entry::<8>(x, m, neg, out).unwrap()
+    });
+    check_ln_entry(&x, 0, true, 2, &|x, m, neg, out| {
+        ln_static_entry::<8>(x, m, neg, out).unwrap()
+    });
+    check_ln_entry(&x, 0, false, 2, &ln_dyn_entry);
+
+    // `ln_static_at` (with and without sqrts), `ln_static`, `ln_dyn`, and `ln_agm_*`.
+    check_ln_full(&x, 0, 2, &|x, m, out| ln_static_at::<10>(x, m, out, 0.0));
+    check_ln_full(&x, 0, 2, &|x, m, out| ln_static_at::<10>(x, m, out, 1.0));
+    check_ln_full(&x, -1, 2, &ln_static::<10>);
+    check_ln_full(&x, 0, 2, &ln_dyn);
+    check_ln_full(&x, 0, 2, &|x, m, out| ln_agm_static_at::<12, 1>(x, m, out));
+    check_ln_full(&x, 0, 2, &|x, m, out| ln_agm_dyn_at::<1>(x, m, out));
+}
+
+// Exercises tightened static scratch bounds at exact `N == min_n` boundaries and extreme
+// `sqr_bits`, `sqrt_a`, `m`, and empty-output (`o == 0`) inputs (both native and Miri).
+#[test]
+fn test_trans_static_tight_bounds_miri() {
+    let x = [0x9e37_79b9_7f4a_7c15u64, 0x31b5_4a32_d192_ed03];
+
+    // `exp_static_at` at `o == N - 3` across `sqr_bits` boundaries, plus `o == 0`.
+    let sqr_vals: &[u64] = if cfg!(miri) {
+        &[0, 1, 61]
+    } else {
+        &[0, 1, 24, 60, 61, 130, 200]
+    };
+    for &sqr_bits in sqr_vals {
+        check_full(&x, 0, 1, &|x, m, out| exp_static_at::<4>(x, m, out, sqr_bits));
+        check_full(&x, -1, 2, &|x, m, out| exp_static_at::<5>(x, m, out, sqr_bits));
+        if !cfg!(miri) || sqr_bits == 1 {
+            check_full(&x, -1, 2, &|x, m, out| exp_static_at::<6>(x, m, out, sqr_bits));
+        }
+        let _ = exp_static_at::<3>(&x, 0, &mut [], sqr_bits).unwrap();
+        let _ = exp_static_at::<4>(&x, 0, &mut [], sqr_bits).unwrap();
+    }
+    let _ = exp_static_entry::<3>(&[1], 0, &mut []).unwrap();
+
+    // `ln_static_entry` at `o == N - 3` (`N = 4, 5`) with very large `m` and `extra == 1`
+    // (`[1]` -> `sd == 63`, `v == o + 2`, `v + 1 == N`).
+    let m_vals: &[u64] = if cfg!(miri) {
+        &[0, 1000]
+    } else {
+        &[0, 1, 10, 100, 1000, 10_000]
+    };
+    for &m in m_vals {
+        for neg in [false, true] {
+            let mut out1 = [0u64; 1];
+            let z1 = ln_static_entry::<4>(&x, m, neg, &mut out1).unwrap();
+            let mut want1 = [0u64; 1];
+            let wz1 = ln_dyn_entry(&x, m, neg, &mut want1);
+            assert_eq!(z1, wz1, "ln_static_entry<4> m={m} neg={neg}");
+            assert_within_ulp(&out1, &want1, &format!("ln_static_entry<4> m={m} neg={neg}"));
+
+            let mut out2 = [0u64; 2];
+            let z2 = ln_static_entry::<5>(&x, m, neg, &mut out2).unwrap();
+            let mut want2 = [0u64; 2];
+            let wz2 = ln_dyn_entry(&x, m, neg, &mut want2);
+            assert_eq!(z2, wz2, "ln_static_entry<5> m={m} neg={neg}");
+            assert_within_ulp(&out2, &want2, &format!("ln_static_entry<5> m={m} neg={neg}"));
+        }
+    }
+    // `extra == 1` at exact `N == o + 3`: `v = 3`, `q_side = v + 1 = 4 = N`.
+    let mut out_ex = [0u64; 1];
+    let z_ex = ln_static_entry::<4>(&[1], 0, false, &mut out_ex).unwrap();
+    let mut want_ex = [0u64; 1];
+    assert_eq!(z_ex, ln_dyn_entry(&[1], 0, false, &mut want_ex));
+    assert_within_ulp(&out_ex, &want_ex, "ln_static_entry<4> extra=1");
+    let _ = ln_static_entry::<4>(&[1], 0, false, &mut []).unwrap();
+
+    // `ln_static_at` at `o == N - 4` (`N = 5..=9`) across `sqrt_a`, both `e == 0`
+    // (near 1 above and below) and `e != 0`, plus `o == 0` (`N = 4`).
+    let near_above = [1u64, 1u64]; // 1 + 2^-64 (`e == 0`, `lead == 63`)
+    let near_below = [u64::MAX - 1]; // 1 - 2^-63 (`below == true`, `e == 0`)
+    let above_two = [3u64]; // `e == 1 != 0`
+    if cfg!(miri) {
+        // Under Miri, hit every tight-bounds branch without running 60+ sqrt iterations per case.
+        for &(val, m) in &[(&near_above[..], 0i64), (&near_below[..], -1), (&above_two[..], 0)] {
+            check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<5>(x, m, out, 0.0));
+            check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<7>(x, m, out, 1.0));
+        }
+        // `lead == 63`, `sqrt_a == 11.0` -> `j = 66 - 63 = 3` sqrts at `fl == 7`, `N == 9`.
+        check_ln_full(&near_above, 0, 1, &|x, m, out| ln_static_at::<8>(x, m, out, 11.0));
+        check_ln_full(&near_above, 0, 1, &|x, m, out| ln_static_at::<9>(x, m, out, 11.0));
+        assert_eq!(ln_static_at::<4>(&above_two, 0, &mut [], 11.0).unwrap(), (0, false));
+    } else {
+        for sqrt_a in [0.0f64, 0.25, 1.0, 5.0, 10.0, 11.0] {
+            for &(val, m) in &[(&near_above[..], 0i64), (&near_below[..], -1), (&above_two[..], 0)] {
+                check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<5>(x, m, out, sqrt_a));
+                check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<7>(x, m, out, sqrt_a));
+                check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<8>(x, m, out, sqrt_a));
+                check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<9>(x, m, out, sqrt_a));
+            }
+            assert_eq!(ln_static_at::<4>(&above_two, 0, &mut [], sqrt_a).unwrap(), (0, false));
+        }
+    }
+}
