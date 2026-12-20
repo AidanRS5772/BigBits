@@ -1,10 +1,35 @@
 #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::arch::asm;
+use core::mem::MaybeUninit;
 
 use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
-use crate::utils::{mul::*, rows_dispatch, utils::*, Rows, StaticScratch};
+use crate::utils::{
+    assume_init_mut, init_copy, init_zero, mul::*, rows_dispatch, utils::*, Rows, StaticScratch,
+};
+
+// Copies the top `out.len()` limbs of `src << sh` directly into uninitialized storage,
+// zero-padding low limbs when `src` is shorter, and returns the initialized slice.
+#[inline]
+fn init_shl_top_copy<'a>(src: &[u64], out: &'a mut [MaybeUninit<u64>], sh: u8) -> &'a mut [u64] {
+    let copy_len = src.len().min(out.len());
+    let src_start = src.len() - copy_len;
+    let out_start = out.len() - copy_len;
+
+    let (pad, body) = out.split_at_mut(out_start);
+    init_zero(pad);
+    let body = init_copy(body, &src[src_start..]);
+
+    if sh != 0 && copy_len != 0 {
+        shl_buf(body, sh);
+        if src_start != 0 {
+            body[0] |= src[src_start - 1] >> (64 - sh);
+        }
+    }
+    // SAFETY: `pad` was initialized by `init_zero` and `body` by `init_copy`, covering all of `out`.
+    unsafe { assume_init_mut(out) }
+}
 
 /// Algorithm selected by dispatch or supplied to a prepared division driver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -387,6 +412,7 @@ pub fn div_net_inputs(
     threads: impl FnOnce() -> usize,
 ) -> [f32; DIV_NET_IN] {
     use crate::utils::net::{octave, plog2};
+    let (q, d) = (q.max(1), d.max(1));
     let (lq, ld) = (plog2(q as u64), plog2(d as u64));
     let (blocks, top) = ((q - 1) / d, (q - 1) % d + 1);
     let (mut n, mut depth) = (d, 0u32);
@@ -403,7 +429,7 @@ pub fn div_net_inputs(
     [
         lq,
         ld,
-        plog2((q - 1 + d) as u64),
+        plog2((q - 1).saturating_add(d) as u64),
         lq - ld,
         rem as u8 as f32,
         plog2(blocks as u64 + 1),
@@ -764,17 +790,17 @@ fn div_prepared_carry_dyn(
                 NrEstimate::Exact => true,
                 NrEstimate::Failed => false,
                 NrEstimate::NeedsCorrection => {
-                    let mut scratch = DynScratch::acquire();
-                    let [prod, num] = scratch.get_splits([n.len(), n.len()]);
-                    num.copy_from_slice(n);
-                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| {
-                        mul_dyn(a, b, o);
-                    })
+                    let mut scratch = DynScratch::acquire_for(2 * n.len());
+                    let [prod, num] = scratch.get_splits_uninit([n.len(), n.len()]);
+                    let prod = init_zero(prod);
+                    let num = init_copy(num, n);
+                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| mul_dyn(a, b, o))
                 }
             }
         };
         let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            f(DynScratch::acquire().get(request.q_len + 1))
+            let mut scratch = DynScratch::acquire_for(request.q_len + 1);
+            f(init_zero(scratch.get_uninit(request.q_len + 1)))
         };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
@@ -787,14 +813,14 @@ fn div_prepared_carry_dyn(
         return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
     }
     let shift = request.normalization_shift;
-    let mut scratch = DynScratch::acquire();
-    let [n_work, d_work] = scratch.get_splits([n.len(), if shift == 0 { 0 } else { d.len() }]);
-    n_work.copy_from_slice(n);
+    let d_need = if shift == 0 { 0 } else { d.len() };
+    let mut scratch = DynScratch::acquire_for(n.len() + d_need);
+    let [n_work, d_work] = scratch.get_splits_uninit([n.len(), d_need]);
+    let n_work = init_copy(n_work, n);
     let d = if shift == 0 {
         d
     } else {
-        shl_top_copy(d, d_work, shift);
-        d_work
+        init_shl_top_copy(d, d_work, shift)
     };
     let overflow = match algorithm {
         DivAlg::Knuth => knuth_div_rem_core(n_work, d, q, shift, RemainderMode::Discard),
@@ -834,19 +860,22 @@ fn div_rem_prepared_carry_dyn(
             }
             // Even a proven quotient needs the windowed product for the remainder.
             let w = d.len() + 1;
-            let mut scratch = DynScratch::acquire();
-            let [prod, rem] = scratch.get_splits([d.len() + q.len().min(w) - 1, w]);
-            if !nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
+            let prod_len = d.len() + q.len().min(w) - 1;
+            let mut scratch = DynScratch::acquire_for(prod_len + w);
+            let [prod, rem] = scratch.get_splits_uninit([prod_len, w]);
+            let prod = init_zero(prod);
+            let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
                 mul_dyn(a, b, o);
-            }) {
+            }) else {
                 return false;
-            }
+            };
             n[..w].copy_from_slice(rem);
             n[w..].fill(0);
             true
         };
         let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
-            f(DynScratch::acquire().get(request.q_len + 1))
+            let mut scratch = DynScratch::acquire_for(request.q_len + 1);
+            f(init_zero(scratch.get_uninit(request.q_len + 1)))
         };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
@@ -866,10 +895,8 @@ fn div_rem_prepared_carry_dyn(
     let d = if shift == 0 {
         d
     } else {
-        scratch = DynScratch::acquire();
-        let d_work = scratch.get(d.len());
-        shl_top_copy(d, d_work, shift);
-        d_work
+        scratch = DynScratch::acquire_for(d.len());
+        init_shl_top_copy(d, scratch.get_uninit(d.len()), shift)
     };
     let overflow = match algorithm {
         DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, RemainderMode::Restore),
@@ -900,20 +927,17 @@ pub fn div_prepared_static<const N: usize>(
                 NrEstimate::Failed => false,
                 NrEstimate::NeedsCorrection => {
                     let mut scratch = StaticScratch::<N, 2>::new();
-                    // SAFETY: num is copied in whole, and the product writes all of prod.
-                    let [prod, num] = unsafe { scratch.get_splits([n.len(), n.len()]) };
-                    num.copy_from_slice(n);
-                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| {
-                        mul_static::<N>(a, b, o);
-                    })
+                    let [prod, num] = scratch.get_splits_uninit([n.len(), n.len()]);
+                    let prod = init_zero(prod);
+                    let num = init_copy(num, n);
+                    nr_exact_correction(num, d, q, prod, &mut |a, b, o| mul_static::<N>(a, b, o))
                 }
             }
         };
         // The full quotient fits too: q_len + 1 <= n.len() <= N.
         let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
             let mut scratch = StaticScratch::<N>::new();
-            // SAFETY: an attempt that succeeds has written the whole quotient.
-            f(unsafe { scratch.get(request.q_len + 1) })
+            f(init_zero(scratch.get_uninit(request.q_len + 1)))
         };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
@@ -927,15 +951,13 @@ pub fn div_prepared_static<const N: usize>(
     }
     let shift = request.normalization_shift;
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: both are copied in whole before the core reads them.
     let [n_work, d_work] =
-        unsafe { scratch.get_splits([n.len(), if shift == 0 { 0 } else { d.len() }]) };
-    n_work.copy_from_slice(n);
+        scratch.get_splits_uninit([n.len(), if shift == 0 { 0 } else { d.len() }]);
+    let n_work = init_copy(n_work, n);
     let d = if shift == 0 {
         d
     } else {
-        shl_top_copy(d, d_work, shift);
-        d_work
+        init_shl_top_copy(d, d_work, shift)
     };
     let overflow = match algorithm {
         DivAlg::Knuth => knuth_div_rem_core(n_work, d, q, shift, RemainderMode::Discard),
@@ -966,14 +988,15 @@ pub fn div_rem_prepared_static<const N: usize>(
             }
             // Even a proven quotient needs the windowed product for the remainder.
             let w = d.len() + 1;
+            let prod_len = d.len() + q.len().min(w) - 1;
             let mut scratch = StaticScratch::<N, 2>::new();
-            // SAFETY: nr_rem_finish copies n's window into rem and writes prod by the product.
-            let [prod, rem] = unsafe { scratch.get_splits([d.len() + q.len().min(w) - 1, w]) };
-            if !nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
+            let [prod, rem] = scratch.get_splits_uninit([prod_len, w]);
+            let prod = init_zero(prod);
+            let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
                 mul_static::<N>(a, b, o);
-            }) {
+            }) else {
                 return false;
-            }
+            };
             n[..w].copy_from_slice(rem);
             n[w..].fill(0);
             true
@@ -981,8 +1004,7 @@ pub fn div_rem_prepared_static<const N: usize>(
         // The full quotient fits too: q_len + 1 <= n.len() <= N.
         let tmp = |f: &mut dyn FnMut(&mut [u64]) -> Option<u64>| {
             let mut scratch = StaticScratch::<N>::new();
-            // SAFETY: an attempt that succeeds has written the whole quotient.
-            f(unsafe { scratch.get(request.q_len + 1) })
+            f(init_zero(scratch.get_uninit(request.q_len + 1)))
         };
         if let Some(overflow) = nr_first(q, request.q_len, attempt, tmp) {
             return overflow;
@@ -1002,10 +1024,7 @@ pub fn div_rem_prepared_static<const N: usize>(
     let d = if shift == 0 {
         d
     } else {
-        // SAFETY: shl_top_copy writes all of d_work.
-        let d_work = unsafe { scratch.get(d.len()) };
-        shl_top_copy(d, d_work, shift);
-        d_work
+        init_shl_top_copy(d, scratch.get_uninit(d.len()), shift)
     };
     let overflow = match algorithm {
         DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, RemainderMode::Restore),
@@ -1028,14 +1047,14 @@ pub fn rcp_prepared_dyn(d: &[u64], rcp: &mut [u64], algorithm: RcpAlg) {
     }
 
     let sh = d[d.len() - 1].leading_zeros() as u8;
-    let mut scratch = DynScratch::acquire();
     if sh == 0 {
-        let win = scratch.get(d.len());
-        knuth_rcp_normalized(d, rcp, win, 1);
+        let mut scratch = DynScratch::acquire_for(d.len());
+        knuth_rcp_normalized_uninit(d, rcp, scratch.get_uninit(d.len()), 1);
     } else {
-        let [d_work, win] = scratch.get_splits([d.len(), d.len()]);
-        shl_top_copy(d, d_work, sh);
-        knuth_rcp_normalized(d_work, rcp, win, 1u64 << sh);
+        let mut scratch = DynScratch::acquire_for(2 * d.len());
+        let [d_work, win] = scratch.get_splits_uninit([d.len(), d.len()]);
+        let d_work = init_shl_top_copy(d, d_work, sh);
+        knuth_rcp_normalized_uninit(d_work, rcp, win, 1u64 << sh);
     }
 }
 /// Static counterpart of [`rcp_prepared_dyn`]; `d` and `rcp` must each fit N limbs.
@@ -1053,14 +1072,12 @@ pub fn rcp_prepared_static<const N: usize>(d: &[u64], rcp: &mut [u64], algorithm
 
     let sh = d[d.len() - 1].leading_zeros() as u8;
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: knuth_rcp_normalized zeroes its window, and shl_top_copy writes all of d_work.
     if sh == 0 {
-        let win = unsafe { scratch.get(d.len()) };
-        knuth_rcp_normalized(d, rcp, win, 1);
+        knuth_rcp_normalized_uninit(d, rcp, scratch.get_uninit(d.len()), 1);
     } else {
-        let [d_work, win] = unsafe { scratch.get_splits([d.len(), d.len()]) };
-        shl_top_copy(d, d_work, sh);
-        knuth_rcp_normalized(d_work, rcp, win, 1u64 << sh);
+        let [d_work, win] = scratch.get_splits_uninit([d.len(), d.len()]);
+        let d_work = init_shl_top_copy(d, d_work, sh);
+        knuth_rcp_normalized_uninit(d_work, rcp, win, 1u64 << sh);
     }
 }
 // Algorithm 3's 11-bit first estimates, floor((2^19 - 3 2^8) / d9) for d's top 9 bits d9.
@@ -1533,7 +1550,7 @@ fn bz_div_core(
     out: &mut [u64],
     shift: u8,
     mode: RemainderMode,
-    top_n: Option<&mut [u64]>,
+    top_n: Option<&mut [MaybeUninit<u64>]>,
     scratch: &mut [u64],
     mut mul: impl FnMut(&mut [u64], &[u64], &mut [u64]),
 ) -> u64 {
@@ -1548,9 +1565,15 @@ fn bz_div_core(
     let overflow = if let Some(top_n) = top_n {
         let body = init_len - dlen;
         let (q_tmp, div_scratch) = scratch[..2 * dlen].split_at_mut(dlen);
-        top_n[..init_len].copy_from_slice(&n[init_idx..]);
-        top_n[init_len] = last_n;
-        top_n[init_len + 1..].fill(0);
+        {
+            let (lo, hi) = top_n.split_at_mut(init_len);
+            init_copy(lo, &n[init_idx..]);
+            let (mid, pad) = hi.split_at_mut(1);
+            mid[0].write(last_n);
+            init_zero(pad);
+        }
+        // SAFETY: `top_n` was completely initialized across `..init_len`, `init_len`, and `init_len + 1..`.
+        let top_n = unsafe { assume_init_mut(top_n) };
         div_2_1(top_n, d, q_tmp, div_scratch, &mut mul);
         out[init_idx..init_idx + body].copy_from_slice(&q_tmp[..body]);
         n[init_idx..init_idx + dlen].copy_from_slice(&top_n[..dlen]);
@@ -1586,8 +1609,10 @@ fn bz_div_core_dyn(
 ) -> u64 {
     let dlen = d.len();
     let top = dyn_bz_top_padded(dlen, (n.len() - dlen) % dlen + 1);
-    let mut scratch = DynScratch::acquire();
-    let [top_n, s] = scratch.get_splits([if top { 2 * dlen } else { 0 }, 2 * dlen]);
+    let (top_len, s_len) = if top { (2 * dlen, 2 * dlen) } else { (0, dlen) };
+    let mut scratch = DynScratch::acquire_for(top_len + s_len);
+    let [top_n, s] = scratch.get_splits_uninit([top_len, s_len]);
+    let s = init_zero(s);
     let mul = |a: &mut [u64], b: &[u64], o: &mut [u64]| {
         mul_dyn(a, b, o);
     };
@@ -1628,10 +1653,8 @@ fn bz_div_core_on<const N: usize, const K: usize>(
         mul_static::<N>(a, b, o);
     };
     let mut scratch = StaticScratch::<N, K>::new();
-    // SAFETY: bz_div_core copies the top block into top_n and zeroes the rest of it, and the 2/1
-    // steps write the scratch they read, as the pooled scratch needs too.
-    let [top_n, s] =
-        unsafe { scratch.get_splits(if top { [2 * dlen, 2 * dlen] } else { [0, dlen] }) };
+    let [top_n, s] = scratch.get_splits_uninit(if top { [2 * dlen, 2 * dlen] } else { [0, dlen] });
+    let s = init_zero(s);
     bz_div_core(n, d, out, shift, mode, top.then_some(top_n), s, mul)
 }
 
@@ -1698,6 +1721,20 @@ pub fn knuth_rcp_normalized(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u
     let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
     knuth_rcp_loop(d, rcp, win, seed, v);
 }
+
+fn knuth_rcp_normalized_uninit(
+    d: &[u64],
+    rcp: &mut [u64],
+    win: &mut [MaybeUninit<u64>],
+    seed: u64,
+) {
+    debug_assert!(d.len() >= 2);
+    debug_assert_eq!(win.len(), d.len());
+
+    let win = init_zero(win);
+    let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
+    knuth_rcp_loop(d, rcp, win, seed, v);
+}
 rows_dispatch!(
     fn knuth_rcp_loop(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u64, v: u64)
     = knuth_rcp_rows
@@ -1758,15 +1795,14 @@ fn nr_rcp_chain(
     rcp: &mut [u64],
     err: &mut [u64],
     cor: &mut [u64],
-    seed_n: &mut [u64],
+    seed_n: &mut [MaybeUninit<u64>],
     sizes: &[usize],
     mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
     short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> bool {
     // Precision-1 seed: floor(B^(seed_r + 2) / top 3 limbs of d) + 1.
     let seed_r = rcp.len().min(2);
-    let seed_n = &mut seed_n[..seed_r + 2];
-    seed_n.fill(0);
+    let seed_n = init_zero(&mut seed_n[..seed_r + 2]);
     let mut seed_of = 1;
     div_buf_of(
         seed_n,
@@ -1820,17 +1856,27 @@ fn nr_exact_correction(
     d: &[u64],
     q: &mut [u64],
     prod: &mut [u64],
-    mul: &mut dyn FnMut(&[u64], &[u64], &mut [u64]),
+    mul: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> bool {
-    mul(d, q, prod);
-    if sub_buf(n, prod) {
+    debug_assert_full_division_shape(n, d, q);
+    debug_assert_eq!(prod.len(), n.len());
+    let prod_of = mul(d, q, prod);
+    let borrowed = sub_buf(n, prod);
+    let mut high_borrow = prod_of as u128 + borrowed as u128;
+    if high_borrow != 0 {
+        if high_borrow > NR_DIV_MAX_CORRECTIONS as u128 {
+            return false;
+        }
         let mut corrections = 0;
         loop {
             if corrections == NR_DIV_MAX_CORRECTIONS || dec_buf(q) {
                 return false;
             }
             if add_buf(n, d) {
-                break;
+                high_borrow -= 1;
+                if high_borrow == 0 {
+                    break;
+                }
             }
             corrections += 1;
         }
@@ -1857,26 +1903,33 @@ fn nr_refine_quo(
     d: &[u64],
     sh: u8,
     x: &mut [u64],
-    x_norm: &mut [u64],
-    d_top: &mut [u64],
-    n_top: &mut [u64],
-    hq: &mut [u64],
-    err: &mut [u64],
-    corr: &mut [u64],
+    x_norm: &[u64],
+    d_top: &mut [MaybeUninit<u64>],
+    n_top: &mut [MaybeUninit<u64>],
+    hq: &mut [MaybeUninit<u64>],
+    err: &mut [MaybeUninit<u64>],
+    corr: &mut [MaybeUninit<u64>],
     q: &mut [u64],
     h: usize,
     l: usize,
     mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
     short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> NrEstimate {
-    x_norm.copy_from_slice(x);
     if shl_buf(x, sh) != 0 {
         return NrEstimate::Failed;
     }
-    shl_top_copy(d, d_top, sh);
-    shl_top_copy(n, n_top, sh);
-    hq[h + 2] = short(n, x, &mut hq[..h + 2]);
+    let d_top = init_shl_top_copy(d, d_top, sh);
+    let n_top = init_shl_top_copy(n, n_top, sh);
+    let hq = {
+        let hq_uninit = &mut hq[..h + 3];
+        let (lo, hi) = hq_uninit.split_at_mut(h + 2);
+        let lo = init_zero(lo);
+        hi[0].write(short(n, x, lo));
+        // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
+        unsafe { assume_init_mut(hq_uninit) }
+    };
     let y = end_ref(hq, h + 1);
+    let err = init_zero(err);
     let Some((neg, e_len)) = nr_err_band(d_top, y, n_top, err, h, h + 3, mid) else {
         return NrEstimate::Failed;
     };
@@ -1884,8 +1937,14 @@ fn nr_refine_quo(
     // corr[i] is quotient digit i - GUARD; the window top tracks err's top so
     // k floats with e_len while the digit alignment stays fixed.
     let k = e_len + l - h + 1;
-    let c = &mut corr[..k + 1];
-    c[k] = short(x_norm, &err[..e_len], &mut c[..k]);
+    let c = {
+        let c_uninit = &mut corr[..k + 1];
+        let (lo, hi) = c_uninit.split_at_mut(k);
+        let lo = init_zero(lo);
+        hi[0].write(short(x_norm, &err[..e_len], lo));
+        // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
+        unsafe { assume_init_mut(c_uninit) }
+    };
     // x_norm's limbs below k aren't subtracted, so a |c| under that error comes out positive: the
     // sign has to come from c. c is narrower than q, so a wrong-signed c wouldn't wrap.
     let neg = neg && {
@@ -1936,8 +1995,8 @@ fn nr_rcp_resume(
     c: &RcpCarry,
     d_work: &[u64],
     x: &mut [u64],
-    err: &mut [u64],
-    cor: &mut [u64],
+    err: &mut [MaybeUninit<u64>],
+    cor: &mut [MaybeUninit<u64>],
     sizes: &[usize],
     mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
     short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
@@ -1948,6 +2007,8 @@ fn nr_rcp_resume(
     let p = sizes[i];
     end_mut(x, p + 1).copy_from_slice(end_ref(&c.x[..=c.p], p + 1));
     let done = i == 0 || {
+        let err = init_zero(err);
+        let cor = init_zero(cor);
         let first = sizes[i - 1];
         nr_refine_rcp(
             end_ref(d_work, 2 * p + 1),
@@ -1979,24 +2040,30 @@ fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCar
     // The widest refinement reads 2p + 1 divisor limbs and may extend its band one past that.
     let pen_p = if steps >= 2 { sizes[1] } else { 1 };
     let d_len = 2 * pen_p + 1;
-    let mut scratch = DynScratch::acquire();
-    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] = scratch
-        .get_splits([
-            x_len,
-            x_len,
-            h + 3,
-            h + 4,
-            l + 5,
-            d_len + 1,
-            d_len + 1,
-            4,
-            d_len,
-            2 * h + 1,
-            2 * h + 1,
-        ]);
+    let buf_sizes = [
+        x_len,
+        x_len,
+        h + 3,
+        h + 4,
+        l + 5,
+        d_len + 1,
+        d_len + 1,
+        4,
+        d_len,
+        2 * h + 1,
+        2 * h + 1,
+    ];
+    let mut scratch = DynScratch::acquire_for(
+        buf_sizes
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add),
+    );
+    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] =
+        scratch.get_splits_uninit(buf_sizes);
     let sh = d[d.len() - 1].leading_zeros() as u8;
-    x.fill(0);
-    shl_top_copy(d, d_work, sh);
+    let x = init_zero(x);
+    let d_work = init_shl_top_copy(d, d_work, sh);
     let (mut mid, mut short) = (
         |a: &[u64], b: &[u64], o: &mut [u64]| mid_mul_dyn(a, b, o),
         |a: &[u64], b: &[u64], o: &mut [u64]| hi_mul_dyn(a, b, o),
@@ -2013,8 +2080,10 @@ fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCar
             &mut short,
         )
     });
-    if !resumed
-        && !nr_rcp_chain(
+    if !resumed {
+        let rcp_err = init_zero(rcp_err);
+        let rcp_cor = init_zero(rcp_cor);
+        if !nr_rcp_chain(
             d_work,
             x,
             rcp_err,
@@ -2023,12 +2092,13 @@ fn nr_quo_est_dyn(n: &[u64], d: &[u64], q: &mut [u64], carry: Option<&mut RcpCar
             &sizes[..steps],
             &mut mid,
             &mut short,
-        )
-    {
-        // Exact normalized quotient plus Newton division's upward bias.
-        knuth_rcp_normalized(d_work, x, &mut rcp_err[..d_len], 1);
-        inc_buf(x);
+        ) {
+            // Exact normalized quotient plus Newton division's upward bias.
+            knuth_rcp_normalized(d_work, x, &mut rcp_err[..d_len], 1);
+            inc_buf(x);
+        }
     }
+    let x_norm = init_copy(x_norm, x);
     let estimate = nr_refine_quo(
         n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l, &mut mid, &mut short,
     );
@@ -2052,10 +2122,8 @@ fn nr_quo_est_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> NrE
     let d_len = 2 * pen_p + 1;
     // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 12h + 38 limbs at most.
     let mut scratch = StaticScratch::<N, 6, 64>::new();
-    // SAFETY: x is zeroed and d_work copied in just below; the chain and the refinement write the
-    // rest before reading it, as nr_quo_est_dyn's pooled scratch needs too.
-    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] = unsafe {
-        scratch.get_splits([
+    let [x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top] = scratch
+        .get_splits_uninit([
             x_len,
             x_len,
             h + 3,
@@ -2067,11 +2135,12 @@ fn nr_quo_est_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> NrE
             d_len,
             2 * h + 1,
             2 * h + 1,
-        ])
-    };
+        ]);
     let sh = d[d.len() - 1].leading_zeros() as u8;
-    x.fill(0);
-    shl_top_copy(d, d_work, sh);
+    let x = init_zero(x);
+    let d_work = init_shl_top_copy(d, d_work, sh);
+    let rcp_err = init_zero(rcp_err);
+    let rcp_cor = init_zero(rcp_cor);
     let (mut mid, mut short) = (
         |a: &[u64], b: &[u64], o: &mut [u64]| mid_mul_static::<N>(a, b, o),
         |a: &[u64], b: &[u64], o: &mut [u64]| hi_mul_static::<N>(a, b, o),
@@ -2089,6 +2158,7 @@ fn nr_quo_est_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> NrE
     ) {
         return NrEstimate::Failed;
     }
+    let x_norm = init_copy(x_norm, x);
     nr_refine_quo(
         n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l, &mut mid, &mut short,
     )
@@ -2097,19 +2167,19 @@ fn nr_quo_est_static<const N: usize>(n: &[u64], d: &[u64], q: &mut [u64]) -> NrE
 // Finishes a div_rem from the +-1 estimate: r = n - d q lies in (-d, 2d), so only the low
 // d.len() + 1 limbs of the product matter, and the fix is a compare and one add or subtract. The
 // remainder is built in rem, so a failure leaves n intact.
-fn nr_rem_finish(
+fn nr_rem_finish<'a>(
     n: &[u64],
     d: &[u64],
     q: &mut [u64],
-    rem: &mut [u64],
+    rem: &'a mut [MaybeUninit<u64>],
     prod: &mut [u64],
     mul: &mut dyn FnMut(&[u64], &[u64], &mut [u64]),
-) -> bool {
+) -> Option<&'a mut [u64]> {
     let d_len = d.len();
     let w = d_len + 1;
     debug_assert!(n.len() >= w);
     debug_assert_eq!(rem.len(), w);
-    rem.copy_from_slice(&n[..w]);
+    let rem = init_copy(rem, &n[..w]);
 
     let q_low = &q[..q.len().min(w)];
     debug_assert_eq!(prod.len(), d_len + q_low.len() - 1);
@@ -2120,7 +2190,7 @@ fn nr_rem_finish(
     while rem[w - 1] == u64::MAX {
         // Negative window: q is one too big; the add wraps back into [0, d).
         if corrections == NR_DIV_MAX_CORRECTIONS || dec_buf(q) {
-            return false;
+            return None;
         }
         add_buf(rem, d);
         corrections += 1;
@@ -2128,12 +2198,12 @@ fn nr_rem_finish(
     while rem[w - 1] != 0 || cmp_buf(&rem[..d_len], d).is_ge() {
         // Window holds r + d: q is one too small.
         if corrections == NR_DIV_MAX_CORRECTIONS || inc_buf(q) {
-            return false;
+            return None;
         }
         sub_buf(rem, d);
         corrections += 1;
     }
-    true
+    Some(rem)
 }
 // floor(B^R / d) for a one-limb d, R = rcp.len(): div_prim's loop over R zero limbs from remainder
 // 1. d = 1 saturates to B^R - 1.
@@ -2164,11 +2234,18 @@ fn nr_rcp_attempt_dyn(d: &[u64], rcp: &mut [u64]) -> bool {
     let mut sizes = [0usize; 64];
     let steps = nr_rcp_schedule(work_len - 1, &mut sizes);
     let d_len = 2 * if steps >= 2 { sizes[1] } else { 1 } + 1;
-    let mut scratch = DynScratch::acquire();
-    let [work, err, cor, seed_n, d_work] =
-        scratch.get_splits([work_len, d_len + 1, d_len + 1, work_len.min(2) + 2, d_len]);
-    work.fill(0);
-    shl_top_copy(d, d_work, sh);
+    let buf_sizes = [work_len, d_len + 1, d_len + 1, work_len.min(2) + 2, d_len];
+    let mut scratch = DynScratch::acquire_for(
+        buf_sizes
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add),
+    );
+    let [work, err, cor, seed_n, d_work] = scratch.get_splits_uninit(buf_sizes);
+    let work = init_zero(work);
+    let err = init_zero(err);
+    let cor = init_zero(cor);
+    let d_work = init_shl_top_copy(d, d_work, sh);
     if !nr_rcp_chain(
         d_work,
         work,
@@ -2202,12 +2279,12 @@ fn nr_rcp_attempt_static<const N: usize>(d: &[u64], rcp: &mut [u64]) -> bool {
         return false;
     }
     let mut scratch = StaticScratch::<N, 4, 16>::new();
-    // SAFETY: work is zeroed and d_work copied in just below; the chain writes the rest before
-    // reading it, as nr_rcp_attempt_dyn's pooled scratch needs too.
     let [work, err, cor, seed_n, d_work] =
-        unsafe { scratch.get_splits([work_len, err_len, err_len, work_len.min(2) + 2, d_len]) };
-    work.fill(0);
-    shl_top_copy(d, d_work, sh);
+        scratch.get_splits_uninit([work_len, err_len, err_len, work_len.min(2) + 2, d_len]);
+    let work = init_zero(work);
+    let err = init_zero(err);
+    let cor = init_zero(cor);
+    let d_work = init_shl_top_copy(d, d_work, sh);
     if !nr_rcp_chain(
         d_work,
         work,
@@ -2695,6 +2772,6 @@ pub unsafe fn mul_u64_asm(a: u64, b: u64) -> (u64, u64) {
     ((t >> 64) as u64, t as u64)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 #[path = "../tests/test_div_nr.rs"]
 mod test_div_nr;
