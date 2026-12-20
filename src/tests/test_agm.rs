@@ -512,3 +512,43 @@ fn test_agm_theta_ln_identity() {
     check_ln_identity(&st, 32, 1000);
     check_ln_identity(&st, 8, 67);
 }
+
+// Fast Miri-friendly smoke test for `agm_static` / `agm_dyn` uninit scratch migration.
+#[test]
+fn test_agm_miri_small() {
+    let a = [0x9e37_79b9_7f4a_7c15u64, 0xd1b5_4a32_d192_ed03];
+    let b = [0x1234_5678_9abc_def1u64, 0x7fed_cba9_8765_4321];
+    let (want, tol) = agm_oracle(&a, &b, 2);
+    for cap in [0usize, 3, 19] {
+        let (mut gs, mut gd) = ([0u64; 2], [0u64; 2]);
+        agm_static_at::<6>(&a, &b, cap, &mut gs).unwrap();
+        agm_dyn_at(&a, &b, cap, &mut gd);
+        for got in [&gs[..], &gd[..]] {
+            let (mut diff, lo) = match cmp_buf(got, &want) {
+                Ordering::Less => (want.clone(), got),
+                _ => (got.to_vec(), &want[..]),
+            };
+            sub_buf(&mut diff, lo);
+            assert_ne!(cmp_buf(&diff, &tol), Ordering::Greater);
+        }
+    }
+    let mut out = [7u64; 2];
+    agm_static::<6>(&a, &a, &mut out).unwrap();
+    assert_eq!(out, a);
+    agm_static::<6>(&a, &[0, 0], &mut out).unwrap();
+    assert_eq!(out, [0, 0]);
+
+    // Exact `N == l + 2` capacity boundaries (`N = 3` for `l = 1`, `N = 4` for `l = 2`).
+    for cap in [0usize, 1, 4, 19, 100] {
+        let mut o1 = [0u64; 1];
+        agm_static_at::<3>(&[a[1]], &[b[1]], cap, &mut o1).unwrap();
+        let mut o2 = [0u64; 2];
+        agm_static_at::<4>(&a, &b, cap, &mut o2).unwrap();
+        let (mut diff, lo) = match cmp_buf(&o2, &want) {
+            Ordering::Less => (want.clone(), &o2[..]),
+            _ => (o2.to_vec(), &want[..]),
+        };
+        sub_buf(&mut diff, lo);
+        assert_ne!(cmp_buf(&diff, &tol), Ordering::Greater);
+    }
+}

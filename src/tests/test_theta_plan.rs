@@ -185,3 +185,31 @@ fn test_theta_plans_t3() {
     assert_eq!((s.slots, p.slots), (4, 6));
     assert_eq!(costs(&s, 3).0 * 1000 / recurrence_work(3), 587);
 }
+
+// Verify T = 0, T = 1, and T = 4 parallel plans exercise all `SlotPool` / `Flow` invariants:
+// T = 0 is `v == 0` alone; T = 1 includes squares (`o.a == o.b`); T = 4 has `width >= 2`,
+// multi-consumer sibling reads, and slot reuse (`values > slots`).
+#[test]
+fn test_theta_plans_slot_pool_coverage() {
+    let p0 = ThetaPlans::<0>::PARALLEL;
+    assert_eq!((p0.values, p0.slots, p0.width), (1, 1, 1));
+
+    let p1 = ThetaPlans::<1>::PARALLEL;
+    assert!((1..p1.values).any(|v| p1.op[v].a == p1.op[v].b), "T=1 has squares");
+
+    let p4 = ThetaPlans::<4>::PARALLEL;
+    assert!(p4.width >= 2, "T=4 parallel plan must have width >= 2");
+    assert!(p4.values > p4.slots, "T=4 parallel plan must reuse slots");
+    let mut readers = [0usize; MAX_VALUES];
+    for v in 1..p4.values {
+        let o = p4.op[v];
+        readers[o.a as usize] += 1;
+        if o.b != o.a {
+            readers[o.b as usize] += 1;
+        }
+    }
+    assert!(
+        readers.iter().any(|&r| r >= 2),
+        "T=4 parallel plan must have multi-consumer values"
+    );
+}
