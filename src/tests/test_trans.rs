@@ -1772,3 +1772,123 @@ fn test_trans_static_tight_bounds_miri() {
         }
     }
 }
+
+// `exp_dyn_entry` sparse fallback: when `chunks().count() * v >= par_work` enters the parallel
+// check, yet all-zero middle chunks drop `parts.len()` below `par_work` (0, 1, or 2 nonzero
+// chunks), the fallback path must match a 1-thread serial run bit-for-bit and agree with
+// `exp_static_entry`.
+#[test]
+fn test_exp_dyn_entry_sparse_fallback_matches_serial() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let o = 400usize;
+    let check_sparse = |x: &[u64], what: &str| {
+        let (mut par, mut ser, mut st) = (vec![0u64; o], vec![0u64; o], vec![0u64; o]);
+        let zp = exp_dyn_entry(x, 0, &mut par);
+        let zs = pool.install(|| exp_dyn_entry(x, 0, &mut ser));
+        assert_eq!(zp, zs, "{what}: z");
+        assert_eq!(par, ser, "{what}: sparse fallback vs direct serial");
+        let zst = exp_static_entry::<404>(x, 0, &mut st).unwrap();
+        assert_eq!(zp, zst, "{what}: z vs static");
+        assert_within_ulp(&par, &st, what);
+    };
+
+    // Only top bit and lowest bit set -> `parts.len() == 1` while `chunks().count() >= 5`.
+    let mut one_part = vec![0u64; o];
+    one_part[o - 1] = 1 << 62;
+    one_part[0] = 1;
+    check_sparse(&one_part, "sparse 1 part");
+
+    // Top bit plus 2 widely spaced nonzero chunks (`parts.len() == 2`, `2 * 401 = 802 < 1280`).
+    let mut two_parts = vec![0u64; o];
+    two_parts[o - 1] = 1 << 62;
+    two_parts[o - 5] = 0x5;
+    two_parts[0] = 0x3;
+    check_sparse(&two_parts, "sparse 2 parts");
+
+    // Dense random input at the same size (`parts.len() >= 4`, full parallel path).
+    let mut dense = rand_vec(o, 0x50a5_e001);
+    dense[o - 1] >>= 1;
+    check_sparse(&dense, "dense parallel");
+}
+
+// `ln_max_chunks` stays tight enough for small/medium serial `ln_dyn_entry` calls to take the
+// zero-`Vec` `!may_par` path, returns `usize::MAX` for `neg && δ >= 2/3`, and all 3 `ln_dyn_entry`
+// paths (`!may_par`, `may_par && !chunks_par`, `may_par && chunks_par`) agree bit-for-bit across
+// multi-thread and 1-thread pools.
+#[test]
+fn test_ln_dyn_entry_may_par_and_max_chunks() {
+    use crate::utils::trans::ln_max_chunks;
+
+    // Tightness: small/medium precision (`o = 5..=25`) stays well below default `par_work = 512`.
+    let x_half = [1u64 << 63];
+    for o in [5usize, 10, 20, 25] {
+        let v = o + 1;
+        let end = (64 * v as u64).div_ceil(3) + 2;
+        for neg in [false, true] {
+            let mc = ln_max_chunks(&x_half, 0, neg, end, 2);
+            assert!(
+                mc.saturating_mul(v) < 512,
+                "o={o} neg={neg}: ln_max_chunks={mc} * v={v} should stay below 512"
+            );
+        }
+    }
+    // Out-of-contract `neg && δ >= 2/3` conservatively returns `usize::MAX`.
+    assert_eq!(ln_max_chunks(&[u64::MAX], 0, true, 100, 2), usize::MAX);
+    assert_eq!(
+        ln_max_chunks(&[(u64::MAX / 3) * 2], 0, true, 100, 2),
+        usize::MAX
+    );
+    // Just below `2/3` gets a finite exponential bound.
+    assert!(ln_max_chunks(&[(u64::MAX / 3) * 2 - 1], 0, true, 100, 2) < 20);
+
+    // 3-path bit-identity: `!may_par` (o = 5, 15), `may_par && !chunks_par` (o = 60 sparse / 1-thread),
+    // and `may_par && chunks_par` (o = 150 dense), plus near-1 `neg = true` up to `δ = 0.63`.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let check_eq = |x: &[u64], m: u64, neg: bool, o: usize, what: &str| {
+        let (mut par, mut ser) = (vec![0u64; o], vec![0u64; o]);
+        let zp = ln_dyn_entry(x, m, neg, &mut par);
+        let zs = pool.install(|| ln_dyn_entry(x, m, neg, &mut ser));
+        assert_eq!(zp, zs, "{what}: z");
+        assert_eq!(par, ser, "{what}: out");
+    };
+    for o in [5usize, 15, 60, 150] {
+        let mut dense = rand_vec(o, 0x1a00 + o as u64);
+        dense[o - 1] >>= 1;
+        for neg in [false, true] {
+            check_eq(&dense, 0, neg, o, &format!("dense o={o} neg={neg}"));
+            check_eq(&x_half, 0, neg, o, &format!("half o={o} neg={neg}"));
+            check_eq(&[1u64 << 62], 1, neg, o, &format!("m=1 o={o} neg={neg}"));
+        }
+        // `δ ≈ 0.63` (`|ln(1 - δ)| < 1`, `sd == 0`, `z ≈ 0.46 < 1/2`).
+        check_eq(
+            &[0xa147_ae14_7ae1_47ae],
+            0,
+            true,
+            o,
+            &format!("delta 0.63 o={o}"),
+        );
+    }
+}
+
+#[test]
+fn test_ln_static_empty_out_capacity_precedence() {
+    let cap4 = Err(LnError::Capacity(CapacityError { min_n: 4 }));
+    assert_eq!(ln_static::<3>(&[0], 0, &mut []), cap4);
+    assert_eq!(ln_static::<3>(&[1], 0, &mut []), cap4);
+    assert_eq!(ln_static::<4>(&[0], 0, &mut []), Err(LnError::Zero));
+    assert_eq!(ln_static::<4>(&[1], 0, &mut []), Ok((0, false)));
+
+    assert_eq!(ln_static_at::<3>(&[0], 0, &mut [], 0.25), cap4);
+    assert_eq!(ln_static_at::<3>(&[1], 0, &mut [], 0.25), cap4);
+    assert_eq!(
+        ln_static_at::<4>(&[0], 0, &mut [], 0.25),
+        Err(LnError::Zero)
+    );
+    assert_eq!(ln_static_at::<4>(&[1], 0, &mut [], 0.25), Ok((0, false)));
+}

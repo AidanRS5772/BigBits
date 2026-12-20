@@ -1,30 +1,30 @@
-use crate::utils::consts::{ln2_static_unguarded, pi_static, LN2_LIMBS};
+use self::theta_plan::{ThetaPlan, ThetaPlans, MAX_VALUES};
+use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::consts::{ln2_dyn, pi_dyn};
-use crate::utils::div::{div_rem_static, div_static};
+use crate::utils::consts::{ln2_static_unguarded, pi_static, LN2_LIMBS};
 #[cfg(feature = "std")]
 use crate::utils::div::{div_dyn, div_rem_dyn};
-use crate::utils::mul::{hi_mul_static, hi_sqr_static, mul_prim2, sqr_static};
+use crate::utils::div::{div_rem_static, div_static};
 #[cfg(feature = "std")]
 use crate::utils::mul::{
     batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_sqr_dyn, sqr_dyn, Coef, Form,
     HI_MUL_GUARD_LIMBS,
 };
+use crate::utils::mul::{hi_mul_static, hi_sqr_static, mul_prim2, sqr_static};
+#[cfg(feature = "std")]
+use crate::utils::series::{ratio_to_fraction_dyn, series_eval_dyn};
 use crate::utils::series::{
     ratio_to_fraction_static, series_eval_static, BBPSeries, Bbp, Engel, EngelSeries, Hyper,
     HyperSeries, Series,
 };
 #[cfg(feature = "std")]
-use crate::utils::series::{ratio_to_fraction_dyn, series_eval_dyn};
-use crate::utils::sqrt::sqrt_approx_static;
-#[cfg(feature = "std")]
 use crate::utils::sqrt::sqrt_approx_dyn;
-use self::theta_plan::{ThetaPlan, ThetaPlans, MAX_VALUES};
+use crate::utils::sqrt::sqrt_approx_static;
 use crate::utils::utils::{
     add_buf, add_prim, bit_len, bits, buf_len, cmp_buf, fmath, inc_buf, shifted, shl_buf, shr_buf,
     split_sh, sub_buf, twos_comp,
 };
-use crate::tuning::k;
 use crate::utils::{init_copy, init_zero, CapacityError, StaticScratch, THETA_STATIC_SLOTS};
 #[cfg(feature = "std")]
 use crate::utils::{join2, pool_width, section, split_uninit_off, DynScratch};
@@ -62,10 +62,7 @@ use std::sync::{Mutex, PoisonError};
 const GUARD_LIMBS: usize = 1;
 const EXP_RED_GUARD_BITS: u8 = 58;
 
-// mul, hi_mul and div; sqr and hi_sqr; sqrt (radicand as scratch, root).
-type BinOp = fn(&[u64], &[u64], &mut [u64]) -> u64;
-// mul_shr of one a by two b, each at its own shift into its own out: the two lengths.
-type PairShr = fn(&[u64], [&[u64]; 2], [u64; 2], [&mut [u64]; 2]) -> [usize; 2];
+// Outer stage orchestrator fn pointer types (`exp_reduced`, `ln_reduced_norm`, `ln_agm_core`).
 type UnOp = fn(&[u64], &mut [u64]) -> u64;
 type SqrtOp = fn(&mut [u64], &mut [u64]);
 type Ratio = fn(&[u64], &[u64], i64, &mut [u64]);
@@ -317,8 +314,10 @@ fn chunk_bits<'r>(
     Some((r, s + width - 64 * skip as u64 - tz as u64))
 }
 
-// series_eval_dyn or series_eval_static.
-trait Eval {
+// Inner-loop arithmetic and series backend (`Dyn` under `std`, `Static<N>` in `core`).
+// Outer stage orchestrators (`exp_reduced`, `ln_reduced_norm`, `ln_agm_core`) stay on `fn`
+// pointers / `#[inline(never)]` boundaries so sequential `StaticScratch` frames never merge.
+trait TransBackend {
     fn eval<C: Series>(ctx: &C, out: &mut [u64]);
 
     // ctx's series in a w-limb frame, below its zero limbs. Returns its limbs.
@@ -327,75 +326,130 @@ trait Eval {
         Self::eval(ctx, &mut out[..l]);
         l
     }
-}
 
-#[cfg(feature = "std")]
-struct DynEval;
+    fn hi_mul(a: &[u64], b: &[u64], out: &mut [u64]) -> u64;
+    fn sqr(a: &[u64], out: &mut [u64]) -> u64;
+    fn hi_sqr(a: &[u64], out: &mut [u64]) -> u64;
+    fn div(n: &[u64], d: &[u64], q: &mut [u64]) -> u64;
+    fn sqrt(x: &mut [u64], root: &mut [u64]);
+    fn ratio(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]);
 
-#[cfg(feature = "std")]
-impl Eval for DynEval {
-    fn eval<C: Series>(ctx: &C, out: &mut [u64]) {
-        series_eval_dyn(ctx, out);
+    fn pair_shr(a: &[u64], b: [&[u64]; 2], sh: [u64; 2], [o0, o1]: [&mut [u64]; 2]) -> [usize; 2] {
+        [
+            mul_shr::<Self>(a, b[0], sh[0], o0),
+            mul_shr::<Self>(a, b[1], sh[1], o1),
+        ]
     }
 }
 
-struct StaticEval<const N: usize>;
+#[cfg(feature = "std")]
+struct Dyn;
 
-impl<const N: usize> Eval for StaticEval<N> {
+#[cfg(feature = "std")]
+impl TransBackend for Dyn {
+    fn eval<C: Series>(ctx: &C, out: &mut [u64]) {
+        series_eval_dyn(ctx, out);
+    }
+    fn hi_mul(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+        hi_mul_dyn(a, b, out)
+    }
+    fn sqr(a: &[u64], out: &mut [u64]) -> u64 {
+        sqr_dyn(a, out)
+    }
+    fn hi_sqr(a: &[u64], out: &mut [u64]) -> u64 {
+        hi_sqr_dyn(a, out)
+    }
+    fn div(n: &[u64], d: &[u64], q: &mut [u64]) -> u64 {
+        div_dyn(n, d, q)
+    }
+    fn sqrt(x: &mut [u64], root: &mut [u64]) {
+        sqrt_approx_dyn(x, root);
+    }
+    fn ratio(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) {
+        ratio_to_fraction_dyn(p, q, shift, out);
+    }
+    fn pair_shr(a: &[u64], b: [&[u64]; 2], sh: [u64; 2], out: [&mut [u64]; 2]) -> [usize; 2] {
+        pair_shr_dyn(a, b, sh, out)
+    }
+}
+
+struct Static<const N: usize>;
+
+impl<const N: usize> TransBackend for Static<N> {
+    #[inline(never)]
     fn eval<C: Series>(ctx: &C, out: &mut [u64]) {
         series_eval_static::<N, C>(ctx, out)
             .expect("the static entries' bounds leave every series room");
+    }
+    #[inline(never)]
+    fn hi_mul(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+        hi_mul_static::<N>(a, b, out)
+    }
+    #[inline(never)]
+    fn sqr(a: &[u64], out: &mut [u64]) -> u64 {
+        sqr_static::<N>(a, out)
+    }
+    #[inline(never)]
+    fn hi_sqr(a: &[u64], out: &mut [u64]) -> u64 {
+        hi_sqr_static::<N>(a, out)
+    }
+    #[inline(never)]
+    fn div(n: &[u64], d: &[u64], q: &mut [u64]) -> u64 {
+        div_static::<N>(n, d, q)
+    }
+    #[inline(never)]
+    fn sqrt(x: &mut [u64], root: &mut [u64]) {
+        sqrt_approx_static::<N>(x, root);
+    }
+    #[inline(never)]
+    fn ratio(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) {
+        ratio_to_fraction_static::<N>(p, q, shift, out);
     }
 }
 
 const EXP_CHUNK: &str = "a chunk's bits lie below 2^-1";
 
 // e^(r 2^-k) - 1 for an odd r, r 2^-k < 1/2, in a w-limb frame: Engel when r = 1, else Hyper.
-fn exp_series<V: Eval>(r: &[u64], k: u64, w: usize, out: &mut [u64]) -> usize {
+fn exp_series<B: TransBackend>(r: &[u64], k: u64, w: usize, out: &mut [u64]) -> usize {
     match r {
-        [1] => V::frame(&Engel::<Exp>::new(k), w, out),
-        _ => V::frame(&Hyper::<Exp>::new(r, k).expect(EXP_CHUNK), w, out),
+        [1] => B::frame(&Engel::<Exp>::new(k), w, out),
+        _ => B::frame(&Hyper::<Exp>::new(r, k).expect(EXP_CHUNK), w, out),
     }
 }
 
 #[cfg(feature = "std")]
-fn for_each_slot<'a, T: Sync>(
-    par: bool,
+fn exp_zeros(r: &[u64], k: u64) -> usize {
+    match r {
+        [1] => Engel::<Exp>::new(k).zeros(),
+        _ => Hyper::<Exp>::new(r, k).expect(EXP_CHUNK).zeros(),
+    }
+}
+
+#[cfg(feature = "std")]
+fn for_each_slot_par<'a, T: Sync>(
     items: &[T],
     slots: Vec<&'a mut [MaybeUninit<u64>]>,
     f: impl Fn(&T, &mut [u64]) + Sync + Send,
 ) -> Vec<&'a mut [u64]> {
     debug_assert_eq!(items.len(), slots.len());
-    if par {
-        items
-            .par_iter()
-            .zip(slots.into_par_iter())
-            .map(|(t, s)| {
-                section(|| {
-                    let s = init_zero(s);
-                    f(t, s);
-                    s
-                })
-            })
-            .collect()
-    } else {
-        items
-            .iter()
-            .zip(slots)
-            .map(|(t, s)| {
+    items
+        .par_iter()
+        .zip(slots.into_par_iter())
+        .map(|(t, s)| {
+            section(|| {
                 let s = init_zero(s);
                 f(t, s);
                 s
             })
-            .collect()
-    }
+        })
+        .collect()
 }
 
 // a <- (1 + a)(1 + b) - 1, b below z zero limbs of a's frame.
-fn exp_combine(a: &mut [u64], b: &[u64], z: usize, c: &mut [u64], hi_mul: BinOp) {
+fn exp_combine<B: TransBackend>(a: &mut [u64], b: &[u64], z: usize, c: &mut [u64]) {
     let o = b.len().saturating_sub(z);
     let carry = o != 0 && {
-        c[o] = hi_mul(a, b, &mut c[..o]);
+        c[o] = B::hi_mul(a, b, &mut c[..o]);
         add_buf(a, &c[1..=o])
     };
     if add_buf(a, b) | carry {
@@ -411,37 +465,65 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     let slot = |width: u64| width.div_ceil(64) as usize + 1;
     let min = k::exp::dyn_chunk_min_bits();
     let chunks = || exp_chunks(s + 1, end, min);
-    let rs_len: usize = chunks().map(|(_, wd)| slot(wd)).sum();
-    let mut scratch = DynScratch::acquire_for(v + (v + 1) + rs_len);
-    let [a, c, mut rs] = scratch.get_splits_uninit([v, v + 1, rs_len]);
-    let (a, c) = (init_zero(a), init_zero(c));
-    let mut parts = Vec::new();
-    for (s, width) in chunks() {
-        let r = split_uninit_off(&mut rs, slot(width));
-        parts.extend(chunk_bits(x, e, s, width, r));
+    let (mut count, mut rs_len, mut r_max) = (0usize, 0usize, 0usize);
+    for (_, wd) in chunks() {
+        let sl = slot(wd);
+        count += 1;
+        rs_len += sl;
+        r_max = r_max.max(sl);
     }
-
-    let par = chunks_par(parts.len(), v, k::exp::dyn_chunk_par_work());
-    let zeros = |r: &[u64], k| match r {
-        [1] => Engel::<Exp>::new(k).zeros(),
-        _ => Hyper::<Exp>::new(r, k).expect(EXP_CHUNK).zeros(),
-    };
-    let bs_total: usize = parts.iter().map(|&(r, k)| w - zeros(r, k)).sum();
-    let mut results = DynScratch::acquire_for(bs_total);
-    let bs = results.get_split_vec_uninit(parts.iter().map(|&(r, k)| w - zeros(r, k)));
-    // The top bit's series beside the chunks'.
-    let (top, bs) = join2(
-        par,
-        || exp_series::<DynEval>(&[1], s + 1, w, a),
-        || {
-            for_each_slot(par, &parts, bs, |&(r, k), b| {
-                exp_series::<DynEval>(r, k, w, b);
-            })
-        },
-    );
+    let par_work = k::exp::dyn_chunk_par_work();
+    if chunks_par(count, v, par_work) {
+        let mut scratch = DynScratch::acquire_for(v + (v + 1) + rs_len);
+        let [a, c, mut rs] = scratch.get_splits_uninit([v, v + 1, rs_len]);
+        let (a, c) = (init_zero(a), init_zero(c));
+        let mut parts = Vec::new();
+        for (cs, width) in chunks() {
+            let r = split_uninit_off(&mut rs, slot(width));
+            parts.extend(chunk_bits(x, e, cs, width, r));
+        }
+        if chunks_par(parts.len(), v, par_work) {
+            let bs_total: usize = parts.iter().map(|&(r, k)| w - exp_zeros(r, k)).sum();
+            let mut results = DynScratch::acquire_for(bs_total);
+            let bs = results.get_split_vec_uninit(parts.iter().map(|&(r, k)| w - exp_zeros(r, k)));
+            // The top bit's series beside the chunks'.
+            let (top, bs) = join2(
+                true,
+                || exp_series::<Dyn>(&[1], s + 1, w, a),
+                || {
+                    for_each_slot_par(&parts, bs, |&(r, k), b| {
+                        exp_series::<Dyn>(r, k, w, b);
+                    })
+                },
+            );
+            a[top..].fill(0);
+            for b in &bs {
+                exp_combine::<Dyn>(a, b, z, c);
+            }
+            return f.out(a, false, out);
+        }
+        // Sparse input dropped below `par_work`: reuse `a`, `c`, and `parts` with one `b` buffer.
+        let mut b_sc = DynScratch::acquire_for(v);
+        let b = init_zero(b_sc.get_uninit(v));
+        let top = exp_series::<Dyn>(&[1], s + 1, w, a);
+        a[top..].fill(0);
+        for &(r, k) in &parts {
+            let bl = exp_series::<Dyn>(r, k, w, b);
+            exp_combine::<Dyn>(a, &b[..bl], z, c);
+        }
+        return f.out(a, false, out);
+    }
+    // Serial path: zero Vec allocations and one reusable chunk buffer.
+    let mut scratch = DynScratch::acquire_for(3 * v + 1 + r_max);
+    let [a, b, c, r_raw] = scratch.get_splits_uninit([v, v, v + 1, r_max]);
+    let (a, b, c) = (init_zero(a), init_zero(b), init_zero(c));
+    let top = exp_series::<Dyn>(&[1], s + 1, w, a);
     a[top..].fill(0);
-    for b in &bs {
-        exp_combine(a, b, z, c, hi_mul_dyn);
+    for (cs, width) in chunks() {
+        if let Some((r, k)) = chunk_bits(x, e, cs, width, &mut r_raw[..slot(width)]) {
+            let bl = exp_series::<Dyn>(r, k, w, b);
+            exp_combine::<Dyn>(a, &b[..bl], z, c);
+        }
     }
     f.out(a, false, out)
 }
@@ -599,7 +681,7 @@ fn exp_chunk_static<const N: usize>(
     let need = (width.div_ceil(64) as usize + 1).min(N);
     let (r, k) = chunk_bits(x, e, s, width, r.get_uninit(need))?;
     let mut b = [0; N];
-    let bl = exp_series::<StaticEval<N>>(r, k, w, &mut b);
+    let bl = exp_series::<Static<N>>(r, k, w, &mut b);
     Some((b, bl))
 }
 
@@ -615,11 +697,11 @@ pub fn exp_static_entry<const N: usize>(
     let mut scratch = StaticScratch::<N, 2>::new();
     let [a, c] = scratch.get_splits_uninit([v, v + 1]).map(init_zero);
     // The top bit's series, then each chunk's in turn.
-    let top = exp_series::<StaticEval<N>>(&[1], s + 1, w, a);
+    let top = exp_series::<Static<N>>(&[1], s + 1, w, a);
     a[top..].fill(0);
     for (s, width) in exp_chunks(s + 1, end, k::exp::static_chunk_min_bits()) {
         if let Some((b, bl)) = exp_chunk_static::<N>(x, e, s, width, w) {
-            exp_combine(a, &b[..bl], z, c, hi_mul_static::<N>);
+            exp_combine::<Static<N>>(a, &b[..bl], z, c);
         }
     }
     Ok(f.out(a, false, out))
@@ -662,25 +744,12 @@ pub fn exp_static_at<const N: usize>(
 }
 
 // out <- floor(a b 2^-sh) < B^out.len(), never rounded up. Returns its length.
-fn mul_shr(a: &[u64], b: &[u64], sh: u64, out: &mut [u64], hi_mul: BinOp) -> usize {
+fn mul_shr<B: TransBackend + ?Sized>(a: &[u64], b: &[u64], sh: u64, out: &mut [u64]) -> usize {
     if a.is_empty() || b.is_empty() {
         out.fill(0);
         return 0;
     }
-    shr_prod(a.len() + b.len(), sh, out, |w| hi_mul(a, b, w))
-}
-
-// mul_shr of a by each of two b, on stack scratch: the static chain's two high products.
-fn pair_shr_static<const N: usize>(
-    a: &[u64],
-    b: [&[u64]; 2],
-    sh: [u64; 2],
-    [o0, o1]: [&mut [u64]; 2],
-) -> [usize; 2] {
-    [
-        mul_shr(a, b[0], sh[0], o0, hi_mul_static::<N>),
-        mul_shr(a, b[1], sh[1], o1, hi_mul_static::<N>),
-    ]
+    shr_prod(a.len() + b.len(), sh, out, |w| B::hi_mul(a, b, w))
 }
 
 // a b_0 and a b_1 as one batch reads them: two products with a in common.
@@ -689,6 +758,15 @@ pub(crate) const PAIR: [Form<3>; 2] = [
     Form::zero().with::<0, 1>(Coef::ONE),
     Form::zero().with::<0, 2>(Coef::ONE),
 ];
+
+// shr_prod reading a precomputed batch product window `w` (low limbs below top, then top).
+#[cfg(feature = "std")]
+fn shr_window(full: usize, sh: u64, w: &[u64], out: &mut [u64]) -> usize {
+    shr_prod(full, sh, out, |low| {
+        low.copy_from_slice(&w[..low.len()]);
+        w[low.len()]
+    })
+}
 
 // mul_shr of a by each of two b, for the dynamic chain. Past the batch dispatcher's floor the
 // two are one batch on one transform of a, each output a window: the product's limbs from its
@@ -709,27 +787,22 @@ pub(crate) fn pair_shr_dyn(
     let none = a.is_empty() || b[0].is_empty() || b[1].is_empty() || kept.contains(&0);
     if none || batch_floored(longest, 2, 5) {
         return [
-            mul_shr(a, b[0], sh[0], o0, hi_mul_dyn),
-            mul_shr(a, b[1], sh[1], o1, hi_mul_dyn),
+            mul_shr::<Dyn>(a, b[0], sh[0], o0),
+            mul_shr::<Dyn>(a, b[1], sh[1], o1),
         ];
     }
     let mut guard = DynScratch::acquire_for(kept[0] + kept[1]);
     let [w0, w1] = guard.get_splits_uninit(kept).map(init_zero);
     batch_mul_dyn([a, b[0], b[1]], &PAIR, [&mut *w0, &mut *w1]);
-    // A window's limbs under its top, and its top limb, as hi_mul hands them to shr_prod.
-    let read = |w: &[u64], low: &mut [u64]| {
-        low.copy_from_slice(&w[..low.len()]);
-        w[low.len()]
-    };
     [
-        shr_prod(full[0], sh[0], o0, |low| read(w0, low)),
-        shr_prod(full[1], sh[1], o1, |low| read(w1, low)),
+        shr_window(full[0], sh[0], w0, o0),
+        shr_window(full[1], sh[1], w1, o1),
     ]
 }
 
 // mul_shr(a, a, ..) through a high square.
-fn sqr_shr(a: &[u64], sh: u64, out: &mut [u64], hi_sqr: UnOp) -> usize {
-    shr_prod(2 * a.len(), sh, out, |w| hi_sqr(a, w))
+fn sqr_shr<B: TransBackend + ?Sized>(a: &[u64], sh: u64, out: &mut [u64]) -> usize {
+    shr_prod(2 * a.len(), sh, out, |w| B::hi_sqr(a, w))
 }
 
 // mul_shr for a product of full limbs whose window below its top limb hi writes, as hi_mul does.
@@ -817,11 +890,14 @@ impl<'a> LnNorm<'a> {
         Some(LnNorm { x, e, below, sh })
     }
 
+    // δ's top nonzero limb and leading zero bits, or None when δ = 0 (X = 2^e).
+    fn top(&self) -> Option<(usize, u64)> {
+        Delta::new(self.x, self.sh, self.below).top()
+    }
+
     // δ's leading zero bits, or None when δ = 0 (X = 2^e).
     fn lead(&self) -> Option<u64> {
-        Delta::new(self.x, self.sh, self.below)
-            .top()
-            .map(|(_, lead)| lead)
+        self.top().map(|(_, lead)| lead)
     }
 
     // e ln 2 and ln u cancel only for X in [1/2, 2).
@@ -832,13 +908,14 @@ impl<'a> LnNorm<'a> {
 
 // |ln(1 ± δ)| < 2^-lo for δ = x 2^-64(m + x.len()), as ln(1 + δ) is in (δ / 2, δ) and
 // -ln(1 - δ) in (δ, 2δ). Chunks end where atanh's cubic term is below the frame.
+// Returns `(frame, sd, end)` where `sd` is δ's leading zero bits.
 fn ln_frame(x: &[u64], m: u64, neg: bool, o: usize) -> (Frame, u64, u64) {
     assert!(x.last().is_some_and(|&l| l != 0));
     let sd = 64 * m + x[x.len() - 1].leading_zeros() as u64;
     let lo = if neg { sd.saturating_sub(1) } else { sd };
     let f = Frame::new(lo, o);
     let end = (64 * f.w as u64).div_ceil(3) + 2;
-    (f, lo, end)
+    (f, sd, end)
 }
 
 // n = δ / 4 at 2^-64w and d = (2 ± δ) / 4 at 2^-64v, d rounded up, so n / d <= δ / (2 ± δ).
@@ -859,13 +936,12 @@ fn ln_init(x: &[u64], m: u64, neg: bool, w: usize, nb: &mut [u64], db: &mut [u64
 
 // A <= z 2^k for z = n / d in [2^-s, 2^(1 - s)), k = s + wd - 1: floor(z 2^k) less about a
 // unit, from n's top limbs over d's rounded up, and never below z's top bit. Returns A, in qn.
-fn chunk_quotient<'q>(
+fn chunk_quotient<'q, B: TransBackend>(
     (n, d): (&[u64], &[u64]),
     zb: u64,
     (k, wd): (u64, u64),
     qn: &'q mut [u64],
     [qd, qq]: [&mut [u64]; 2],
-    div: BinOp,
 ) -> &'q mut [u64] {
     if wd == 1 {
         qn[0] = 1;
@@ -896,7 +972,7 @@ fn chunk_quotient<'q>(
     let aw = wd.div_ceil(64) as usize;
     if nl >= dl {
         let q = &mut qq[..nl - dl + 1];
-        div(&qn[..nl], &qd[..dl], q);
+        B::div(&qn[..nl], &qd[..dl], q);
         shifted(q, k as i64 - kq as i64, &mut qn[..aw]);
     } else {
         qn[..aw].fill(0);
@@ -912,14 +988,14 @@ fn chunk_quotient<'q>(
 // Chunks a = A 2^-k <= z (A odd) off z = n / d (n 2^-64w in nb, d 2^-64v in db), each passed to
 // chunk with 2a in the w-limb frame, until z's top bit passes end and the first's.
 // atanh(z) = atanh(a) + atanh((n - a d) / (d - a n)), so only a chunk's bits take a (short)
-// division, and a step is two products by the chunk (`pair`). qd and qq hold v + 1 limbs. Returns the remainder's top bit, or u64::MAX once n is 0.
-fn ln_chain(
+// division, and a step is two products by the chunk (`B::pair_shr`). qd and qq hold v + 1 limbs.
+// Returns the remainder's top bit, or u64::MAX once n is 0.
+fn ln_chain<B: TransBackend>(
     (nb, db): (&mut [u64], &mut [u64]),
     z: usize,
     end: u64,
     mut min: u64,
     [qn, qd, qq]: [&mut [u64]; 3],
-    (pair, div): (PairShr, BinOp),
     mut chunk: impl FnMut(&[u64], u64, &[u64]),
 ) -> u64 {
     let (zb, v) = (64 * z as u64, db.len());
@@ -947,7 +1023,7 @@ fn ln_chain(
                 Some(_) => chunk_width(s, end, &mut min).max(1),
             };
             let mut k = s + wd - 1;
-            let ab = chunk_quotient((n, d), zb, (k, wd), qn, [qd, qq], div);
+            let ab = chunk_quotient::<B>((n, d), zb, (k, wd), qn, [qd, qq]);
             let tl = ab.iter().position(|&l| l != 0).unwrap();
             let tb = ab[tl].trailing_zeros() as u8;
             shr_buf(&mut ab[tl..], tb);
@@ -959,7 +1035,7 @@ fn ln_chain(
             chunk(a, k, &t1[..buf_len(t1)]);
             // a d in n's units and a n in d's, both from the old n and d: two products by one
             // chunk.
-            let [l1, l2] = pair(a, [d, n], [k - zb, k + zb], [t1, t2]);
+            let [l1, l2] = B::pair_shr(a, [d, n], [k - zb, k + zb], [t1, t2]);
             (l1, l2)
         };
         let (bn, bd) = (sub_buf(nb, &qq[..l1]), sub_buf(db, &qd[..l2]));
@@ -980,48 +1056,72 @@ fn ln_chunk(a: &[u64], k: u64, w: usize) -> Option<LnChunk> {
 }
 
 // 2 a ATanh(a^2) into t (v + 1 limbs): BBP when A = 1, else Hyper in A^2. Returns its length.
-fn ln_chunk_sum<V: Eval>(
+fn ln_chunk_sum<B: TransBackend>(
     a: &[u64],
     k: u64,
     (wi, _, sh): LnChunk,
     [sq, s, t]: [&mut [u64]; 3],
-    (sqr, hi_mul): (UnOp, BinOp),
 ) -> usize {
     let la = a.len();
-    sq[2 * la - 1] = sqr(a, &mut sq[..2 * la - 1]);
+    sq[2 * la - 1] = B::sqr(a, &mut sq[..2 * la - 1]);
     let a2 = &sq[..buf_len(&sq[..2 * la])];
     let sl = if a2 == [1] {
-        V::frame(&Bbp::<ATanh>::new(2 * k), wi, s)
+        B::frame(&Bbp::<ATanh>::new(2 * k), wi, s)
     } else {
         let ctx = Hyper::<ATanh>::new(a2, 2 * k).expect("a chunk is below 1/2");
-        V::frame(&ctx, wi, s)
+        B::frame(&ctx, wi, s)
     };
-    mul_shr(a, &s[..buf_len(&s[..sl])], sh, t, hi_mul)
+    mul_shr::<B>(a, &s[..buf_len(&s[..sl])], sh, t)
 }
 
 // The tail 2 n / d < 2^-(sl - 2) into out (0 once n is 0, sl = u64::MAX), skipping its top
 // (sl - 2) / 64 >= z limbs of the frame but keeping 2, as static finalize expects. Returns its
 // length.
-fn ln_tail(
+fn ln_tail<B: TransBackend>(
     n: &[u64],
     d: &[u64],
     sl: u64,
     (w, v): (usize, usize),
     out: &mut [u64],
-    ratio: Ratio,
 ) -> usize {
     let tl = match w.saturating_sub(((sl - 2) / 64) as usize) {
         0 => return 0,
         l => l.max(2).min(w),
     };
     let (n, d) = (&n[..buf_len(n)], &d[..buf_len(d)]);
-    ratio(n, d, 64 * (tl as i64 - v as i64) - 1, &mut out[..tl]);
+    B::ratio(n, d, 64 * (tl as i64 - v as i64) - 1, &mut out[..tl]);
     buf_len(&out[..tl])
+}
+
+// Airtight upper bound on the chunks `ln_chain` emits when `z = δ / (2 ± δ) < 1/2`
+// (`!neg`, or `δ < 2/3` when `neg`):
+// - `s_0 >= max(2, sd + 1 - neg)`: step 0 (`wd = 1`) leaves `s_1 >= s_0`.
+// - Each subsequent step with `wd >= 2` advances `s` by at least `wd - 1` (since
+//   `z - a < (1 + 2^-62) * 2^-(s + wd - 1)` and `1 - a z > 3/4` give `z' < 2^(1 - (s + wd - 1))`).
+// - A final `wd == 1` step (`end - s == 1`) repeats at most once before `s >= end`.
+// Falls back to `usize::MAX` if `neg && δ >= 2/3` (out-of-contract direct calls with `|ln(1-δ)| > 1`).
+#[cfg(feature = "std")]
+pub(crate) fn ln_max_chunks(x: &[u64], sd: u64, neg: bool, end: u64, mut min: u64) -> usize {
+    if neg && sd == 0 && x[x.len() - 1] >= (u64::MAX / 3) * 2 {
+        return usize::MAX;
+    }
+    let mut s = if neg { sd } else { sd.saturating_add(1) }.max(2);
+    let mut count = 2usize;
+    while s < end {
+        let wd = chunk_width(s, end, &mut min);
+        if wd <= 1 {
+            count = count.saturating_add(2);
+            break;
+        }
+        count = count.saturating_add(1);
+        s = s.saturating_add(wd - 1);
+    }
+    count
 }
 
 #[cfg(feature = "std")]
 pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
-    let (f, _, end) = ln_frame(x, m, neg, out.len());
+    let (f, sd, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let cq = 2 * ((end + 64).div_ceil(64) as usize + 1) + 3;
     let sizes = [v, v, v, cq, cq.max(v + 1), cq.max(v + 1)];
@@ -1029,38 +1129,76 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let [nb, db, acc, qn, qd, qq] = scratch.get_splits_uninit(sizes).map(init_zero);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
 
-    let (mut pool, mut chunks, mut carry) = (Vec::new(), Vec::new(), false);
-    let bufs = [qn, qd, &mut *qq];
-    let ops = (pair_shr_dyn as PairShr, div_dyn as BinOp);
-    let min = k::ln::dyn_chunk_min_bits();
-    let sl = ln_chain((nb, db), z, end, min, bufs, ops, |a, k, a2| {
-        carry |= add_buf(acc, a2);
-        if let Some(c) = ln_chunk(a, k, w) {
-            chunks.push((pool.len(), a.len(), k, c));
-            pool.extend_from_slice(a);
-        }
-    });
+    let eval_chunk = |a: &[u64], k: u64, c: LnChunk, b: &mut [u64]| -> usize {
+        let [l_sq, l_s] = [2 * a.len(), c.0 - c.1];
+        let mut sc = DynScratch::acquire_for(l_sq + l_s);
+        let [sq, s] = sc.get_splits_uninit([l_sq, l_s]).map(init_zero);
+        ln_chunk_sum::<Dyn>(a, k, c, [sq, s, b])
+    };
 
-    let par = chunks_par(chunks.len(), v, k::ln::dyn_chunk_par_work());
-    let mut results = DynScratch::acquire_for(chunks.len() * (v + 1));
-    let bs = results.get_split_vec_uninit(chunks.iter().map(|_| v + 1));
-    let (nb, db) = (&*nb, &*db);
-    // The tail reuses qq, which the chain is done with.
-    let (bs, tl) = join2(
-        par,
-        || {
-            for_each_slot(par, &chunks, bs, |&(i, l, k, c), b| {
-                let [l_sq, l_s] = [2 * l, c.0 - c.1];
-                let mut sc = DynScratch::acquire_for(l_sq + l_s);
-                let [sq, s] = sc.get_splits_uninit([l_sq, l_s]).map(init_zero);
-                ln_chunk_sum::<DynEval>(&pool[i..i + l], k, c, [sq, s, b], (sqr_dyn, hi_mul_dyn));
-            })
-        },
-        || ln_tail(nb, db, sl, (w, v), &mut *qq, ratio_to_fraction_dyn),
+    let (min, par_work, mut carry) = (
+        k::ln::dyn_chunk_min_bits(),
+        k::ln::dyn_chunk_par_work(),
+        false,
     );
-    for b in &bs {
-        carry |= add_buf(acc, &b[..buf_len(b)]);
-    }
+    let bufs = [qn, qd, &mut *qq];
+    // Airtight upper bound on chunks: when it cannot reach `par_work`, skip `Vec` allocations
+    // and evaluate chunks sequentially in-place into one reusable buffer.
+    let max_chunks = ln_max_chunks(x, sd, neg, end, min);
+    let may_par = max_chunks >= 2 && max_chunks.saturating_mul(v) >= par_work;
+    let sl = if !may_par {
+        let mut b_sc = DynScratch::acquire_for(v + 1);
+        let b = init_zero(b_sc.get_uninit(v + 1));
+        ln_chain::<Dyn>((nb, db), z, end, min, bufs, |a, k, a2| {
+            carry |= add_buf(acc, a2);
+            if let Some(c) = ln_chunk(a, k, w) {
+                let bl = eval_chunk(a, k, c, b);
+                carry |= add_buf(acc, &b[..bl]);
+            }
+        })
+    } else {
+        let (mut pool, mut chunks) = (Vec::new(), Vec::new());
+        let sl = ln_chain::<Dyn>((nb, db), z, end, min, bufs, |a, k, a2| {
+            carry |= add_buf(acc, a2);
+            if let Some(c) = ln_chunk(a, k, w) {
+                chunks.push((pool.len(), a.len(), k, c));
+                pool.extend_from_slice(a);
+            }
+        });
+        debug_assert!(
+            chunks.len() <= max_chunks,
+            "ln_max_chunks ({max_chunks}) undercounted actual chunks ({})",
+            chunks.len()
+        );
+        if chunks_par(chunks.len(), v, par_work) {
+            let mut results = DynScratch::acquire_for(chunks.len() * (v + 1));
+            let bs = results.get_split_vec_uninit(chunks.iter().map(|_| v + 1));
+            let (nb, db) = (&*nb, &*db);
+            // The tail reuses qq, which the chain is done with.
+            let (bs, tl) = join2(
+                true,
+                || {
+                    for_each_slot_par(&chunks, bs, |&(i, l, k, c), b| {
+                        eval_chunk(&pool[i..i + l], k, c, b);
+                    })
+                },
+                || ln_tail::<Dyn>(nb, db, sl, (w, v), &mut *qq),
+            );
+            for b in &bs {
+                carry |= add_buf(acc, &b[..buf_len(b)]);
+            }
+            carry |= add_buf(acc, &qq[..tl]);
+            return f.out(acc, carry, out);
+        }
+        let mut b_sc = DynScratch::acquire_for(v + 1);
+        let b = init_zero(b_sc.get_uninit(v + 1));
+        for &(i, l, k, c) in &chunks {
+            let bl = eval_chunk(&pool[i..i + l], k, c, b);
+            carry |= add_buf(acc, &b[..bl]);
+        }
+        sl
+    };
+    let tl = ln_tail::<Dyn>(nb, db, sl, (w, v), &mut *qq);
     carry |= add_buf(acc, &qq[..tl]);
     f.out(acc, carry, out)
 }
@@ -1071,13 +1209,7 @@ fn ln_chunk_static<const N: usize>(a: &[u64], k: u64, c: LnChunk, v: usize) -> (
     let [sq, s] = scratch
         .get_splits_uninit([2 * a.len(), c.0 - c.1])
         .map(init_zero);
-    let l = ln_chunk_sum::<StaticEval<N>>(
-        a,
-        k,
-        c,
-        [sq, s, &mut t[..v + 1]],
-        (sqr_static::<N>, hi_mul_static::<N>),
-    );
+    let l = ln_chunk_sum::<Static<N>>(a, k, c, [sq, s, &mut t[..v + 1]]);
     (t, l)
 }
 
@@ -1099,18 +1231,17 @@ pub fn ln_static_entry<const N: usize>(
         .map(init_zero);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
 
-    let ops = (pair_shr_static::<N> as PairShr, div_static::<N> as BinOp);
     let (min, mut carry) = (k::ln::static_chunk_min_bits(), false);
     // The chain, adding each 2a and its chunk's series as it comes, then the tail into qq.
     let bufs = [&mut *qn, &mut *qd, &mut *qq];
-    let sl = ln_chain((&mut *nb, &mut *db), z, end, min, bufs, ops, |a, k, a2| {
+    let sl = ln_chain::<Static<N>>((&mut *nb, &mut *db), z, end, min, bufs, |a, k, a2| {
         carry |= add_buf(acc, a2);
         if let Some(c) = ln_chunk(a, k, w) {
             let (b, bl) = ln_chunk_static::<N>(a, k, c, v);
             carry |= add_buf(acc, &b[..bl]);
         }
     });
-    let tl = ln_tail(nb, db, sl, (w, v), &mut *qq, ratio_to_fraction_static::<N>);
+    let tl = ln_tail::<Static<N>>(nb, db, sl, (w, v), &mut *qq);
     carry |= add_buf(acc, &qq[..tl]);
     Ok(f.out(acc, carry, out))
 }
@@ -1128,23 +1259,22 @@ fn ln_sqrt(o: usize, sqrt_a: f64, e0: bool, lead: u64) -> (u64, usize) {
     (j, fl)
 }
 
-// |ln X| = |e ln 2 + 2^j L|, L = |ln y| from the entry, y = (X 2^-e)^(1 / 2^j). ys, sq and ent
-// hold o + 4, o + 3 and o + 2 limbs; the roots run only when sq holds fl + 2, ys fl + 1 and ent
-// o + 2 + ⌈j / 64⌉.
-fn ln_reduced(
-    x: &[u64],
-    m: i64,
+// |ln X| = |e ln 2 + 2^j L|, L = |ln y| from the entry, y = (X 2^-e)^(1 / 2^j), taking
+// precomputed `(nx, top)` to avoid rescanning `x`. ys, sq and ent hold o + 4, o + 3 and o + 2
+// limbs; the roots run only when sq holds fl + 2, ys fl + 1 and ent o + 2 + ⌈j / 64⌉.
+fn ln_reduced_norm(
+    nx: &LnNorm,
+    top: Option<(usize, u64)>,
     out: &mut [u64],
     [ys, sq, ent]: [&mut [u64]; 3],
     sqrt_a: f64,
     ln2: fn(&mut [u64]),
     sqrt: SqrtOp,
     entry: fn(&[u64], u64, bool, &mut [u64]) -> u64,
-) -> Result<(i64, bool), LnError> {
-    let nx = LnNorm::new(x, m).ok_or(LnError::Zero)?;
+) -> (i64, bool) {
     let o = out.len();
     if o == 0 {
-        return Ok((0, false));
+        return (0, false);
     }
     let (x, below, sh) = (nx.x, nx.below, nx.sh);
     let len = x.len();
@@ -1153,8 +1283,7 @@ fn ln_reduced(
     let mut j = 0;
     // (pe, zl) with L = ent 2^-64(zl + pe), or None when L is 0 or below the frame.
     let l = 'l: {
-        let src = Delta::new(x, sh, below);
-        let Some((it, lead)) = src.top() else {
+        let Some((it, lead)) = top else {
             break 'l None;
         };
         let fl;
@@ -1178,7 +1307,7 @@ fn ln_reduced(
             };
             (src, top, &mut sq[..])
         } else {
-            (src, (it, lead), &mut ys[..])
+            (Delta::new(x, sh, below), (it, lead), &mut ys[..])
         };
         // L < 2^-lead
         let pe = if e == 0 {
@@ -1202,14 +1331,14 @@ fn ln_reduced(
         let Some((pe, zl)) = l else {
             // X = 1
             out.fill(0);
-            return Ok((0, false));
+            return (0, false);
         };
         // |ln X| = 2^j L
         let (jw, jb) = split_sh(j);
         ent[pe] = shl_buf(&mut ent[..pe], jb);
         let t = if ent[pe] != 0 { pe } else { pe - 1 };
         out.copy_from_slice(&ent[t + 1 - o..t + 1]);
-        return Ok(((t + jw) as i64 - (zl + pe) as i64, below));
+        return ((t + jw) as i64 - (zl + pe) as i64, below);
     }
     // e < 0 is at most -2, so |e| ln 2 covers 2^j L < ln 2.
     let t = &mut sq[..f + 2];
@@ -1217,7 +1346,7 @@ fn ln_reduced(
         Some((pe, zl)) => shifted(&ent[..pe], j as i64 + 64 * (f as i64 - (zl + pe) as i64), t),
         None => t.fill(0),
     }
-    Ok(ln2_combine(e, true, t, ys, ln2, out))
+    ln2_combine(e, true, t, ys, ln2, out)
 }
 
 // |c ln 2 ± T| into out, + when add, for T at f = t.len() - 2 fraction limbs; r holds f + 3. ln 2
@@ -1254,6 +1383,7 @@ fn ln2_combine(
 // Whether the AGM takes X at o limbs on one thread: agm_wins from the cutoff
 // `ln.static_agm_limbs`, measured on one thread. ln_static's whole rule, as static code is
 // one thread's.
+#[cfg(all(test, feature = "std"))]
 pub(crate) fn ln_agm_serial(x: &[u64], m: i64, o: usize, (sqrt_a, cut): (f64, usize)) -> bool {
     o >= cut && LnNorm::new(x, m).is_some_and(|n| agm_wins(o, n.lead(), n.cancels(), sqrt_a, cut))
 }
@@ -1296,13 +1426,13 @@ pub const LN_NET_GROUPS: [(&str, usize); 5] = [
 ];
 
 #[cfg(feature = "std")]
-const LN_NET_IN: usize = LN_NET_INPUTS.len();
+const LN_NET_IN: usize = crate::tuning::dims::ln_pick::NET_IN;
 #[cfg(feature = "std")]
-const LN_NET_HIDDEN: usize = crate::tuning::schema::LN_NET.1 as usize;
+const LN_NET_HIDDEN: usize = crate::tuning::dims::ln_pick::NET_HIDDEN;
 #[cfg(feature = "std")]
-const LN_NET_OUT: usize = crate::tuning::schema::LN_NET.2 as usize;
+const LN_NET_OUT: usize = crate::tuning::dims::ln_pick::NET_OUT;
 #[cfg(feature = "std")]
-const _: () = assert!(LN_NET_IN == crate::tuning::schema::LN_NET.0 as usize);
+const _: () = assert!(LN_NET_IN == LN_NET_INPUTS.len());
 
 /// Everything `ln_dyn`'s dispatcher reads, once per call (invariant 6).
 #[cfg(feature = "std")]
@@ -1338,7 +1468,7 @@ impl LnPickKnobs<'static> {
     }
 }
 
-#[cfg(feature = "std")]
+// Single source of truth for theta-AGM frame sizing (shared by `agm_frame` and `ln_net_*`).
 #[inline]
 fn ln_agm_f(o: usize, lead: u64, cancels: bool) -> usize {
     o.saturating_add(1).saturating_add(if cancels {
@@ -1348,14 +1478,16 @@ fn ln_agm_f(o: usize, lead: u64, cancels: bool) -> usize {
     })
 }
 
-#[cfg(feature = "std")]
 #[inline]
-fn ln_agm_g(f: usize, terms: usize) -> usize {
+fn ln_agm_lg(f: usize, terms: usize) -> (u64, usize) {
     let n1 = (terms as u64).saturating_add(1);
-    let l = (64u64.saturating_mul(f as u64 + 1).saturating_add(3))
-        .div_ceil(n1.saturating_mul(n1).saturating_mul(4))
-        .max(2);
-    f.saturating_add(2).saturating_add(l.div_ceil(64) as usize)
+    let l = (64u64
+        .saturating_mul((f as u64).saturating_add(1))
+        .saturating_add(3))
+    .div_ceil(n1.saturating_mul(n1).saturating_mul(4))
+    .max(2);
+    let g = f.saturating_add(2).saturating_add(l.div_ceil(64) as usize);
+    (l, g)
 }
 
 /// Whether `ln_dyn` at `(o, lead, cancels)` can reach rayon's pool (series chunk parallelism,
@@ -1365,7 +1497,9 @@ fn ln_agm_g(f: usize, terms: usize) -> usize {
 #[inline]
 pub fn ln_net_pool(o: usize, lead: u64, cancels: bool, kn: &LnPickKnobs) -> bool {
     let f = ln_agm_f(o, lead, cancels);
-    let g = ln_agm_g(f, kn.agm_terms).max(ln_agm_g(f, kn.agm_par_terms));
+    let g = ln_agm_lg(f, kn.agm_terms)
+        .1
+        .max(ln_agm_lg(f, kn.agm_par_terms).1);
     let w = o.saturating_add(4);
     16usize.saturating_mul(w) >= kn.chunk_par_work
         || g.saturating_add(1) >= kn.theta_par_limbs
@@ -1389,7 +1523,7 @@ pub fn ln_agm_uses_par_terms(
         return false;
     }
     let f = ln_agm_f(o, lead, cancels);
-    ln_agm_g(f, kn.agm_par_terms).saturating_add(1) >= kn.theta_par_limbs
+    ln_agm_lg(f, kn.agm_par_terms).1.saturating_add(1) >= kn.theta_par_limbs
 }
 
 /// Eligible algorithms in `LN_WAYS` order (`[Series, Agm]`): exact powers of two (`lead == None`)
@@ -1435,8 +1569,16 @@ pub fn ln_net_inputs(
     let thr = if pool { threads().max(1) } else { 1 };
     let f = ln_agm_f(o, lead, cancels);
     let par_theta =
-        thr > 1 && ln_agm_g(f, kn.agm_par_terms).saturating_add(1) >= kn.theta_par_limbs;
-    let agm_g = ln_agm_g(f, if par_theta { kn.agm_par_terms } else { kn.agm_terms });
+        thr > 1 && ln_agm_lg(f, kn.agm_par_terms).1.saturating_add(1) >= kn.theta_par_limbs;
+    let agm_g = ln_agm_lg(
+        f,
+        if par_theta {
+            kn.agm_par_terms
+        } else {
+            kn.agm_terms
+        },
+    )
+    .1;
     let est_chunks = (series_rounds.ceil() as usize).max(2);
     let series_par = thr > 1
         && series_rounds >= 1.0
@@ -1506,6 +1648,24 @@ pub fn ln_norm_lead_cancels(x: &[u64], m: i64) -> Option<(Option<u64>, bool)> {
     LnNorm::new(x, m).map(|n| (n.lead(), n.cancels()))
 }
 
+#[cfg(feature = "std")]
+fn ln_agm_dyn_terms_norm(
+    terms: usize,
+    nx: &LnNorm,
+    lead: Option<u64>,
+    out: &mut [u64],
+) -> (i64, bool) {
+    macro_rules! at {
+        ($($n:literal)*) => {
+            match terms {
+                $($n => ln_agm_dyn_norm::<$n>(nx, lead, out),)*
+                _ => unreachable!("a theta term count past 16"),
+            }
+        };
+    }
+    at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+}
+
 /// Runtime-dispatched `ln_agm_dyn_at::<T>` over `0..=16`, for tuner probes.
 #[cfg(feature = "std")]
 #[doc(hidden)]
@@ -1515,15 +1675,11 @@ pub fn ln_agm_dyn_terms(
     m: i64,
     out: &mut [u64],
 ) -> Result<(i64, bool), LnError> {
-    macro_rules! at {
-        ($($n:literal)*) => {
-            match terms {
-                $($n => ln_agm_dyn_at::<$n>(x, m, out),)*
-                _ => unreachable!("a theta term count past 16"),
-            }
-        };
+    let nx = LnNorm::new(x, m).ok_or(LnError::Zero)?;
+    if out.is_empty() {
+        return Ok((0, false));
     }
-    at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+    Ok(ln_agm_dyn_terms_norm(terms, &nx, nx.lead(), out))
 }
 
 // The theta–AGM logarithm where `ln_pick.net` picks it on the current rayon pool, else the series.
@@ -1535,7 +1691,8 @@ pub fn ln_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<(i64, bool), LnError
         return Ok((0, false));
     }
     let kn = LnPickKnobs::read();
-    let lead = nx.lead();
+    let top = nx.top();
+    let lead = top.map(|(_, l)| l);
     let cancels = nx.cancels();
     let mut thr = 1usize;
     let alg = dyn_ln_pick_at(o, lead, cancels, &kn, || {
@@ -1546,19 +1703,33 @@ pub fn ln_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<(i64, bool), LnError
         // T over the counts' valid range, 0..=THETA_MAX_TERMS: ln.dyn_agm_par_terms when theta
         // actually runs its parallel plan on a pool, else ln.dyn_agm_terms.
         let par_theta = ln_agm_uses_par_terms(o, lead.unwrap(), cancels, &kn, thr);
-        return match par_theta {
-            true => knob_generic!(k::ln::dyn_agm_par_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
-                T => ln_agm_dyn_at::<T>(x, m, out)),
-            false => knob_generic!(k::ln::dyn_agm_terms(); [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16];
-                T => ln_agm_dyn_at::<T>(x, m, out)),
-        };
+        #[cfg(not(feature = "tune"))]
+        return Ok(match par_theta {
+            true => knob_generic!(k::ln::dyn_agm_par_terms(); [];
+                T => ln_agm_dyn_norm::<T>(&nx, lead, out)),
+            false => knob_generic!(k::ln::dyn_agm_terms(); [];
+                T => ln_agm_dyn_norm::<T>(&nx, lead, out)),
+        });
+        #[cfg(feature = "tune")]
+        {
+            let terms = if par_theta {
+                kn.agm_par_terms
+            } else {
+                kn.agm_terms
+            };
+            return Ok(ln_agm_dyn_terms_norm(terms, &nx, lead, out));
+        }
     }
-    ln_dyn_at(x, m, out, kn.sqrt_a)
+    Ok(ln_dyn_at_norm(&nx, top, out, kn.sqrt_a))
 }
 
 #[cfg(feature = "std")]
-#[doc(hidden)]
-pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64, bool), LnError> {
+fn ln_dyn_at_norm(
+    nx: &LnNorm,
+    top: Option<(usize, u64)>,
+    out: &mut [u64],
+    sqrt_a: f64,
+) -> (i64, bool) {
     let o = out.len();
     // ln_sqrt's widest frame.
     let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
@@ -1569,9 +1740,9 @@ pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64
     ];
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
     let bufs = scratch.get_splits_uninit(sizes).map(init_zero);
-    ln_reduced(
-        x,
-        m,
+    ln_reduced_norm(
+        nx,
+        top,
         out,
         bufs,
         sqrt_a,
@@ -1581,34 +1752,49 @@ pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64
     )
 }
 
-// The series needs N >= o + 4; the AGM runs where ln_agm_serial picks it and N holds its frame.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ln_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqrt_a: f64) -> Result<(i64, bool), LnError> {
+    let nx = LnNorm::new(x, m).ok_or(LnError::Zero)?;
+    if out.is_empty() {
+        return Ok((0, false));
+    }
+    Ok(ln_dyn_at_norm(&nx, nx.top(), out, sqrt_a))
+}
+
+// The series needs N >= o + 4; the AGM runs where agm_wins picks it and N holds its frame.
 pub fn ln_static<const N: usize>(
     x: &[u64],
     m: i64,
     out: &mut [u64],
 ) -> Result<(i64, bool), LnError> {
     capacity::<N>(out.len() + 4)?;
+    let nx = LnNorm::new(x, m).ok_or(LnError::Zero)?;
     let o = out.len();
-    if ln_agm_serial(x, m, o, (k::ln::static_sqrt_a(), k::ln::static_agm_limbs())) {
+    if o == 0 {
+        return Ok((0, false));
+    }
+    let top = nx.top();
+    let lead = top.map(|(_, l)| l);
+    let (sqrt_a, cut) = (k::ln::static_sqrt_a(), k::ln::static_agm_limbs());
+    if o >= cut && agm_wins(o, lead, nx.cancels(), sqrt_a, cut) {
         // T over ln.static_agm_terms' valid range: the plans that fit THETA_STATIC_SLOTS.
         let r = knob_generic!(k::ln::static_agm_terms(); [0 1 2 3 4 5 6 7 8 9];
-            T => ln_agm_static_at::<N, T>(x, m, out));
-        match r {
-            Err(LnError::Capacity(_)) => {}
-            r => return r,
+            T => ln_agm_static_norm::<N, T>(&nx, lead, out));
+        if let Ok(r) = r {
+            return Ok(r);
         }
     }
-    ln_static_at::<N>(x, m, out, k::ln::static_sqrt_a())
+    Ok(ln_static_at_norm::<N>(&nx, top, out, sqrt_a))
 }
 
-#[doc(hidden)]
-pub fn ln_static_at<const N: usize>(
-    x: &[u64],
-    m: i64,
+#[inline(never)]
+fn ln_static_at_norm<const N: usize>(
+    nx: &LnNorm,
+    top: Option<(usize, u64)>,
     out: &mut [u64],
     sqrt_a: f64,
-) -> Result<(i64, bool), LnError> {
-    capacity::<N>(out.len() + 4)?;
+) -> (i64, bool) {
     let o = out.len();
     let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
     let mut scratch = StaticScratch::<N, 3>::new();
@@ -1619,9 +1805,9 @@ pub fn ln_static_at<const N: usize>(
             (o + 2 + t.div_ceil(64) as usize).min(N),
         ])
         .map(init_zero);
-    ln_reduced(
-        x,
-        m,
+    ln_reduced_norm(
+        nx,
+        top,
         out,
         bufs,
         sqrt_a,
@@ -1629,6 +1815,21 @@ pub fn ln_static_at<const N: usize>(
         sqrt_approx_static::<N>,
         |x, m, neg, out| ln_static_entry::<N>(x, m, neg, out).expect("ln_static checks N"),
     )
+}
+
+#[doc(hidden)]
+pub fn ln_static_at<const N: usize>(
+    x: &[u64],
+    m: i64,
+    out: &mut [u64],
+    sqrt_a: f64,
+) -> Result<(i64, bool), LnError> {
+    capacity::<N>(out.len() + 4)?;
+    let nx = LnNorm::new(x, m).ok_or(LnError::Zero)?;
+    if out.is_empty() {
+        return Ok((0, false));
+    }
+    Ok(ln_static_at_norm::<N>(&nx, nx.top(), out, sqrt_a))
 }
 
 pub(crate) mod theta_plan {
@@ -1682,7 +1883,10 @@ pub(crate) mod theta_plan {
     }
 
     const fn plans(t: usize) -> (ThetaPlan, ThetaPlan) {
-        let (g, p) = (levels(color(serial_plan(t))), levels(color(parallel_plan(t))));
+        let (g, p) = (
+            levels(color(serial_plan(t))),
+            levels(color(parallel_plan(t))),
+        );
         (if work(&p, t) < work(&g, t) { p } else { g }, p)
     }
 
@@ -1719,14 +1923,6 @@ pub(crate) mod theta_plan {
             v += 1;
         }
         sum
-    }
-
-    const fn min(a: usize, b: usize) -> usize {
-        if a < b {
-            a
-        } else {
-            b
-        }
     }
 
     const fn op_cost((a, b): (usize, usize)) -> u64 {
@@ -1871,7 +2067,8 @@ pub(crate) mod theta_plan {
             assert!(best != u64::MAX, "no one- or two-op step for a theta term");
             b.push(bh, hop.0, hop.1);
             let r = e - bh;
-            b.push(e, min(bh, r), bh + r - min(bh, r));
+            let (lo, hi) = if bh <= r { (bh, r) } else { (r, bh) };
+            b.push(e, lo, hi);
             n += 1;
         }
         b.p
@@ -2102,6 +2299,29 @@ pub enum ThetaMode {
     Levels { parallel: bool },
 }
 
+// Pure-`core` plan choice for both dynamic (`theta_plan`) and static (`theta_static_at`) theta:
+// returns `(plan, is_parallel)`, asserting `fits` when a parallel plan is explicitly forced.
+fn select_theta_plan<const T: usize>(
+    mode: ThetaMode,
+    par_auto: bool,
+    fits: bool,
+) -> (&'static ThetaPlan, bool) {
+    let par = match mode {
+        ThetaMode::Auto => fits && par_auto,
+        ThetaMode::Serial | ThetaMode::Levels { parallel: false } => false,
+        ThetaMode::Parallel { .. } | ThetaMode::Levels { parallel: true } => {
+            assert!(fits, "theta's parallel plan doesn't fit its slots");
+            true
+        }
+    };
+    let p = if par {
+        const { &ThetaPlans::<T>::PARALLEL }
+    } else {
+        const { &ThetaPlans::<T>::SERIAL }
+    };
+    (p, par)
+}
+
 // Dynamic theta's plan of T for g-limb frames, and its workers when threaded (at least 2 when
 // forced): the gate takes the parallel plan from cutoff limbs if it fits, threaded on two or more
 // workers. `cpus` is queried only when a thread count is actually needed.
@@ -2113,18 +2333,10 @@ pub(crate) fn theta_plan<const T: usize>(
     fits: bool,
     cpus: impl FnOnce() -> usize,
 ) -> (&'static ThetaPlan, Option<usize>) {
-    let par = match mode {
-        ThetaMode::Auto => fits && g >= cutoff,
-        ThetaMode::Serial | ThetaMode::Levels { parallel: false } => false,
-        ThetaMode::Parallel { .. } | ThetaMode::Levels { parallel: true } => {
-            assert!(fits, "theta's parallel plan doesn't fit its slots");
-            true
-        }
-    };
+    let (p, par) = select_theta_plan::<T>(mode, g >= cutoff, fits);
     if !par {
-        return (const { &ThetaPlans::<T>::SERIAL }, None);
+        return (p, None);
     }
-    let p = const { &ThetaPlans::<T>::PARALLEL };
     let workers = match mode {
         ThetaMode::Parallel { threads: true } => Some(cpus().min(p.width).max(2)),
         ThetaMode::Parallel { threads: false } | ThetaMode::Levels { .. } => None,
@@ -2139,7 +2351,7 @@ pub(crate) fn theta_plan<const T: usize>(
 
 type Acc<'a> = [&'a mut [u64]; 3];
 
-// A plan with its schedule, input and products. Values are normalized mantissas,
+// A plan with its schedule and input. Values are normalized mantissas,
 // m 2^(-64 m.len()) in [1/2, 1), each with a bit exponent beside it.
 struct Theta<'a> {
     s: ThetaSchedule,
@@ -2148,17 +2360,10 @@ struct Theta<'a> {
     // Each value's width: its own term's window, widened to the widest op reading it, or 0 when
     // nothing it feeds lands in the frame (and then it never runs). q's is the widest.
     w: [usize; MAX_VALUES],
-    hi_mul: BinOp,
-    hi_sqr: UnOp,
 }
 
 impl<'a> Theta<'a> {
-    fn new(
-        s: ThetaSchedule,
-        p: &'a ThetaPlan,
-        x: &'a [u64],
-        (hi_mul, hi_sqr): (BinOp, UnOp),
-    ) -> Self {
+    fn new(s: ThetaSchedule, p: &'a ThetaPlan, x: &'a [u64]) -> Self {
         let mut w = [0; MAX_VALUES];
         for v in (0..p.values).rev() {
             let o = p.op[v];
@@ -2171,19 +2376,27 @@ impl<'a> Theta<'a> {
                 }
             }
         }
-        Theta {
-            s,
-            p,
-            x,
-            w,
-            hi_mul,
-            hi_sqr,
+        Theta { s, p, x, w }
+    }
+
+    // Normalizes mantissa `m` so its top bit is set, returning the combined bit exponent.
+    fn normalize(m: &mut [u64], ea: u64, eb: u64) -> u64 {
+        let z = m[m.len() - 1].leading_zeros();
+        debug_assert!(z < 64);
+        shl_buf(m, z as u8);
+        ea + eb + z as u64
+    }
+
+    fn slot_lens(&self, lens: &mut [usize]) {
+        for v in 0..self.p.values {
+            let s = self.p.slot[v] as usize;
+            lens[s] = lens[s].max(self.w[v]);
         }
     }
 
     // Value v into out[..w[v]] from its operands (as stored, with their exponents), by the top
     // w[v] limbs of each. Returns its exponent.
-    fn value(
+    fn value<B: TransBackend>(
         &self,
         v: usize,
         (a, ea): (&[u64], u64),
@@ -2199,14 +2412,11 @@ impl<'a> Theta<'a> {
         let o = self.p.op[v];
         let (a, b) = (&a[a.len() - w..], &b[b.len() - w..]);
         out[w - 1] = if o.a == o.b {
-            (self.hi_sqr)(a, &mut out[..w - 1])
+            B::hi_sqr(a, &mut out[..w - 1])
         } else {
-            (self.hi_mul)(a, b, &mut out[..w - 1])
+            B::hi_mul(a, b, &mut out[..w - 1])
         };
-        let z = out[w - 1].leading_zeros();
-        debug_assert!(z < 64);
-        shl_buf(out, z as u8);
-        ea + eb + z as u64
+        Self::normalize(out, ea, eb)
     }
 
     // Value v's term, if it is one, into θ2 (odd n) or θ3.
@@ -2227,23 +2437,34 @@ impl<'a> Theta<'a> {
     }
 
     // The ops in order, each value in its plan slot.
-    fn serial(&self, slots: &mut [&mut [u64]], acc: &mut Acc) {
+    fn serial<B: TransBackend>(&self, slots: &mut [&mut [u64]], acc: &mut Acc) {
         let (p, w) = (self.p, &self.w);
         let mut e = [0u64; MAX_VALUES];
         for v in (0..p.values).filter(|&v| w[v] > 0) {
             let (o, d) = (p.op[v], p.slot[v] as usize);
             let out = core::mem::take(&mut slots[d]);
             if v == 0 {
-                self.value(0, (&[], 0), (&[], 0), out);
+                self.value::<B>(0, (&[], 0), (&[], 0), out);
             } else {
                 let (a, b) = (o.a as usize, o.b as usize);
                 let sa = &slots[p.slot[a] as usize][..w[a]];
                 let sb = &slots[p.slot[b] as usize][..w[b]];
-                e[v] = self.value(v, (sa, e[a]), (sb, e[b]), out);
+                e[v] = self.value::<B>(v, (sa, e[a]), (sb, e[b]), out);
             }
             slots[d] = out;
             self.place(v, &slots[d][..w[v]], e[v], acc);
         }
+    }
+
+    fn finish_serial<B: TransBackend>(
+        &self,
+        slots: &mut [&mut [u64]],
+        acc: &mut Acc,
+        th2: &mut [u64],
+        th3: &mut [u64],
+    ) -> usize {
+        self.serial::<B>(slots, acc);
+        self.out(th2, th3, acc)
     }
 }
 
@@ -2263,7 +2484,7 @@ impl Theta<'_> {
     fn levels(&self, vals: &mut [&mut [u64]], acc: &mut Acc) {
         let (p, w) = (self.p, &self.w);
         let mut e = [0u64; MAX_VALUES];
-        self.value(0, (&[], 0), (&[], 0), vals[0]);
+        self.value::<Dyn>(0, (&[], 0), (&[], 0), vals[0]);
         self.place(0, &vals[0][..w[0]], 0, acc);
         let shares = |x: usize, y: usize| {
             let (x, y) = (p.op[x], p.op[y]);
@@ -2294,7 +2515,10 @@ impl Theta<'_> {
                 while grew && len < LEVEL_OPS {
                     grew = false;
                     for j in i + 1..n {
-                        if !taken[j] && len < LEVEL_OPS && group[..len].iter().any(|&g| shares(g, ops[j])) {
+                        if !taken[j]
+                            && len < LEVEL_OPS
+                            && group[..len].iter().any(|&g| shares(g, ops[j]))
+                        {
                             (group[len], len, taken[j], grew) = (ops[j], len + 1, true, true);
                         }
                     }
@@ -2303,13 +2527,19 @@ impl Theta<'_> {
                 // the guard limbs a cut input keeps under it, is its ops alone, like a lone op:
                 // the dispatcher would make the same products after its entry's work.
                 let widest = group[..len].iter().map(|&v| w[v]).max().unwrap_or(0);
-                let alone = len == 1 || batch_floored(widest + HI_MUL_GUARD_LIMBS, len, 2 * len + 1);
+                let alone =
+                    len == 1 || batch_floored(widest + HI_MUL_GUARD_LIMBS, len, 2 * len + 1);
                 match (alone, len) {
                     (true, _) => {
                         for &v in &group[..len] {
                             let (a, b) = (p.op[v].a as usize, p.op[v].b as usize);
                             let out = core::mem::take(&mut vals[v]);
-                            e[v] = self.value(v, (&vals[a][..w[a]], e[a]), (&vals[b][..w[b]], e[b]), out);
+                            e[v] = self.value::<Dyn>(
+                                v,
+                                (&vals[a][..w[a]], e[a]),
+                                (&vals[b][..w[b]], e[b]),
+                                out,
+                            );
                             vals[v] = out;
                         }
                     }
@@ -2348,7 +2578,8 @@ impl Theta<'_> {
             });
             form.set(ia, ib, Coef::ONE);
         }
-        let mut outs: [&mut [u64]; O] = core::array::from_fn(|k| core::mem::take(&mut vals[ops[k]]));
+        let mut outs: [&mut [u64]; O] =
+            core::array::from_fn(|k| core::mem::take(&mut vals[ops[k]]));
         let inputs: [&[u64]; I] = core::array::from_fn(|i| match i < used {
             true => &vals[ins[i]][..w[ins[i]]],
             false => &[][..],
@@ -2361,10 +2592,7 @@ impl Theta<'_> {
         batch_mul_dyn(inputs, &forms, windows);
         for (out, &v) in outs.into_iter().zip(ops) {
             let (o, m) = (p.op[v], &mut out[..w[v]]);
-            let z = m[w[v] - 1].leading_zeros();
-            debug_assert!(z < 64);
-            shl_buf(m, z as u8);
-            e[v] = e[o.a as usize] + e[o.b as usize] + z as u64;
+            e[v] = Self::normalize(m, e[o.a as usize], e[o.b as usize]);
             vals[v] = out;
         }
     }
@@ -2428,7 +2656,7 @@ impl Job {
         if self.v == 0 {
             // SAFETY: v == 0 has no operands; `self.out` is exclusively owned by this job.
             let out = unsafe { pool.get(self.out) };
-            return t.value(0, (&[], 0), (&[], 0), out);
+            return t.value::<Dyn>(0, (&[], 0), (&[], 0), out);
         }
         let w = |v: u8| t.w[v as usize];
         let o = t.p.op[self.v as usize];
@@ -2438,7 +2666,7 @@ impl Job {
         unsafe {
             let a = &pool.get_ref(self.a.0)[..w(o.a)];
             let b = &pool.get_ref(self.b.0)[..w(o.b)];
-            t.value(
+            t.value::<Dyn>(
                 self.v as usize,
                 (a, self.a.1),
                 (b, self.b.1),
@@ -2624,7 +2852,7 @@ pub(crate) fn theta_dyn_flow_scoped<const T: usize>(
     let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
     let (g2, g3) = (s.g2, s.g3);
     let p = const { &ThetaPlans::<T>::PARALLEL };
-    let t = Theta::new(s, p, x, (hi_mul_dyn, hi_sqr_dyn));
+    let t = Theta::new(s, p, x);
     let wq = t.w[0];
     let pool_slots = (p.slots + workers.max(1) - 1).min(p.values);
     let sizes = [g2, g3, wq, pool_slots * wq];
@@ -2633,11 +2861,7 @@ pub(crate) fn theta_dyn_flow_scoped<const T: usize>(
     let mut acc: Acc = [a2, a3, tmp];
     {
         let pool = SlotPool::new(slot_buf, wq, pool_slots);
-        let flow = Mutex::new(Flow::new(
-            &t,
-            pool_slots,
-            acc.each_mut().map(|a| &mut **a),
-        ));
+        let flow = Mutex::new(Flow::new(&t, pool_slots, acc.each_mut().map(|a| &mut **a)));
         lock(&flow).dispatch(&t);
         std::thread::scope(|sc| spawn_std(sc, &t, &pool, &flow));
         debug_assert_eq!(lock(&flow).left, 0, "all active theta ops must complete");
@@ -2764,9 +2988,14 @@ pub fn theta_dyn_at<const T: usize>(
 ) -> usize {
     let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
     let (g2, g3) = (s.g2, s.g3);
-    let (p, workers) =
-        theta_plan::<T>(mode, g2.max(g3), k::theta::dyn_par_limbs(), true, pool_width);
-    let t = Theta::new(s, p, x, (hi_mul_dyn, hi_sqr_dyn));
+    let (p, workers) = theta_plan::<T>(
+        mode,
+        g2.max(g3),
+        k::theta::dyn_par_limbs(),
+        true,
+        pool_width,
+    );
+    let t = Theta::new(s, p, x);
     let wq = t.w[0];
     // A level a batch: where the plan would run in order on a frame past the batch dispatcher's
     // floor (a level's products that share an operand are sparse by its count), or forced.
@@ -2789,10 +3018,7 @@ pub fn theta_dyn_at<const T: usize>(
             (p.values, 0)
         }
         None => {
-            for v in 0..p.values {
-                let s = p.slot[v] as usize;
-                lens[s] = lens[s].max(t.w[v]);
-            }
+            t.slot_lens(&mut lens);
             (p.slots, 0)
         }
     };
@@ -2810,17 +3036,16 @@ pub fn theta_dyn_at<const T: usize>(
     match workers {
         Some(_) => {
             let pool = SlotPool::new(rest[0], wq, pool_slots);
-            let flow = Mutex::new(Flow::new(
-                &t,
-                pool_slots,
-                acc.each_mut().map(|a| &mut **a),
-            ));
+            let flow = Mutex::new(Flow::new(&t, pool_slots, acc.each_mut().map(|a| &mut **a)));
             theta_flow_dyn(&t, &pool, &flow);
+            t.out(th2, th3, acc)
         }
-        None if by_levels => t.levels(rest, acc),
-        None => t.serial(rest, acc),
+        None if by_levels => {
+            t.levels(rest, acc);
+            t.out(th2, th3, acc)
+        }
+        None => t.finish_serial::<Dyn>(rest, acc, th2, th3),
     }
-    t.out(th2, th3, acc)
 }
 
 // Needs N >= max(th2.len() + 2, th3.len() + 1), checked before any input, and T's least-work plan
@@ -2853,19 +3078,10 @@ pub fn theta_static_at<const N: usize, const T: usize>(
     let fits = const { ThetaPlans::<T>::PARALLEL.slots <= THETA_STATIC_SLOTS };
     let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
     // A forced shortest-path plan runs in order too, to the same bits.
-    let p = match mode {
-        ThetaMode::Parallel { .. } | ThetaMode::Levels { parallel: true } => {
-            assert!(fits, "theta's parallel plan doesn't fit its slots");
-            const { &ThetaPlans::<T>::PARALLEL }
-        }
-        _ => const { &ThetaPlans::<T>::SERIAL },
-    };
-    let t = Theta::new(s, p, x, (hi_mul_static::<N>, hi_sqr_static::<N>));
+    let (p, _) = select_theta_plan::<T>(mode, false, fits);
+    let t = Theta::new(s, p, x);
     let mut lens = [0; THETA_STATIC_SLOTS];
-    for v in 0..p.values {
-        let s = p.slot[v] as usize;
-        lens[s] = lens[s].max(t.w[v]);
-    }
+    t.slot_lens(&mut lens);
     let (mut arena, mut accs) = (
         StaticScratch::<N, THETA_STATIC_SLOTS>::new(),
         StaticScratch::<N, 3>::new(),
@@ -2874,8 +3090,7 @@ pub fn theta_static_at<const N: usize, const T: usize>(
         .get_splits_uninit([t.s.g2, t.s.g3, t.w[0]])
         .map(init_zero);
     let mut slots = arena.get_splits_uninit(lens).map(init_zero);
-    t.serial(&mut slots, &mut acc);
-    Ok(t.out(th2, th3, &acc))
+    Ok(t.finish_serial::<Static<N>>(&mut slots, &mut acc, th2, th3))
 }
 
 // AGM(m + D, m - D) = m (1 - Σ g_i u^i) with u = (D / m)² and g_i = N_i 2^-e_i, the inverse of
@@ -2906,9 +3121,6 @@ pub const AGM_TAIL: [(u64, u32); 19] = [
 
 // Bits the tail's quotient ε keeps past those its correction C needs.
 const AGM_TAIL_GUARD: i64 = 24;
-
-// The AGM's kernels: high product, high square, approximate root, and the tail's ratio.
-type AgmOps = (BinOp, UnOp, SqrtOp, Ratio);
 
 // The fewest terms I whose remainder m Σ_(i>I) g_i u^i is at most half a unit, for m < 2^bm and
 // u < 2^(-2t): under 2^(bm + 1) g_(I+1) u^(I+1), as u < 1/4 needs t >= 1. None past the table.
@@ -2965,11 +3177,7 @@ fn add_shifted(x: &mut [u64], n: u64, sh: i64) {
 // Each value is a floor at a frame one guard past what C needs, which shrinks by 2t bits a level
 // (u < 2^-2t): ε at f1 = 64 we fraction bits past 2^-t, u at f1, Horner's h_i at f1 - 2t (i - 1),
 // so only ε's division and the last product D (ε H) run at C's width. out is within 2 units.
-fn agm_tail(
-    out: &mut [u64],
-    [g, d, e, u, h]: [&mut [u64]; 5],
-    (hi_mul, hi_sqr, ratio): (BinOp, UnOp, Ratio),
-) -> usize {
+fn agm_tail<B: TransBackend>(out: &mut [u64], [g, d, e, u, h]: [&mut [u64]; 5]) -> usize {
     let l = out.len();
     // D = |a - b| / 2 and m = lo + D = (a + b) / 2, floored alike (a ± b share a parity).
     let (b, d) = (&g[..l], &mut d[..l]);
@@ -2998,7 +3206,7 @@ fn agm_tail(
     // ε 2^(64 we + t) < B^we, at least 64 we - 2 bits.
     let we = agm_ratio_limbs(2 * bd as i64 - bm as i64);
     let e = &mut e[..we];
-    ratio(dv, &out[..ml], -(t as i64), e);
+    B::ratio(dv, &out[..ml], -(t as i64), e);
     let f1 = 64 * we as u64;
     // ε from the limbs u and ε W read: each one below costs under a unit.
     let ke = ((2 * t).saturating_sub(1) / 64).min(we as u64 - 1) as usize;
@@ -3008,7 +3216,7 @@ fn agm_tail(
     let mut cl = 0;
     if terms >= 2 {
         // U = u 2^f1 < 2^(f1 - 2t).
-        sqr_shr(ev, f1 + 2 * t - 128 * ke as u64, &mut u[..we], hi_sqr);
+        sqr_shr::<B>(ev, f1 + 2 * t - 128 * ke as u64, &mut u[..we]);
         let ul = buf_len(&u[..we]);
         // h_I = g_I, then h_i = g_i + u h_(i+1) at f_i = f1 - 2t (i - 1), ending at W.
         let level = |i: usize| f1 - 2 * t * (i as u64 - 1);
@@ -3025,7 +3233,7 @@ fn agm_tail(
             let ku = ((2 * t * (i as u64 - 1)) / 64) as usize;
             let ol = level(i).div_ceil(64) as usize;
             let sh = f1 - 2 * t - 64 * ku as u64;
-            mul_shr(&u[ku..ul], &cur[..cl], sh, &mut nxt[..ol], hi_mul);
+            mul_shr::<B>(&u[ku..ul], &cur[..cl], sh, &mut nxt[..ol]);
             if i > 1 {
                 place(&mut nxt[..ol], i);
             }
@@ -3035,7 +3243,7 @@ fn agm_tail(
     }
     // V = ε H 2^(64 we + t) = ε / 4 + ε W, in u.
     let v = &mut u[..we];
-    mul_shr(ev, &cur[..cl], f1 - 64 * ke as u64, v, hi_mul);
+    mul_shr::<B>(ev, &cur[..cl], f1 - 64 * ke as u64, v);
     shr_buf(e, 2);
     let c = add_buf(v, e);
     debug_assert!(!c);
@@ -3043,7 +3251,7 @@ fn agm_tail(
     // Y = C 2^64 from D's limbs at and above C's (the dropped ones cost under 2^-10 units).
     let kd = (t.saturating_sub(9) / 64) as usize;
     let y = &mut cur[..l + 2];
-    mul_shr(&dv[kd..], &v[..vl], f1 + t - 64 - 64 * kd as u64, y, hi_mul);
+    mul_shr::<B>(&dv[kd..], &v[..vl], f1 + t - 64 - 64 * kd as u64, y);
     let y = &y[1..];
     let b = sub_buf(out, &y[..buf_len(y)]);
     debug_assert!(!b, "C < m");
@@ -3055,13 +3263,12 @@ fn agm_tail(
 // mean is within a unit, but a unit in b_k < a_k costs about a_k / b_k units of the result. Each
 // root reads its t-limb product's top ⌈t/2⌉ + 2 limbs (in prod) as padded by zeros, which moves it
 // by under 2^-60 units. Returns (roots, tail terms).
-fn agm_core(
+fn agm_core<B: TransBackend>(
     a: &[u64],
     b: &[u64],
     cap: usize,
     out: &mut [u64],
     bufs: [&mut [u64]; 5],
-    ops: AgmOps,
     ratio_max: usize,
 ) -> (usize, usize) {
     let l = out.len();
@@ -3079,7 +3286,6 @@ fn agm_core(
         out.fill(0);
         return (0, 0);
     }
-    let (hi_mul, hi_sqr, sqrt, ratio) = ops;
     // Halving log2(a / b), then doubling the gap.
     let most = 2 * bit_len(64 * l as u64) as usize + 16;
     let mut roots = 0;
@@ -3097,7 +3303,7 @@ fn agm_core(
         };
         let t0 = la + lg;
         let h0 = t0.min(t0.div_ceil(2) + 2);
-        prod[h0 - 1] = hi_mul(x, y, &mut prod[..h0 - 1]);
+        prod[h0 - 1] = B::hi_mul(x, y, &mut prod[..h0 - 1]);
         let hl = buf_len(&prod[..h0]);
         let t = t0 - h0 + hl;
         let carry = add_buf(out, &g[..l]);
@@ -3108,16 +3314,13 @@ fn agm_core(
         // x B^(2 sl - hl): the dropped limbs, and for an odd t one more, whose 2^32 the shift
         // removes exactly, as ⌊⌊√(p B)⌋ / 2^32⌋ = ⌊√p⌋.
         let sl = t.div_ceil(2);
-        sqrt(&mut prod[..hl], &mut g[..sl]);
+        B::sqrt(&mut prod[..hl], &mut g[..sl]);
         if t % 2 == 1 {
             shr_buf(&mut g[..sl], 32);
         }
         g[sl..l].fill(0);
     }
-    (
-        roots,
-        agm_tail(out, [g, prod, e, u, h], (hi_mul, hi_sqr, ratio)),
-    )
+    (roots, agm_tail::<B>(out, [g, prod, e, u, h]))
 }
 
 // AGM(a, b) at out's scale: the tail from agm.dyn_tail_terms terms.
@@ -3134,20 +3337,7 @@ pub fn agm_dyn_at(a: &[u64], b: &[u64], max_terms: usize, out: &mut [u64]) -> (u
     let l = out.len();
     let mut scratch = DynScratch::acquire_for(5 * (l + 2));
     let bufs = scratch.get_splits_uninit([l + 2; 5]).map(init_zero);
-    agm_core(
-        a,
-        b,
-        max_terms,
-        out,
-        bufs,
-        (
-            hi_mul_dyn,
-            hi_sqr_dyn,
-            sqrt_approx_dyn,
-            ratio_to_fraction_dyn,
-        ),
-        usize::MAX,
-    )
+    agm_core::<Dyn>(a, b, max_terms, out, bufs, usize::MAX)
 }
 
 // Needs N >= out.len() + 2, checked before any input.
@@ -3171,18 +3361,12 @@ pub fn agm_static_at<const N: usize>(
     capacity::<N>(out.len() + 2)?;
     let l = out.len();
     let mut bufs = StaticScratch::<N, 5>::new();
-    Ok(agm_core(
+    Ok(agm_core::<Static<N>>(
         a,
         b,
         max_terms,
         out,
         bufs.get_splits_uninit([l + 2; 5]).map(init_zero),
-        (
-            hi_mul_static::<N>,
-            hi_sqr_static::<N>,
-            sqrt_approx_static::<N>,
-            ratio_to_fraction_static::<N>,
-        ),
         // ratio_to_fraction_static's out.len() + 2 <= N.
         N - 2,
     ))
@@ -3221,22 +3405,17 @@ pub(crate) fn agm_wins(
 // (f, k, (l, g)): T's and ln X's f fraction limbs (more past the cancellation for X in [1/2, 2)),
 // each buffer's k limbs, q's lead l from θ3's tail at p = 64 (f + 1) bits, and the AGM's g
 // fraction limbs, l bits past p for b1 ~ 2q. No (l, g) for X = 2^e.
-fn agm_frame(nx: &LnNorm, o: usize, terms: usize) -> (usize, usize, Option<(u64, usize)>) {
-    let Some(lead) = nx.lead() else {
+fn agm_frame(
+    lead: Option<u64>,
+    cancels: bool,
+    o: usize,
+    terms: usize,
+) -> (usize, usize, Option<(u64, usize)>) {
+    let Some(lead) = lead else {
         return (o + 1, o + 4, None);
     };
-    let f = o
-        + 1
-        + if nx.cancels() {
-            (lead + 2).div_ceil(64) as usize
-        } else {
-            0
-        };
-    let n1 = (terms as u64).saturating_add(1);
-    let l = (64 * (f as u64 + 1) + 3)
-        .div_ceil(n1.saturating_mul(n1).saturating_mul(4))
-        .max(2);
-    let g = f + 2 + l.div_ceil(64) as usize;
+    let f = ln_agm_f(o, lead, cancels);
+    let (l, g) = ln_agm_lg(f, terms);
     (f, g + 2, Some((l, g)))
 }
 
@@ -3245,17 +3424,13 @@ fn agm_frame(nx: &LnNorm, o: usize, terms: usize) -> (usize, usize, Option<(u64,
 type AgmFirst = fn(&[u64], &mut [u64], &mut [u64], &mut [u64]);
 
 // The step by two high products: θ2 θ3, and (θ2 + θ3)² / 2 less it.
-fn agm_first_by(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64], hi_mul: BinOp) {
+fn agm_first_by<B: TransBackend>(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
     let g = b1.len();
-    mul_shr(th2, th3, 64 * g as u64, b1, hi_mul);
+    mul_shr::<B>(th2, th3, 64 * g as u64, b1);
     add_buf(th3, th2);
-    mul_shr(th3, th3, 64 * g as u64, s, hi_mul);
+    mul_shr::<B>(th3, th3, 64 * g as u64, s);
     shr_buf(s, 1);
     sub_buf(s, b1);
-}
-
-fn agm_first_static<const N: usize>(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
-    agm_first_by(th2, th3, b1, s, hi_mul_static::<N>)
 }
 
 // θ2 θ3 and θ2² + θ3² as one batch reads them.
@@ -3273,7 +3448,7 @@ pub(crate) const AGM_FIRST: [Form<2>; 2] = [
 pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
     let g = b1.len();
     if th2.is_empty() || batch_floored(th3.len(), 3, 4) {
-        return agm_first_by(th2, th3, b1, s, hi_mul_dyn);
+        return agm_first_by::<Dyn>(th2, th3, b1, s);
     }
     let full = batch_out_lens(&[th2, &*th3], &AGM_FIRST);
     let sizes = full.map(|n| n - g);
@@ -3281,10 +3456,7 @@ pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mu
     let [w0, w1] = guard.get_splits_uninit(sizes).map(init_zero);
     batch_mul_dyn([th2, &*th3], &AGM_FIRST, [&mut *w0, &mut *w1]);
     // θ2 θ3 < 1: the window's limb past b1 is zero.
-    shr_prod(full[0], 64 * g as u64, b1, |low| {
-        low.copy_from_slice(&w0[..low.len()]);
-        w0[low.len()]
-    });
+    shr_window(full[0], 64 * g as u64, w0, b1);
     // θ2² + θ3² < 4: its half is in s's g + 1 limbs.
     shr_buf(w1, 1);
     s.copy_from_slice(&w1[..g + 1]);
@@ -3342,6 +3514,21 @@ fn ln_agm_core(
     ln2_combine(cl, false, &mut c[..f + 2], d, ln2, out)
 }
 
+#[cfg(feature = "std")]
+fn ln_agm_dyn_norm<const T: usize>(nx: &LnNorm, lead: Option<u64>, out: &mut [u64]) -> (i64, bool) {
+    let (f, k, frame) = agm_frame(lead, nx.cancels(), out.len(), T);
+    let mut scratch = DynScratch::acquire_for(4 * k);
+    ln_agm_core(
+        nx,
+        (f, frame),
+        out,
+        scratch.get_splits_uninit([k; 4]).map(init_zero),
+        theta_dyn::<T>,
+        (agm_first_dyn, agm_dyn),
+        (pi_dyn, ln2_dyn, ratio_to_fraction_dyn),
+    )
+}
+
 // ln_dyn through the theta–AGM logarithm with T theta terms.
 #[cfg(feature = "std")]
 #[doc(hidden)]
@@ -3354,16 +3541,32 @@ pub fn ln_agm_dyn_at<const T: usize>(
     if out.is_empty() {
         return Ok((0, false));
     }
-    let (f, k, frame) = agm_frame(&nx, out.len(), T);
-    let mut scratch = DynScratch::acquire_for(4 * k);
+    Ok(ln_agm_dyn_norm::<T>(&nx, nx.lead(), out))
+}
+
+#[inline(never)]
+fn ln_agm_static_norm<const N: usize, const T: usize>(
+    nx: &LnNorm,
+    lead: Option<u64>,
+    out: &mut [u64],
+) -> Result<(i64, bool), CapacityError> {
+    let (f, k, frame) = agm_frame(lead, nx.cancels(), out.len(), T);
+    capacity::<N>(k)?;
+    let mut bufs = StaticScratch::<N, 4>::new();
     Ok(ln_agm_core(
-        &nx,
+        nx,
         (f, frame),
         out,
-        scratch.get_splits_uninit([k; 4]).map(init_zero),
-        theta_dyn::<T>,
-        (agm_first_dyn, agm_dyn),
-        (pi_dyn, ln2_dyn, ratio_to_fraction_dyn),
+        bufs.get_splits_uninit([k; 4]).map(init_zero),
+        |x, s, a, b| theta_static::<N, T>(x, s, a, b).expect("ln_agm checks N"),
+        (agm_first_by::<Static<N>>, |a, b, o| {
+            agm_static::<N>(a, b, o).expect("ln_agm checks N")
+        }),
+        (
+            |o| pi_static::<N>(o).expect("ln_agm checks N"),
+            |o| ln2_static_unguarded::<N>(o).expect("ln_agm checks N"),
+            ratio_to_fraction_static::<N>,
+        ),
     ))
 }
 
@@ -3379,22 +3582,5 @@ pub fn ln_agm_static_at<const N: usize, const T: usize>(
     if out.is_empty() {
         return Ok((0, false));
     }
-    let (f, k, frame) = agm_frame(&nx, out.len(), T);
-    capacity::<N>(k)?;
-    let mut bufs = StaticScratch::<N, 4>::new();
-    Ok(ln_agm_core(
-        &nx,
-        (f, frame),
-        out,
-        bufs.get_splits_uninit([k; 4]).map(init_zero),
-        |x, s, a, b| theta_static::<N, T>(x, s, a, b).expect("ln_agm checks N"),
-        (agm_first_static::<N>, |a, b, o| {
-            agm_static::<N>(a, b, o).expect("ln_agm checks N")
-        }),
-        (
-            |o| pi_static::<N>(o).expect("ln_agm checks N"),
-            |o| ln2_static_unguarded::<N>(o).expect("ln_agm checks N"),
-            ratio_to_fraction_static::<N>,
-        ),
-    ))
+    Ok(ln_agm_static_norm::<N, T>(&nx, nx.lead(), out)?)
 }
