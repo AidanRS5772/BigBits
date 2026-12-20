@@ -948,41 +948,88 @@ pub const fn fft_off_pool(_t: &bigbits_fft::Tuning) -> bigbits_fft::Tuning {
 }
 
 #[cfg(feature = "std")]
+#[derive(Default)]
+struct PoolBuf {
+    // Invariant: `buf.len() == 0`, `init_len <= buf.capacity()`, and the first `init_len`
+    // limbs of `buf`'s backing allocation hold initialized `u64` values.
+    buf: Vec<MaybeUninit<u64>>,
+    init_len: usize,
+}
+
+#[cfg(feature = "std")]
+impl PoolBuf {
+    #[inline]
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(n),
+            init_len: 0,
+        }
+    }
+
+    // Grows an empty (`len == 0`) scratch vector to at least `n` limbs without `realloc`-copying
+    // dead elements, preserving amortized doubling and overflow panic behavior. Resets `init_len`
+    // before mutating `buf` so the invariant holds even if `reserve_exact` panics on overflow.
+    #[inline]
+    fn reserve_empty(&mut self, n: usize) {
+        debug_assert_eq!(self.buf.len(), 0);
+        if self.buf.capacity() >= n {
+            return;
+        }
+        self.init_len = 0;
+        if self.buf.capacity() > 0 {
+            const MAX_CAP: usize = isize::MAX as usize / core::mem::size_of::<MaybeUninit<u64>>();
+            let target = n.max(self.buf.capacity().saturating_mul(2).min(MAX_CAP));
+            self.buf = Vec::new();
+            self.buf.reserve_exact(target);
+        } else {
+            self.buf.reserve(n);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
 thread_local! {
-    static SCRATCH_POOL: UnsafeCell<Vec<Vec<MaybeUninit<u64>>>> =
+    static SCRATCH_POOL: UnsafeCell<Vec<PoolBuf>> =
         const { UnsafeCell::new(Vec::new()) };
 }
 
-// Smallest pooled buffer whose capacity covers `n` limbs (best fit).
+// Smallest pooled buffer whose capacity covers `n` limbs (best fit; ties favor higher `init_len`).
 #[cfg(feature = "std")]
 #[inline]
-fn best_fit_index(pool: &[Vec<MaybeUninit<u64>>], n: usize) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    for (i, v) in pool.iter().enumerate() {
-        let cap = v.capacity();
-        if cap >= n && best.is_none_or(|(_, best_cap)| cap < best_cap) {
-            best = Some((i, cap));
-            if cap == n {
+fn best_fit_index(pool: &[PoolBuf], n: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (i, pb) in pool.iter().enumerate() {
+        let cap = pb.buf.capacity();
+        if cap >= n
+            && best.is_none_or(|(_, best_cap, best_init)| {
+                cap < best_cap || (cap == best_cap && pb.init_len > best_init)
+            })
+        {
+            best = Some((i, cap, pb.init_len));
+            if cap == n && pb.init_len >= n {
                 break;
             }
         }
     }
-    best.map(|(i, _)| i)
+    best.map(|(i, _, _)| i)
 }
 
-// Best-fit index (smallest capacity >= n), falling back to the largest pooled buffer when none
-// fits so small cache-hot buffers are preserved and pool RSS stays bounded.
+// Best-fit index (smallest capacity >= n; ties favor higher `init_len`), falling back to the
+// largest pooled buffer when none fits so small cache-hot buffers are preserved and pool RSS
+// stays bounded.
 #[cfg(feature = "std")]
 #[inline]
-fn select_pool_index(pool: &[Vec<MaybeUninit<u64>>], n: usize) -> Option<usize> {
-    let mut best_fit: Option<(usize, usize)> = None;
+fn select_pool_index(pool: &[PoolBuf], n: usize) -> Option<usize> {
+    let mut best_fit: Option<(usize, usize, usize)> = None;
     let mut largest: Option<(usize, usize)> = None;
-    for (i, v) in pool.iter().enumerate() {
-        let cap = v.capacity();
+    for (i, pb) in pool.iter().enumerate() {
+        let cap = pb.buf.capacity();
         if cap >= n {
-            if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
-                best_fit = Some((i, cap));
-                if cap == n {
+            if best_fit.is_none_or(|(_, best_cap, best_init)| {
+                cap < best_cap || (cap == best_cap && pb.init_len > best_init)
+            }) {
+                best_fit = Some((i, cap, pb.init_len));
+                if cap == n && pb.init_len >= n {
                     return Some(i);
                 }
             }
@@ -990,32 +1037,21 @@ fn select_pool_index(pool: &[Vec<MaybeUninit<u64>>], n: usize) -> Option<usize> 
             largest = Some((i, cap));
         }
     }
-    best_fit.or(largest).map(|(i, _)| i)
+    best_fit.map(|(i, _, _)| i).or(largest.map(|(i, _)| i))
 }
 
-// Grows an empty (`len == 0`) scratch vector to at least `n` limbs without `realloc`-copying
-// dead uninitialized elements, preserving amortized doubling and overflow panic behavior.
 #[cfg(feature = "std")]
-#[inline]
-fn reserve_empty(buf: &mut Vec<MaybeUninit<u64>>, n: usize) {
-    debug_assert_eq!(buf.len(), 0);
-    if buf.capacity() >= n {
-        return;
-    }
-    if buf.capacity() > 0 {
-        const MAX_CAP: usize = isize::MAX as usize / core::mem::size_of::<MaybeUninit<u64>>();
-        let target = n.max(buf.capacity().saturating_mul(2).min(MAX_CAP));
-        *buf = Vec::new();
-        buf.reserve_exact(target);
-    } else {
-        buf.reserve(n);
-    }
+#[inline(always)]
+fn split_init_off<'a>(rest: &mut &'a mut [u64], n: usize) -> &'a mut [u64] {
+    let (head, tail) = core::mem::take(rest).split_at_mut(n);
+    *rest = tail;
+    head
 }
 
 // Thread-local pooled scratch vectors (len == 0; storage handed out via spare capacity and returned on drop).
 #[cfg(feature = "std")]
 pub struct DynScratch {
-    buf: Vec<MaybeUninit<u64>>,
+    buf: PoolBuf,
 }
 
 #[cfg(feature = "std")]
@@ -1028,7 +1064,8 @@ impl DynScratch {
                 pool.pop().unwrap_or_default()
             })
             .unwrap_or_default();
-        debug_assert_eq!(buf.len(), 0);
+        debug_assert_eq!(buf.buf.len(), 0);
+        debug_assert!(buf.init_len <= buf.buf.capacity());
         Self { buf }
     }
 
@@ -1036,7 +1073,9 @@ impl DynScratch {
     /// replaces the largest pooled buffer or allocates fresh).
     pub fn acquire_for(n: usize) -> Self {
         if n == 0 {
-            return Self { buf: Vec::new() };
+            return Self {
+                buf: PoolBuf::default(),
+            };
         }
         let popped = SCRATCH_POOL
             .try_with(|cell| {
@@ -1048,36 +1087,47 @@ impl DynScratch {
             .flatten();
         let mut buf = match popped {
             Some(b) => b,
-            None => Vec::with_capacity(n),
+            None => PoolBuf::with_capacity(n),
         };
-        debug_assert_eq!(buf.len(), 0);
-        if buf.capacity() < n {
-            reserve_empty(&mut buf, n);
+        debug_assert_eq!(buf.buf.len(), 0);
+        debug_assert!(buf.init_len <= buf.buf.capacity());
+        if buf.buf.capacity() < n {
+            buf.reserve_empty(n);
         }
         Self { buf }
     }
 
-    /// First `n` limbs as uninitialized storage (filled with poison under `debug_assertions`).
-    /// Does not preserve contents from previous requests on this guard.
-    pub fn get_uninit(&mut self, n: usize) -> &mut [MaybeUninit<u64>] {
-        self.buf.clear();
-        if self.buf.capacity() < n {
+    #[inline]
+    fn ensure_cap(&mut self, n: usize) {
+        debug_assert_eq!(self.buf.buf.len(), 0);
+        if self.buf.buf.capacity() < n {
             let _ = SCRATCH_POOL.try_with(|cell| {
                 // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
                 let pool = unsafe { &mut *cell.get() };
                 if let Some(idx) = best_fit_index(pool, n) {
-                    if self.buf.capacity() > 0 {
+                    if self.buf.buf.capacity() > 0 {
                         core::mem::swap(&mut self.buf, &mut pool[idx]);
                     } else {
                         self.buf = pool.swap_remove(idx);
                     }
                 }
             });
-            if self.buf.capacity() < n {
-                reserve_empty(&mut self.buf, n);
+            if self.buf.buf.capacity() < n {
+                self.buf.reserve_empty(n);
             }
         }
-        let spare = &mut self.buf.spare_capacity_mut()[..n];
+    }
+
+    /// First `n` limbs as uninitialized storage (filled with poison under `debug_assertions`).
+    /// Does not preserve contents from previous requests on this guard.
+    pub fn get_uninit(&mut self, n: usize) -> &mut [MaybeUninit<u64>] {
+        self.ensure_cap(n);
+        if n > 0 {
+            // Caller may write `MaybeUninit::uninit()` into the returned slice, so invalidate
+            // the initialized high-water mark before handing out uninit access.
+            self.buf.init_len = 0;
+        }
+        let spare = &mut self.buf.buf.spare_capacity_mut()[..n];
         // SAFETY: `MaybeUninit<MaybeUninit<u64>>` is `#[repr(transparent)]` over
         // `MaybeUninit<u64>` with identical layout and validity.
         let slice = unsafe {
@@ -1108,6 +1158,77 @@ impl DynScratch {
         sizes
             .map(|size| split_uninit_off(&mut rest, size))
             .collect()
+    }
+
+    /// First `n` limbs as initialized `&mut [u64]` with unspecified contents (filled with
+    /// poison under `debug_assertions`). Warm pooled reuse (`n <= init_len`) runs in O(1)
+    /// with zero writes in release builds; growing initializes only `[init_len..n]`.
+    #[inline]
+    pub fn get_init(&mut self, n: usize) -> &mut [u64] {
+        #[cfg(not(debug_assertions))]
+        if n <= self.buf.init_len {
+            debug_assert_eq!(self.buf.buf.len(), 0);
+            debug_assert!(self.buf.init_len <= self.buf.buf.capacity());
+            let ptr = self.buf.buf.spare_capacity_mut().as_mut_ptr().cast::<u64>();
+            // SAFETY: `n <= self.buf.init_len <= self.buf.buf.capacity()`, `buf.len() == 0`,
+            // and `0..self.buf.init_len` holds initialized `u64` values across reuse.
+            return unsafe { core::slice::from_raw_parts_mut(ptr, n) };
+        }
+        self.get_init_cold(n)
+    }
+
+    #[cfg_attr(not(debug_assertions), cold)]
+    #[inline(never)]
+    fn get_init_cold(&mut self, n: usize) -> &mut [u64] {
+        self.ensure_cap(n);
+        #[cfg(debug_assertions)]
+        {
+            let spare = &mut self.buf.buf.spare_capacity_mut()[..n];
+            // SAFETY: `MaybeUninit<MaybeUninit<u64>>` has identical layout to `MaybeUninit<u64>`.
+            let slice = unsafe {
+                core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<MaybeUninit<u64>>(), n)
+            };
+            slice.fill(MaybeUninit::new(
+                STATIC_SCRATCH_POISON.load(Ordering::Relaxed),
+            ));
+            if n > self.buf.init_len {
+                self.buf.init_len = n;
+            }
+            // SAFETY: every element of `slice` was just initialized with poison.
+            unsafe { assume_init_mut(slice) }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let ptr = self.buf.buf.spare_capacity_mut().as_mut_ptr().cast::<u64>();
+            if n > self.buf.init_len {
+                // SAFETY: `self.buf.init_len < n <= self.buf.buf.capacity()`, `ptr` is valid for
+                // `n` `u64` limbs, and zero bytes are a valid `u64`.
+                unsafe {
+                    core::ptr::write_bytes(ptr.add(self.buf.init_len), 0, n - self.buf.init_len);
+                }
+                self.buf.init_len = n;
+            }
+            // SAFETY: `n <= self.buf.init_len <= self.buf.buf.capacity()`, and `0..self.buf.init_len`
+            // holds initialized `u64` values across reuse.
+            unsafe { core::slice::from_raw_parts_mut(ptr, n) }
+        }
+    }
+
+    /// Consecutive initialized slices of the requested sizes (unspecified contents;
+    /// filled with poison under `debug_assertions`).
+    #[inline]
+    pub fn get_splits_init<const M: usize>(&mut self, sizes: [usize; M]) -> [&mut [u64]; M] {
+        let mut rest = self.get_init(total(sizes.iter().copied()));
+        sizes.map(|size| split_init_off(&mut rest, size))
+    }
+
+    /// `get_splits_init` for a count known only at run time.
+    pub fn get_split_vec_init(
+        &mut self,
+        sizes: impl Iterator<Item = usize> + Clone,
+    ) -> Vec<&mut [u64]> {
+        let mut rest = self.get_init(total(sizes.clone()));
+        sizes.map(|size| split_init_off(&mut rest, size)).collect()
     }
 }
 
@@ -1196,15 +1317,16 @@ fn total(mut sizes: impl Iterator<Item = usize>) -> usize {
 #[cfg(feature = "std")]
 impl Drop for DynScratch {
     fn drop(&mut self) {
-        let mut buf = core::mem::take(&mut self.buf);
-        if buf.capacity() == 0 {
+        let mut pb = core::mem::take(&mut self.buf);
+        if pb.buf.capacity() == 0 {
             return;
         }
-        buf.clear();
+        pb.buf.clear();
+        debug_assert!(pb.init_len <= pb.buf.capacity());
         let _ = SCRATCH_POOL.try_with(|cell| {
             // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
             let pool = unsafe { &mut *cell.get() };
-            pool.push(buf);
+            pool.push(pb);
         });
     }
 }

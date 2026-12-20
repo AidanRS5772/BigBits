@@ -173,9 +173,13 @@ fn test_static_ntt_guards_hold_every_product() {
             for (la, lb) in [(full / 2, full - full / 2), (1, full - 1)] {
                 for t in ntt_tiers() {
                     let (tables, lens_work) = Product::lens(la, lb, &t).unwrap();
-                    let aside = Product::SCRATCH_TURN_SLOPE / 2 * full + Product::SCRATCH_TURN_EXTRA;
+                    let aside =
+                        Product::SCRATCH_TURN_SLOPE / 2 * full + Product::SCRATCH_TURN_EXTRA;
                     let work = Product::new(la, lb, &t).unwrap().scratch_len();
-                    assert_eq!(lens_work, work, "N = {N}, {la} by {lb}: Product::lens matches scratch_len");
+                    assert_eq!(
+                        lens_work, work,
+                        "N = {N}, {la} by {lb}: Product::lens matches scratch_len"
+                    );
                     assert!(
                         work <= aside,
                         "N = {N}, {la} by {lb}: {work} limbs past {aside}"
@@ -222,7 +226,11 @@ fn test_ntt_spectrum_words_are_the_plans() {
                 continue;
             };
             let plan = SpectrumPlan::cpu32(len, bound, &NTT_ONE).unwrap();
-            assert_eq!(tables, SpectrumPlan::table_len32(len, bound).unwrap(), "len = {len}, {bound:?}");
+            assert_eq!(
+                tables,
+                SpectrumPlan::table_len32(len, bound).unwrap(),
+                "len = {len}, {bound:?}"
+            );
             assert_eq!(words, plan.spectrum_len(), "len = {len}, {bound:?}");
         }
     }
@@ -354,7 +362,9 @@ fn test_static_fft_guards_hold_every_plan() {
         for m in 1..=N.min(crate::utils::FFT_BNM1_16BIT_CUTOFF) {
             let w = FftSpectrumPlan::term_weight(m, m);
             if let Ok(tables) = FftSpectrumPlan::cyclic_table_len(m, w) {
-                let spec = FftSpectrumPlan::cyclic(m, w, &FFT_ONE).unwrap().spectrum_len();
+                let spec = FftSpectrumPlan::cyclic(m, w, &FFT_ONE)
+                    .unwrap()
+                    .spectrum_len();
                 assert!(
                     tables + spec <= cyc_cap,
                     "FftCyclicScratch<{N}> m={m}: {tables} + {spec} > {cyc_cap}"
@@ -365,11 +375,22 @@ fn test_static_fft_guards_hold_every_plan() {
         // Linear batch tables and spectra for every span <= N.
         let (bt, bs) = (FftBatchTables::<N>::LEN, FftBatchSpectrum::<N>::LEN);
         for span in 1..=N {
-            for w in [1u64, FftSpectrumPlan::term_weight(span / 2 + 1, span / 2 + 1)] {
+            for w in [
+                1u64,
+                FftSpectrumPlan::term_weight(span / 2 + 1, span / 2 + 1),
+            ] {
                 if let Ok(need_t) = FftSpectrumPlan::table_len(span, w) {
-                    let need_s = FftSpectrumPlan::new(span, w, &FFT_ONE).unwrap().spectrum_len();
-                    assert!(need_t <= bt, "FftBatchTables<{N}> span={span} w={w}: {need_t} > {bt}");
-                    assert!(need_s <= bs, "FftBatchSpectrum<{N}> span={span} w={w}: {need_s} > {bs}");
+                    let need_s = FftSpectrumPlan::new(span, w, &FFT_ONE)
+                        .unwrap()
+                        .spectrum_len();
+                    assert!(
+                        need_t <= bt,
+                        "FftBatchTables<{N}> span={span} w={w}: {need_t} > {bt}"
+                    );
+                    assert!(
+                        need_s <= bs,
+                        "FftBatchSpectrum<{N}> span={span} w={w}: {need_s} > {bs}"
+                    );
                 }
             }
         }
@@ -401,7 +422,10 @@ fn test_static_toom_3_guard_holds_every_product() {
         assert!(most <= 2 * n, "N = {n}: a product asks for {most} limbs");
     }
     for n in [8usize, 24, 64, 200, 513, 1024, 4200, 16600] {
-        let most = (1..=(n + 1) / 2).map(find_toom_3_sqr_scratch).max().unwrap();
+        let most = (1..=(n + 1) / 2)
+            .map(find_toom_3_sqr_scratch)
+            .max()
+            .unwrap();
         assert!(most <= 2 * n, "N = {n}: a square asks for {most} limbs");
     }
 }
@@ -809,16 +833,33 @@ mod poison {
                 let net_ntt = make_static_net([0.0, 1.0, 2.0]);
                 let net_terms = make_static_net([2.0, 0.0, 0.0]);
                 for (name, kn) in [
-                    ("the FFT batch", BatchStaticKnobs { terms_to: 0, net: &net_fft }),
-                    ("the NTT batch", BatchStaticKnobs { terms_to: 0, net: &net_ntt }),
-                    ("term by term", BatchStaticKnobs { terms_to: usize::MAX, net: &net_terms }),
+                    (
+                        "the FFT batch",
+                        BatchStaticKnobs {
+                            terms_to: 0,
+                            net: &net_fft,
+                        },
+                    ),
+                    (
+                        "the NTT batch",
+                        BatchStaticKnobs {
+                            terms_to: 0,
+                            net: &net_ntt,
+                        },
+                    ),
+                    (
+                        "term by term",
+                        BatchStaticKnobs {
+                            terms_to: usize::MAX,
+                            net: &net_terms,
+                        },
+                    ),
                 ] {
                     same_under_every_fill(&format!("batch_mul_static, {name}, {what}"), || {
                         let mut outs = [vec![0; N], vec![0; N], vec![0; N]];
                         let [x, y, w] = &mut outs;
                         let done =
-                            batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], &kn)
-                                .unwrap();
+                            batch_mul_static_at::<N, 4, 3>(ins, &forms, [x, y, w], &kn).unwrap();
                         (outs, done)
                     });
                 }
@@ -2020,6 +2061,204 @@ mod sound_scratch_and_net {
                 assert_eq!(kn.gpu_spec_from(), expect_s);
             }
         }
+    }
+
+    #[test]
+    fn test_dyn_scratch_get_init_highwater_lifecycle() {
+        std::thread::spawn(|| {
+            // Zero-length `get_init(0)` on an empty guard does not allocate.
+            {
+                let mut empty = DynScratch::acquire();
+                assert!(empty.get_init(0).is_empty());
+            }
+
+            // Grow within capacity: `init_len` grows monotonically; shrinking does not memset,
+            // and growing from `init_len` -> `n` initializes only `[init_len..n]`.
+            let mut s = DynScratch::acquire_for(64);
+            let p64 = {
+                let b = s.get_init(32);
+                assert_eq!(b.len(), 32);
+                // Read every element first so Miri checks initialization even before writing.
+                let _sum: u64 = b.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+                b.fill(0x1111_2222_3333_4444);
+                b.as_ptr() as usize
+            };
+
+            // Shrink to 16: warm hit must stay on same allocation and skip zeroing in release.
+            {
+                let b = s.get_init(16);
+                assert_eq!(b.as_ptr() as usize, p64);
+                #[cfg(not(debug_assertions))]
+                assert_eq!(b, &[0x1111_2222_3333_4444; 16]);
+                let _sum: u64 = b.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+            }
+
+            // Grow from 32 -> 48 (still within capacity 64): only `[32..48]` needs zeroing.
+            {
+                let b = s.get_init(48);
+                assert_eq!(b.as_ptr() as usize, p64);
+                #[cfg(not(debug_assertions))]
+                {
+                    assert_eq!(&b[..32], &[0x1111_2222_3333_4444; 32]);
+                    assert_eq!(&b[32..48], &[0; 16]);
+                }
+                let _sum: u64 = b.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+                b.fill(0xABCD_EF01_2345_6789);
+            }
+
+            // Drop to pool and re-acquire: `init_len` (48) survives across pool push/pop.
+            drop(s);
+            let mut s2 = DynScratch::acquire_for(48);
+            {
+                let b = s2.get_init(48);
+                assert_eq!(b.as_ptr() as usize, p64);
+                #[cfg(not(debug_assertions))]
+                assert_eq!(b, &[0xABCD_EF01_2345_6789; 48]);
+                let _sum: u64 = b.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+            }
+
+            // `get_uninit(0)` cannot de-initialize any element, so `init_len` stays intact.
+            assert!(s2.get_uninit(0).is_empty());
+            {
+                let b = s2.get_init(48);
+                assert_eq!(b.as_ptr() as usize, p64);
+                #[cfg(not(debug_assertions))]
+                assert_eq!(b, &[0xABCD_EF01_2345_6789; 48]);
+            }
+
+            // Calling `get_uninit(n > 0)` and explicitly writing `MaybeUninit::uninit()` must
+            // invalidate `init_len`, so a subsequent `get_init` re-initializes soundly (no UB).
+            {
+                let u = s2.get_uninit(20);
+                u[5] = MaybeUninit::uninit();
+                u[19] = MaybeUninit::uninit();
+            }
+            {
+                let b = s2.get_init(48);
+                assert_eq!(b.as_ptr() as usize, p64);
+                // Reading every limb proves Miri sees all 48 limbs as initialized.
+                let _sum: u64 = b.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+                #[cfg(not(debug_assertions))]
+                assert_eq!(b[5], 0);
+                b.fill(0x5555);
+            }
+
+            // Grow past capacity: `reserve_empty` resets `init_len = 0` and zeroes `[0..256]`.
+            {
+                let b = s2.get_init(256);
+                let _sum: u64 = b.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+                #[cfg(not(debug_assertions))]
+                assert_eq!(b, &[0; 256]);
+                b.fill(0x7777);
+            }
+
+            // Disjoint `get_splits_init` and `get_split_vec_init` on warm reused allocation.
+            {
+                let [a, b, c, d] = s2.get_splits_init([10, 0, 22, 16]);
+                assert_eq!(a.len(), 10);
+                assert!(b.is_empty());
+                assert_eq!(c.len(), 22);
+                assert_eq!(d.len(), 16);
+                assert_eq!(c.as_ptr() as usize, a.as_ptr() as usize + 8 * 10);
+                assert_eq!(d.as_ptr() as usize, a.as_ptr() as usize + 8 * 32);
+                a.fill(1);
+                c.fill(2);
+                d.fill(3);
+                assert_eq!(a, &[1; 10]);
+                assert_eq!(c, &[2; 22]);
+                assert_eq!(d, &[3; 16]);
+            }
+            {
+                let mut vs = s2.get_split_vec_init([5, 0, 7, 12].into_iter());
+                assert_eq!(vs.len(), 4);
+                assert_eq!(vs[0].len(), 5);
+                assert!(vs[1].is_empty());
+                assert_eq!(vs[2].len(), 7);
+                assert_eq!(vs[3].len(), 12);
+                vs[0].fill(11);
+                vs[2].fill(22);
+                vs[3].fill(33);
+                assert_eq!(vs[0], &[11; 5]);
+                assert_eq!(vs[2], &[22; 7]);
+                assert_eq!(vs[3], &[33; 12]);
+            }
+
+            // Pool swap in `get_init`: allocate a 16-limb guard while pool is empty, then drop `s2`
+            // (cap >= 256, init_len 256) into the pool so growing `small` to 200 swaps them.
+            let mut small = DynScratch::acquire_for(16);
+            let p16 = {
+                let b = small.get_init(16);
+                b.fill(0x1616);
+                b.as_ptr() as usize
+            };
+            drop(s2); // pushes cap >= 256 (init_len 256)
+                      // Growing `small` to 200 swaps the 16-limb PoolBuf back into pool and grabs the 256 one.
+            let big = small.get_init(200);
+            assert_ne!(big.as_ptr() as usize, p16);
+            #[cfg(not(debug_assertions))]
+            {
+                assert_eq!(&big[..5], &[11; 5]);
+                assert_eq!(&big[5..12], &[22; 7]);
+                assert_eq!(&big[12..24], &[33; 12]);
+                assert_eq!(&big[48..200], &[0x7777; 152]);
+            }
+            let _sum: u64 = big.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+            // Re-acquiring 16 gets `p16` back with its `init_len` intact!
+            let mut small2 = DynScratch::acquire_for(16);
+            let b16 = small2.get_init(16);
+            assert_eq!(b16.as_ptr() as usize, p16);
+            #[cfg(not(debug_assertions))]
+            assert_eq!(b16, &[0x1616; 16]);
+
+            // Capacity overflow panic safety: `init_len` must stay `<= capacity` after unwind.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = small2.get_init(usize::MAX);
+            }));
+            assert!(res.is_err());
+            assert!(small2.get_init(0).is_empty());
+            let after = small2.get_init(8);
+            let _sum: u64 = after.iter().fold(0, |acc, &v| acc.wrapping_add(v));
+            after.fill(99);
+            assert_eq!(after, &[99; 8]);
+
+            drop(small2);
+            drop(small);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_dyn_scratch_get_init_debug_poison() {
+        let _lock = SCRATCH_POISON_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let p1 = 0x1357_2468_9ACE_BDF0u64;
+        let p2 = !p1;
+        let _restore = RestorePoison(static_scratch_poison(p1));
+
+        let mut s = DynScratch::acquire_for(16);
+        let b = s.get_init(16);
+        assert_eq!(b, &[p1; 16]);
+        b.fill(0);
+
+        static_scratch_poison(p2);
+        let [x, y] = s.get_splits_init([6, 10]);
+        assert_eq!(x, &[p2; 6]);
+        assert_eq!(y, &[p2; 10]);
+
+        let vs = s.get_split_vec_init([4, 0, 5].into_iter());
+        assert_eq!(vs[0], &[p2; 4]);
+        assert!(vs[1].is_empty());
+        assert_eq!(vs[2], &[p2; 5]);
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch split size overflow")]
+    fn test_dyn_scratch_splits_init_rejects_overflow() {
+        let mut s = DynScratch::acquire();
+        let _ = s.get_splits_init([usize::MAX, 1]);
     }
 
     #[cfg(all(target_arch = "x86_64", miri))]

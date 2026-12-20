@@ -1,10 +1,10 @@
 #![allow(dead_code)]
 
+use big_bits::tuning::resolved::sqrt::DYN_ONLY as DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF;
 use big_bits::utils::sqrt::{
     binom_sqrt, sqrt_approx_dyn, sqrt_approx_static, sqrt_dyn, sqrt_only_dyn, sqrt_only_static,
     sqrt_static, zimmerman_sqrt_dyn, zimmerman_sqrt_static,
 };
-use big_bits::tuning::resolved::sqrt::DYN_ONLY as DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF;
 use big_bits::{utils::div::*, *};
 use criterion::{
     black_box, criterion_group, criterion_main, measurement::WallTime, BatchSize, BenchmarkGroup,
@@ -812,7 +812,10 @@ fn bench_sqrt_only(c: &mut Criterion) {
         &mut group,
         DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF - 1,
     );
-    register_sqrt_only_size::<{ 2 * DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF }>(&mut group, DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF);
+    register_sqrt_only_size::<{ 2 * DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF }>(
+        &mut group,
+        DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF,
+    );
     register_sqrt_only_size::<{ 2 * (DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF + 1) }>(
         &mut group,
         DYN_SQRT_ONLY_ZIMMERMAN_CUTOFF + 1,
@@ -820,6 +823,319 @@ fn bench_sqrt_only(c: &mut Criterion) {
     register_sqrt_only_size::<64>(&mut group, 32);
     register_sqrt_only_size::<256>(&mut group, 128);
     register_sqrt_only_size::<1024>(&mut group, 512);
+    group.finish();
+}
+
+fn set_up_micro_group(group: &mut BenchmarkGroup<'_, WallTime>) {
+    group.sample_size(100);
+    group.warm_up_time(std::time::Duration::from_secs(1));
+    group.measurement_time(std::time::Duration::from_secs(2));
+}
+
+fn bench_mod_dyn_scratch(c: &mut Criterion) {
+    use big_bits::utils::{init_zero, DynScratch};
+
+    let mut group = c.benchmark_group(format!("mod_dyn_scratch/{ARCH}"));
+    set_up_micro_group(&mut group);
+    for n in [16usize, 64, 256, 1024, 4096] {
+        group.throughput(Throughput::Elements(n as u64));
+        // Warm pool acquire + get_init + drop (zero memset steady state).
+        group.bench_with_input(BenchmarkId::new("pool_get_init", n), &n, |bench, &n| {
+            {
+                let mut warm = DynScratch::acquire_for(n);
+                let _ = warm.get_init(n);
+            }
+            bench.iter(|| {
+                let mut s = DynScratch::acquire_for(black_box(n));
+                let buf = s.get_init(black_box(n));
+                buf[0] = black_box(1);
+                black_box(buf.as_ptr());
+            });
+        });
+        // Baseline comparison: warm pool acquire + init_zero(get_uninit) + drop.
+        group.bench_with_input(
+            BenchmarkId::new("pool_uninit_init_zero", n),
+            &n,
+            |bench, &n| {
+                {
+                    let mut warm = DynScratch::acquire_for(n);
+                    let _ = init_zero(warm.get_uninit(n));
+                }
+                bench.iter(|| {
+                    let mut s = DynScratch::acquire_for(black_box(n));
+                    let buf = init_zero(s.get_uninit(black_box(n)));
+                    buf[0] = black_box(1);
+                    black_box(buf.as_ptr());
+                });
+            },
+        );
+        // Repeated get_init on a single held guard (warm high-water hit).
+        group.bench_with_input(BenchmarkId::new("reuse_get_init", n), &n, |bench, &n| {
+            let mut s = DynScratch::acquire_for(n);
+            let _ = s.get_init(n);
+            bench.iter(|| {
+                let buf = s.get_init(black_box(n));
+                buf[0] = black_box(1);
+                black_box(buf.as_ptr());
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_mod_net_plog2_octave(c: &mut Criterion) {
+    use big_bits::utils::net::{octave, plog2};
+
+    let mut group = c.benchmark_group(format!("mod_net_plog2_octave/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0x706C_6F67);
+    let inputs: [u64; 64] = core::array::from_fn(|i| match i % 4 {
+        0 => rng.gen_range(1u64..1024),
+        1 => rng.gen_range(1u64..(1u64 << 24)),
+        2 => rng.gen(),
+        _ => 1u64 << (i % 64),
+    });
+    group.throughput(Throughput::Elements(inputs.len() as u64));
+
+    group.bench_function("plog2", |bench| {
+        bench.iter(|| {
+            let mut acc = 0.0f32;
+            for &x in black_box(&inputs) {
+                acc += plog2(x);
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function("octave", |bench| {
+        bench.iter(|| {
+            let mut acc = 0.0f32;
+            for &x in black_box(&inputs) {
+                acc += octave(x);
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function("plog2_plus_octave_separate", |bench| {
+        bench.iter(|| {
+            let mut acc = 0.0f32;
+            for &x in black_box(&inputs) {
+                acc += plog2(x) + octave(x);
+            }
+            black_box(acc)
+        });
+    });
+    group.finish();
+}
+
+fn bench_mod_net_logits(c: &mut Criterion) {
+    use big_bits::tuning::{dims, resolved};
+    use big_bits::utils::net::{logits, octave, plog2};
+
+    let mut group = c.benchmark_group(format!("mod_net_logits/{ARCH}"));
+    set_up_micro_group(&mut group);
+
+    macro_rules! bench_shape {
+        ($label:literal, $i:expr, $h:expr, $o:expr, $weights:expr, $seed:literal) => {{
+            let mut rng = StdRng::seed_from_u64($seed);
+            let xs: [[f32; $i]; 16] = core::array::from_fn(|s| {
+                core::array::from_fn(|j| match (s + j) % 4 {
+                    0 => plog2(rng.gen_range(1u64..(1u64 << 20))),
+                    1 => octave(rng.gen_range(1u64..(1u64 << 20))),
+                    2 => rng.gen_range(0.0f32..1.0f32),
+                    _ => {
+                        if rng.gen::<bool>() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                })
+            });
+            let w: &[f32] = $weights;
+            let mut idx = 0usize;
+            group.bench_function($label, |bench| {
+                bench.iter(|| {
+                    let x = &xs[idx & 15];
+                    idx = idx.wrapping_add(1);
+                    black_box(logits::<{ $i }, { $h }, { $o }>(black_box(w), black_box(x)))
+                });
+            });
+        }};
+    }
+
+    bench_shape!(
+        "mul_pick_15_32_8",
+        dims::mul_pick::NET_IN,
+        dims::mul_pick::NET_HIDDEN,
+        dims::mul_pick::NET_OUT,
+        resolved::mul_pick::NET,
+        1
+    );
+    bench_shape!(
+        "mul_static_pick_8_32_8",
+        dims::mul_static_pick::NET_IN,
+        dims::mul_static_pick::NET_HIDDEN,
+        dims::mul_static_pick::NET_OUT,
+        resolved::mul_static_pick::NET,
+        2
+    );
+    bench_shape!(
+        "mid_pick_8_24_4",
+        dims::mid_pick::NET_IN,
+        dims::mid_pick::NET_HIDDEN,
+        dims::mid_pick::NET_OUT,
+        resolved::mid_pick::NET,
+        3
+    );
+    bench_shape!(
+        "mid_static_pick_4_24_4",
+        dims::mid_static_pick::NET_IN,
+        dims::mid_static_pick::NET_HIDDEN,
+        dims::mid_static_pick::NET_OUT,
+        resolved::mid_static_pick::NET,
+        4
+    );
+    bench_shape!(
+        "bnm1_pick_7_24_4",
+        dims::bnm1_pick::NET_IN,
+        dims::bnm1_pick::NET_HIDDEN,
+        dims::bnm1_pick::NET_OUT,
+        resolved::bnm1_pick::NET,
+        5
+    );
+    bench_shape!(
+        "series_pick_26_32_4",
+        dims::series::PICK_NET_IN,
+        dims::series::PICK_NET_HIDDEN,
+        dims::series::PICK_NET_OUT,
+        resolved::series::PICK_NET,
+        6
+    );
+    bench_shape!(
+        "batch_pick_23_32_4",
+        dims::batch_pick::NET_IN,
+        dims::batch_pick::NET_HIDDEN,
+        dims::batch_pick::NET_OUT,
+        resolved::batch_pick::NET,
+        7
+    );
+    bench_shape!(
+        "batch_static_pick_14_32_4",
+        dims::batch_static_pick::NET_IN,
+        dims::batch_static_pick::NET_HIDDEN,
+        dims::batch_static_pick::NET_OUT,
+        resolved::batch_static_pick::NET,
+        8
+    );
+    bench_shape!(
+        "bz_top_pick_6_24_4",
+        dims::bz_top_pick::NET_IN,
+        dims::bz_top_pick::NET_HIDDEN,
+        dims::bz_top_pick::NET_OUT,
+        resolved::bz_top_pick::NET,
+        9
+    );
+    bench_shape!(
+        "div_pick_13_32_4",
+        dims::div_pick::NET_IN,
+        dims::div_pick::NET_HIDDEN,
+        dims::div_pick::NET_OUT,
+        resolved::div_pick::NET,
+        10
+    );
+    bench_shape!(
+        "rect_len_23_32_20",
+        dims::rect_len::NET_IN,
+        dims::rect_len::NET_HIDDEN,
+        dims::rect_len::NET_OUT,
+        resolved::rect_len::NET,
+        11
+    );
+    bench_shape!(
+        "ln_pick_10_24_4",
+        dims::ln_pick::NET_IN,
+        dims::ln_pick::NET_HIDDEN,
+        dims::ln_pick::NET_OUT,
+        resolved::ln_pick::NET,
+        12
+    );
+
+    group.finish();
+}
+
+fn bench_mod_in_section(c: &mut Criterion) {
+    use big_bits::utils::in_section;
+
+    let mut group = c.benchmark_group(format!("mod_in_section/{ARCH}"));
+    set_up_micro_group(&mut group);
+    group.bench_function("caller_thread", |bench| {
+        bench.iter(|| black_box(in_section()));
+    });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    group.bench_function("rayon_worker", |bench| {
+        pool.install(|| {
+            bench.iter(|| black_box(in_section()));
+        });
+    });
+    group.finish();
+}
+
+fn bench_mod_ntt_fft_knobs(c: &mut Criterion) {
+    use big_bits::utils::{fft_calm_points, fft_tuning, ntt_calm, ntt_tuning, ntt_tuning_static};
+
+    let mut group = c.benchmark_group(format!("mod_ntt_knobs/{ARCH}"));
+    set_up_micro_group(&mut group);
+    group.bench_function("ntt_calm", |bench| {
+        bench.iter(|| black_box(ntt_calm()));
+    });
+    group.bench_function("ntt_tuning_calm", |bench| {
+        bench.iter(|| black_box(ntt_tuning(black_box(64))));
+    });
+    group.bench_function("ntt_tuning_static", |bench| {
+        bench.iter(|| black_box(ntt_tuning_static()));
+    });
+    group.bench_function("fft_calm_points", |bench| {
+        bench.iter(|| black_box(fft_calm_points()));
+    });
+    group.bench_function("fft_tuning_calm", |bench| {
+        bench.iter(|| black_box(fft_tuning(black_box(64))));
+    });
+    group.finish();
+}
+
+fn bench_mod_rows_dispatch(c: &mut Criterion) {
+    let mut group = c.benchmark_group(format!("mod_rows_dispatch/{ARCH}"));
+    set_up_micro_group(&mut group);
+    for n in [8usize, 16, 32, 64] {
+        group.throughput(Throughput::Elements(n as u64));
+        group.bench_with_input(BenchmarkId::new("add_mul_limb", n), &n, |bench, &n| {
+            let s = random_limbs(n);
+            let mut x = random_limbs(n);
+            let d = random_div();
+            bench.iter(|| {
+                black_box(add_mul_limb(
+                    black_box(x.as_mut_slice()),
+                    black_box(s.as_slice()),
+                    black_box(d),
+                ))
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("mul_buf", n), &n, |bench, &n| {
+            let a = random_limbs(n);
+            let b = random_limbs(n);
+            let mut out = vec![0u64; 2 * n - 1];
+            bench.iter(|| {
+                black_box(mul_buf(
+                    black_box(a.as_slice()),
+                    black_box(b.as_slice()),
+                    black_box(out.as_mut_slice()),
+                ))
+            });
+        });
+    }
     group.finish();
 }
 
@@ -831,7 +1147,13 @@ criterion_group!(
     division_flow::bench_division_flow,
     bench_zimmermann_sqrt,
     bench_sqrt_only,
-    bench_mul_band_ratios
+    bench_mul_band_ratios,
+    bench_mod_dyn_scratch,
+    bench_mod_net_plog2_octave,
+    bench_mod_net_logits,
+    bench_mod_in_section,
+    bench_mod_ntt_fft_knobs,
+    bench_mod_rows_dispatch
 );
 
 criterion_main!(benches);
