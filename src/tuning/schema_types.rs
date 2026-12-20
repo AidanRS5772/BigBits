@@ -39,6 +39,32 @@ pub const fn net_len(inputs: u16, hidden: u16, outputs: u16) -> usize {
     i * h + h + h * o + o
 }
 
+impl Ty {
+    /// Network widths `(inputs, hidden, outputs)` as `usize`, or `None` for non-network knobs.
+    pub const fn net_dims(&self) -> Option<(usize, usize, usize)> {
+        match *self {
+            Ty::Net {
+                inputs,
+                hidden,
+                outputs,
+            } => Some((inputs as usize, hidden as usize, outputs as usize)),
+            _ => None,
+        }
+    }
+
+    /// Weight count (`net_len`) for a `Ty::Net` knob, or `None` for non-network knobs.
+    pub const fn net_len(&self) -> Option<usize> {
+        match *self {
+            Ty::Net {
+                inputs,
+                hidden,
+                outputs,
+            } => Some(net_len(inputs, hidden, outputs)),
+            _ => None,
+        }
+    }
+}
+
 /// A knob's declared default. `Follows` takes another knob's resolved value plus a constant,
 /// after layering, unless a layer sets this knob itself.
 #[derive(Clone, Copy, Debug, PartialEq)]

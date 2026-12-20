@@ -1,12 +1,19 @@
 // Writes $OUT_DIR/tuning.rs from the schema and the resolved values (docs/tuning_system.md,
 // "Accessors and their two backings"). Build script only. For each knob, in schema order:
 // - `resolved::<section>::<KNOB>`: its resolved value as a `pub const`, in every build;
+// - `dims::<section>::<NET>_{IN,HIDDEN,OUT,LEN}`: typed `usize` widths for every network knob,
+//   un-gated so `#![no_std]` static dispatchers read them directly without `schema`;
 // - `k::<section>::<knob>()`: a `const fn` returning that value in a normal build; with the `tune`
 //   feature, a relaxed load of its live cell (scalars), or of its table's atomic pointer (tables:
 //   `set` swaps in a leaked copy, so the accessor still returns `&'static [u32]`);
-// - its entries in `PATHS`, `RESOLVED_BITS` (a table's or a network's hash), `TABLE_OF`,
-//   `TABLE_INIT`, `NET_OF`, `NET_INIT` (a network's weights are a table's twin: a slice, swapped
-//   whole), the tune build's cells, and `all_accessor_bits()`.
+// - `TABLE_INIT` (un-gated for `#![no_std]` availability; in `not(feature = "tune")` builds,
+//   2-input table accessors return a per-table promoted `const Table2` from `resolved::` so
+//   calling a static table like `mul.kara` does not pull `TABLE_INIT` and dynamic-only tables
+//   such as `div_small` or `series.small` into linked `no_std` binaries);
+// - reflection tables gated behind `#[cfg(feature = "std")]`: `NKNOBS`, `PATHS`, `RESOLVED_BITS`,
+//   `TABLE_OF`, `NNETS`, `NET_OF`, `NET_INIT` (network accessors read `resolved::` directly when
+//   `not(feature = "tune")`, so `no_std` never needs `NET_INIT`), and `all_accessor_bits()`, plus
+//   the `#[cfg(feature = "tune")]` live cells.
 // F64 values are written as their bits, so a resolved value is reproduced exactly.
 
 use super::hash::{net_bits, table_bits};
@@ -109,10 +116,12 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         w,
         "/// The number of knobs, and the length of every per-knob array below."
     );
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let _ = writeln!(w, "pub const NKNOBS: usize = {n};");
     let _ = writeln!(w, "/// The number of table knobs.");
     let _ = writeln!(w, "pub const NTABLES: usize = {};", tables.len());
     let _ = writeln!(w, "/// Every knob's path, in schema order.");
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let paths: Vec<String> = knobs.iter().map(|f| format!("{:?}", f.path)).collect();
     let _ = writeln!(
         w,
@@ -123,6 +132,7 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         w,
         "/// Every knob's resolved value as bits (`Value::bits`; a table's `hash::table_bits`)."
     );
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let bits: Vec<String> = r
         .values
         .iter()
@@ -141,6 +151,7 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         w,
         "/// Each knob's index among the tables, or usize::MAX for a scalar."
     );
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let tof: Vec<String> = table_of
         .iter()
         .map(|&t| {
@@ -173,11 +184,13 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         inits.join(", ")
     );
     let _ = writeln!(w, "/// The number of network knobs.");
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let _ = writeln!(w, "pub const NNETS: usize = {};", nets.len());
     let _ = writeln!(
         w,
         "/// Each knob's index among the networks, or usize::MAX."
     );
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let nof: Vec<String> = net_of
         .iter()
         .map(|&t| {
@@ -194,6 +207,7 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         nof.join(", ")
     );
     let _ = writeln!(w, "/// Each network knob's resolved weights.");
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let ninits: Vec<String> = nets
         .iter()
         .map(|&i| {
@@ -249,6 +263,54 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         "pub(crate) static TABLE_CELLS: [::core::sync::atomic::AtomicPtr<crate::tuning::table::Table2>; NTABLES] = [{}];",
         tcells.join(", ")
     );
+
+    // dims::<section>::<NET>_{IN,HIDDEN,OUT,LEN}
+    let _ = writeln!(
+        w,
+        "\n/// Network widths (`IN`, `HIDDEN`, `OUT`, `LEN`) derived from `SCHEMA`."
+    );
+    let _ = writeln!(w, "pub mod dims {{");
+    for s in schema {
+        let sec_nets: Vec<_> = knobs
+            .iter()
+            .filter(|f| f.section.name == s.name && matches!(f.knob.ty, Ty::Net { .. }))
+            .collect();
+        if sec_nets.is_empty() {
+            continue;
+        }
+        let _ = writeln!(w, "    pub mod {} {{", s.name);
+        for f in sec_nets {
+            let (inputs, hidden, outputs) = f.knob.ty.net_dims().expect("filtered to Ty::Net");
+            let len = f.knob.ty.net_len().expect("filtered to Ty::Net");
+            let upper = f.knob.name.to_uppercase();
+            let _ = writeln!(
+                w,
+                "        {}",
+                doc_attr(&format!("Input width of `{}`.", f.path))
+            );
+            let _ = writeln!(w, "        pub const {upper}_IN: usize = {inputs};");
+            let _ = writeln!(
+                w,
+                "        {}",
+                doc_attr(&format!("Hidden width of `{}`.", f.path))
+            );
+            let _ = writeln!(w, "        pub const {upper}_HIDDEN: usize = {hidden};");
+            let _ = writeln!(
+                w,
+                "        {}",
+                doc_attr(&format!("Output width of `{}`.", f.path))
+            );
+            let _ = writeln!(w, "        pub const {upper}_OUT: usize = {outputs};");
+            let _ = writeln!(
+                w,
+                "        {}",
+                doc_attr(&format!("Weight count (`net_len`) of `{}`.", f.path))
+            );
+            let _ = writeln!(w, "        pub const {upper}_LEN: usize = {len};");
+        }
+        let _ = writeln!(w, "    }}");
+    }
+    let _ = writeln!(w, "}}");
 
     // resolved::<section>::<KNOB>
     let _ = writeln!(
@@ -323,7 +385,23 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
             let _ = writeln!(w, "        #[inline(always)]");
             let _ = writeln!(w, "        pub const fn {}() -> {ty} {{", k.name);
             if matches!(k.ty, Ty::Table { inputs: 2, .. }) {
-                let _ = writeln!(w, "            &crate::tuning::TABLE_INIT[{}]", table_of[i]);
+                let upper = k.name.to_uppercase();
+                let _ = writeln!(
+                    w,
+                    "            const TABLE: crate::tuning::table::Table2 = crate::tuning::table::Table2 {{"
+                );
+                let _ = writeln!(
+                    w,
+                    "                t: crate::tuning::resolved::{}::{upper},",
+                    s.name
+                );
+                let _ = writeln!(
+                    w,
+                    "                rows: crate::tuning::resolved::{}::{upper}_ROWS,",
+                    s.name
+                );
+                let _ = writeln!(w, "            }};");
+                let _ = writeln!(w, "            &TABLE");
             } else {
                 let _ = writeln!(
                     w,
@@ -352,6 +430,7 @@ pub fn generate(schema: &'static [Section], r: &Resolved) -> String {
         w,
         "\n/// Every accessor's current value as bits, in schema order."
     );
+    let _ = writeln!(w, "#[cfg(feature = \"std\")]");
     let _ = writeln!(w, "pub fn all_accessor_bits() -> [u64; NKNOBS] {{");
     let calls: Vec<String> = knobs
         .iter()
