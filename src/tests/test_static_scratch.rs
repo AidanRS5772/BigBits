@@ -2261,6 +2261,254 @@ mod sound_scratch_and_net {
         let _ = s.get_splits_init([usize::MAX, 1]);
     }
 
+    #[test]
+    fn test_net_all_12_networks_parity_and_decisions() {
+        use crate::tuning::{dims, resolved};
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        fn scalar_logits<const I: usize, const H: usize, const O: usize>(
+            w: &[f32],
+            x: &[f32; I],
+        ) -> [f32; O] {
+            let (w1, rest) = w.split_at(I * H);
+            let (b1, rest) = rest.split_at(H);
+            let (w2, b2) = rest.split_at(H * O);
+            let mut hid = [0.0f32; H];
+            for h in 0..H {
+                let mut acc = b1[h];
+                for i in 0..I {
+                    acc += w1[i * H + h] * x[i];
+                }
+                hid[h] = acc.max(0.0);
+            }
+            let mut out = [0.0f32; O];
+            for o in 0..O {
+                let mut acc = b2[o];
+                for h in 0..H {
+                    acc += w2[h * O + o] * hid[h];
+                }
+                out[o] = acc;
+            }
+            out
+        }
+
+        fn argmax_k<const O: usize>(z: &[f32; O], k: usize) -> usize {
+            let mut best = 0;
+            for j in 1..k {
+                if (z[best].is_nan() && !z[j].is_nan()) || z[j] > z[best] {
+                    best = j;
+                }
+            }
+            best
+        }
+
+        #[cfg(miri)]
+        const SAMPLES: usize = 4;
+        #[cfg(not(miri))]
+        const SAMPLES: usize = 256;
+
+        fn check_net<const I: usize, const H: usize, const O: usize, const K: usize>(
+            name: &str,
+            w: &[f32],
+            seed: u64,
+        ) {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for s in 0..SAMPLES {
+                let x: [f32; I] = core::array::from_fn(|j| match (s + j) % 4 {
+                    0 => net::plog2(rng.gen_range(1u64..(1u64 << 22))),
+                    1 => net::octave(rng.gen_range(1u64..(1u64 << 22))),
+                    2 => rng.gen_range(0.0f32..1.0f32),
+                    _ => {
+                        if rng.gen::<bool>() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                });
+                let want = scalar_logits::<I, H, O>(w, &x);
+                let got = net::logits::<I, H, O>(w, &x);
+                for o in 0..O {
+                    let tol = 1e-4 * (1.0 + want[o].abs());
+                    assert!(
+                        (got[o] - want[o]).abs() <= tol,
+                        "{name} sample {s} logit[{o}]: got {} want {} (tol {tol})",
+                        got[o],
+                        want[o]
+                    );
+                }
+                let want_pick = argmax_k(&want, K);
+                let got_pick = net::pick::<I, H, O, K>(w, &x, [true; K]);
+                assert_eq!(
+                    got_pick, want_pick,
+                    "{name} sample {s}: decision mismatch got {got_pick} want {want_pick}, got={got:?} want={want:?}"
+                );
+            }
+        }
+
+        check_net::<
+            { dims::mul_pick::NET_IN },
+            { dims::mul_pick::NET_HIDDEN },
+            { dims::mul_pick::NET_OUT },
+            5,
+        >("mul_pick", resolved::mul_pick::NET, 1);
+        check_net::<
+            { dims::mul_static_pick::NET_IN },
+            { dims::mul_static_pick::NET_HIDDEN },
+            { dims::mul_static_pick::NET_OUT },
+            5,
+        >("mul_static_pick", resolved::mul_static_pick::NET, 2);
+        check_net::<
+            { dims::mid_pick::NET_IN },
+            { dims::mid_pick::NET_HIDDEN },
+            { dims::mid_pick::NET_OUT },
+            3,
+        >("mid_pick", resolved::mid_pick::NET, 3);
+        check_net::<
+            { dims::mid_static_pick::NET_IN },
+            { dims::mid_static_pick::NET_HIDDEN },
+            { dims::mid_static_pick::NET_OUT },
+            3,
+        >("mid_static_pick", resolved::mid_static_pick::NET, 4);
+        check_net::<
+            { dims::bnm1_pick::NET_IN },
+            { dims::bnm1_pick::NET_HIDDEN },
+            { dims::bnm1_pick::NET_OUT },
+            3,
+        >("bnm1_pick", resolved::bnm1_pick::NET, 5);
+        check_net::<
+            { dims::series::PICK_NET_IN },
+            { dims::series::PICK_NET_HIDDEN },
+            { dims::series::PICK_NET_OUT },
+            3,
+        >("series.pick_net", resolved::series::PICK_NET, 6);
+        check_net::<
+            { dims::batch_pick::NET_IN },
+            { dims::batch_pick::NET_HIDDEN },
+            { dims::batch_pick::NET_OUT },
+            4,
+        >("batch_pick", resolved::batch_pick::NET, 7);
+        check_net::<
+            { dims::batch_static_pick::NET_IN },
+            { dims::batch_static_pick::NET_HIDDEN },
+            { dims::batch_static_pick::NET_OUT },
+            3,
+        >("batch_static_pick", resolved::batch_static_pick::NET, 8);
+        check_net::<
+            { dims::bz_top_pick::NET_IN },
+            { dims::bz_top_pick::NET_HIDDEN },
+            { dims::bz_top_pick::NET_OUT },
+            2,
+        >("bz_top_pick", resolved::bz_top_pick::NET, 9);
+        check_net::<
+            { dims::div_pick::NET_IN },
+            { dims::div_pick::NET_HIDDEN },
+            { dims::div_pick::NET_OUT },
+            3,
+        >("div_pick", resolved::div_pick::NET, 10);
+        check_net::<
+            { dims::rect_len::NET_IN },
+            { dims::rect_len::NET_HIDDEN },
+            { dims::rect_len::NET_OUT },
+            20,
+        >("rect_len", resolved::rect_len::NET, 11);
+        check_net::<
+            { dims::ln_pick::NET_IN },
+            { dims::ln_pick::NET_HIDDEN },
+            { dims::ln_pick::NET_OUT },
+            2,
+        >("ln_pick", resolved::ln_pick::NET, 12);
+    }
+
+    #[test]
+    fn test_net_edge_shapes_and_nan_relu() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        fn check_shape<const I: usize, const H: usize, const O: usize>(seed: u64) {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let w: Vec<f32> = (0..net::len(I, H, O))
+                .map(|_| rng.gen_range(-1.5f32..1.5f32))
+                .collect();
+            let x: [f32; I] = core::array::from_fn(|_| rng.gen_range(-4.0f32..4.0f32));
+            let (w1, rest) = w.split_at(I * H);
+            let (b1, rest) = rest.split_at(H);
+            let (w2, b2) = rest.split_at(H * O);
+            let mut hid = [0.0f32; H];
+            for h in 0..H {
+                let mut acc = b1[h];
+                for i in 0..I {
+                    acc += w1[i * H + h] * x[i];
+                }
+                hid[h] = acc.max(0.0);
+            }
+            let mut want = [0.0f32; O];
+            for o in 0..O {
+                let mut acc = b2[o];
+                for h in 0..H {
+                    acc += w2[h * O + o] * hid[h];
+                }
+                want[o] = acc;
+            }
+            let got = net::logits::<I, H, O>(&w, &x);
+            for o in 0..O {
+                let tol = 1e-4 * (1.0 + want[o].abs());
+                assert!(
+                    (got[o] - want[o]).abs() <= tol,
+                    "shape {I}-{H}-{O} logit[{o}]: got {} want {}",
+                    got[o],
+                    want[o]
+                );
+            }
+        }
+
+        check_shape::<5, 4, 4>(101);
+        check_shape::<7, 8, 8>(102); // odd I in O == 8 path
+        check_shape::<6, 8, 8>(103); // even I in O == 8 path
+        check_shape::<5, 16, 12>(104); // 12 <= O <= 32, O % 8 == 4
+        check_shape::<4, 24, 20>(105); // H = 24, O = 20
+        check_shape::<3, 12, 8>(106); // H % 8 != 0, O == 8
+        check_shape::<3, 40, 40>(107); // H > 32, O > 32 fallback
+        check_shape::<2, 40, 8>(108); // H > 32 (multiple of 8), O == 8
+        check_shape::<2, 16, 68>(109); // O > 64 (multiple of 4)
+        check_shape::<0, 4, 4>(110); // I == 0 edge case
+        check_shape::<0, 8, 8>(111);
+        check_shape::<0, 32, 4>(112);
+        check_shape::<0, 32, 20>(113);
+
+        // NaN hidden pre-activation must become 0.0 under ReLU (`v.max(0.0)`), not propagate NaN.
+        fn check_nan_relu<const H: usize, const O: usize>() {
+            let mut w = vec![0.0f32; net::len(2, H, O)];
+            // Set b1[0] = NaN, b1[1] = 2.0; w2[0][*] = 1.0, w2[1][0] = 3.0; b2[0] = 0.5.
+            let b1_off = 2 * H;
+            let w2_off = b1_off + H;
+            let b2_off = w2_off + H * O;
+            w[b1_off] = f32::NAN;
+            w[b1_off + 1] = 2.0;
+            for o in 0..O {
+                w[w2_off + o] = 1.0;
+            }
+            w[w2_off + O] = 3.0;
+            w[b2_off] = 0.5;
+            let z = net::logits::<2, H, O>(&w, &[0.0, 0.0]);
+            assert!(
+                !z[0].is_nan(),
+                "NaN hidden unit leaked through ReLU for H={H}, O={O}: {z:?}"
+            );
+            assert!((z[0] - 6.5).abs() <= 1e-5, "H={H}, O={O}: got {}", z[0]);
+            for o in 1..O {
+                assert_eq!(z[o], 0.0, "H={H}, O={O} logit[{o}]");
+            }
+        }
+        check_nan_relu::<4, 4>();
+        check_nan_relu::<8, 8>();
+        check_nan_relu::<24, 4>();
+        check_nan_relu::<32, 8>();
+        check_nan_relu::<32, 20>();
+        check_nan_relu::<40, 40>();
+    }
+
     #[cfg(all(target_arch = "x86_64", miri))]
     #[test]
     fn test_x86_features_disabled_under_miri() {

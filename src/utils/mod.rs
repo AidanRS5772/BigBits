@@ -1424,9 +1424,12 @@ pub mod net {
         i * h + h + h * o + o
     }
 
-    // Dense layer `b + x * w` (O a multiple of 4): 4-wide SIMD with 4 accumulators on AArch64/x86-64.
+    // Dense layer `b + x * w` (O a multiple of 4), with optional fused ReLU (`RELU`).
+    // - `8 <= O <= 32`: `i`-outer / `c`-inner with `O/4` accumulators (2x `i`-unrolled for `O == 8`)
+    //   so every weight row is read contiguously and `x[i]` is loaded once.
+    // - `O == 4` or `O > 32`: `c`-outer / 4-accumulator `i`-inner to hide FMA latency without spills.
     #[inline(always)]
-    fn layer<const I: usize, const O: usize>(
+    fn layer<const I: usize, const O: usize, const RELU: bool>(
         w: &[[f32; O]; I],
         b: &[f32; O],
         x: &[f32; I],
@@ -1435,40 +1438,101 @@ pub mod net {
         {
             const { assert!(O % 4 == 0) };
             macro_rules! simd_layer {
-                ($load:ident, $zero:expr, |$acc:ident, $wv:ident, $xv:ident| $fma:expr, $add:ident, $store:ident) => {{
+                (
+                    $load:ident,
+                    $zero:expr,
+                    |$xraw:ident| $prep:expr,
+                    |$acc:ident, $wv:ident, $xv:ident| $fma:expr,
+                    $add:ident,
+                    |$rv:ident, $rz:ident| $relu:expr,
+                    $store:ident
+                ) => {{
                     let mut out = [0f32; O];
-                    let mut c = 0;
-                    while c < O {
-                        // SAFETY: c + 4 <= O (every row of w, b, and out); x86-64 mandates SSE2.
+                    if O == 8 {
+                        // SAFETY: O == 8 >= 8 (every row of w, b, and out has 8 f32s); x86-64 mandates SSE2.
                         unsafe {
-                            let mut a = [$load(b.as_ptr().add(c)), $zero, $zero, $zero];
-                            macro_rules! mac {
-                                ($lane:expr, $idx:expr) => {{
-                                    let ($acc, $wv, $xv) =
-                                        (a[$lane], $load(w[$idx].as_ptr().add(c)), x[$idx]);
-                                    a[$lane] = $fma;
-                                }};
-                            }
+                            let mut a0 = $load(b.as_ptr());
+                            let mut a1 = $load(b.as_ptr().add(4));
+                            let mut b0 = $zero;
+                            let mut b1 = $zero;
                             let mut i = 0;
-                            while i + 4 <= I {
-                                mac!(0, i);
-                                mac!(1, i + 1);
-                                mac!(2, i + 2);
-                                mac!(3, i + 3);
-                                i += 4;
+                            while i + 2 <= I {
+                                let $xraw = x[i];
+                                let xv0 = $prep;
+                                let p0 = w[i].as_ptr();
+                                let ($acc, $wv, $xv) = (a0, $load(p0), xv0);
+                                a0 = $fma;
+                                let ($acc, $wv, $xv) = (a1, $load(p0.add(4)), xv0);
+                                a1 = $fma;
+                                let $xraw = x[i + 1];
+                                let xv1 = $prep;
+                                let p1 = w[i + 1].as_ptr();
+                                let ($acc, $wv, $xv) = (b0, $load(p1), xv1);
+                                b0 = $fma;
+                                let ($acc, $wv, $xv) = (b1, $load(p1.add(4)), xv1);
+                                b1 = $fma;
+                                i += 2;
                             }
-                            let mut k = 0;
-                            while i < I {
-                                mac!(k, i);
-                                i += 1;
-                                k += 1;
+                            if i < I {
+                                let $xraw = x[i];
+                                let xv0 = $prep;
+                                let p0 = w[i].as_ptr();
+                                let ($acc, $wv, $xv) = (a0, $load(p0), xv0);
+                                a0 = $fma;
+                                let ($acc, $wv, $xv) = (a1, $load(p0.add(4)), xv0);
+                                a1 = $fma;
                             }
-                            $store(
-                                out.as_mut_ptr().add(c),
-                                $add($add(a[0], a[1]), $add(a[2], a[3])),
-                            );
+                            let mut r0 = $add(a0, b0);
+                            let mut r1 = $add(a1, b1);
+                            if RELU {
+                                let $rz = $zero;
+                                let $rv = r0;
+                                r0 = $relu;
+                                let $rv = r1;
+                                r1 = $relu;
+                            }
+                            $store(out.as_mut_ptr(), r0);
+                            $store(out.as_mut_ptr().add(4), r1);
                         }
-                        c += 4;
+                    } else {
+                        let mut c = 0;
+                        while c < O {
+                            // SAFETY: c + 4 <= O (every row of w, b, and out); x86-64 mandates SSE2.
+                            unsafe {
+                                let mut a = [$load(b.as_ptr().add(c)), $zero, $zero, $zero];
+                                macro_rules! mac {
+                                    ($lane:expr, $idx:expr) => {{
+                                        let $xraw = x[$idx];
+                                        let xv0 = $prep;
+                                        let ($acc, $wv, $xv) =
+                                            (a[$lane], $load(w[$idx].as_ptr().add(c)), xv0);
+                                        a[$lane] = $fma;
+                                    }};
+                                }
+                                let mut i = 0;
+                                while i + 4 <= I {
+                                    mac!(0, i);
+                                    mac!(1, i + 1);
+                                    mac!(2, i + 2);
+                                    mac!(3, i + 3);
+                                    i += 4;
+                                }
+                                let mut k = 0;
+                                while i < I {
+                                    mac!(k, i);
+                                    i += 1;
+                                    k += 1;
+                                }
+                                let mut v = $add($add(a[0], a[1]), $add(a[2], a[3]));
+                                if RELU {
+                                    let $rv = v;
+                                    let $rz = $zero;
+                                    v = $relu;
+                                }
+                                $store(out.as_mut_ptr().add(c), v);
+                            }
+                            c += 4;
+                        }
                     }
                     out
                 }};
@@ -1476,27 +1540,31 @@ pub mod net {
             #[cfg(target_arch = "aarch64")]
             {
                 use core::arch::aarch64::{
-                    vaddq_f32, vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vst1q_f32,
+                    vaddq_f32, vdupq_n_f32, vfmaq_n_f32, vld1q_f32, vmaxnmq_f32, vst1q_f32,
                 };
                 simd_layer!(
                     vld1q_f32,
                     vdupq_n_f32(0.0),
+                    |xr| xr,
                     |acc, wv, xv| vfmaq_n_f32(acc, wv, xv),
                     vaddq_f32,
+                    |rv, rz| vmaxnmq_f32(rv, rz),
                     vst1q_f32
                 )
             }
             #[cfg(target_arch = "x86_64")]
             {
                 use core::arch::x86_64::{
-                    _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
+                    _mm_add_ps, _mm_loadu_ps, _mm_max_ps, _mm_mul_ps, _mm_set1_ps, _mm_setzero_ps,
                     _mm_storeu_ps,
                 };
                 simd_layer!(
                     _mm_loadu_ps,
                     _mm_setzero_ps(),
-                    |acc, wv, xv| _mm_add_ps(acc, _mm_mul_ps(wv, _mm_set1_ps(xv))),
+                    |xr| _mm_set1_ps(xr),
+                    |acc, wv, xv| _mm_add_ps(acc, _mm_mul_ps(wv, xv)),
                     _mm_add_ps,
+                    |rv, rz| _mm_max_ps(rv, rz),
                     _mm_storeu_ps
                 )
             }
@@ -1505,12 +1573,736 @@ pub mod net {
         {
             let mut out = *b;
             for i in 0..I {
+                let xi = x[i];
                 for o in 0..O {
-                    out[o] += w[i][o] * x[i];
+                    out[o] += w[i][o] * xi;
+                }
+            }
+            if RELU {
+                for v in &mut out {
+                    *v = v.max(0.0);
                 }
             }
             out
         }
+    }
+
+    // AArch64 fused two-layer MLP for `H <= 32 && H % 4 == 0 && O % 4 == 0` (all 12 networks):
+    // keeps `hidden` in `H/4` (<= 8) named NEON registers across ReLU (2x `i`-unrolled for
+    // `H == 24` and `H == 32` to saturate M1's FMA pipeline without stack spills) and drives
+    // Layer 2 directly via `vfmaq_laneq_f32`.
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    #[inline(always)]
+    fn logits_aarch64<const I: usize, const H: usize, const O: usize>(
+        w1: &[[f32; H]; I],
+        b1: &[f32; H],
+        w2: &[[f32; O]; H],
+        b2: &[f32; O],
+        x: &[f32; I],
+    ) -> [f32; O] {
+        use core::arch::aarch64::{
+            vaddq_f32, vdupq_n_f32, vfmaq_laneq_f32, vfmaq_n_f32, vgetq_lane_f32, vld1q_f32,
+            vmaxnmq_f32, vmulq_n_f32, vst1q_f32,
+        };
+        debug_assert!(H >= 4 && H <= 32 && H % 4 == 0 && O >= 4 && O % 4 == 0);
+        let h_chunks = H / 4;
+        let mut out = [0f32; O];
+        // SAFETY: `H <= 32 && H % 4 == 0 && O % 4 == 0`; every row pointer load/store stays
+        // within its array bounds. Layer 2 is driven directly from named NEON locals (never an
+        // indexed stack array) so LLVM keeps all `H/4` hidden vectors in registers for every `I`.
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            macro_rules! run_layer2 {
+                ($($idx:literal => $hv:expr),+ $(,)?) => {{
+                    if O == 4 {
+                        let mut a0 = vld1q_f32(b2.as_ptr());
+                        let mut a1 = zero;
+                        let mut a2 = zero;
+                        let mut a3 = zero;
+                        $(
+                            let h4 = $hv;
+                            let base = $idx * 4;
+                            a0 = vfmaq_laneq_f32::<0>(a0, vld1q_f32(w2[base].as_ptr()), h4);
+                            a1 = vfmaq_laneq_f32::<1>(a1, vld1q_f32(w2[base + 1].as_ptr()), h4);
+                            a2 = vfmaq_laneq_f32::<2>(a2, vld1q_f32(w2[base + 2].as_ptr()), h4);
+                            a3 = vfmaq_laneq_f32::<3>(a3, vld1q_f32(w2[base + 3].as_ptr()), h4);
+                        )+
+                        let r = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+                        out[0] = vgetq_lane_f32::<0>(r);
+                        out[1] = vgetq_lane_f32::<1>(r);
+                        out[2] = vgetq_lane_f32::<2>(r);
+                        out[3] = vgetq_lane_f32::<3>(r);
+                    } else if O == 8 {
+                        let mut a0 = vld1q_f32(b2.as_ptr());
+                        let mut b0 = vld1q_f32(b2.as_ptr().add(4));
+                        let mut a1 = zero;
+                        let mut b1v = zero;
+                        let mut a2 = zero;
+                        let mut b2v = zero;
+                        let mut a3 = zero;
+                        let mut b3 = zero;
+                        $(
+                            let h4 = $hv;
+                            let base = $idx * 4;
+                            let p0 = w2[base].as_ptr();
+                            a0 = vfmaq_laneq_f32::<0>(a0, vld1q_f32(p0), h4);
+                            b0 = vfmaq_laneq_f32::<0>(b0, vld1q_f32(p0.add(4)), h4);
+                            let p1 = w2[base + 1].as_ptr();
+                            a1 = vfmaq_laneq_f32::<1>(a1, vld1q_f32(p1), h4);
+                            b1v = vfmaq_laneq_f32::<1>(b1v, vld1q_f32(p1.add(4)), h4);
+                            let p2 = w2[base + 2].as_ptr();
+                            a2 = vfmaq_laneq_f32::<2>(a2, vld1q_f32(p2), h4);
+                            b2v = vfmaq_laneq_f32::<2>(b2v, vld1q_f32(p2.add(4)), h4);
+                            let p3 = w2[base + 3].as_ptr();
+                            a3 = vfmaq_laneq_f32::<3>(a3, vld1q_f32(p3), h4);
+                            b3 = vfmaq_laneq_f32::<3>(b3, vld1q_f32(p3.add(4)), h4);
+                        )+
+                        let r = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+                        out[0] = vgetq_lane_f32::<0>(r);
+                        out[1] = vgetq_lane_f32::<1>(r);
+                        out[2] = vgetq_lane_f32::<2>(r);
+                        out[3] = vgetq_lane_f32::<3>(r);
+                        let r2 = vaddq_f32(vaddq_f32(b0, b1v), vaddq_f32(b2v, b3));
+                        out[4] = vgetq_lane_f32::<0>(r2);
+                        out[5] = vgetq_lane_f32::<1>(r2);
+                        out[6] = vgetq_lane_f32::<2>(r2);
+                        out[7] = vgetq_lane_f32::<3>(r2);
+                    } else {
+                        let mut oc = 0;
+                        while oc < O {
+                            let mut a0 = vld1q_f32(b2.as_ptr().add(oc));
+                            let mut a1 = zero;
+                            let mut a2 = zero;
+                            let mut a3 = zero;
+                            $(
+                                let h4 = $hv;
+                                let base = $idx * 4;
+                                a0 = vfmaq_laneq_f32::<0>(a0, vld1q_f32(w2[base].as_ptr().add(oc)), h4);
+                                a1 = vfmaq_laneq_f32::<1>(a1, vld1q_f32(w2[base + 1].as_ptr().add(oc)), h4);
+                                a2 = vfmaq_laneq_f32::<2>(a2, vld1q_f32(w2[base + 2].as_ptr().add(oc)), h4);
+                                a3 = vfmaq_laneq_f32::<3>(a3, vld1q_f32(w2[base + 3].as_ptr().add(oc)), h4);
+                            )+
+                            vst1q_f32(
+                                out.as_mut_ptr().add(oc),
+                                vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                            );
+                            oc += 4;
+                        }
+                    }
+                }};
+            }
+
+            if H == 4 {
+                let mut a0 = vld1q_f32(b1.as_ptr());
+                let mut a1 = zero;
+                let mut a2 = zero;
+                let mut a3 = zero;
+                let mut i = 0;
+                while i + 4 <= I {
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(w1[i].as_ptr()), x[i]);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(w1[i + 1].as_ptr()), x[i + 1]);
+                    a2 = vfmaq_n_f32(a2, vld1q_f32(w1[i + 2].as_ptr()), x[i + 2]);
+                    a3 = vfmaq_n_f32(a3, vld1q_f32(w1[i + 3].as_ptr()), x[i + 3]);
+                    i += 4;
+                }
+                let mut k = 0;
+                while i < I {
+                    let wv = vld1q_f32(w1[i].as_ptr());
+                    match k {
+                        0 => a0 = vfmaq_n_f32(a0, wv, x[i]),
+                        1 => a1 = vfmaq_n_f32(a1, wv, x[i]),
+                        _ => a2 = vfmaq_n_f32(a2, wv, x[i]),
+                    }
+                    i += 1;
+                    k += 1;
+                }
+                let h0 = vmaxnmq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)), zero);
+                run_layer2!(0 => h0);
+            } else if H == 8 {
+                let mut a0 = vld1q_f32(b1.as_ptr());
+                let mut a1 = vld1q_f32(b1.as_ptr().add(4));
+                let mut b0 = zero;
+                let mut b1v = zero;
+                let mut i = 0;
+                while i + 2 <= I {
+                    let p0 = w1[i].as_ptr();
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(p0), x[i]);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(p0.add(4)), x[i]);
+                    let p1 = w1[i + 1].as_ptr();
+                    b0 = vfmaq_n_f32(b0, vld1q_f32(p1), x[i + 1]);
+                    b1v = vfmaq_n_f32(b1v, vld1q_f32(p1.add(4)), x[i + 1]);
+                    i += 2;
+                }
+                if i < I {
+                    let p0 = w1[i].as_ptr();
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(p0), x[i]);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(p0.add(4)), x[i]);
+                }
+                let h0 = vmaxnmq_f32(vaddq_f32(a0, b0), zero);
+                let h1 = vmaxnmq_f32(vaddq_f32(a1, b1v), zero);
+                run_layer2!(0 => h0, 1 => h1);
+            } else if H == 24 {
+                let bp = b1.as_ptr();
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5) = (
+                    vld1q_f32(bp),
+                    vld1q_f32(bp.add(4)),
+                    vld1q_f32(bp.add(8)),
+                    vld1q_f32(bp.add(12)),
+                    vld1q_f32(bp.add(16)),
+                    vld1q_f32(bp.add(20)),
+                );
+                let (mut b0, mut b1v, mut b2v, mut b3, mut b4, mut b5, mut i) = if I % 2 == 1 {
+                    let (x0, p0) = (x[0], w1[0].as_ptr());
+                    (
+                        vmulq_n_f32(vld1q_f32(p0), x0),
+                        vmulq_n_f32(vld1q_f32(p0.add(4)), x0),
+                        vmulq_n_f32(vld1q_f32(p0.add(8)), x0),
+                        vmulq_n_f32(vld1q_f32(p0.add(12)), x0),
+                        vmulq_n_f32(vld1q_f32(p0.add(16)), x0),
+                        vmulq_n_f32(vld1q_f32(p0.add(20)), x0),
+                        1usize,
+                    )
+                } else {
+                    (zero, zero, zero, zero, zero, zero, 0usize)
+                };
+                while i + 2 <= I {
+                    let (x0, p0) = (x[i], w1[i].as_ptr());
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(p0), x0);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(p0.add(4)), x0);
+                    a2 = vfmaq_n_f32(a2, vld1q_f32(p0.add(8)), x0);
+                    a3 = vfmaq_n_f32(a3, vld1q_f32(p0.add(12)), x0);
+                    a4 = vfmaq_n_f32(a4, vld1q_f32(p0.add(16)), x0);
+                    a5 = vfmaq_n_f32(a5, vld1q_f32(p0.add(20)), x0);
+                    let (x1, p1) = (x[i + 1], w1[i + 1].as_ptr());
+                    b0 = vfmaq_n_f32(b0, vld1q_f32(p1), x1);
+                    b1v = vfmaq_n_f32(b1v, vld1q_f32(p1.add(4)), x1);
+                    b2v = vfmaq_n_f32(b2v, vld1q_f32(p1.add(8)), x1);
+                    b3 = vfmaq_n_f32(b3, vld1q_f32(p1.add(12)), x1);
+                    b4 = vfmaq_n_f32(b4, vld1q_f32(p1.add(16)), x1);
+                    b5 = vfmaq_n_f32(b5, vld1q_f32(p1.add(20)), x1);
+                    i += 2;
+                }
+                let h0 = vmaxnmq_f32(vaddq_f32(a0, b0), zero);
+                let h1 = vmaxnmq_f32(vaddq_f32(a1, b1v), zero);
+                let h2 = vmaxnmq_f32(vaddq_f32(a2, b2v), zero);
+                let h3 = vmaxnmq_f32(vaddq_f32(a3, b3), zero);
+                let h4 = vmaxnmq_f32(vaddq_f32(a4, b4), zero);
+                let h5 = vmaxnmq_f32(vaddq_f32(a5, b5), zero);
+                run_layer2!(0 => h0, 1 => h1, 2 => h2, 3 => h3, 4 => h4, 5 => h5);
+            } else if H == 32 {
+                let bp = b1.as_ptr();
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (
+                    vld1q_f32(bp),
+                    vld1q_f32(bp.add(4)),
+                    vld1q_f32(bp.add(8)),
+                    vld1q_f32(bp.add(12)),
+                    vld1q_f32(bp.add(16)),
+                    vld1q_f32(bp.add(20)),
+                    vld1q_f32(bp.add(24)),
+                    vld1q_f32(bp.add(28)),
+                );
+                let (mut b0, mut b1v, mut b2v, mut b3, mut b4, mut b5, mut b6, mut b7, mut i) =
+                    if I % 2 == 1 {
+                        let (x0, p0) = (x[0], w1[0].as_ptr());
+                        (
+                            vmulq_n_f32(vld1q_f32(p0), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(4)), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(8)), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(12)), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(16)), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(20)), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(24)), x0),
+                            vmulq_n_f32(vld1q_f32(p0.add(28)), x0),
+                            1usize,
+                        )
+                    } else {
+                        (zero, zero, zero, zero, zero, zero, zero, zero, 0usize)
+                    };
+                while i + 2 <= I {
+                    let (x0, p0) = (x[i], w1[i].as_ptr());
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(p0), x0);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(p0.add(4)), x0);
+                    a2 = vfmaq_n_f32(a2, vld1q_f32(p0.add(8)), x0);
+                    a3 = vfmaq_n_f32(a3, vld1q_f32(p0.add(12)), x0);
+                    a4 = vfmaq_n_f32(a4, vld1q_f32(p0.add(16)), x0);
+                    a5 = vfmaq_n_f32(a5, vld1q_f32(p0.add(20)), x0);
+                    a6 = vfmaq_n_f32(a6, vld1q_f32(p0.add(24)), x0);
+                    a7 = vfmaq_n_f32(a7, vld1q_f32(p0.add(28)), x0);
+                    let (x1, p1) = (x[i + 1], w1[i + 1].as_ptr());
+                    b0 = vfmaq_n_f32(b0, vld1q_f32(p1), x1);
+                    b1v = vfmaq_n_f32(b1v, vld1q_f32(p1.add(4)), x1);
+                    b2v = vfmaq_n_f32(b2v, vld1q_f32(p1.add(8)), x1);
+                    b3 = vfmaq_n_f32(b3, vld1q_f32(p1.add(12)), x1);
+                    b4 = vfmaq_n_f32(b4, vld1q_f32(p1.add(16)), x1);
+                    b5 = vfmaq_n_f32(b5, vld1q_f32(p1.add(20)), x1);
+                    b6 = vfmaq_n_f32(b6, vld1q_f32(p1.add(24)), x1);
+                    b7 = vfmaq_n_f32(b7, vld1q_f32(p1.add(28)), x1);
+                    i += 2;
+                }
+                let h0 = vmaxnmq_f32(vaddq_f32(a0, b0), zero);
+                let h1 = vmaxnmq_f32(vaddq_f32(a1, b1v), zero);
+                let h2 = vmaxnmq_f32(vaddq_f32(a2, b2v), zero);
+                let h3 = vmaxnmq_f32(vaddq_f32(a3, b3), zero);
+                let h4 = vmaxnmq_f32(vaddq_f32(a4, b4), zero);
+                let h5 = vmaxnmq_f32(vaddq_f32(a5, b5), zero);
+                let h6 = vmaxnmq_f32(vaddq_f32(a6, b6), zero);
+                let h7 = vmaxnmq_f32(vaddq_f32(a7, b7), zero);
+                run_layer2!(0 => h0, 1 => h1, 2 => h2, 3 => h3, 4 => h4, 5 => h5, 6 => h6, 7 => h7);
+            } else {
+                let mut hid = [zero; 8];
+                let mut c = 0;
+                while c < h_chunks {
+                    hid[c] = vld1q_f32(b1.as_ptr().add(c * 4));
+                    c += 1;
+                }
+                let mut i = 0;
+                while i < I {
+                    let xv = x[i];
+                    let row = w1[i].as_ptr();
+                    let mut c = 0;
+                    while c < h_chunks {
+                        hid[c] = vfmaq_n_f32(hid[c], vld1q_f32(row.add(c * 4)), xv);
+                        c += 1;
+                    }
+                    i += 1;
+                }
+                let mut c = 0;
+                while c < h_chunks {
+                    hid[c] = vmaxnmq_f32(hid[c], zero);
+                    c += 1;
+                }
+                let mut oc = 0;
+                while oc < O {
+                    let mut a0 = vld1q_f32(b2.as_ptr().add(oc));
+                    let mut a1 = zero;
+                    let mut a2 = zero;
+                    let mut a3 = zero;
+                    let mut c = 0;
+                    while c < h_chunks {
+                        let h4 = hid[c];
+                        let base = c * 4;
+                        a0 = vfmaq_laneq_f32::<0>(a0, vld1q_f32(w2[base].as_ptr().add(oc)), h4);
+                        a1 = vfmaq_laneq_f32::<1>(a1, vld1q_f32(w2[base + 1].as_ptr().add(oc)), h4);
+                        a2 = vfmaq_laneq_f32::<2>(a2, vld1q_f32(w2[base + 2].as_ptr().add(oc)), h4);
+                        a3 = vfmaq_laneq_f32::<3>(a3, vld1q_f32(w2[base + 3].as_ptr().add(oc)), h4);
+                        c += 1;
+                    }
+                    vst1q_f32(
+                        out.as_mut_ptr().add(oc),
+                        vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                    );
+                    oc += 4;
+                }
+            }
+        }
+        out
+    }
+
+    // x86-64 AVX2+FMA 8-wide fused two-layer MLP (`H % 8 == 0 && O % 4 == 0`, all 12 networks).
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn logits_avx2_fma<const I: usize, const H: usize, const O: usize>(
+        w1: &[[f32; H]; I],
+        b1: &[f32; H],
+        w2: &[[f32; O]; H],
+        b2: &[f32; O],
+        x: &[f32; I],
+    ) -> [f32; O] {
+        use core::arch::x86_64::{
+            _mm256_add_ps, _mm256_castps128_ps256, _mm256_castps256_ps128, _mm256_extractf128_ps,
+            _mm256_fmadd_ps, _mm256_insertf128_ps, _mm256_loadu_ps, _mm256_max_ps,
+            _mm256_permute_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
+            _mm_loadu_ps, _mm_storeu_ps,
+        };
+        debug_assert!(H >= 8 && H % 8 == 0 && O >= 4 && O % 4 == 0);
+        let mut out = [0f32; O];
+        let zero256 = _mm256_setzero_ps();
+
+        if H <= 32 {
+            let h_chunks = H / 8;
+            let mut hid_reg = [zero256; 4];
+            if H == 8 {
+                let mut a0 = _mm256_loadu_ps(b1.as_ptr());
+                let mut a1 = zero256;
+                let mut a2 = zero256;
+                let mut a3 = zero256;
+                let mut i = 0;
+                while i + 4 <= I {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w1[i].as_ptr()), _mm256_set1_ps(x[i]), a0);
+                    a1 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w1[i + 1].as_ptr()),
+                        _mm256_set1_ps(x[i + 1]),
+                        a1,
+                    );
+                    a2 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w1[i + 2].as_ptr()),
+                        _mm256_set1_ps(x[i + 2]),
+                        a2,
+                    );
+                    a3 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w1[i + 3].as_ptr()),
+                        _mm256_set1_ps(x[i + 3]),
+                        a3,
+                    );
+                    i += 4;
+                }
+                let mut k = 0;
+                while i < I {
+                    let wv = _mm256_loadu_ps(w1[i].as_ptr());
+                    let xv = _mm256_set1_ps(x[i]);
+                    match k {
+                        0 => a0 = _mm256_fmadd_ps(wv, xv, a0),
+                        1 => a1 = _mm256_fmadd_ps(wv, xv, a1),
+                        _ => a2 = _mm256_fmadd_ps(wv, xv, a2),
+                    }
+                    i += 1;
+                    k += 1;
+                }
+                hid_reg[0] = _mm256_max_ps(
+                    _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)),
+                    zero256,
+                );
+            } else if H == 16 {
+                let mut a0 = _mm256_loadu_ps(b1.as_ptr());
+                let mut a1 = _mm256_loadu_ps(b1.as_ptr().add(8));
+                let mut b0 = zero256;
+                let mut b1v = zero256;
+                let mut i = 0;
+                while i + 2 <= I {
+                    let xv0 = _mm256_set1_ps(x[i]);
+                    let p0 = w1[i].as_ptr();
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0), xv0, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(8)), xv0, a1);
+                    let xv1 = _mm256_set1_ps(x[i + 1]);
+                    let p1 = w1[i + 1].as_ptr();
+                    b0 = _mm256_fmadd_ps(_mm256_loadu_ps(p1), xv1, b0);
+                    b1v = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(8)), xv1, b1v);
+                    i += 2;
+                }
+                if i < I {
+                    let xv0 = _mm256_set1_ps(x[i]);
+                    let p0 = w1[i].as_ptr();
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0), xv0, a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(8)), xv0, a1);
+                }
+                hid_reg[0] = _mm256_max_ps(_mm256_add_ps(a0, b0), zero256);
+                hid_reg[1] = _mm256_max_ps(_mm256_add_ps(a1, b1v), zero256);
+            } else {
+                let mut c = 0;
+                while c < h_chunks {
+                    hid_reg[c] = _mm256_loadu_ps(b1.as_ptr().add(c * 8));
+                    c += 1;
+                }
+                let mut i = 0;
+                while i < I {
+                    let xv = _mm256_set1_ps(x[i]);
+                    let row = w1[i].as_ptr();
+                    let mut c = 0;
+                    while c < h_chunks {
+                        hid_reg[c] =
+                            _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), xv, hid_reg[c]);
+                        c += 1;
+                    }
+                    i += 1;
+                }
+                let mut c = 0;
+                while c < h_chunks {
+                    hid_reg[c] = _mm256_max_ps(hid_reg[c], zero256);
+                    c += 1;
+                }
+            }
+
+            // O == 4: keep `hid_reg` in YMM registers, packing two 4-wide rows per 256-bit FMA.
+            if O == 4 {
+                let mut y0 = zero256;
+                let mut y1 = zero256;
+                let mut y2 = zero256;
+                let mut y3 = zero256;
+                let mut c = 0;
+                while c < h_chunks {
+                    let hv = hid_reg[c];
+                    let base = c * 8;
+                    let w04 = _mm256_insertf128_ps::<1>(
+                        _mm256_castps128_ps256(_mm_loadu_ps(w2[base].as_ptr())),
+                        _mm_loadu_ps(w2[base + 4].as_ptr()),
+                    );
+                    y0 = _mm256_fmadd_ps(w04, _mm256_permute_ps::<0x00>(hv), y0);
+                    let w15 = _mm256_insertf128_ps::<1>(
+                        _mm256_castps128_ps256(_mm_loadu_ps(w2[base + 1].as_ptr())),
+                        _mm_loadu_ps(w2[base + 5].as_ptr()),
+                    );
+                    y1 = _mm256_fmadd_ps(w15, _mm256_permute_ps::<0x55>(hv), y1);
+                    let w26 = _mm256_insertf128_ps::<1>(
+                        _mm256_castps128_ps256(_mm_loadu_ps(w2[base + 2].as_ptr())),
+                        _mm_loadu_ps(w2[base + 6].as_ptr()),
+                    );
+                    y2 = _mm256_fmadd_ps(w26, _mm256_permute_ps::<0xAA>(hv), y2);
+                    let w37 = _mm256_insertf128_ps::<1>(
+                        _mm256_castps128_ps256(_mm_loadu_ps(w2[base + 3].as_ptr())),
+                        _mm_loadu_ps(w2[base + 7].as_ptr()),
+                    );
+                    y3 = _mm256_fmadd_ps(w37, _mm256_permute_ps::<0xFF>(hv), y3);
+                    c += 1;
+                }
+                let sum = _mm256_add_ps(_mm256_add_ps(y0, y1), _mm256_add_ps(y2, y3));
+                let lo = _mm256_castps256_ps128(sum);
+                let hi = _mm256_extractf128_ps::<1>(sum);
+                _mm_storeu_ps(
+                    out.as_mut_ptr(),
+                    _mm_add_ps(_mm_add_ps(lo, hi), _mm_loadu_ps(b2.as_ptr())),
+                );
+                return out;
+            }
+
+            let mut hid = [0f32; H];
+            let mut c = 0;
+            while c < h_chunks {
+                _mm256_storeu_ps(hid.as_mut_ptr().add(c * 8), hid_reg[c]);
+                c += 1;
+            }
+            return layer2_avx2_fma(w2, b2, &hid);
+        }
+
+        // General H > 32 (H % 8 == 0): 8-wide c-outer with 4 YMM accumulators + ReLU.
+        let mut hid = [0f32; H];
+        let mut c = 0;
+        while c < H {
+            let mut a0 = _mm256_loadu_ps(b1.as_ptr().add(c));
+            let mut a1 = zero256;
+            let mut a2 = zero256;
+            let mut a3 = zero256;
+            let mut i = 0;
+            while i + 4 <= I {
+                a0 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w1[i].as_ptr().add(c)),
+                    _mm256_set1_ps(x[i]),
+                    a0,
+                );
+                a1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w1[i + 1].as_ptr().add(c)),
+                    _mm256_set1_ps(x[i + 1]),
+                    a1,
+                );
+                a2 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w1[i + 2].as_ptr().add(c)),
+                    _mm256_set1_ps(x[i + 2]),
+                    a2,
+                );
+                a3 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w1[i + 3].as_ptr().add(c)),
+                    _mm256_set1_ps(x[i + 3]),
+                    a3,
+                );
+                i += 4;
+            }
+            let mut k = 0;
+            while i < I {
+                let wv = _mm256_loadu_ps(w1[i].as_ptr().add(c));
+                let xv = _mm256_set1_ps(x[i]);
+                match k {
+                    0 => a0 = _mm256_fmadd_ps(wv, xv, a0),
+                    1 => a1 = _mm256_fmadd_ps(wv, xv, a1),
+                    _ => a2 = _mm256_fmadd_ps(wv, xv, a2),
+                }
+                i += 1;
+                k += 1;
+            }
+            let v = _mm256_max_ps(
+                _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)),
+                zero256,
+            );
+            _mm256_storeu_ps(hid.as_mut_ptr().add(c), v);
+            c += 8;
+        }
+        layer2_avx2_fma(w2, b2, &hid)
+    }
+
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn layer2_avx2_fma<const H: usize, const O: usize>(
+        w2: &[[f32; O]; H],
+        b2: &[f32; O],
+        hid: &[f32; H],
+    ) -> [f32; O] {
+        use core::arch::x86_64::{
+            _mm256_add_ps, _mm256_castps256_ps128, _mm256_fmadd_ps, _mm256_loadu_ps,
+            _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps, _mm_fmadd_ps,
+            _mm_loadu_ps, _mm_set1_ps, _mm_setzero_ps, _mm_storeu_ps,
+        };
+        debug_assert!(H >= 8 && H % 8 == 0 && O >= 4 && O % 4 == 0);
+        let mut out = [0f32; O];
+        let zero256 = _mm256_setzero_ps();
+        let zero128 = _mm_setzero_ps();
+
+        if O == 4 {
+            let mut a0 = _mm_loadu_ps(b2.as_ptr());
+            let mut a1 = zero128;
+            let mut a2 = zero128;
+            let mut a3 = zero128;
+            let mut h = 0;
+            while h < H {
+                a0 = _mm_fmadd_ps(_mm_loadu_ps(w2[h].as_ptr()), _mm_set1_ps(hid[h]), a0);
+                a1 = _mm_fmadd_ps(
+                    _mm_loadu_ps(w2[h + 1].as_ptr()),
+                    _mm_set1_ps(hid[h + 1]),
+                    a1,
+                );
+                a2 = _mm_fmadd_ps(
+                    _mm_loadu_ps(w2[h + 2].as_ptr()),
+                    _mm_set1_ps(hid[h + 2]),
+                    a2,
+                );
+                a3 = _mm_fmadd_ps(
+                    _mm_loadu_ps(w2[h + 3].as_ptr()),
+                    _mm_set1_ps(hid[h + 3]),
+                    a3,
+                );
+                h += 4;
+            }
+            _mm_storeu_ps(
+                out.as_mut_ptr(),
+                _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)),
+            );
+        } else if O == 8 {
+            let mut y0 = _mm256_loadu_ps(b2.as_ptr());
+            let mut y1 = zero256;
+            let mut y2 = zero256;
+            let mut y3 = zero256;
+            let mut h = 0;
+            while h < H {
+                y0 = _mm256_fmadd_ps(_mm256_loadu_ps(w2[h].as_ptr()), _mm256_set1_ps(hid[h]), y0);
+                y1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w2[h + 1].as_ptr()),
+                    _mm256_set1_ps(hid[h + 1]),
+                    y1,
+                );
+                y2 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w2[h + 2].as_ptr()),
+                    _mm256_set1_ps(hid[h + 2]),
+                    y2,
+                );
+                y3 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(w2[h + 3].as_ptr()),
+                    _mm256_set1_ps(hid[h + 3]),
+                    y3,
+                );
+                h += 4;
+            }
+            _mm256_storeu_ps(
+                out.as_mut_ptr(),
+                _mm256_add_ps(_mm256_add_ps(y0, y1), _mm256_add_ps(y2, y3)),
+            );
+        } else if O <= 64 {
+            let y_chunks = O / 8;
+            let has_tail4 = (O % 8) != 0;
+            let mut yacc = [zero256; 8];
+            let mut c = 0;
+            while c < y_chunks {
+                yacc[c] = _mm256_loadu_ps(b2.as_ptr().add(c * 8));
+                c += 1;
+            }
+            let mut tacc = if has_tail4 {
+                _mm_loadu_ps(b2.as_ptr().add(y_chunks * 8))
+            } else {
+                zero128
+            };
+            let mut h = 0;
+            while h < H {
+                let hv256 = _mm256_set1_ps(hid[h]);
+                let row = w2[h].as_ptr();
+                let mut c = 0;
+                while c < y_chunks {
+                    yacc[c] = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(c * 8)), hv256, yacc[c]);
+                    c += 1;
+                }
+                if has_tail4 {
+                    tacc = _mm_fmadd_ps(
+                        _mm_loadu_ps(row.add(y_chunks * 8)),
+                        _mm256_castps256_ps128(hv256),
+                        tacc,
+                    );
+                }
+                h += 1;
+            }
+            let mut c = 0;
+            while c < y_chunks {
+                _mm256_storeu_ps(out.as_mut_ptr().add(c * 8), yacc[c]);
+                c += 1;
+            }
+            if has_tail4 {
+                _mm_storeu_ps(out.as_mut_ptr().add(y_chunks * 8), tacc);
+            }
+        } else {
+            let mut c = 0;
+            while c + 8 <= O {
+                let mut y0 = _mm256_loadu_ps(b2.as_ptr().add(c));
+                let mut y1 = zero256;
+                let mut y2 = zero256;
+                let mut y3 = zero256;
+                let mut h = 0;
+                while h < H {
+                    y0 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w2[h].as_ptr().add(c)),
+                        _mm256_set1_ps(hid[h]),
+                        y0,
+                    );
+                    y1 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w2[h + 1].as_ptr().add(c)),
+                        _mm256_set1_ps(hid[h + 1]),
+                        y1,
+                    );
+                    y2 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w2[h + 2].as_ptr().add(c)),
+                        _mm256_set1_ps(hid[h + 2]),
+                        y2,
+                    );
+                    y3 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(w2[h + 3].as_ptr().add(c)),
+                        _mm256_set1_ps(hid[h + 3]),
+                        y3,
+                    );
+                    h += 4;
+                }
+                _mm256_storeu_ps(
+                    out.as_mut_ptr().add(c),
+                    _mm256_add_ps(_mm256_add_ps(y0, y1), _mm256_add_ps(y2, y3)),
+                );
+                c += 8;
+            }
+            if c < O {
+                let mut a0 = _mm_loadu_ps(b2.as_ptr().add(c));
+                let mut a1 = zero128;
+                let mut a2 = zero128;
+                let mut a3 = zero128;
+                let mut h = 0;
+                while h < H {
+                    a0 = _mm_fmadd_ps(_mm_loadu_ps(w2[h].as_ptr().add(c)), _mm_set1_ps(hid[h]), a0);
+                    a1 = _mm_fmadd_ps(
+                        _mm_loadu_ps(w2[h + 1].as_ptr().add(c)),
+                        _mm_set1_ps(hid[h + 1]),
+                        a1,
+                    );
+                    a2 = _mm_fmadd_ps(
+                        _mm_loadu_ps(w2[h + 2].as_ptr().add(c)),
+                        _mm_set1_ps(hid[h + 2]),
+                        a2,
+                    );
+                    a3 = _mm_fmadd_ps(
+                        _mm_loadu_ps(w2[h + 3].as_ptr().add(c)),
+                        _mm_set1_ps(hid[h + 3]),
+                        a3,
+                    );
+                    h += 4;
+                }
+                _mm_storeu_ps(
+                    out.as_mut_ptr().add(c),
+                    _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3)),
+                );
+            }
+        }
+        out
     }
 
     /// Evaluates `w` (`len(I, H, O)` flat weights) on `x` and returns the `O` output logits.
@@ -1530,11 +2322,18 @@ pub mod net {
                 &*(p.add(I * H + H + H * O) as *const [f32; O]),
             )
         };
-        let mut hidden = layer(w1, b1, x);
-        for v in &mut hidden {
-            *v = v.max(0.0);
+        #[cfg(all(not(miri), target_arch = "aarch64"))]
+        if H >= 4 && H <= 32 && H % 4 == 0 && O >= 4 && O % 4 == 0 {
+            return logits_aarch64(w1, b1, w2, b2, x);
         }
-        layer(w2, b2, &hidden)
+        #[cfg(all(not(miri), target_arch = "x86_64"))]
+        if H >= 8 && H % 8 == 0 && O >= 4 && O % 4 == 0 && super::avx2_fma_available() {
+            // SAFETY: `avx2_fma_available()` guarantees AVX2 + FMA support at runtime,
+            // and `H >= 8 && H % 8 == 0 && O >= 4 && O % 4 == 0`.
+            return unsafe { logits_avx2_fma(w1, b1, w2, b2, x) };
+        }
+        let hidden = layer::<I, H, true>(w1, b1, x);
+        layer::<H, O, false>(w2, b2, &hidden)
     }
 
     /// Returns the index `< K` with the largest logit among entries where `can[k]` is true.
