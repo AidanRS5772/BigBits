@@ -2,9 +2,9 @@ use super::{mul_ref, rand_vec};
 use crate::tuning::{k, resolved};
 use crate::utils::sqrt::{
     binom_sqrt, sqrt_approx_dyn, sqrt_approx_dyn_at, sqrt_approx_static, sqrt_dyn, sqrt_dyn_at,
-    sqrt_only_dyn, sqrt_only_dyn_at, sqrt_only_static, sqrt_static, zimmerman_sqrt_approx_dyn,
-    zimmerman_sqrt_approx_static, zimmerman_sqrt_dyn, zimmerman_sqrt_only_dyn,
-    zimmerman_sqrt_only_static, zimmerman_sqrt_static,
+    sqrt_only_dyn, sqrt_only_dyn_at, sqrt_only_dyn_at_top_wrap, sqrt_only_static, sqrt_static,
+    zimmerman_sqrt_approx_dyn, zimmerman_sqrt_approx_static, zimmerman_sqrt_dyn,
+    zimmerman_sqrt_only_dyn, zimmerman_sqrt_only_static, zimmerman_sqrt_static,
 };
 use crate::utils::utils::{add_buf, cmp_buf, dec_buf, eq_buf, inc_buf, sub_buf};
 #[cfg(feature = "tune")]
@@ -837,6 +837,12 @@ fn test_sqrt_wrapped_and_static_small_soundness() {
         sqrt_only_dyn_at(&mut only_dyn_x, &mut only_dyn_s, 1);
         assert_eq!(only_dyn_s, classic_s);
 
+        // Also exercise `DynBackend::top_only_from` (`SqrtOutput::Root` wrapping, OPT-SQRT-02 hook).
+        let mut top_wrap_x = x.clone();
+        let mut top_wrap_s = vec![0u64; one_stage];
+        sqrt_only_dyn_at_top_wrap(&mut top_wrap_x, &mut top_wrap_s, 1, 1);
+        assert_eq!(top_wrap_s, classic_s);
+
         let mut approx_dyn_x = x.clone();
         let mut approx_dyn_s = vec![0u64; one_stage];
         sqrt_approx_dyn_at(&mut approx_dyn_x, &mut approx_dyn_s, 1);
@@ -861,18 +867,26 @@ fn test_sqrt_wrapped_and_static_small_soundness() {
         assert!(approx_s == classic_s || (!wrapped && approx_s == upper));
     }
 
-    // Negative wrapped remainder (`Y^2 - 1`) exercises the `negative` add-back and `dec_buf(s)`.
+    // Negative wrapped remainder (`Y^2 - 1`) exercises the `negative` add-back and `dec_buf(s)`,
+    // while exact (`Y^2`, `R = 0`) and upper-edge (`Y^2 + 2Y`, `R = 2s`) squares confirm
+    // `negative` stays false at both ends of the nonnegative window.
     let mut y = rand_vec(one_stage, 0x5_A100);
     y[one_stage - 1] |= 1 << 63;
-    let x_neg = square_plus(&y, 2 * one_stage, -1);
-    let mut classic_x = x_neg.clone();
-    let mut classic_s = vec![0u64; one_stage];
-    sqrt_dyn_at(&mut classic_x, &mut classic_s, usize::MAX);
-    let mut wrapped_x = x_neg;
-    let mut wrapped_s = vec![0u64; one_stage];
-    sqrt_dyn_at(&mut wrapped_x, &mut wrapped_s, 1);
-    assert_eq!(wrapped_s, classic_s);
-    assert_eq!(wrapped_x, classic_x);
+    for delta in [-1i8, 0, 1] {
+        let x_edge = square_plus(&y, 2 * one_stage, delta);
+        let mut classic_x = x_edge.clone();
+        let mut classic_s = vec![0u64; one_stage];
+        sqrt_dyn_at(&mut classic_x, &mut classic_s, usize::MAX);
+        let mut wrapped_x = x_edge.clone();
+        let mut wrapped_s = vec![0u64; one_stage];
+        sqrt_dyn_at(&mut wrapped_x, &mut wrapped_s, 1);
+        assert_eq!(wrapped_s, classic_s);
+        assert_eq!(wrapped_x, classic_x);
+        let mut top_wrap_x = x_edge;
+        let mut top_wrap_s = vec![0u64; one_stage];
+        sqrt_only_dyn_at_top_wrap(&mut top_wrap_x, &mut top_wrap_s, 1, 1);
+        assert_eq!(top_wrap_s, classic_s);
+    }
 
     // Padded near-square (`Y^2 - B^p`) forces `SqrtOutput::Root` into `with_square_scratch`.
     let p = one_stage - 1;
@@ -893,6 +907,10 @@ fn test_sqrt_wrapped_and_static_small_soundness() {
     let mut only_dyn_s = vec![0u64; one_stage];
     sqrt_only_dyn_at(&mut only_dyn_x, &mut only_dyn_s, 1);
     assert_eq!(only_dyn_s, classic_s);
+    let mut top_wrap_padded_x = padded_less.clone();
+    let mut top_wrap_padded_s = vec![0u64; one_stage];
+    sqrt_only_dyn_at_top_wrap(&mut top_wrap_padded_x, &mut top_wrap_padded_s, 1, 1);
+    assert_eq!(top_wrap_padded_s, classic_s);
     let mut only_static_x = padded_less;
     let mut only_static_s = vec![0u64; one_stage];
     sqrt_only_static::<256>(&mut only_static_x, &mut only_static_s);
@@ -926,6 +944,15 @@ fn test_sqrt_nested_wrapped_stages_soundness() {
         sqrt_only_dyn_at(&mut only_x, &mut only_s, 1);
         assert_eq!(only_s, classic_s);
 
+        // Nested wrapped `SqrtOutput::Root`: both wrapped-top+wrapped-child and
+        // wrapped-top+classic-child combinations.
+        for stage_from in [1usize, usize::MAX] {
+            let mut top_wrap_x = x.clone();
+            let mut top_wrap_s = vec![0u64; two_stages];
+            sqrt_only_dyn_at_top_wrap(&mut top_wrap_x, &mut top_wrap_s, 1, stage_from);
+            assert_eq!(top_wrap_s, classic_s);
+        }
+
         let mut approx_x = x;
         let mut approx_s = vec![0u64; two_stages];
         sqrt_approx_dyn_at(&mut approx_x, &mut approx_s, 1);
@@ -941,11 +968,15 @@ fn test_sqrt_nested_wrapped_stages_soundness() {
     let mut classic_x = x_neg.clone();
     let mut classic_s = vec![0u64; two_stages];
     sqrt_dyn_at(&mut classic_x, &mut classic_s, usize::MAX);
-    let mut wrapped_x = x_neg;
+    let mut wrapped_x = x_neg.clone();
     let mut wrapped_s = vec![0u64; two_stages];
     sqrt_dyn_at(&mut wrapped_x, &mut wrapped_s, 1);
     assert_eq!(wrapped_s, classic_s);
     assert_eq!(wrapped_x, classic_x);
+    let mut top_wrap_neg_x = x_neg;
+    let mut top_wrap_neg_s = vec![0u64; two_stages];
+    sqrt_only_dyn_at_top_wrap(&mut top_wrap_neg_x, &mut top_wrap_neg_s, 1, 1);
+    assert_eq!(top_wrap_neg_s, classic_s);
 }
 
 // ─── carried reciprocals ────────────────────────────────────────────────────

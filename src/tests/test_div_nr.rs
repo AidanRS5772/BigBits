@@ -36,9 +36,16 @@ fn test_nr_reciprocal_static_completes_up_to_capacity() {
                     let what = format!("N={N} R={r} top={top:#x} d_len={d_len}");
                     assert!(
                         nr_rcp_attempt_static::<N>(window, &mut actual),
-                        "{what}: NR declined"
+                        "{what}: static NR declined"
                     );
-                    assert_rcp_precision(&what, &actual, &exact_rcp_reference(&d, r));
+                    let mut dyn_actual = vec![0; r];
+                    assert!(
+                        nr_rcp_attempt_dyn(window, &mut dyn_actual),
+                        "{what}: dyn NR declined"
+                    );
+                    let exact = exact_rcp_reference(&d, r);
+                    assert_rcp_precision(&what, &actual, &exact);
+                    assert_rcp_precision(&what, &dyn_actual, &exact);
                 }
             }
         }
@@ -505,15 +512,15 @@ fn chain_rcp(d: &[u64], t: usize) -> Vec<u64> {
     let mut x = vec![0; t + 1];
     let (mut err, mut cor) = (vec![0; d_work.len() + 1], vec![0; d_work.len() + 1]);
     let mut seed_n = [MaybeUninit::uninit(); 4];
+    let backend = DynBackend::new(None);
     assert!(nr_rcp_chain(
+        &backend,
         &d_work,
         &mut x,
         &mut err,
         &mut cor,
         &mut seed_n,
         &sizes[..steps],
-        &mut |a, b, o| mid_mul_dyn(a, b, o),
-        &mut |a, b, o| hi_mul_dyn(a, b, o),
     ));
     x
 }
@@ -531,15 +538,15 @@ fn resume_rcp(seed: &[u64], d: &[u64], t: usize, x: &mut Vec<u64>) -> bool {
         vec![MaybeUninit::uninit(); d_work.len() + 1],
         vec![MaybeUninit::uninit(); d_work.len() + 1],
     );
+    let backend = DynBackend::new(None);
     nr_rcp_resume(
+        &backend,
         &carry,
         &d_work,
         x,
         &mut err,
         &mut cor,
         &sizes[..steps],
-        &mut |a, b, o| mid_mul_dyn(a, b, o),
-        &mut |a, b, o| hi_mul_dyn(a, b, o),
     )
 }
 

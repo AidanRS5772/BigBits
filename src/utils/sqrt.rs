@@ -1,3 +1,6 @@
+#[cfg(feature = "std")]
+use core::mem::MaybeUninit;
+
 use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::div::{div_carry_dyn, div_dyn, div_rem_carry_dyn, div_rem_dyn, RcpCarry};
@@ -168,23 +171,24 @@ struct SqrtKnobs {
 }
 
 impl SqrtKnobs {
-    #[cfg(feature = "std")]
-    fn dyn_read(output: SqrtOutput) -> Self {
-        let top = match output {
-            SqrtOutput::RootRem | SqrtOutput::Stage => k::sqrt::dyn_rem(),
-            SqrtOutput::Root => k::sqrt::dyn_only(),
-            SqrtOutput::ApproxRoot => k::sqrt::dyn_approx(),
+    fn read<const DYN: bool>(output: SqrtOutput) -> Self {
+        let top = if DYN {
+            match output {
+                SqrtOutput::RootRem | SqrtOutput::Stage => k::sqrt::dyn_rem(),
+                SqrtOutput::Root => k::sqrt::dyn_only(),
+                SqrtOutput::ApproxRoot => k::sqrt::dyn_approx(),
+            }
+        } else {
+            match output {
+                SqrtOutput::RootRem | SqrtOutput::Stage => k::sqrt::static_rem(),
+                SqrtOutput::Root => k::sqrt::static_only(),
+                SqrtOutput::ApproxRoot => k::sqrt::static_approx(),
+            }
         };
-        Self { top, leaf: k::sqrt::leaf() }
-    }
-
-    fn static_read(output: SqrtOutput) -> Self {
-        let top = match output {
-            SqrtOutput::RootRem | SqrtOutput::Stage => k::sqrt::static_rem(),
-            SqrtOutput::Root => k::sqrt::static_only(),
-            SqrtOutput::ApproxRoot => k::sqrt::static_approx(),
-        };
-        Self { top, leaf: k::sqrt::leaf() }
+        Self {
+            top,
+            leaf: k::sqrt::leaf(),
+        }
     }
 }
 
@@ -205,95 +209,137 @@ pub(crate) fn sqrt_alg(root_len: usize, cutoff: usize) -> SqrtAlg {
     }
 }
 
-#[cfg(feature = "std")]
-fn dyn_div(n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool) -> u64 {
-    if remainder {
-        div_rem_dyn(n, d, q)
-    } else {
-        div_dyn(n, d, q)
-    }
-}
+// Pure-`core` allocation, kernel, and wrapped-remainder backend for Zimmermann roots. Static roots
+// implement this with `StaticBackend<N>` without naming `std`, `DynScratch`, or `RcpCarry`.
+trait SqrtBackend: Sized {
+    fn knobs(output: SqrtOutput) -> SqrtKnobs;
 
-fn static_div<const N: usize>(n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool) -> u64 {
-    if remainder {
-        div_rem_static::<N>(n, d, q)
-    } else {
-        div_static::<N>(n, d, q)
-    }
-}
+    #[inline(always)]
+    fn check_capacity(&self, _x_len: usize, _s_len: usize) {}
 
-// How a stage forms its remainder R = X - s^2 where it does not come from the division: a root's
-// kind, so a static root's stages name neither the pooled scratch nor the wrapped square.
-trait Wrap {
-    // Runs `body(x, s, wrapped)` for one stage: when `wrapped` is true, folds X mod B^m - 1 before
-    // `body` overwrites `x` (so `body` skips the division remainder and low square) and finishes R
-    // into `x[..=s.len()]` afterwards, decrementing `s` if R came out negative.
-    fn with_stage(
-        &self,
-        output: SqrtOutput,
-        x: &mut [u64],
-        s: &mut [u64],
-        body: impl FnOnce(&mut [u64], &mut [u64], bool),
-    );
-}
+    fn div(&mut self, n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool) -> u64;
+    fn sqr(&mut self, value: &[u64], out: &mut [u64]) -> u64;
+    fn with_square_scratch(square_len: usize, f: impl FnOnce(&mut [u64]));
 
-// A static root: every stage's remainder is its division's.
-struct NoWrap;
-
-impl Wrap for NoWrap {
+    // Runs `body(self, x, s, wrapped)` for one stage: when `wrapped` is true, folds X mod B^m - 1
+    // before `body` overwrites `x` (so `body` skips the division remainder and low square) and
+    // finishes the wrapped remainder/sign correction afterwards. CPS keeps both `MaybeUninit`
+    // splits of one `DynScratch` live across the child stage (BUG-SQRT-01).
     #[inline(always)]
     fn with_stage(
-        &self,
-        _: SqrtOutput,
+        &mut self,
+        _output: SqrtOutput,
         x: &mut [u64],
         s: &mut [u64],
-        body: impl FnOnce(&mut [u64], &mut [u64], bool),
+        body: impl FnOnce(&mut Self, &mut [u64], &mut [u64], bool),
     ) {
-        body(x, s, false);
+        body(self, x, s, false);
+    }
+
+    // Enters Zimmermann after `sqrt_output` has ruled out `SqrtAlg::Binomial`. `DynBackend`
+    // overrides this to acquire reciprocal-carry scratch only on the Zimmermann path.
+    #[inline(always)]
+    fn run_zimmermann(
+        &mut self,
+        x: &mut [u64],
+        s: &mut [u64],
+        output: SqrtOutput,
+        knobs: SqrtKnobs,
+    ) {
+        zimmermann_sqrt_entry(self, x, s, output, knobs);
     }
 }
 
-// A dynamic root: from `from` root limbs (`sqrt.dyn_wrapped_rem`, read once a call) a stage that
-// keeps its remainder reads it from one square mod B^m - 1. R = X - s^2 lies in
+struct StaticBackend<const N: usize>;
+
+impl<const N: usize> SqrtBackend for StaticBackend<N> {
+    #[inline(always)]
+    fn knobs(output: SqrtOutput) -> SqrtKnobs {
+        SqrtKnobs::read::<false>(output)
+    }
+
+    #[inline(always)]
+    fn check_capacity(&self, x_len: usize, s_len: usize) {
+        debug_assert!(
+            x_len <= N && s_len <= N,
+            "Zimmermann sqrt operands exceed static capacity"
+        );
+    }
+
+    #[inline]
+    fn div(&mut self, n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool) -> u64 {
+        if remainder {
+            div_rem_static::<N>(n, d, q)
+        } else {
+            div_static::<N>(n, d, q)
+        }
+    }
+
+    #[inline]
+    fn sqr(&mut self, value: &[u64], out: &mut [u64]) -> u64 {
+        sqr_static::<N>(value, out)
+    }
+
+    // Isolated into its own cold leaf frame (OPT-SQRT-07) so recursive stages of
+    // `zimmermann_sqrt_entry<StaticBackend<N>>`, which are never padded, never reserve an N-limb
+    // `StaticScratch` on every stack frame.
+    #[inline(never)]
+    fn with_square_scratch(square_len: usize, f: impl FnOnce(&mut [u64])) {
+        let mut scratch = StaticScratch::<N>::new();
+        f(init_zero(scratch.get_uninit(square_len)));
+    }
+}
+
+// A dynamic root: from `stage_from` (`sqrt.dyn_wrapped_rem`) for `RootRem`/`Stage` and
+// `top_only_from` for top-level `Root` (kept separate so Wave 4A OPT-SQRT-02 can tune `Root`
+// independently), a stage reads R = X - s^2 from one square mod B^m - 1. R lies in
 // [-(2s - 1), 2s], narrower than B^m - 1 for m > s_len, so the division can skip its own. X is
 // folded first, as the child overwrites it, and multiplying by B^p rotates it.
 #[cfg(feature = "std")]
-struct DynWrap {
-    from: usize,
+struct DynBackend<'a> {
+    top_only_from: usize,
+    stage_from: usize,
+    carry: Option<RcpCarry<'a>>,
 }
 
 #[cfg(feature = "std")]
-impl Wrap for DynWrap {
-    fn with_stage(
-        &self,
+impl DynBackend<'_> {
+    #[inline(always)]
+    fn new(top_only_from: usize, stage_from: usize) -> Self {
+        Self {
+            top_only_from,
+            stage_from,
+            carry: None,
+        }
+    }
+
+    // Folds X = x * B^(2 * s_len - x.len()) mod B^m - 1 into `x_hat_uninit`.
+    fn fold<'b>(
         output: SqrtOutput,
-        x: &mut [u64],
-        s: &mut [u64],
-        body: impl FnOnce(&mut [u64], &mut [u64], bool),
-    ) {
-        let s_len = s.len();
-        if !matches!(output, SqrtOutput::RootRem | SqrtOutput::Stage) || s_len < self.from {
-            body(x, s, false);
-            return;
-        }
-        let m = bnm1_size(s_len + 1);
-        if m > bigbits_ntt::SpectrumPlan::MAX_LEN64 {
-            body(x, s, false);
-            return;
-        }
-        let mut scratch = DynScratch::acquire_for(2 * m);
-        let [x_hat_uninit, s_sqr_uninit] = scratch.get_splits_uninit([m, m]);
+        x: &[u64],
+        s_len: usize,
+        x_hat_uninit: &'b mut [MaybeUninit<u64>],
+    ) -> &'b mut [u64] {
+        debug_assert!(output != SqrtOutput::ApproxRoot);
         let x_hat = init_zero(x_hat_uninit);
         fold_mod_bnm1(x, x_hat);
         x_hat.rotate_right(2 * s_len - x.len());
+        x_hat
+    }
 
-        body(x, s, true);
-
+    // Finishes R = X - s^2 mod B^m - 1 into `x[..=s.len()]` (or only decrements `s` for
+    // `SqrtOutput::Root`), decrementing `s` if R came out negative.
+    fn finish_wrap(
+        output: SqrtOutput,
+        x_hat: &mut [u64],
+        s_sqr_uninit: &mut [MaybeUninit<u64>],
+        x: &mut [u64],
+        s: &mut [u64],
+    ) {
+        let s_len = s.len();
         let s_sqr = init_zero(s_sqr_uninit);
         sqr_mod_bnm1_dyn(s, s_sqr);
         sub_mod_bnm1(x_hat, s_sqr);
-        let rem = &mut x[..s_len + 1];
-        rem.copy_from_slice(&x_hat[..s_len + 1]);
         // R's window is below B^m / 4, so the top bit gives its sign. R < 0 means s is one too big:
         // R + 2s - 1 = w + 1 - B^m + 2s - 1, which is w + 2s at these limbs.
         let negative = x_hat[x_hat.len() - 1] >> 63 != 0;
@@ -303,22 +349,114 @@ impl Wrap for DynWrap {
                 .all(|&limb| limb == if negative { u64::MAX } else { 0 }),
             "wrapped remainder outside its window"
         );
-        if negative {
-            add_buf(rem, s);
-            add_buf(rem, s);
-            dec_buf(s);
+        if output == SqrtOutput::Root {
+            if negative {
+                dec_buf(s);
+            }
+        } else {
+            let rem = &mut x[..s_len + 1];
+            rem.copy_from_slice(&x_hat[..s_len + 1]);
+            if negative {
+                add_buf(rem, s);
+                add_buf(rem, s);
+                dec_buf(s);
+            }
+            debug_assert!(rem[s_len] <= 1, "wrapped remainder above 2s");
         }
-        debug_assert!(rem[s_len] <= 1, "wrapped remainder above 2s");
+    }
+}
+
+#[cfg(feature = "std")]
+impl SqrtBackend for DynBackend<'_> {
+    #[inline(always)]
+    fn knobs(output: SqrtOutput) -> SqrtKnobs {
+        SqrtKnobs::read::<true>(output)
+    }
+
+    #[inline]
+    fn div(&mut self, n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool) -> u64 {
+        match (self.carry.as_mut(), remainder) {
+            (Some(carry), true) => div_rem_carry_dyn(n, d, q, carry),
+            (Some(carry), false) => div_carry_dyn(n, d, q, carry),
+            (None, true) => div_rem_dyn(n, d, q),
+            (None, false) => div_dyn(n, d, q),
+        }
+    }
+
+    #[inline]
+    fn sqr(&mut self, value: &[u64], out: &mut [u64]) -> u64 {
+        sqr_dyn(value, out)
+    }
+
+    #[inline]
+    fn with_square_scratch(square_len: usize, f: impl FnOnce(&mut [u64])) {
+        let mut guard = DynScratch::acquire_for(square_len);
+        f(init_zero(guard.get_uninit(square_len)));
+    }
+
+    fn with_stage(
+        &mut self,
+        output: SqrtOutput,
+        x: &mut [u64],
+        s: &mut [u64],
+        body: impl FnOnce(&mut Self, &mut [u64], &mut [u64], bool),
+    ) {
+        let s_len = s.len();
+        let cutoff = match output {
+            SqrtOutput::RootRem | SqrtOutput::Stage => self.stage_from,
+            SqrtOutput::Root => self.top_only_from,
+            SqrtOutput::ApproxRoot => usize::MAX,
+        };
+        if s_len < cutoff {
+            body(self, x, s, false);
+            return;
+        }
+        let m = bnm1_size(s_len + 1);
+        if m > bigbits_ntt::SpectrumPlan::MAX_LEN64 {
+            body(self, x, s, false);
+            return;
+        }
+        let mut scratch = DynScratch::acquire_for(2 * m);
+        let [x_hat_uninit, s_sqr_uninit] = scratch.get_splits_uninit([m, m]);
+        let x_hat = Self::fold(output, x, s_len, x_hat_uninit);
+
+        body(self, x, s, true);
+
+        Self::finish_wrap(output, x_hat, s_sqr_uninit, x, s);
+    }
+
+    fn run_zimmermann(
+        &mut self,
+        x: &mut [u64],
+        s: &mut [u64],
+        output: SqrtOutput,
+        knobs: SqrtKnobs,
+    ) {
+        // Stages divide bottom up, each by the whole root of the stage below, so one reciprocal
+        // climbs the recursion. The widest worth keeping is the top stage's child's, about 1/8 of
+        // the root. Acquired here so Binomial calls never touch carry scratch.
+        if self.carry.is_none() && s.len() >= k::sqrt::dyn_rcp_carry() {
+            let carry_len = s.len() / 8 + 8;
+            let mut carry_scratch = DynScratch::acquire_for(carry_len);
+            let mut carried = DynBackend {
+                top_only_from: self.top_only_from,
+                stage_from: self.stage_from,
+                carry: Some(RcpCarry::new(init_zero(
+                    carry_scratch.get_uninit(carry_len),
+                ))),
+            };
+            zimmermann_sqrt_entry(&mut carried, x, s, output, knobs);
+        } else {
+            zimmermann_sqrt_entry(self, x, s, output, knobs);
+        }
     }
 }
 
 // A recursive stage: the exact root and remainder of a full x, which never asks for square scratch.
-fn zimmermann_sqrt_core<W: Wrap>(
-    wrap: &W,
+fn zimmermann_sqrt_core<B: SqrtBackend>(
+    backend: &mut B,
     x: &mut [u64],
     s: &mut [u64],
-    div_alg: &mut dyn FnMut(&mut [u64], &[u64], &mut [u64], bool) -> u64,
-    sqr_alg: &mut dyn FnMut(&[u64], &mut [u64]) -> u64,
     knobs: SqrtKnobs,
 ) {
     debug_assert_eq!(x.len(), 2 * s.len());
@@ -326,30 +464,18 @@ fn zimmermann_sqrt_core<W: Wrap>(
         binom_sqrt_core(x, s);
         return;
     }
-    zimmerman_sqrt_entry(
-        wrap,
-        x,
-        s,
-        SqrtOutput::Stage,
-        div_alg,
-        sqr_alg,
-        &mut |_, _| unreachable!(),
-        knobs,
-    );
+    zimmermann_sqrt_entry(backend, x, s, SqrtOutput::Stage, knobs);
 }
 
-// The sole entry into the recursive stack. One stage: s_hi from the child, then s_lo from dividing by
-// 2 s_hi. Only the outer stage may skip remainder work, accept an approximate root or read a padded
-// x (X = x B^p); it gets its square buffer for a padded x from with_square_scratch, lazily. W is
-// the root's kind: whether a stage may take the wrapped remainder (Wrap).
-fn zimmerman_sqrt_entry<W: Wrap>(
-    wrap: &W,
+// The sole entry into the recursive stack. One stage: s_hi from the child, then s_lo from dividing
+// by 2 s_hi. Only the outer stage may skip remainder work, accept an approximate root or read a
+// padded x (X = x B^p); it gets its square buffer for a padded x from `B::with_square_scratch`,
+// lazily.
+fn zimmermann_sqrt_entry<B: SqrtBackend>(
+    backend: &mut B,
     x: &mut [u64],
     s: &mut [u64],
     output: SqrtOutput,
-    div_alg: &mut dyn FnMut(&mut [u64], &[u64], &mut [u64], bool) -> u64,
-    sqr_alg: &mut dyn FnMut(&[u64], &mut [u64]) -> u64,
-    with_square_scratch: &mut dyn FnMut(usize, &mut dyn FnMut(&mut [u64])),
     knobs: SqrtKnobs,
 ) {
     let (x_len, s_len) = (x.len(), s.len());
@@ -364,9 +490,9 @@ fn zimmerman_sqrt_entry<W: Wrap>(
 
     // Where the stage takes the wrapped remainder, X's residue is folded before the child
     // overwrites X and finished after this stage's division.
-    wrap.with_stage(output, x, s, |x, s, wrapped| {
+    backend.with_stage(output, x, s, |backend, x, s, wrapped| {
         let (s_lo, s_hi) = s.split_at_mut(lo);
-        zimmermann_sqrt_core(wrap, &mut x[x_lo..], s_hi, div_alg, sqr_alg, knobs);
+        zimmermann_sqrt_core(backend, &mut x[x_lo..], s_hi, knobs);
         let (reduced, saturated) = reduce_sqrt_rem(&mut x[x_lo..x_lo + hi + 1], s_hi);
 
         // A padded x materializes its virtual low zeros, which a full x keeps below this window.
@@ -390,7 +516,7 @@ fn zimmerman_sqrt_entry<W: Wrap>(
             s_lo.fill(u64::MAX);
         } else {
             let n_len = buf_len(numerator);
-            let overflow = div_alg(&mut numerator[..n_len], s_hi, s_lo, remainder);
+            let overflow = backend.div(&mut numerator[..n_len], s_hi, s_lo, remainder);
             debug_assert_eq!(overflow, 0, "Zimmermann quotient exceeded low half");
             if shr_buf(s_lo, 1) != 0 && remainder {
                 add_buf(numerator, s_hi);
@@ -405,7 +531,7 @@ fn zimmerman_sqrt_entry<W: Wrap>(
             && (output != SqrtOutput::Root || numerator[lo..].iter().all(|&limb| limb == 0))
         {
             let mut finish = |rem: &mut [u64], s_lo_sqr: &mut [u64]| {
-                let overflow = sqr_alg(&s[..lo], s_lo_sqr);
+                let overflow = backend.sqr(&s[..lo], s_lo_sqr);
                 debug_assert_eq!(overflow, 0, "Zimmermann low square exceeded its buffer");
                 let too_big = if output == SqrtOutput::Root {
                     cmp_buf(rem, s_lo_sqr).is_lt()
@@ -419,7 +545,7 @@ fn zimmerman_sqrt_entry<W: Wrap>(
             if padded {
                 x.copy_within(..x_len - lo, lo);
                 x[..lo].fill(0);
-                with_square_scratch(2 * lo, &mut |s_lo_sqr| finish(x, s_lo_sqr));
+                B::with_square_scratch(2 * lo, |s_lo_sqr| finish(x, s_lo_sqr));
             } else {
                 let (rem, s_lo_sqr) = x[..s_len + 2 * lo + 1].split_at_mut(s_len + 1);
                 finish(rem, s_lo_sqr);
@@ -455,74 +581,42 @@ fn normalized(
     }
 }
 
-#[cfg(feature = "std")]
-fn sqrt_dyn_output(x: &mut [u64], s: &mut [u64], output: SqrtOutput, wrapped_cutoff: usize) {
-    let knobs = SqrtKnobs::dyn_read(output);
+fn sqrt_output<B: SqrtBackend>(backend: &mut B, x: &mut [u64], s: &mut [u64], output: SqrtOutput) {
+    backend.check_capacity(x.len(), s.len());
+    let knobs = B::knobs(output);
     if sqrt_alg(s.len(), knobs.top) == SqrtAlg::Binomial {
         normalized(x, s, output, binom_sqrt_core);
         return;
     }
-    // Stages divide bottom up, each by the whole root of the stage below, so one reciprocal climbs
-    // the recursion. The widest worth keeping is the top stage's child's, about 1/8 of the root.
-    let (mut carry_scratch, mut carry, mut carried);
-    let div: &mut dyn FnMut(&mut [u64], &[u64], &mut [u64], bool) -> u64 =
-        if s.len() < k::sqrt::dyn_rcp_carry() {
-            &mut dyn_div
-        } else {
-            let carry_len = s.len() / 8 + 8;
-            carry_scratch = DynScratch::acquire_for(carry_len);
-            carry = RcpCarry::new(init_zero(carry_scratch.get_uninit(carry_len)));
-            carried = |n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool| {
-                if remainder {
-                    div_rem_carry_dyn(n, d, q, &mut carry)
-                } else {
-                    div_carry_dyn(n, d, q, &mut carry)
-                }
-            };
-            &mut carried
-        };
     normalized(x, s, output, |x, s| {
-        zimmerman_sqrt_entry(
-            &DynWrap { from: wrapped_cutoff },
-            x,
-            s,
-            output,
-            div,
-            &mut sqr_dyn,
-            &mut |square_len, finish| {
-                let mut guard = DynScratch::acquire_for(square_len);
-                finish(init_zero(guard.get_uninit(square_len)));
-            },
-            knobs,
-        );
+        backend.run_zimmermann(x, s, output, knobs);
     });
 }
 
-fn sqrt_static_output<const N: usize>(x: &mut [u64], s: &mut [u64], output: SqrtOutput) {
-    debug_assert!(
-        x.len() <= N && s.len() <= N,
-        "Zimmermann sqrt operands exceed static capacity"
+#[cfg(feature = "std")]
+fn sqrt_dyn_output(
+    x: &mut [u64],
+    s: &mut [u64],
+    output: SqrtOutput,
+    top_only_from: usize,
+    stage_from: usize,
+) {
+    sqrt_output(
+        &mut DynBackend::new(top_only_from, stage_from),
+        x,
+        s,
+        output,
     );
-    let knobs = SqrtKnobs::static_read(output);
-    if sqrt_alg(s.len(), knobs.top) == SqrtAlg::Binomial {
-        normalized(x, s, output, binom_sqrt_core);
-        return;
-    }
-    normalized(x, s, output, |x, s| {
-        zimmerman_sqrt_entry(
-            &NoWrap,
-            x,
-            s,
-            output,
-            &mut static_div::<N>,
-            &mut sqr_static::<N>,
-            &mut |square_len, finish| {
-                let mut scratch = StaticScratch::<N>::new();
-                finish(init_zero(scratch.get_uninit(square_len)));
-            },
-            knobs,
-        );
-    });
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn sqrt_only_dyn_at_top_wrap(
+    x: &mut [u64],
+    s: &mut [u64],
+    top_only_from: usize,
+    stage_from: usize,
+) {
+    sqrt_dyn_output(x, s, SqrtOutput::Root, top_only_from, stage_from);
 }
 
 /// Computes the exact root and remainder of `X = x * B^(2 * s.len() - x.len())`, where `B = 2^64`:
@@ -530,7 +624,7 @@ fn sqrt_static_output<const N: usize>(x: &mut [u64], s: &mut [u64], output: Sqrt
 /// `s.len() < x.len() <= 2 * s.len()`.
 #[cfg(feature = "std")]
 pub fn sqrt_dyn(x: &mut [u64], s: &mut [u64]) {
-    sqrt_dyn_output(x, s, SqrtOutput::RootRem, k::sqrt::dyn_wrapped_rem());
+    sqrt_dyn_at(x, s, k::sqrt::dyn_wrapped_rem());
 }
 
 /// [`sqrt_dyn`] with the wrapped remainder from `wrapped_cutoff` root limbs (`usize::MAX`: none), for
@@ -538,58 +632,58 @@ pub fn sqrt_dyn(x: &mut [u64], s: &mut [u64]) {
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn sqrt_dyn_at(x: &mut [u64], s: &mut [u64], wrapped_cutoff: usize) {
-    sqrt_dyn_output(x, s, SqrtOutput::RootRem, wrapped_cutoff);
+    sqrt_dyn_output(x, s, SqrtOutput::RootRem, usize::MAX, wrapped_cutoff);
 }
 
 /// [`sqrt_dyn`]'s root only, with `x` left unspecified. Also takes `x.len() == s.len() == 1`
 /// (`X = x * B`).
 #[cfg(feature = "std")]
 pub fn sqrt_only_dyn(x: &mut [u64], s: &mut [u64]) {
-    sqrt_dyn_output(x, s, SqrtOutput::Root, k::sqrt::dyn_wrapped_rem());
+    sqrt_only_dyn_at(x, s, k::sqrt::dyn_wrapped_rem());
 }
 
 /// [`sqrt_only_dyn`] with an explicit wrapped-remainder cutoff, as [`sqrt_dyn_at`].
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn sqrt_only_dyn_at(x: &mut [u64], s: &mut [u64], wrapped_cutoff: usize) {
-    sqrt_dyn_output(x, s, SqrtOutput::Root, wrapped_cutoff);
+    sqrt_dyn_output(x, s, SqrtOutput::Root, usize::MAX, wrapped_cutoff);
 }
 
 /// [`sqrt_only_dyn`], except that `s` is `floor(sqrt(X))` or `floor(sqrt(X)) + 1`. A numeric error
 /// bound, not a guarantee of identical high limbs.
 #[cfg(feature = "std")]
 pub fn sqrt_approx_dyn(x: &mut [u64], s: &mut [u64]) {
-    sqrt_dyn_output(x, s, SqrtOutput::ApproxRoot, k::sqrt::dyn_wrapped_rem());
+    sqrt_approx_dyn_at(x, s, k::sqrt::dyn_wrapped_rem());
 }
 
 /// [`sqrt_approx_dyn`] with an explicit wrapped-remainder cutoff, as [`sqrt_dyn_at`].
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn sqrt_approx_dyn_at(x: &mut [u64], s: &mut [u64], wrapped_cutoff: usize) {
-    sqrt_dyn_output(x, s, SqrtOutput::ApproxRoot, wrapped_cutoff);
+    sqrt_dyn_output(x, s, SqrtOutput::ApproxRoot, usize::MAX, wrapped_cutoff);
 }
 
 /// [`sqrt_dyn`] without the heap, for operands of at most `N` limbs.
 pub fn sqrt_static<const N: usize>(x: &mut [u64], s: &mut [u64]) {
-    sqrt_static_output::<N>(x, s, SqrtOutput::RootRem);
+    sqrt_output(&mut StaticBackend::<N>, x, s, SqrtOutput::RootRem);
 }
 
 /// [`sqrt_only_dyn`] without the heap, for operands of at most `N` limbs.
 pub fn sqrt_only_static<const N: usize>(x: &mut [u64], s: &mut [u64]) {
-    sqrt_static_output::<N>(x, s, SqrtOutput::Root);
+    sqrt_output(&mut StaticBackend::<N>, x, s, SqrtOutput::Root);
 }
 
 /// [`sqrt_approx_dyn`] without the heap, for operands of at most `N` limbs.
 pub fn sqrt_approx_static<const N: usize>(x: &mut [u64], s: &mut [u64]) {
-    sqrt_static_output::<N>(x, s, SqrtOutput::ApproxRoot);
+    sqrt_output(&mut StaticBackend::<N>, x, s, SqrtOutput::ApproxRoot);
 }
 
-pub use self::{
-    sqrt_approx_static as zimmerman_sqrt_approx_static,
-    sqrt_only_static as zimmerman_sqrt_only_static, sqrt_static as zimmerman_sqrt_static,
-};
 #[cfg(feature = "std")]
 pub use self::{
     sqrt_approx_dyn as zimmerman_sqrt_approx_dyn, sqrt_dyn as zimmerman_sqrt_dyn,
     sqrt_only_dyn as zimmerman_sqrt_only_dyn,
+};
+pub use self::{
+    sqrt_approx_static as zimmerman_sqrt_approx_static,
+    sqrt_only_static as zimmerman_sqrt_only_static, sqrt_static as zimmerman_sqrt_static,
 };
