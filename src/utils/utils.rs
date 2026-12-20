@@ -812,13 +812,7 @@ impl Rows for Adx {
 // so at every step `T <= B^3 - B - 1` and the final `adox`/`adcx` folds both clear CF and OF.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn adx_set2_row(
-    l: *const u64,
-    out: *mut u64,
-    len: usize,
-    p0: u64,
-    p1: u64,
-) -> u128 {
+unsafe fn adx_set2_row(l: *const u64, out: *mut u64, len: usize, p0: u64, p1: u64) -> u128 {
     #[rustfmt::skip]
     macro_rules! step2 {
         ($off:literal, $a:literal, $b:literal) => {
@@ -894,13 +888,7 @@ unsafe fn adx_set2_row(
 // leave NZCV untouched.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn aarch64_set_row(
-    s: u64,
-    l: *const u64,
-    out: *mut u64,
-    len: usize,
-    c: u64,
-) -> u64 {
+unsafe fn aarch64_set_row(s: u64, l: *const u64, out: *mut u64, len: usize, c: u64) -> u64 {
     let top: u64;
     asm!(
         "cmn xzr, xzr",                         // C = 0
@@ -967,13 +955,7 @@ unsafe fn aarch64_set_row(
 // `c1`: `T <= (B^2 - 1) + (B^4 - 1)(B^2 - 1) = B^6 - 1`).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn aarch64_set2_row(
-    l: *const u64,
-    out: *mut u64,
-    len: usize,
-    p0: u64,
-    p1: u64,
-) -> u128 {
+unsafe fn aarch64_set2_row(l: *const u64, out: *mut u64, len: usize, p0: u64, p1: u64) -> u128 {
     let (c0, c1): (u64, u64);
     asm!(
         "mov {c0}, xzr",
@@ -1696,12 +1678,33 @@ pub fn canon_mod_bnm1(buf: &mut [u64]) {
 pub fn fold_mod_bnm1(x: &[u64], out: &mut [u64]) {
     let m = out.len();
     assert!(m != 0, "mod B^m - 1 needs m >= 1");
-    let first = x.len().min(m);
-    out[..first].copy_from_slice(&x[..first]);
-    out[first..].fill(0);
-    for chunk in x[first..].chunks(m) {
-        if add_buf(out, chunk) {
-            inc_buf(out);
+    if x.len() <= m {
+        out[..x.len()].copy_from_slice(x);
+        out[x.len()..].fill(0);
+        if x.len() == m {
+            canon_mod_bnm1(out);
+        }
+        return;
+    }
+    let c1 = &x[m..x.len().min(2 * m)];
+    let k = c1.len();
+    // SAFETY: out, x, and c1 are non-overlapping and each has at least k limbs.
+    let mut carry = unsafe { add_asm(out.as_mut_ptr(), x.as_ptr(), c1.as_ptr(), k) };
+    if k < m {
+        out[k..m].copy_from_slice(&x[k..m]);
+        if carry {
+            // SAFETY: k < m == out.len(), so out[k..m] has m - k >= 1 limbs.
+            carry = unsafe { carry_asm::<true>(out.as_mut_ptr().add(k), m - k) };
+        }
+    }
+    if carry {
+        inc_buf(out);
+    }
+    if x.len() > 2 * m {
+        for chunk in x[2 * m..].chunks(m) {
+            if add_buf(out, chunk) {
+                inc_buf(out);
+            }
         }
     }
     canon_mod_bnm1(out);

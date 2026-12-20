@@ -183,11 +183,24 @@ fn test_combine_u64_roundtrip() {
 
 #[test]
 fn test_mul_u64_edges_and_random() {
-    let edges = [0u64, 1, 2, (1u64 << 32) - 1, 1u64 << 32, 1u64 << 63, u64::MAX - 1, u64::MAX];
+    let edges = [
+        0u64,
+        1,
+        2,
+        (1u64 << 32) - 1,
+        1u64 << 32,
+        1u64 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
     for &a in &edges {
         for &b in &edges {
             let (hi, lo) = mul_u64(a, b);
-            assert_eq!(combine_u64(lo, hi), a as u128 * b as u128, "a={a:#x} b={b:#x}");
+            assert_eq!(
+                combine_u64(lo, hi),
+                a as u128 * b as u128,
+                "a={a:#x} b={b:#x}"
+            );
         }
     }
     let mut seed = 0x1234_5678_9abc_def0u64;
@@ -200,7 +213,11 @@ fn test_mul_u64_edges_and_random() {
     for _ in 0..256 {
         let (a, b) = (next(), next());
         let (hi, lo) = mul_u64(a, b);
-        assert_eq!(combine_u64(lo, hi), a as u128 * b as u128, "a={a:#x} b={b:#x}");
+        assert_eq!(
+            combine_u64(lo, hi),
+            a as u128 * b as u128,
+            "a={a:#x} b={b:#x}"
+        );
     }
 }
 
@@ -1585,20 +1602,56 @@ fn test_fold_mod_bnm1_matches_division() {
 
 #[test]
 fn test_fold_mod_bnm1_edges() {
-    for m in [1usize, 3, 8] {
+    for m in [1usize, 2, 3, 5, 8] {
         let zero = vec![0; m];
+        let mut one = zero.clone();
+        one[0] = 1;
         // B^m − 1 itself, and two chunks summing to it without a carry, are zero.
         assert_eq!(fold_of(&vec![u64::MAX; m], m), zero);
         let low = rand_vec(m, 0xb_2000 + m as u64);
         let mut x = low.clone();
         x.extend(low.iter().map(|&limb| !limb));
         assert_eq!(fold_of(&x, m), zero, "chunks summing to B^m - 1, m={m}");
+        // Two full all-ones chunks: 2*(B^m - 1) carries out, inc_buf produces B^m - 1 -> 0.
+        assert_eq!(fold_of(&vec![u64::MAX; 2 * m], m), zero, "2m MAX, m={m}");
+        // Three full all-ones chunks and 2m + 1 / 3m + 2 lengths.
+        assert_eq!(fold_of(&vec![u64::MAX; 3 * m], m), zero, "3m MAX, m={m}");
         // (B^m − 1) + B^m carries out of the top, which wraps to 1.
         let mut x = vec![u64::MAX; m];
         x.push(1);
-        let mut one = zero.clone();
-        one[0] = 1;
         assert_eq!(fold_of(&x, m), one, "wrapping carry, m={m}");
+        // Partial second chunk (m < len < 2m) carrying through all-MAX upper tail into wrap-around.
+        if m >= 2 {
+            for k in 1..m {
+                // x[..k] = MAX, x[k..m] = MAX, c1 = [1, 0, ...] -> (B^m - 1) + B^m ≡ 1.
+                let mut x = vec![u64::MAX; m];
+                x.resize(m + k, 0);
+                x[m] = 1;
+                assert_eq!(fold_of(&x, m), one, "partial wrap-1 m={m} k={k}");
+                // x[..k] = [MAX - 1, MAX, ...], x[k..m] = MAX, c1 = [1, 0, ...] -> sum == B^m - 1 -> 0.
+                let mut x = vec![u64::MAX; m];
+                x[0] = u64::MAX - 1;
+                x.resize(m + k, 0);
+                x[m] = 1;
+                assert_eq!(fold_of(&x, m), zero, "partial exact B^m-1 m={m} k={k}");
+                // x[..m+k] all MAX: (B^m - 1) + (B^k - 1)*B^m ≡ B^k - 1.
+                let mut want = vec![0; m];
+                want[..k].fill(u64::MAX);
+                assert_eq!(
+                    fold_of(&vec![u64::MAX; m + k], m),
+                    want,
+                    "partial all-MAX m={m} k={k}"
+                );
+            }
+        }
+        // Multi-chunk > 2m: B^(2m) + B^m + 1 ≡ 3 (for m >= 1).
+        let mut x = vec![0; 2 * m + 1];
+        x[0] = 1;
+        x[m] = 1;
+        x[2 * m] = 1;
+        let mut three = zero.clone();
+        three[0] = 3;
+        assert_eq!(fold_of(&x, m), three, "2m+1 ones, m={m}");
         // Shorter than m: unchanged, zero-padded.
         assert_eq!(fold_of(&[5], m)[0], 5);
         assert_eq!(fold_of(&[], m), zero);
