@@ -4641,105 +4641,170 @@ fn test_mul_stack_pick_networks() {
         ),
         MulDynDispatch::NTT
     );
-    // Bootstrap defaults (independent of any local preset): Kara -> Toom3 -> FFT -> NTT,
-    // and thin lopsided stays Kara.
-    let default_net = |path: &str| match crate::tuning::knob(path).unwrap().default {
-        crate::tuning::schema_types::DefaultValue::Net(w) => w,
-        _ => panic!("{path} is not a net"),
-    };
-    static BOOT_KARA_T: [u32; 6] = [3, 3, 0, 64, 64, 1];
-    static BOOT_KARA_R: [u32; 65] = {
-        let mut r = [u32::MAX; 65];
-        let mut i = 3;
-        while i < 64 {
-            r[i] = 0;
-            i += 1;
-        }
-        r[64] = 1;
-        r
-    };
-    static BOOT_KARA: crate::tuning::table::Table2 = crate::tuning::table::Table2 {
-        t: &BOOT_KARA_T,
-        rows: &BOOT_KARA_R,
-    };
-    static BOOT_SQR_SMALL: [u32; 4] = [1, 0, 65, 3];
-    let boot_dyn = MulPickKnobs {
-        kara: &BOOT_KARA,
-        sqr_small: &BOOT_SQR_SMALL,
-        toom3_leaf: 24,
-        toom3_sqr_leaf: 24,
-        net: default_net("mul_pick.net"),
-        ..kn
-    };
-    assert_eq!(
-        dyn_dispatch_at(80, 80, &boot_dyn),
-        MulDynDispatch::Karatsuba
-    );
-    assert_eq!(dyn_dispatch_at(240, 240, &boot_dyn), MulDynDispatch::Toom3);
-    assert_eq!(dyn_dispatch_at(1000, 1000, &boot_dyn), MulDynDispatch::FFT);
-    assert_eq!(
-        dyn_dispatch_at(past_fft, past_fft, &boot_dyn),
-        MulDynDispatch::NTT
-    );
-    assert_eq!(dyn_dispatch(past_fft, past_fft), MulDynDispatch::NTT);
-    assert_eq!(
-        dyn_dispatch_at(300_000, 64, &boot_dyn),
-        MulDynDispatch::Karatsuba
-    );
-    assert_eq!(dyn_sqr_dispatch_at(20, &boot_dyn), MulDynDispatch::School);
-    assert_eq!(dyn_sqr_dispatch_at(240, &boot_dyn), MulDynDispatch::Toom3);
-    assert_eq!(dyn_sqr_dispatch_at(1000, &boot_dyn), MulDynDispatch::FFT);
-    // GPU boost in bootstrap net selects NTT when gpu_from triggers.
+    // GPU input wiring: gpu_from sets gpu_can (x[6]) and wakes threads; a GPU-preferring net
+    // flips 5000x5000 from FFT to NTT only when gpu_from triggers at matching thread count.
+    let mut gpu_pref = vec![0.0f32; len(mi as usize, mh as usize, mo as usize)];
+    // Hidden unit 0 copies x[6] (gpu_can); output logits: FFT bias +1.0, NTT weight +4.0 on h[0].
+    gpu_pref[6 * mh as usize] = 1.0;
+    let w2 = mi as usize * mh as usize + mh as usize;
+    gpu_pref[w2 + 4] = 4.0;
+    let b2 = w2 + mh as usize * mo as usize;
+    gpu_pref[b2 + 3] = 1.0;
     let gpu_kn = MulPickKnobs {
         gpu_from: Some(4096),
         ntt_threads: 4,
-        ..boot_dyn
+        net: &gpu_pref,
+        ..kn
     };
+    let gx = mul_net_inputs(5000, 5000, false, &gpu_kn, || 4);
+    assert_eq!(gx[6], 1.0);
+    assert_eq!(gx[14], plog2(4));
     assert_eq!(
         dyn_mul_pick_at(5000, 5000, false, &gpu_kn, || 4),
         MulDynDispatch::NTT
     );
-
-    // 2. Static mul_static_pick (pure core): Kara -> Toom3 -> FFT -> NTT.
-    let boot_static = MulStaticPickKnobs {
-        kara: &BOOT_KARA,
-        sqr_small: &BOOT_SQR_SMALL,
-        toom3_leaf: 24,
-        toom3_sqr_leaf: 24,
-        net: default_net("mul_static_pick.net"),
-        ..MulStaticPickKnobs::read()
-    };
     assert_eq!(
-        static_dispatch_at(80, 80, &boot_static),
+        dyn_mul_pick_at(
+            5000,
+            5000,
+            false,
+            &MulPickKnobs {
+                gpu_from: None,
+                ..gpu_kn
+            },
+            || 4
+        ),
+        MulDynDispatch::FFT
+    );
+
+    // Trained CPU default networks (independent of any local preset): sub-quadratic small,
+    // FFT at 1000x1000, NTT past FFT reach, and schoolbook -> FFT for squares.
+    let default_net = |path: &str| match crate::tuning::knob(path).unwrap().default {
+        crate::tuning::schema_types::DefaultValue::Net(w) => w,
+        _ => panic!("{path} is not a net"),
+    };
+    let def_dyn = MulPickKnobs {
+        net: default_net("mul_pick.net"),
+        ..kn
+    };
+    assert!(matches!(
+        dyn_dispatch_at(80, 80, &def_dyn),
+        MulDynDispatch::Karatsuba | MulDynDispatch::Toom3
+    ));
+    assert_eq!(dyn_dispatch_at(1000, 1000, &def_dyn), MulDynDispatch::FFT);
+    assert_eq!(
+        dyn_dispatch_at(past_fft, past_fft, &def_dyn),
+        MulDynDispatch::NTT
+    );
+    assert_eq!(dyn_dispatch(past_fft, past_fft), MulDynDispatch::NTT);
+    assert_eq!(dyn_sqr_dispatch_at(20, &def_dyn), MulDynDispatch::School);
+    assert_eq!(dyn_sqr_dispatch_at(1000, &def_dyn), MulDynDispatch::FFT);
+
+    // 2. Static mul_static_pick (pure core): forced 5-way logits and trained default sanity.
+    let skn = MulStaticPickKnobs::read();
+    let (si, sh, so) = crate::tuning::schema::MUL_STATIC_NET;
+    let st_prefer_kara = bias_net(
+        si as usize,
+        sh as usize,
+        so as usize,
+        &[0.0, 5.0, 1.0, 2.0, 1.5],
+    );
+    let st_prefer_toom = bias_net(
+        si as usize,
+        sh as usize,
+        so as usize,
+        &[0.0, 1.0, 5.0, 2.0, 1.5],
+    );
+    let st_prefer_fft = bias_net(
+        si as usize,
+        sh as usize,
+        so as usize,
+        &[0.0, 1.0, 2.0, 5.0, 3.0],
+    );
+    let st_prefer_ntt = bias_net(
+        si as usize,
+        sh as usize,
+        so as usize,
+        &[0.0, 1.0, 2.0, 3.0, 5.0],
+    );
+    assert_eq!(
+        static_dispatch_at(
+            240,
+            240,
+            &MulStaticPickKnobs {
+                net: &st_prefer_kara,
+                ..skn
+            }
+        ),
         StaticDispatch::Karatsuba
     );
     assert_eq!(
-        static_dispatch_at(240, 240, &boot_static),
+        static_dispatch_at(
+            240,
+            240,
+            &MulStaticPickKnobs {
+                net: &st_prefer_toom,
+                ..skn
+            }
+        ),
         StaticDispatch::Toom3
     );
     assert_eq!(
-        static_dispatch_at(1000, 1000, &boot_static),
+        static_dispatch_at(
+            240,
+            240,
+            &MulStaticPickKnobs {
+                net: &st_prefer_fft,
+                ..skn
+            }
+        ),
         StaticDispatch::FFT
     );
     assert_eq!(
-        static_dispatch_at(past_fft, past_fft, &boot_static),
+        static_dispatch_at(
+            240,
+            240,
+            &MulStaticPickKnobs {
+                net: &st_prefer_ntt,
+                ..skn
+            }
+        ),
+        StaticDispatch::NTT
+    );
+    assert_eq!(
+        static_dispatch_at(
+            past_fft,
+            past_fft,
+            &MulStaticPickKnobs {
+                net: &st_prefer_fft,
+                ..skn
+            }
+        ),
+        StaticDispatch::NTT
+    );
+    let def_static = MulStaticPickKnobs {
+        net: default_net("mul_static_pick.net"),
+        ..skn
+    };
+    assert!(matches!(
+        static_dispatch_at(80, 80, &def_static),
+        StaticDispatch::Karatsuba | StaticDispatch::Toom3
+    ));
+    assert_eq!(
+        static_dispatch_at(1000, 1000, &def_static),
+        StaticDispatch::FFT
+    );
+    assert_eq!(
+        static_dispatch_at(past_fft, past_fft, &def_static),
         StaticDispatch::NTT
     );
     assert_eq!(static_dispatch(past_fft, past_fft), StaticDispatch::NTT);
     assert_eq!(
-        static_dispatch_at(300_000, 64, &boot_static),
-        StaticDispatch::Karatsuba
-    );
-    assert_eq!(
-        static_sqr_dispatch_at(20, &boot_static),
+        static_sqr_dispatch_at(20, &def_static),
         StaticDispatch::School
     );
     assert_eq!(
-        static_sqr_dispatch_at(240, &boot_static),
-        StaticDispatch::Toom3
-    );
-    assert_eq!(
-        static_sqr_dispatch_at(1000, &boot_static),
+        static_sqr_dispatch_at(1000, &def_static),
         StaticDispatch::FFT
     );
 

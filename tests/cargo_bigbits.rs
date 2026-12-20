@@ -266,9 +266,10 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
     let ls_out = String::from_utf8_lossy(&ls.stdout);
     assert!(ls_out.contains("fft.enabled"), "{ls_out}");
 
-    // 3. `cargo bigbits tune fft --level quick --no-gate` BEFORE init: writes bigbits-tuning.toml
-    //    and prints the `cargo bigbits init` hint.
-    let tn = proj.run_driver(&["--offline", "--quiet", "tune", "fft", "--level", "quick", "--no-gate"]);
+    // 3. `cargo bigbits tune exp --level quick --no-gate` BEFORE init: writes bigbits-tuning.toml
+    //    and prints the `cargo bigbits init` hint. (`exp` is a DAG leaf, so overriding it on top
+    //    of an up-to-date bundled preset produces zero upstream-mismatch warnings.)
+    let tn = proj.run_driver(&["--offline", "--quiet", "tune", "exp", "--level", "quick", "--no-gate"]);
     assert!(
         tn.status.success(),
         "tune failed:\nstdout:\n{}\nstderr:\n{}",
@@ -279,7 +280,7 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
     assert!(tuning_file.exists(), "expected bigbits-tuning.toml to be written");
     let tuning_text = fs::read_to_string(&tuning_file).unwrap();
     assert!(tuning_text.contains("features = \"cpu,verify-120\""), "{tuning_text}");
-    assert!(tuning_text.contains("enabled = true"), "{tuning_text}");
+    assert!(tuning_text.contains("[exp]"), "{tuning_text}");
     let tn_err = String::from_utf8_lossy(&tn.stderr);
     assert!(tn_err.contains("cargo bigbits init"), "expected init hint after tune before init:\n{tn_err}");
 
@@ -287,11 +288,11 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
     let init = proj.run_driver(&["--offline", "init"]);
     assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));
 
-    // 5. `cargo bigbits status` after init: sees bigbits-tuning.toml supplying [fft] with 0 warnings.
+    // 5. `cargo bigbits status` after init: sees bigbits-tuning.toml supplying [exp] with 0 warnings.
     let st2 = proj.run_driver(&["--offline", "--quiet", "status"]);
     assert!(st2.status.success(), "status2 failed: {}", String::from_utf8_lossy(&st2.stderr));
     let st2_out = String::from_utf8_lossy(&st2.stdout);
-    assert!(st2_out.contains("[fft]") && st2_out.contains("bigbits-tuning.toml"), "{st2_out}");
+    assert!(st2_out.contains("[exp]") && st2_out.contains("bigbits-tuning.toml"), "{st2_out}");
     assert!(!st2_out.contains("warning:"), "unexpected warning in status:\n{st2_out}");
 
     // 6. Downstream project builds cleanly with the tuned file and zero warnings from big_bits!

@@ -422,9 +422,8 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   Rosetta's AVX2: `docs/fft_precision.md`).
 - **Karatsuba cuts an unbalanced product by its own recursion since 2026-12-04** (the user's
   rewrite of `karatsuba_core`: a split at ⌊l/2⌋, a Karatsuba level from s = half + 2, the long
-  side alone cut under it; `chunking_karatsuba` is gone), **and nothing was retuned or timed
-  for it**: `mul.kara`, both Karatsuba fits, the static ratios against the NTT and every table
-  and network over shapes that reach Karatsuba were measured on the kernel that went. An
+  side alone cut under it; `chunking_karatsuba` is gone). Retuned on AArch64 in the 2026-12-19
+  `presets/aarch64.toml` pass below; x86-64 still runs on defaults until its tune. An
   unbalanced product's scratch is about s·log2(l/s) + 2s (chunking's about 4s).
   **`karatsuba_mul` has no scratch-short fallback since 2026-12-07**, and since 2026-12-08 its
   sizing bounds the need under every valid `mul.kara` (it reads no table: every product of
@@ -434,79 +433,35 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   removed" and "Karatsuba's scratch sized for every table". The square
   (`karatsuba_sqr_core`) takes the product's balanced split since 2026-12-07 ("Karatsuba's
   square in line with the product").
-- **Multiplication-stack integration & NN dispatchers (2026-12-15; tuner fix passes 2026-12-18)**:
+- **Multiplication-stack integration, NN dispatchers, & `presets/aarch64.toml` thorough tune
+  (2026-12-15 to 2026-12-19)**:
   `bigbits-fft` (`043f171`, removing `rustfft`), upgraded `bigbits-ntt` (`e9df366`, with opt-in `gpu`),
   static `no_std` FFT, Toom-3 dispatch, and all 12 NN dispatchers (`mul_pick`, `mul_static_pick`,
   `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`, `bz_top_pick`,
   `div_pick`, `series.pick_net`, `rect_len`, `ln_pick`) are live with `MulEq` and `DivEq` purged
-  (`mul` v23 with `sqr_small`, `mul_floors` v1, `batch` v11, `div` v12, `div_small` v1, `ln` v8;
-  see `docs/tuning_implementation.md` for the 2026-12-18 tuner audit, DAG split, feature updates,
-  and Phase 1 stabilization pass). `presets/aarch64.toml` is untouched and its old
-  `[mul]`/`[batch]`/`[div]`/`[ln]` sections fall through by version bump until retuned.
-- The preset carries the retune of 2026-11-20: `batch` (its pool and static sides too, on its
-  callers' batches as well as its family; the preset's first section of that name),
-  `bin_split`, `series` (replaced 2026-11-30 and 2026-12-02, below), `theta`, `exp` and `ln`, each thorough, written into
-  `presets/aarch64.toml` by hand from the machine's file on the user's word. Two of
-  `bin_split`'s values were put back by hand to the M1's of 2026-11-17
-  (`dyn_hyper_leaf_terms` 32, `dyn_par_work` 524288: its version bump had started its tune from
-  the schema's defaults, which the sweeps kept). There is to be no full retune before the fits
-  are replaced (the user, 2026-11-20; `docs/tuning_implementation.md`, "The retune").
-- **The preset's `[series]` is the thorough tune of 2026-12-02** under rect's block length
-  network (its table and pick network; accepted at 0.48% on the unseen), written on the user's
-  word with `[rect_len]` and division's sections (below). It replaced the tune of 2026-11-30
-  (accepted at 0.37%, A/B'd at 0.986 on the pool and 0.989 on one thread: `docs/nn_dispatch.md`,
-  "The final tune"), which was timed at the equations' lengths. The schema's default
-  `series.pick_net` (`src/tuning/series_pick_net.in`) is still the clean `collect` run's copy of
-  2026-11-30, every input kept.
-- **Six preset sections warn that they were tuned on other upstream values**: `[exp]` and `[ln]`
-  on the older series, and with them `[sqrt]`, `[agm]`, `[bin_split]` and `[series]` on division
-  before its tables were measured against its network (2026-12-02). They stay that way: the
-  user saves the retunes for the end (2026-12-02), and exp and ln get networks of their own once
-  the other stacks are on networks (2026-12-01).
-- **Rect's block length is a network's** (`rect_len.net`, built 2026-12-01 on the user's word
-  after the test): it loses 1.46% on unseen series (0.92% of their time) where the equations'
-  length lost 5.7%, REJECTED by rule 3 on the mean and kept. Its default is a thorough tune
-  replayed on the test's timings (`rect.py council`): nothing was timed for it. Its own thorough
-  runs (2026-12-02, `scripts/net_batch.sh rect ...`) read the same: the tune's copy 1.57% on the
-  unseen, 0.97% by time, REJECTED, no better than the default (1.51%); it loses 1.34% on its own
-  training rows, so the 32 units, not the timing, hold it over 1%. The series retuned under its
-  lengths (accepted at 0.48%), the two A/B'd against `316339c`: the series 0.955 on the pool and
-  0.961 on one thread, `trans` 0.997 (`exp_dyn` 16 1.019). Both are in the preset (the user,
-  2026-12-02: `[rect_len]`, marked REJECTED, and `[series]`); the schema's default stays the
-  replay. The series' equations went with it
-  (`series` version 12), and then, on the user's word, the batch's and `hi_mul_buf`'s (`batch`
-  version 10, `mul` 19; the preset's sections moved by hand, values kept, and every recorded
-  `mul:` and `batch:` hash with them) (`docs/nn_dispatch.md`, "Rect's block length").
-- **The batch's network** (`src/tuning/batch_pick_net.in`, 21 inputs) is the M1's thorough tune
-  of 2026-12-01, kept on the user's word at parity with the equations end to end (against
-  `74a5884`: the batch's items 1.008 on the pool and 1.003 on one thread, the series' 0.999,
-  exp/ln 1.001). Known losses, both its pick in a near tie of the equations' prices: `batch
-  window complex 150 top [150, 150]` 1.09, `batch_mul_dyn merge of four 6000` on the pool 1.05.
-  It picks well only for the form sets it was timed on (the batch section's, and ln's chain
-  with a short multiplier, `CHAIN_SHORT`, which the section's fits take too since 2026-12-01,
-  from its next tune); for others the user accepted the risk. The preset has
-  no `[batch_pick]`: the default is the tune's (`docs/nn_dispatch.md`, "The batch").
-- The schema's defaults for `batch` are still the M1's tunes of 2026-11-17 and 11-18, which
-  x86 runs on. `batch_mul_dyn`
-  spends about 0.13 µs a call under its floor (`batch.terms_to`, 91 limbs) and 0.3-0.5 past
-  it, over 5% of a batch under about 48 limbs (`cargo tune dispatch` does not check it). A
-  sparse batch goes unpriced to `batch.sparse_to` (181 limbs in the preset, 129 by default), and
-  past it the pick still takes a transform at a few (three products in a chain, unequal
-  operands) where term by term is 10-20% faster. `batch_mul_static` and the engines called
-  alone take no window. `batch.static_ntt` (3074) was swept on the static batch while it
-  still wrapped its transforms inside N; it runs them whole since the merge of 2026-11-20 and
-  the cutoff was not swept again, nor since the NTT under it changed (2026-12-03). The section is its sweeps alone since its equations went
-  (2026-12-01): the FFT batch's pool gate, the two floors and the static cutoff. It rests before
-  each sweep after the first until its reference probe reads within 5% of its first (at most
-  300 s at thorough, 60 s otherwise; the user's word of 2026-12-01, for the heat a pooled run
-  leaves on this fanless machine); no thorough tune has run with it yet
-  (`docs/tuning_implementation.md`, "What is left", 16).
-- No fit is marked NOISY now: the two that were, the FFT batch's price past its pool gate (5.6%)
-  and rect's equation (6.3%), went with their equations on 2026-12-01. The user is replacing the
-  fitted equations with small neural networks, stack by stack, and has said to leave fits and
-  wrong picks as they are until then (2026-11-20). The series is the first and is built
-  (2026-11-23): `docs/nn_dispatch.md`, "The build"; the batch (2026-11-30), division and rect's
-  block length (2026-12-01) followed. Multiplication is still on its equations.
+  (`base` v5, `fft` v1, `ntt` v2, `mul` v23 with `sqr_small`, `mul_floors` v1, `batch` v11,
+  `div` v12, `div_small` v1, `ln` v8, `ln_pick` v1).
+  On 2026-12-19 `presets/aarch64.toml` was thoroughly retuned on the M1 with default `cpu,exact`
+  features across all 26 tunable sections (0 dropped, 0 edges, 0 build/status warnings,
+  `cargo tune check 0.8991 [0.8968, 0.9014]` over 300 workloads; 10/12 NNs accepted, `rect_len`
+  and `series.pick_net` marked REJECTED near bar but outperforming prior defaults end-to-end),
+  and all 12 `src/tuning/*_net.in` defaults were refreshed from that tune
+  (`docs/tuning_implementation.md`).
+- **Remaining dispatch & x86 notes**:
+  - `cargo tune dispatch` on `presets/aarch64.toml` passes `sqr_dyn`, `div_rem_dyn`, and
+    `series_eval_dyn`, with two known small-shape gaps: 6 `mul_dyn` indices at `46..60` (under
+    `base.simd_mul_min = BASE_NEVER`, 2-way `mul.kara` opens to `mul_pick.net` at `s = 35..49`)
+    and 2 `div_dyn` indices (`q = 2, 4` at `d = 96`, sitting in `div_small`'s `91 -> 99` octave
+    step just above `div.bz = 91`).
+  - `batch_mul_dyn` still spends ~0.13 µs under its floors (`batch.terms_to`, `batch.sparse_to`)
+    and 0.3–0.5 µs past them (`cargo tune dispatch` does not check it), and `batch_pick.net` is
+    only trained on the callers' form sets.
+  - Non-net scalar/table schema defaults in `src/tuning/schema.rs` (used on untuned x86-64) remain
+    the older M1 defaults while the 12 `*_net.in` defaults carry the 2026-12-19 M1 `cpu,exact`
+    weights; x86-64 still needs its own `presets/x86_64.toml` tune (`docs/tuning_implementation.md`,
+    "The x86 handoff").
+  - No fitted-equation sections remain (`MulEq`, `DivEq`, `series` and `batch` equations are all
+    replaced by measured tables and the 12 NN dispatchers).
 - The batch in its callers (2026-11-19/20: a dynamic merge with P fused, a route with a
   component's products apart, ln's chain pair, the AGM's first step, theta a level a batch,
   rect's powers in rounds), tuned, against master: the gate's series 0.98, `exp_dyn` 0.88 to

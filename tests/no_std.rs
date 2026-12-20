@@ -56,7 +56,7 @@ const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 
 // The digest of every limb the exact entries write: the same in every build, on every target
 // and under every tuning.
-const EXACT: u64 = 0x337f_42bd_02dc_f3f9;
+const EXACT: u64 = 0x9ebb_0ae3_346e_dd0f;
 
 // The digest of the constants' tables (ln 2 and pi to 1024 limbs each).
 const TABLES: u64 = 0xf7ae_7f74_dedd_ef51;
@@ -698,6 +698,8 @@ fn exact_entries_are_exact_and_the_same_in_every_build() {
                 (20, 20),
                 (64, 64),
                 (100, 100),
+                (160, 160),
+                (200, 200),
                 (300, 300),
                 (450, 151),
                 (350, 58),

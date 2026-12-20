@@ -12,16 +12,14 @@ git history at `fee4f90`.
 | 0 | Phase 0: dependencies, the empty `main`, `bz_2_1_cost`'s hidden constants | landed 2026-11-08 |
 | 1 | Phase 1 infrastructure: schema types, the shared resolver, `build.rs` codegen, the `tune` feature, tests, the bias harness | landed 2026-11-08 |
 | 2–7 | Phase 1 migrations: sqrt; series and bin_split; base and mul; div; consts; theta, agm, exp, ln | landed 2026-11-08/09, outputs identical to `faa9971`, bias within noise |
-| P2 | Phase 2: the tuner, fitted-equation dispatch, measured tables, the M1 preset | done on the M1; full thorough retune 2026-11-13 |
+| P2 | Phase 2: the tuner, measured tables, 12 NN dispatchers, `cargo-bigbits`, the M1 preset | done on the M1; full thorough `cpu,exact` retune 2026-12-19 |
 
-The preset, `presets/aarch64.toml` (named `aarch64-macos.toml` until 2026-11-13), is a full
-thorough tune of 2026-11-13: 36 minutes on mains power, all nine sections kept by the gate, 0 fits
-rejected, 0 noisy. Held out: schoolbook 3.9%, `hi_mul_buf` 2.7% (rows) and 3.8% (columns),
-recursive Karatsuba 2.7% and chunking 1.6%, FFT 3.5%, Knuth 2.2%, NR 3.0% and 3.8% with remainder,
-BZ 2.6%, the series' Horner 3.4%, rect 2.7%, binary splitting 3.6%. Tables: `mul.kara` 94 change
-points, `div.dyn_small` 34, `div.dyn_rem_small` 48, `series.small` 232. The sweeps' "samples" line
-read 5.9%, past its 5% warning, as every full thorough tune of this machine has (5.9–6.8%). **Don't
-retune the M1 unprompted.**
+The preset, `presets/aarch64.toml` (named `aarch64-macos.toml` until 2026-11-13), is now the
+2026-12-19 full thorough `cpu,exact` tune on the M1 (2h 03m 27s with `caffeinate`, all 26 tunable
+sections kept by the gate, 0 edges, 0.5% unsettled sweep samples, `cargo tune check` `0.8991
+[0.8968, 0.9014]` over 300 workloads; all 12 `src/tuning/*_net.in` defaults refreshed from it).
+The earlier 2026-11-13 fitted-equation preset (36 min, 9 sections) is recorded in history below.
+**Don't retune the M1 unprompted.**
 
 ## What is left
 
@@ -2790,3 +2788,57 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
     `batch::reference()` / `series_net::reference()` onto `measure::on_one_thread` with a 60 ms
     warmup.
   - **Build tracking (`build.rs`)**: added `src/tuning/ln_pick_net.in` to `cargo:rerun-if-changed`.
+- **`presets/aarch64.toml` thorough `cpu,exact` tune & bootstrap `.in` refresh (2026-12-19)**:
+  - Tuned from a clean slate (`presets/local.toml` removed, `presets/aarch64.toml` truncated so
+    `--write-preset` targeted `presets/aarch64.toml`) with `cargo tune tune --level thorough --write-preset`
+    under default `cpu,exact` features (per user direction: default preset stays `cpu,exact`, users
+    opt into `gpu`/`fft-verify-*` as needed). Wall time: 2h 03m 27s with `caffeinate`.
+  - **Tune diagnostics**: **0 of 26 sections dropped** (`gate: 0 of 26`), **0 edges**, 103 of
+    19,970 sweep samples unsettled (0.5%), 2.5% fit probe rms across 273,360 probes.
+    - 4 of 40 whole-algorithm sweeps read `UNSTABLE` and harmlessly kept defaults/previous:
+      `ntt.trip` (`NEVER` vs `16`), `bin_split.dyn_bbp_leaf_limbs` (`128` vs `96`),
+      `bin_split.dyn_par` (`256` vs `128`), and `ln.dyn_chunk_par_work` (`512` vs `1280`).
+      Both `fft` and `agm` had **0 UNSTABLE**.
+    - **10 of 12 NNs ACCEPTED**: `mul_pick` (`0.76%` unseen / `0.11%` time, `check 0.9729`),
+      `mul_static_pick` (`0.03% / 0.03%`, `check 0.9896`), `mid_pick` (`0.01% / 0.01%`),
+      `mid_static_pick` (`0.00% / 0.00%`), `bnm1_pick` (`0.31% / 0.45%`), `batch_pick`
+      (`0.64% / 0.62%`, `check 0.9690`, hit 1200 s cap at 1.2% untimed split),
+      `batch_static_pick` (`0.11% / 0.08%`), `bz_top_pick` (`0.05% / 0.05%`), `div_pick`
+      (`0.24% / 0.21%`), and `ln_pick` (`0.05% / 0.05%`).
+    - **2 of 12 NNs REJECTED** (written marked, both strictly better than prior defaults end-to-end):
+      `rect_len` (`1.69%` mean / `0.87%` time vs `1.5% / 1%`; council vote `1.46% / 0.76%`; old
+      default `1.83% / 1.03%`; `check rect_len 0.9969 [0.9944, 0.9994]`) and `series.pick_net`
+      (`0.38%` mean / `1.29%` time vs `1% / 1%` due to 3 heavy unseen rows after a 1.61× reference
+      spike; old default `1.56% / 1.25%`; `check series 0.9817 [0.9806, 0.9829]`).
+  - **Key tuned values**: `base` (`check 0.9699`, 0 slower; `simd_mul_min = BASE_NEVER`,
+    `simd_sqr_min = 41`, `simd_mid_min = 23`, `simd_hi_min = 15`), `fft` (`check 0.9957`;
+    `par_fft_grain = 8192`, `par_fft_from = 32768`, `par_pair_from = 3457`, `par_linear_from = 65536`,
+    `par_chunk_from = 36865`), `mul` (`check 0.9897`; `kara` from 35 sq / 42 at 4s / all ≥ 49;
+    `sqr_small = [1, 0, 43, 1, 45, 0, 109, 3]`; `toom3_leaf = 134`, `toom3_sqr_leaf = 62`,
+    `karatsuba_sqr = 112`), `div` (`dyn_rcp_knuth_nr = 22`, `bz = 91`, `bz_top_padded_cost_scale = 1.0`),
+    `bin_split` (`check 0.9558`), `exp` (`check 0.9601`).
+  - **Bootstrap `.in` defaults refreshed**: copied all 12 networks directly from `target/tuning/*_pick_net.txt`
+    into `src/tuning/*_net.in` (replacing the 8 hand-coded 2026-12-15 placeholders and refreshing
+    `div_pick`, `rect_len`, `series_pick`, and `ln_pick`).
+  - **Verification**:
+    - `cargo build` and `cargo tune status --file presets/aarch64.toml`: 0 warnings; all 26 tunable
+      sections loaded from `presets/aarch64.toml` (`features = "cpu,exact"`).
+    - `cargo tune check --file presets/aarch64.toml`: **`0.8991 [0.8968, 0.9014]`** over 300
+      workloads (measured against the refreshed `*_net.in` defaults; every category `< 1.00`:
+      `consts 0.6877`, `series 0.8173`, `trans 0.8623`, `mul 0.8641`, `div 0.9051`, `sqrt 0.9148`,
+      `divgrid 0.9429`, `batch 0.9442`, `ntt 0.9924`, `fft 0.9927`).
+    - `tuning_bias --compare` (normal vs `--features tune`, 4 procs × 7 rounds): **`1.0049×`**
+      geometric mean over 300 items, **0 hash mismatches**.
+    - `cargo tune dispatch`: `sqr_dyn`, `div_rem_dyn`, and `series_eval_dyn` pass; 6 `mul_dyn`
+      indices (`46..60`, max 9.6%) from 2-way `mul.kara` opening at `s = 35..49` under scalar
+      `base.simd_mul_min = BASE_NEVER`, and 2 `div_dyn` indices (`q = 2, 4` at `d = 96`, 20.0%/12.8%)
+      sitting in `div_small`'s `91 -> 99` octave step above `div.bz = 91`.
+    - Test updates & full green run: updated stale placeholder-net assertions in
+      `src/tests/test_mul.rs` (`test_mul_stack_pick_networks`), added `(160, 160)` and `(200, 200)`
+      (updating `EXACT` digest to `0x9ebb_0ae3_346e_dd0f`) in `tests/no_std.rs` so `mul_static`'s
+      real Toom-3 band is covered under both preset and schema defaults, and switched
+      `tests/cargo_bigbits.rs`'s e2e test from upstream `fft` to leaf `exp` so overriding it over
+      an active preset emits zero upstream warnings. Verified `cargo test --lib` (693/693),
+      `cargo test --lib --features tune` (714/714 incl. `random_knobs`), `scripts/no_std.sh`
+      (`no_std` + `std` exact & approx digests identical), `threads`/`one_thread`/`static_no_pool`,
+      `cargo test --test cargo_bigbits` (6/6), and `cargo check --features gpu` (0 warnings).
