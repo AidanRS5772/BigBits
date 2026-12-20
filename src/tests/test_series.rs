@@ -2085,6 +2085,179 @@ fn test_typed_static_capacity() {
     );
 }
 
+// Small, Miri-fast smoke test covering every migrated DynScratch and StaticScratch path in
+// `src/utils/series.rs`: BBP/Engel/Hyper Horner (x = 1 and x != 1), Rect (dyn and static,
+// including power chains), and BinSplit (dyn and static, including `hi_mul_shifted` via
+// normalized high products with leading zeros). Uses explicit algorithm / serial cutoffs on
+// dynamic nodes so rayon's pool (`crossbeam-epoch`) is never spawned under Miri.
+#[test]
+fn test_series_scratch_paths_small_miri() {
+    let serial = SplitCutoffs {
+        leaf_limbs: 0,
+        leaf_terms: 2,
+        par_limbs: u64::MAX,
+        par_work: u64::MAX,
+    };
+    let eval_dyn_binsplit = |p: &[u64], q: &[u64], sh: i64, len: usize| {
+        let mut out = vec![0u64; len];
+        ratio_to_fraction_dyn(p, q, sh, &mut out);
+        out
+    };
+
+    // BBP Horner & BinSplit (dyn + static).
+    let b_tree = bin_split_tree_at::<DynNodeBBP<BbpLin>>(&Shift(4), 1, 9, true, serial);
+    let want_b = (eval_dyn_binsplit(&b_tree.p, &b_tree.q, 4 * 8, 3), false);
+    let mut out = [0u64; 3];
+    let neg = series_eval_at::<DynNodeBBP<BbpLin>>(&Shift(4), 1, 9, 0, &mut out, SeriesAlg::Horner);
+    assert_close(&out, neg, &want_b, "miri bbp horner dyn");
+    check_algs::<StaticNodeBBP<8, BbpLin>>(&Shift(4), (1, 9), 0, &want_b, "miri bbp static");
+
+    // Engel Horner & BinSplit (dyn + static).
+    let e_tree = bin_split_tree_at::<DynNodeEngel<Exp>>(&Shift(3), 1, 9, true, serial);
+    let want_e = (eval_dyn_binsplit(&e_tree.p, &e_tree.q, 3 * 8, 3), false);
+    let neg = series_eval_at::<DynNodeEngel<Exp>>(&Shift(3), 1, 9, 0, &mut out, SeriesAlg::Horner);
+    assert_close(&out, neg, &want_e, "miri engel horner dyn");
+    check_algs::<StaticNodeEngel<8, Exp>>(&Shift(3), (1, 9), 0, &want_e, "miri engel static");
+
+    // Hyper x == 1 Horner & BinSplit (dyn + static).
+    let dctx1 = DynHyperCtx::new_shift(4);
+    let sctx1 = StaticHyperCtx::<8>::new(&[1], 4);
+    let h1_tree = bin_split_tree_at::<DynNodeHyper<Hyp>>(&dctx1, 0, 8, true, serial);
+    let want_h1 = (eval_dyn_binsplit(&h1_tree.p, &h1_tree.q, 4 * 8, 3), false);
+    let neg = series_eval_at::<DynNodeHyper<Hyp>>(&dctx1, 0, 8, 0, &mut out, SeriesAlg::Horner);
+    assert_close(&out, neg, &want_h1, "miri hyper x=1 horner dyn");
+    check_algs::<StaticNodeHyper<8, Hyp>>(&sctx1, (0, 8), 0, &want_h1, "miri hyper x=1 static");
+
+    // Hyper x != 1 (2 limbs) Horner, Rect (dyn + static at m = 1..=3), and BinSplit (dyn + static).
+    let x = [0x9e37_79b9_7f4a_7c15u64, 0x0000_0000_0000_0007u64];
+    let shift = 72u64;
+    let dctx = DynHyperCtx::new(&x, shift);
+    let sctx = StaticHyperCtx::<8>::new(&x, shift);
+    let hx_tree = bin_split_tree_at::<DynNodeHyper<Exp>>(&dctx, 1, 7, true, serial);
+    let want_hx = (
+        eval_dyn_binsplit(&hx_tree.p, &hx_tree.q, (shift * 6) as i64, 3),
+        false,
+    );
+    let neg = series_eval_at::<DynNodeHyper<Exp>>(&dctx, 1, 7, 0, &mut out, SeriesAlg::Horner);
+    assert_close(&out, neg, &want_hx, "miri hyper x!=1 horner dyn");
+    check_algs::<StaticNodeHyper<8, Exp>>(&sctx, (1, 7), 0, &want_hx, "miri hyper x!=1 static");
+    for m in 1..=3 {
+        let neg = rect_dyn_m::<Exp>(&dctx, 1, 7, 0, &mut out, m);
+        assert_close(&out, neg, &want_hx, &format!("miri rect_dyn_m m={m}"));
+        let neg = rect_static_m::<8, Exp>(&sctx, 1, 7, 0, &mut out, m);
+        assert_close(&out, neg, &want_hx, &format!("miri rect_static_m m={m}"));
+    }
+
+    // Force `hi_mul_norm` -> `hi_mul_from` -> `hi_mul_shifted` in 2 terms at N = 2:
+    // q(0) = q(1) = [1, 1] (65 bits, 63 leading zeros), so bits(a)+bits(b)=130 > 128,
+    // e = 1, d = 0, and n - d = 4 > N + 1 = 3.
+    struct HiMulShiftBbp;
+    impl WideBBPSeries for HiMulShiftBbp {
+        no_tail!(0);
+        fn p(_: u128) -> u128 {
+            1
+        }
+        fn q(_: u128) -> u128 {
+            (1u128 << 64) + 1
+        }
+    }
+    let ctx_s = Shift(1);
+    let l = StaticNodeBBP::<2, HiMulShiftBbp>::leaf(&ctx_s, 0, 1, false);
+    let r = StaticNodeBBP::<2, HiMulShiftBbp>::leaf(&ctx_s, 1, 2, true);
+    let merged = StaticNodeBBP::<2, HiMulShiftBbp>::merge(&ctx_s, l, r);
+    let dyn_m = bin_split_tree_at::<DynNodeBBP<HiMulShiftBbp>>(&ctx_s, 0, 2, true, serial);
+    let mut want_m = [0u64; 2];
+    let mut got_m = [0u64; 2];
+    dyn_m.finalize(&ctx_s, 1, &mut want_m);
+    let (mp, mq, msh) = merged.ratio(&ctx_s);
+    ratio_to_fraction_dyn(mp, mq, msh - 64, &mut got_m);
+    assert_close(
+        &got_m,
+        false,
+        &(want_m.to_vec(), false),
+        "miri hi_mul_shifted",
+    );
+
+    // Directly exercise `rect_round` (`DynScratch::acquire_for` + `get_splits_uninit`) under
+    // Miri on small frames covering BOTH `full[k] <= p` (exact into row) and `full[k] > p`
+    // (windowed through scratch) across all three round shapes (O = 2, 3, 4).
+    use crate::utils::mul::hi_mul_dyn;
+    let xn = [0x9e37_79b9_7f4a_7c15u64, 0xfedc_ba98_7654_3211u64];
+    let p = 5usize;
+    let m = 11usize;
+    let mut chain_store = vec![vec![0u64; p]; m];
+    let mut chain_pw: Vec<&mut [u64]> = chain_store.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let mut chain_zs = vec![0u64; m];
+    let mut chain_tmp = vec![0u64; p];
+    rect_powers(
+        &xn,
+        &mut chain_pw,
+        &mut chain_zs,
+        &mut chain_tmp,
+        hi_mul_dyn,
+    );
+
+    let mut round_store = vec![vec![0u64; p]; m];
+    let mut round_pw: Vec<&mut [u64]> = round_store.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let mut round_zs = vec![0u64; m];
+    // Seed x'^1 and x'^2 from chain (x'^1 has 2 nonzero limbs, x'^2 has 4 <= p = 5).
+    round_pw[0].copy_from_slice(&chain_pw[0]);
+    round_pw[1].copy_from_slice(&chain_pw[1]);
+    round_zs[0] = chain_zs[0];
+    round_zs[1] = chain_zs[1];
+    // j = 2, O = 2: makes x'^3 (full = 6 > p) and x'^4 (full = 8 > p), exercising window path.
+    rect_round::<3, 2>(&mut round_pw, &round_zs, 2);
+    for k in 2..4 {
+        round_zs[k] = round_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64;
+    }
+    // j = 4, O = 3: makes x'^5, x'^6, x'^7.
+    rect_round::<4, 3>(&mut round_pw, &round_zs, 4);
+    for k in 4..7 {
+        round_zs[k] = round_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64;
+    }
+    // j = 7, O = 4: makes x'^8..x'^11.
+    rect_round::<5, 4>(&mut round_pw, &round_zs, 7);
+    for k in 0..m {
+        // Guard limbs make round powers agree with chain powers within a few ulps at limb 0.
+        assert_eq!(
+            round_pw[k][1..],
+            chain_pw[k][1..],
+            "miri rect_round power {} top limbs",
+            k + 1
+        );
+    }
+    // Also exercise the `full[k] <= p` exact-in-row branch inside `rect_round`:
+    // xn1 has 1 nonzero limb, p = 5: x'^2 has 2 limbs, so at j = 2, O = 2:
+    // x'^2 * x'^1 has full = 3 <= 5 and x'^2 * x'^2 has full = 4 <= 5 (both exact in row),
+    // then at j = 4, O = 2: x'^4 * x'^1 has full = 5 <= 5 and x'^4 * x'^2 has full = 6 > 5 (mixed!).
+    let xn1 = [0xfedc_ba98_7654_3211u64];
+    let mut c1_store = vec![vec![0u64; p]; 6];
+    let mut c1_pw: Vec<&mut [u64]> = c1_store.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let mut c1_zs = vec![0u64; 6];
+    let mut c1_tmp = vec![0u64; p];
+    rect_powers(&xn1, &mut c1_pw, &mut c1_zs, &mut c1_tmp, hi_mul_dyn);
+    let mut r1_store = vec![vec![0u64; p]; 6];
+    let mut r1_pw: Vec<&mut [u64]> = r1_store.iter_mut().map(|v| v.as_mut_slice()).collect();
+    let mut r1_zs = vec![0u64; 6];
+    r1_pw[0].copy_from_slice(&c1_pw[0]);
+    r1_pw[1].copy_from_slice(&c1_pw[1]);
+    r1_zs[0] = c1_zs[0];
+    r1_zs[1] = c1_zs[1];
+    rect_round::<3, 2>(&mut r1_pw, &r1_zs, 2);
+    for k in 2..4 {
+        r1_zs[k] = r1_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64;
+    }
+    rect_round::<3, 2>(&mut r1_pw, &r1_zs, 4);
+    for k in 0..5 {
+        assert_eq!(r1_pw[k], c1_pw[k], "miri rect_round exact power {}", k + 1);
+    }
+    assert_eq!(
+        r1_pw[5][1..],
+        c1_pw[5][1..],
+        "miri rect_round mixed power 6"
+    );
+}
+
 // The series section's random-knob check (test_tuning.rs): series_eval_range's own pick under the
 // live cost model and Horner cutoffs, and every forced algorithm, against the exact sum, for BBP,
 // Engel and Hyper ranges (x of 1 to 256 bits), dynamic and static.

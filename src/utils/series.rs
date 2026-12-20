@@ -1,25 +1,28 @@
-use core::{fmt, marker::PhantomData};
+use core::{fmt, marker::PhantomData, mem::MaybeUninit};
 
 use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::div::div_dyn;
 #[cfg(feature = "std")]
-use crate::utils::mul::{batch_mul_dyn, hi_mul_dyn, mul_dyn};
+use crate::utils::mul::{
+    batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, mul_dyn, Coef, Form,
+};
 #[cfg(feature = "std")]
 use crate::utils::utils::trim_lz;
 use crate::utils::{
+    assume_init_mut, assume_init_ref,
     div::{div_prim, div_prim2, rcp_static},
-    mul::{
-        batch_floored, batch_out_lens, hi_mul_static, mul_add_prim, mul_prim, mul_prim2,
-        mul_static, mul_work, Coef, Form,
-    },
+    init_copy, init_zero,
+    mul::{hi_mul_static, mul_add_prim, mul_prim, mul_prim2, mul_static, mul_work},
+    split_uninit_off,
     utils::{
-        add_buf, add_mul, add_prim, buf_len, fmath, inc_buf, shl_buf, shr_buf, split_sh, sub_mul,
+        add_buf, add_mul, add_prim, buf_len, dec_buf, fmath, inc_buf, shl_buf, shr_buf, split_sh,
+        sub_mul,
     },
     CapacityError, StaticScratch,
 };
 #[cfg(feature = "std")]
-use crate::utils::{in_section, join, DynScratch};
+use crate::utils::{in_section, join, pool_width, DynScratch};
 
 #[cfg(feature = "std")]
 pub(crate) fn join2<A: Send, B: Send>(
@@ -443,13 +446,19 @@ fn hyper_leaf_terms<S: HyperSeries>(
             e = 0;
         }
         mul_shl(p, &mut p_len, &mut e, u, shift * j, 0);
-        if e % 64 != 0 {
-            make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len(w));
+        if r_len != 0 {
+            if e % 64 != 0 {
+                make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len(w));
+            }
+            let rs = (&r[..r_len], -(e as i64));
+            add_term(p, &mut p_len, &mut e, &mut pn, rs, w, wn, S::SIGNED);
+            if v == 0 {
+                r_len = 0;
+            } else {
+                let c = mul_prim(&mut r[..r_len], v);
+                push(r, &mut r_len, c);
+            }
         }
-        let rs = (&r[..r_len], -(e as i64));
-        add_term(p, &mut p_len, &mut e, &mut pn, rs, w, wn, S::SIGNED);
-        let c = mul_prim(&mut r[..r_len], v);
-        push(r, &mut r_len, c);
         let c = mul_prim(&mut q[..q_len], u);
         push(q, &mut q_len, c);
     }
@@ -481,19 +490,25 @@ fn hyper_x_leaf_terms<'t, S: WideHyperSeries, const WIDE: bool>(
         } else {
             mul_shl(p, &mut p_len, &mut e, S::q(n) as u64, shift, 0);
         }
-        let w = S::p(n);
         if t_len != 0 {
+            let w = S::p(n);
             let top = et + bits(&t[..t_len]) + bits(x) + bit_len128(w);
             make_room(p, &mut p_len, &mut e, top);
+            (t_len, et) = t_mul(&t[..t_len], x, et, e, tmp);
+            core::mem::swap(&mut t, &mut tmp);
+            if t_len != 0 {
+                let ts = (&t[..t_len], et);
+                add_term_wide(p, &mut p_len, &mut e, &mut pn, ts, w, S::neg(n), S::SIGNED);
+                let r = S::r(n);
+                if r == 0 {
+                    t_len = 0;
+                    et = 0;
+                } else {
+                    let c = mul_prim2(&mut t[..t_len], r);
+                    push_or_drop2(t, &mut t_len, &mut et, c);
+                }
+            }
         }
-        (t_len, et) = t_mul(&t[..t_len], x, et, e, tmp);
-        core::mem::swap(&mut t, &mut tmp);
-        if t_len != 0 {
-            let ts = (&t[..t_len], et);
-            add_term_wide(p, &mut p_len, &mut e, &mut pn, ts, w, S::neg(n), S::SIGNED);
-        }
-        let c = mul_prim2(&mut t[..t_len], S::r(n));
-        push_or_drop2(t, &mut t_len, &mut et, c);
     }
     let mut q_len = 1;
     q[0] = 1;
@@ -568,11 +583,17 @@ fn hyper_leaf_terms_wide<S: WideHyperSeries>(
             e = 0;
         }
         mul_shl_wide(p, &mut p_len, &mut e, u, shift);
-        make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len128(w));
-        let rs = (&r[..r_len], 0);
-        add_term_wide(p, &mut p_len, &mut e, &mut pn, rs, w, S::neg(n), S::SIGNED);
-        let c = mul_prim2(&mut r[..r_len], v);
-        push2(r, &mut r_len, c);
+        if r_len != 0 {
+            make_room(p, &mut p_len, &mut e, bits(&r[..r_len]) + bit_len128(w));
+            let rs = (&r[..r_len], 0);
+            add_term_wide(p, &mut p_len, &mut e, &mut pn, rs, w, S::neg(n), S::SIGNED);
+            if v == 0 {
+                r_len = 0;
+            } else {
+                let c = mul_prim2(&mut r[..r_len], v);
+                push2(r, &mut r_len, c);
+            }
+        }
         let c = mul_prim2(&mut q[..q_len], u);
         push2(q, &mut q_len, c);
     }
@@ -625,9 +646,9 @@ pub(crate) fn bits(x: &[u64]) -> u64 {
 }
 
 fn prod_fits(a: u64, b: u64, f: impl Fn(u128) -> u128, cap: u64) -> bool {
-    let mut bits = 0;
+    let mut bits = 0u64;
     for n in a..b {
-        bits += bit_len128(f(n as u128));
+        bits = bits.saturating_add(bit_len128(f(n as u128)));
         if bits > cap {
             return false;
         }
@@ -663,9 +684,7 @@ fn hi_mul_from<const N: usize>(a: &[u64], b: &[u64], e: u64, out: &mut [u64]) ->
 #[inline(never)]
 fn hi_mul_shifted<const N: usize>(x: &[u64], y: &[u64], out: &mut [u64]) -> u64 {
     let mut s = StaticScratch::<N>::new();
-    // SAFETY: x is copied over all of it.
-    let s = unsafe { s.get(x.len()) };
-    s.copy_from_slice(x);
+    let s = init_copy(s.get_uninit(x.len()), x);
     shl_buf(s, x[x.len() - 1].leading_zeros() as u8);
     hi_mul_static::<N>(s, y, out)
 }
@@ -697,15 +716,15 @@ fn hi_mul_norm<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> (usize,
 fn product_at<const N: usize>(
     a: &[u64],
     b: &[u64],
-    ea: u64,
-    e: u64,
+    ea: u128,
+    e: u128,
     out: &mut [u64],
 ) -> (usize, usize) {
     if a.is_empty() || b.is_empty() {
         return (0, 0);
     }
     if ea >= e {
-        let (off, s) = split_sh(ea - e);
+        let (off, s) = split_sh((ea - e) as u64);
         out[..off].fill(0);
         let out = &mut out[off..];
         let m = (a.len() + b.len()).min(out.len());
@@ -713,30 +732,59 @@ fn product_at<const N: usize>(
         debug_assert_eq!(c, 0);
         (off, shl_bits(out, buf_len(&out[..m]), s))
     } else {
-        let (len, ov, er) = hi_mul_from::<N>(a, b, e - ea, out);
-        (0, shr_bits(out, len, ov, e - ea - er))
+        let diff = e - ea;
+        if diff >= (bits(a) + bits(b)) as u128 {
+            return (0, 0);
+        }
+        let diff = diff as u64;
+        let (len, ov, er) = hi_mul_from::<N>(a, b, diff, out);
+        (0, shr_bits(out, len, ov, diff - er))
     }
 }
 
 // One past the top bit a b 2^e can have, or 0 when it's zero.
-fn term_top(a: &[u64], b: &[u64], e: u64) -> u64 {
+fn term_top(a: &[u64], b: &[u64], e: u128) -> u128 {
     if a.is_empty() || b.is_empty() {
         0
     } else {
-        e + bits(a) + bits(b)
+        e.saturating_add(bits(a) as u128)
+            .saturating_add(bits(b) as u128)
     }
 }
 
 // A merge's P = T + U exponent, from its terms' exponents and top bits (0 for a zero term),
 // before either product. P is exact while it fits N limbs, and otherwise keeps its top 64 N
 // bits less up to two: a carry, and a product's top bit known only within one.
-fn p_exponent<const N: usize>(ta: u64, ea: u64, tu: u64, eu: u64, same: bool) -> u64 {
-    let low = |top: u64, e: u64| if top == 0 { u64::MAX } else { e };
+fn p_exponent<const N: usize>(ta: u128, ea: u128, tu: u128, eu: u128, same: bool) -> u128 {
+    let low = |top: u128, e: u128| if top == 0 { u128::MAX } else { e };
     let low = low(ta, ea).min(low(tu, eu));
-    if low == u64::MAX {
+    if low == u128::MAX {
         return 0;
     }
-    low.max((ta.max(tu) + same as u64).saturating_sub(64 * N as u64))
+    low.max(
+        ta.max(tu)
+            .saturating_add(same as u128)
+            .saturating_sub(64 * N as u128),
+    )
+}
+
+fn sub_u128_to_i128(a: u128, b: u128) -> i128 {
+    if a >= b {
+        (a - b).min(i128::MAX as u128) as i128
+    } else {
+        -((b - a).min(i128::MAX as u128) as i128)
+    }
+}
+
+fn finalize_static<const N: usize>(p: &[u64], q: &[u64], shift: i128, out: &mut [u64]) {
+    let len = out.len();
+    assert!(len + 2 <= N, "finalize output needs out.len() + 2 <= N");
+    if p.is_empty() || len == 0 || shift > 64 * (p.len() + len + 1) as i128 {
+        out.fill(0);
+        return;
+    }
+    debug_assert!(shift >= i64::MIN as i128 && shift <= i64::MAX as i128);
+    ratio_to_fraction_static::<N>(p, q, shift as i64, out);
 }
 
 // P = T + U, with T in p[..len] (zero when t_zero) and U at limb offset off, each with
@@ -761,7 +809,9 @@ fn p_sum(
 }
 
 // out = floor(p * 2^(64 out.len() - shift) / q) up to truncation error. Only the top
-// out.len() + 2 limbs of p and q reach out, so the division is sized by out.
+// out.len() + 2 limbs of p and q reach out, so the division is sized by out. When
+// discarded low limbs of q are nonzero, q's kept prefix is rounded up by 1 so
+// q_up * B^kq > Q and p_trunc / q_up < 1 is guaranteed for every exact P / (Q 2^shift) < 1.
 #[cfg(feature = "std")]
 pub fn ratio_to_fraction_dyn(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) {
     let len = out.len();
@@ -772,35 +822,64 @@ pub fn ratio_to_fraction_dyn(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) 
 
     let keep = len + 2;
     let (kp, kq) = (p.len().saturating_sub(keep), q.len().saturating_sub(keep));
-    let (p, q) = (&p[kp..], &q[kq..]);
-    let e = 64 * (len + kp) as i64 - 64 * kq as i64 - shift;
+    let round_up = kq > 0 && q[..kq].iter().any(|&l| l != 0);
+    let (p, q_trunc) = (&p[kp..], &q[kq..]);
+    let e = 64 * (len + kp) as i128 - 64 * kq as i128 - shift as i128;
 
-    let mut scratch = DynScratch::acquire();
-    let n = if e >= 0 {
-        let (w, v) = split_sh(e as u64);
-        let n = scratch.get(w + p.len() + 1);
-        n[..w].fill(0);
-        n[w..w + p.len()].copy_from_slice(p);
-        n[w + p.len()] = shl_buf(&mut n[w..w + p.len()], v);
-        n
+    let n_need = if e >= 0 {
+        let (w, _) = split_sh(e as u64);
+        w + p.len() + 1
     } else {
-        let (w, v) = split_sh(e.unsigned_abs());
-        if w >= p.len() {
+        let abs_e = e.unsigned_abs();
+        if abs_e >= 64 * p.len() as u128 {
             return;
         }
-        let n = scratch.get(p.len() - w);
-        n.copy_from_slice(&p[w..]);
+        let (w, _) = split_sh(abs_e as u64);
+        p.len() - w
+    };
+    let q_need = if round_up { keep + 1 } else { 0 };
+
+    let mut scratch = DynScratch::acquire_for(n_need + q_need);
+    let [n_raw, q_raw] = scratch.get_splits_uninit([n_need, q_need]);
+    let n: &[u64] = if e >= 0 {
+        let (w, v) = split_sh(e as u64);
+        init_zero(&mut n_raw[..w]);
+        let hi = init_copy(&mut n_raw[w..w + p.len()], p);
+        let carry = shl_buf(hi, v);
+        n_raw[w + p.len()].write(carry);
+        // SAFETY: `n_raw[..w]` zeroed, `n_raw[w..w + p.len()]` copied, `n_raw[w + p.len()]` written.
+        unsafe { assume_init_ref(n_raw) }
+    } else {
+        let (w, v) = split_sh(e.unsigned_abs() as u64);
+        let n = init_copy(n_raw, &p[w..]);
         shr_buf(n, v);
-        n
+        &*n
+    };
+    let q_div: &[u64] = if round_up {
+        let lo = init_copy(&mut q_raw[..keep], q_trunc);
+        if inc_buf(lo) {
+            q_raw[keep].write(1);
+            // SAFETY: `q_raw[..keep]` copied and `q_raw[keep]` written.
+            unsafe { assume_init_ref(q_raw) }
+        } else {
+            &*lo
+        }
+    } else {
+        q_trunc
     };
     let n = &n[..buf_len(n)];
-    debug_assert!(n.len() <= q.len() + len, "finalize expects S < 1");
-    let top = div_dyn(n, q, out);
+    debug_assert!(n.len() <= q_div.len() + len, "finalize expects S < 1");
+    let top = div_dyn(n, q_div, out);
     debug_assert_eq!(top, 0, "finalize expects S < 1");
 }
 
 // ratio_to_fraction_dyn without its 2 out.len()-limb numerator, which wouldn't fit N:
 // p times a (len + 2)-limb reciprocal of q, whose error costs out under one ulp.
+// `rcp_static` reads at most `len + 3` top limbs of q; when discarded low limbs are nonzero,
+// rounding that prefix up into `y_raw` (before `hi_mul_static` uses it) keeps q_up * B^kq > Q.
+// Under NR (`len + 2 >= static_rcp_knuth_nr`), `rcp_static` can overshoot `floor(B^(D+R-1)/q_up)`
+// by 1 ulp of `x` (< 2^-64 ulp of `out`); decrementing `x` by 1 guarantees `x <= floor(...) <= B^(D+R-1)/Q`
+// so `y < B^(len + 1)` holds for every exact `S < 1`.
 pub fn ratio_to_fraction_static<const N: usize>(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) {
     let len = out.len();
     assert!(len + 2 <= N, "finalize output needs out.len() + 2 <= N");
@@ -809,30 +888,57 @@ pub fn ratio_to_fraction_static<const N: usize>(p: &[u64], q: &[u64], shift: i64
         return;
     }
 
+    let keep = len + 3;
+    let kq = q.len().saturating_sub(keep);
+    let round_up = kq > 0 && q[..kq].iter().any(|&l| l != 0);
+    let y_need = if round_up { keep + 1 } else { len + 2 };
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: the reciprocal writes all of x; y is the high product's window and its top limb.
-    let [x, y] = unsafe { scratch.get_splits([len + 2, len + 2]) };
-    rcp_static::<N>(q, x);
-    let bits = 64 * (q.len() + x.len() - 1 - len) as i64 + shift;
+    let [x_raw, y_raw] = scratch.get_splits_uninit([len + 2, y_need]);
+    let x = init_zero(x_raw);
+    let (q_eff_len, q_div_len) = if round_up {
+        let lo = init_copy(&mut y_raw[..keep], &q[kq..]);
+        if inc_buf(lo) {
+            y_raw[keep].write(1);
+            (kq + keep + 1, keep + 1)
+        } else {
+            (kq + keep, keep)
+        }
+    } else {
+        (q.len(), 0)
+    };
+    if q_div_len != 0 {
+        // SAFETY: `y_raw[..q_div_len]` was initialized above.
+        rcp_static::<N>(unsafe { assume_init_ref(&y_raw[..q_div_len]) }, x);
+    } else {
+        rcp_static::<N>(q, x);
+    }
+    if x.len() >= k::div::static_rcp_knuth_nr() {
+        dec_buf(x);
+    }
+    let bits = 64 * (q_eff_len + x.len() - 1 - len) as i128 + shift as i128;
     // At w = 1 the window below is the whole product, exactly.
     debug_assert!(bits >= 64, "finalize needs w >= 1 whole limb");
-    let (w, v) = split_sh(bits as u64);
     let full = p.len() + x.len();
-    if full < w {
+    if bits >= 64 * full as i128 {
         return;
     }
+    let (w, v) = split_sh(bits as u64);
 
     // y = p x / 2^(64 (w - 1)), with hi_mul's overflow on top, zero once y has len + 2
     // limbs below it.
     let core = full - w;
     debug_assert!(core <= len + 2, "finalize expects S < 1");
-    let top = hi_mul_static::<N>(p, x, &mut y[..core]);
     let y = if core < len + 2 {
-        y[core] = top;
-        &mut y[..=core]
+        let y_core = init_zero(&mut y_raw[..core]);
+        let top = hi_mul_static::<N>(p, x, y_core);
+        y_raw[core].write(top);
+        // SAFETY: `y_raw[..core]` was initialized by `init_zero` and `y_raw[core]` was written.
+        unsafe { assume_init_mut(&mut y_raw[..=core]) }
     } else {
+        let y_core = init_zero(&mut y_raw[..core]);
+        let top = hi_mul_static::<N>(p, x, y_core);
         debug_assert_eq!(top, 0, "finalize expects S < 1");
-        &mut y[..core]
+        y_core
     };
     shr_buf(y, v);
     let y = &y[1..];
@@ -843,7 +949,7 @@ pub fn ratio_to_fraction_static<const N: usize>(p: &[u64], q: &[u64], shift: i64
 
 // Limbs of b - a terms that each add about bits(f(midpoint)) + shift bits.
 fn est_limbs(a: u64, b: u64, f: impl Fn(u128) -> u128, shift: u64) -> u64 {
-    let bits = bit_len128(f((a + (b - a) / 2) as u128)) + shift;
+    let bits = bit_len128(f((a + (b - a) / 2) as u128)).saturating_add(shift);
     (b - a).saturating_mul(bits).div_ceil(64)
 }
 
@@ -1072,7 +1178,7 @@ impl SplitCutoffs {
     #[cfg(feature = "std")]
     fn splits(&self, limbs: u64, terms: u64) -> bool {
         limbs >= self.par_limbs
-            && rayon::current_num_threads() > 1
+            && pool_width() > 1
             && (limbs.saturating_mul(terms) >= self.par_work || in_section())
     }
 }
@@ -1092,7 +1198,7 @@ where
     if limbs < cut.leaf_limbs {
         return N::leaf(ctx, a, b, last);
     }
-    let m = (a + b) / 2;
+    let m = a + (b - a) / 2;
     let (l, r) = N::fork(
         &cut,
         limbs,
@@ -1296,10 +1402,10 @@ pub struct StaticNodeBBP<const N: usize, S: WideBBPSeries> {
     // P 2^ep and Q 2^eq, with exponents in bits.
     p: [u64; N],
     p_len: usize,
-    ep: u64,
+    ep: u128,
     q: [u64; N],
     q_len: usize,
-    eq: u64,
+    eq: u128,
     neg: bool,
     _s: PhantomData<fn() -> S>,
 }
@@ -1330,9 +1436,16 @@ impl<const N: usize, S: WideBBPSeries> StaticNodeBBP<N, S> {
         }
     }
 
+    fn shift_for(&self, ctx: &Shift, zeros: usize) -> i128 {
+        let total = (ctx.0 as u128 * (self.b - self.a) as u128).saturating_add(self.eq);
+        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
+    }
+
     // (P, Q, shift) with S = P / (Q 2^shift).
     pub(crate) fn ratio(&self, ctx: &Shift) -> (&[u64], &[u64], i64) {
-        let shift = (ctx.0 * (self.b - self.a)) as i64 + self.eq as i64 - self.ep as i64;
+        let shift = self
+            .shift_for(ctx, 0)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         (&self.p[..self.p_len], &self.q[..self.q_len], shift)
     }
 }
@@ -1354,11 +1467,11 @@ impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
     // A leaf's exact P, at most prod q 2^(shift (t - 1)) t max p, must fit N limbs.
     fn leaf(ctx: &Shift, a: u64, b: u64, last: bool) -> Self {
         let t = b - a;
-        let (mut bits, mut p_bits) = (ctx.0 * (t - 1) + bit_len(t), 0);
+        let (mut bits, mut p_bits) = (ctx.0.saturating_mul(t - 1).saturating_add(bit_len(t)), 0);
         let mut fits = |n| {
-            bits += bit_len128(S::q(n as u128));
+            bits = bits.saturating_add(bit_len128(S::q(n as u128)));
             p_bits = p_bits.max(bit_len128(S::p(n as u128)));
-            bits + p_bits <= 64 * N as u64
+            bits.saturating_add(p_bits) <= 64 * N as u64
         };
         if t > 1 && !(a..b).all(&mut fits) {
             return split_leaf(ctx, a, b, last);
@@ -1370,11 +1483,15 @@ impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
     // Q = lq rq in r.p.
     fn merge(ctx: &Shift, mut l: Self, mut r: Self) -> Self {
         const { assert!(N >= 2) };
-        let sh = ctx.0 * (r.b - r.a);
+        let sh = ctx.0 as u128 * (r.b - r.a) as u128;
         let (lq, rq) = (&l.q[..l.q_len], &r.q[..r.q_len]);
 
         let (lp, rp) = (&l.p[..l.p_len], &r.p[..r.p_len]);
-        let (ea, eu, signs) = (l.ep + r.eq + sh, l.eq + r.ep, (l.neg, r.neg));
+        let (ea, eu, signs) = (
+            l.ep.saturating_add(r.eq).saturating_add(sh),
+            l.eq.saturating_add(r.ep),
+            (l.neg, r.neg),
+        );
         let (ta, tu) = (term_top(lp, rq, ea), term_top(lq, rp, eu));
         let ep = p_exponent::<N>(ta, ea, tu, eu, !S::SIGNED || l.neg == r.neg);
 
@@ -1390,18 +1507,22 @@ impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
             b: r.b,
             p,
             p_len,
-            ep,
+            ep: if p_len == 0 { 0 } else { ep },
             q: r.p,
             q_len,
-            eq: l.eq + r.eq + e,
+            eq: l.eq.saturating_add(r.eq).saturating_add(e as u128),
             neg,
             _s: PhantomData,
         }
     }
 
     fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
-        let (p, q, shift) = self.ratio(ctx);
-        ratio_to_fraction_static::<N>(p, q, shift - 64 * zeros as i64, out);
+        finalize_static::<N>(
+            &self.p[..self.p_len],
+            &self.q[..self.q_len],
+            self.shift_for(ctx, zeros),
+            out,
+        );
         S::SIGNED && self.neg && self.p_len != 0
     }
 }
@@ -1490,10 +1611,10 @@ pub struct StaticNodeEngel<const N: usize, S: WideEngelSeries> {
     // P 2^ep and Q 2^eq, with exponents in bits.
     p: [u64; N],
     p_len: usize,
-    ep: u64,
+    ep: u128,
     q: [u64; N],
     q_len: usize,
-    eq: u64,
+    eq: u128,
     neg: bool,
     _s: PhantomData<fn() -> S>,
 }
@@ -1513,7 +1634,7 @@ impl<const N: usize, S: WideEngelSeries> StaticNodeEngel<N, S> {
             b,
             p,
             p_len,
-            ep,
+            ep: if p_len == 0 { 0 } else { ep as u128 },
             q,
             q_len,
             eq: 0,
@@ -1522,9 +1643,17 @@ impl<const N: usize, S: WideEngelSeries> StaticNodeEngel<N, S> {
         }
     }
 
+    fn shift_for(&self, ctx: &Shift, zeros: usize) -> i128 {
+        let total = (ctx.0 as u128 * (self.b - self.a) as u128).saturating_add(self.eq);
+        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
+    }
+
     // (P, Q, shift) with S = P / (Q 2^shift).
+    #[cfg(test)]
     pub(crate) fn ratio(&self, ctx: &Shift) -> (&[u64], &[u64], i64) {
-        let shift = (ctx.0 * (self.b - self.a)) as i64 + self.eq as i64 - self.ep as i64;
+        let shift = self
+            .shift_for(ctx, 0)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         (&self.p[..self.p_len], &self.q[..self.q_len], shift)
     }
 }
@@ -1543,9 +1672,13 @@ impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
         est_limbs(a, b, S::q, ctx.0).min(N as u64)
     }
 
-    // P drops bits on its own, but a leaf's exact Q must fit N limbs.
+    // P drops bits on its own, but a leaf's exact Q must fit N limbs and its exponent must
+    // stay within a leaf kernel's i64 range.
     fn leaf(ctx: &Shift, a: u64, b: u64, last: bool) -> Self {
-        if b - a > 1 && !prod_fits(a, b, S::q, 64 * N as u64) {
+        if b - a > 1
+            && (ctx.0.saturating_mul(b - a - 1) >= (i64::MAX / 2) as u64
+                || !prod_fits(a, b, S::q, 64 * N as u64))
+        {
             return split_leaf(ctx, a, b, last);
         }
         Self::exact_leaf(ctx.0, a, b)
@@ -1555,27 +1688,31 @@ impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
     // Q = lq rq in l.p.
     fn merge(ctx: &Shift, mut l: Self, mut r: Self) -> Self {
         const { assert!(N >= 2) };
-        let sh = ctx.0 * (r.b - r.a);
+        let sh = ctx.0 as u128 * (r.b - r.a) as u128;
         let (lq, rq) = (&l.q[..l.q_len], &r.q[..r.q_len]);
 
         let lp = &l.p[..l.p_len];
-        let ea = l.ep + r.eq + sh;
+        let ea = l.ep.saturating_add(r.eq).saturating_add(sh);
         let ta = term_top(lp, rq, ea);
         let tu = if r.p_len == 0 {
             0
         } else {
-            r.ep + bits(&r.p[..r.p_len])
+            r.ep.saturating_add(bits(&r.p[..r.p_len]) as u128)
         };
         let ep = p_exponent::<N>(ta, ea, tu, r.ep, !S::SIGNED || l.neg == r.neg);
 
         let mut p = [0; N];
         let (off, n) = product_at::<N>(lp, rq, ea, ep, &mut p);
         // rp moves to P's exponent in place, dropping its bits below it.
-        let (uo, un) = if r.ep >= ep {
-            let (off, s) = split_sh(r.ep - ep);
+        let (uo, un) = if r.p_len == 0 {
+            (0, 0)
+        } else if r.ep >= ep {
+            let (off, s) = split_sh((r.ep - ep) as u64);
             (off, shl_bits(&mut r.p, r.p_len, s))
+        } else if ep - r.ep >= bits(&r.p[..r.p_len]) as u128 {
+            (0, 0)
         } else {
-            (0, shr_bits(&mut r.p, r.p_len, 0, ep - r.ep))
+            (0, shr_bits(&mut r.p, r.p_len, 0, (ep - r.ep) as u64))
         };
         let u = (uo, &r.p[..un]);
         let (p_len, neg) = p_sum(&mut p, off + n, u, (l.neg, r.neg), ta == 0, S::SIGNED);
@@ -1586,18 +1723,22 @@ impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
             b: r.b,
             p,
             p_len,
-            ep,
+            ep: if p_len == 0 { 0 } else { ep },
             q: l.p,
             q_len,
-            eq: l.eq + r.eq + e,
+            eq: l.eq.saturating_add(r.eq).saturating_add(e as u128),
             neg,
             _s: PhantomData,
         }
     }
 
     fn finalize(&self, ctx: &Shift, zeros: usize, out: &mut [u64]) -> bool {
-        let (p, q, shift) = self.ratio(ctx);
-        ratio_to_fraction_static::<N>(p, q, shift - 64 * zeros as i64, out);
+        finalize_static::<N>(
+            &self.p[..self.p_len],
+            &self.q[..self.q_len],
+            self.shift_for(ctx, zeros),
+            out,
+        );
         S::SIGNED && self.neg && self.p_len != 0
     }
 }
@@ -1724,8 +1865,10 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
                 // and r can add two limbs each.
                 let cap = (terms + 1) * (x.len() + if narrow { 1 } else { 4 }) + 1;
                 let mut p = vec![0; cap + words + 1];
-                let mut scratch = DynScratch::acquire();
-                let [t, tmp] = scratch.get_splits([cap + x.len(); 2]);
+                let buf_len = cap + x.len();
+                let mut scratch = DynScratch::acquire_for(2 * buf_len);
+                let [t, tmp] = scratch.get_splits_uninit([buf_len; 2]);
+                let (t, tmp) = (init_zero(t), init_zero(tmp));
                 let exact =
                     |a: &[u64], b: &[u64], ea, _, out: &mut [u64]| (mul_exact(a, b, out), ea);
                 let k = (ctx.shift, x);
@@ -1805,11 +1948,11 @@ pub struct StaticNodeHyper<const N: usize, S: WideHyperSeries> {
     // P 2^ep, Q 2^eq and R 2^er, with exponents in bits.
     p: [u64; N],
     p_len: usize,
-    ep: u64,
+    ep: u128,
     q: [u64; N],
     q_len: usize,
-    eq: u64,
-    r: Option<([u64; N], usize, u64)>,
+    eq: u128,
+    r: Option<([u64; N], usize, u128)>,
     neg: bool,
     _s: PhantomData<fn() -> S>,
 }
@@ -1827,12 +1970,11 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
         r: &mut [u64; N],
     ) -> (usize, usize, usize, u64, u64, bool) {
         let mut scratch = StaticScratch::<N, 2>::new();
-        // SAFETY: the kernel writes each before reading it, as the dynamic leaf's pooled pair
-        // needs too.
-        let [t, tmp] = unsafe { scratch.rows() };
+        let [t, tmp] = scratch.rows_uninit();
+        let (t, tmp) = (init_zero(t), init_zero(tmp));
         let t_mul = |t: &[u64], x: &[u64], et: u64, e: u64, out: &mut [u64]| {
             if last {
-                let (off, len) = product_at::<N>(t, x, et, e, out);
+                let (off, len) = product_at::<N>(t, x, et as u128, e as u128, out);
                 (off + len, e)
             } else {
                 let (len, d) = hi_mul_norm::<N>(t, x, out);
@@ -1875,19 +2017,26 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
             b,
             p,
             p_len,
-            ep,
+            ep: if p_len == 0 { 0 } else { ep as u128 },
             q,
             q_len,
             eq: 0,
-            r: (!last).then_some((r, r_len, er)),
+            r: (!last).then_some((r, r_len, if r_len == 0 { 0 } else { er as u128 })),
             neg,
             _s: PhantomData,
         }
     }
 
+    fn shift_for(&self, ctx: &StaticHyperCtx<N>, zeros: usize) -> i128 {
+        let total = (ctx.shift as u128 * (self.b - self.a) as u128).saturating_add(self.eq);
+        sub_u128_to_i128(total, self.ep.saturating_add(64u128 * zeros as u128))
+    }
+
     // (P, Q, shift) with S = P / (Q 2^shift).
     pub(crate) fn ratio(&self, ctx: &StaticHyperCtx<N>) -> (&[u64], &[u64], i64) {
-        let shift = (ctx.shift * (self.b - self.a)) as i64 + self.eq as i64 - self.ep as i64;
+        let shift = self
+            .shift_for(ctx, 0)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         (&self.p[..self.p_len], &self.q[..self.q_len], shift)
     }
 
@@ -1916,10 +2065,14 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
     }
 
     // P, and R when x != 1, drop bits on their own, but a leaf's exact Q, and R when
-    // x = 1, must fit N limbs.
+    // x = 1, must fit N limbs, and its shift exponent must stay within a leaf kernel's i64 range.
     fn leaf(ctx: &StaticHyperCtx<N>, a: u64, b: u64, last: bool) -> Self {
         let cap = 64 * N as u64;
-        let fits = || prod_fits(a, b, S::q, cap) && (ctx.x.is_some() || prod_fits(a, b, S::r, cap));
+        let fits = || {
+            ctx.shift.saturating_mul(b - a - 1) < (i64::MAX / 2) as u64
+                && prod_fits(a, b, S::q, cap)
+                && (ctx.x.is_some() || prod_fits(a, b, S::r, cap))
+        };
         if b - a > 1 && !fits() {
             return split_leaf(ctx, a, b, last);
         }
@@ -1930,7 +2083,7 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
     // Q = lq rq in right.p and R = lr rr in left.p.
     fn merge(ctx: &StaticHyperCtx<N>, mut left: Self, mut right: Self) -> Self {
         const { assert!(N >= 2) };
-        let sh = ctx.shift * (right.b - right.a);
+        let sh = ctx.shift as u128 * (right.b - right.a) as u128;
         let (lq, rq) = (&left.q[..left.q_len], &right.q[..right.q_len]);
         let (lr, ler) = left
             .r
@@ -1939,7 +2092,10 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
             .expect("a node that ends the sum can't merge as a left child");
 
         let (lp, rp) = (&left.p[..left.p_len], &right.p[..right.p_len]);
-        let (ea, eu) = (left.ep + right.eq + sh, right.ep + ler);
+        let (ea, eu) = (
+            left.ep.saturating_add(right.eq).saturating_add(sh),
+            right.ep.saturating_add(ler),
+        );
         let (ta, tu) = (term_top(lp, rq, ea), term_top(rp, lr, eu));
         let same = !S::SIGNED || left.neg == right.neg;
         let ep = p_exponent::<N>(ta, ea, tu, eu, same);
@@ -1954,7 +2110,12 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
 
         let r = right.r.as_ref().map(|(rr, len, er)| {
             let (r_len, k) = hi_mul_norm::<N>(lr, &rr[..*len], &mut left.p);
-            (left.p, r_len, ler + er + k)
+            let er_out = if r_len == 0 {
+                0
+            } else {
+                ler.saturating_add(*er).saturating_add(k as u128)
+            };
+            (left.p, r_len, er_out)
         });
 
         StaticNodeHyper {
@@ -1962,10 +2123,10 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
             b: right.b,
             p,
             p_len,
-            ep,
+            ep: if p_len == 0 { 0 } else { ep },
             q: right.p,
             q_len,
-            eq: left.eq + right.eq + e,
+            eq: left.eq.saturating_add(right.eq).saturating_add(e as u128),
             r,
             neg,
             _s: PhantomData,
@@ -1973,8 +2134,12 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
     }
 
     fn finalize(&self, ctx: &StaticHyperCtx<N>, zeros: usize, out: &mut [u64]) -> bool {
-        let (p, q, shift) = self.ratio(ctx);
-        ratio_to_fraction_static::<N>(p, q, shift - 64 * zeros as i64, out);
+        finalize_static::<N>(
+            &self.p[..self.p_len],
+            &self.q[..self.q_len],
+            self.shift_for(ctx, zeros),
+            out,
+        );
         self.is_neg()
     }
 }
@@ -2502,13 +2667,13 @@ fn group_budget(acc: usize, out: usize) -> u64 {
 fn horner_run(
     (k, a, zeros): (u64, u64, usize),
     out: &mut [u64],
-    acc: &mut [u64],
+    acc: &mut [MaybeUninit<u64>],
     signed: bool,
     kernel: impl FnOnce(Bit, u64, &mut [u64]) -> (usize, bool),
 ) -> bool {
     let w = 64 * (out.len() + zeros + HORNER_GUARD) as i128;
     let bit = |n: u64| (w - k as i128 * (n - a + 1) as i128).max((i64::MIN / 2) as i128) as i64;
-    acc.fill(0);
+    let acc = init_zero(acc);
     let budget = group_budget(acc.len(), out.len());
     let (len, neg) = kernel(&bit, budget, acc);
     let g = HORNER_GUARD;
@@ -2533,9 +2698,8 @@ fn mul_frac(acc: &mut [u64], len: usize, x: &[u64], tmp: &mut [u64], hi_mul: HiM
 }
 
 // x shifted so its top bit is set, in out: x' = xn 2^(-64 x.len()) = x 2^(-bits(x)).
-pub(crate) fn normalize<'x>(x: &[u64], out: &'x mut [u64]) -> &'x [u64] {
-    let out = &mut out[..x.len()];
-    out.copy_from_slice(x);
+pub(crate) fn normalize<'x>(x: &[u64], out: &'x mut [MaybeUninit<u64>]) -> &'x [u64] {
+    let out = init_copy(&mut out[..x.len()], x);
     shl_buf(out, x[x.len() - 1].leading_zeros() as u8);
     out
 }
@@ -2585,9 +2749,14 @@ fn suffix(rs: &mut [u128], m: usize) -> u128 {
     all
 }
 
-// acc[..len] *= u, pushing the carry; 1 leaves it.
+// acc[..len] *= u, pushing the carry; 1 leaves it, 0 clears and trims it.
 fn mul_acc(acc: &mut [u64], len: &mut usize, u: u128) {
     if u == 1 {
+        return;
+    }
+    if u == 0 {
+        acc[..*len].fill(0);
+        *len = 0;
         return;
     }
     if u >> 64 == 0 {
@@ -2885,7 +3054,11 @@ pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; 
 // than the frame is a window with a limb under it, which is dropped as rect_step drops its own;
 // a shorter one is exact, above the limbs it leaves zero.
 #[cfg(feature = "std")]
-fn rect_round<const I: usize, const O: usize>(pw: &mut [&mut [u64]], zs: &[u64], j: usize) {
+pub(crate) fn rect_round<const I: usize, const O: usize>(
+    pw: &mut [&mut [u64]],
+    zs: &[u64],
+    j: usize,
+) {
     let p = pw[0].len();
     let (made, new) = pw.split_at_mut(j);
     let power = |i: usize| &made[i - 1][zs[i - 1] as usize..];
@@ -2896,8 +3069,9 @@ fn rect_round<const I: usize, const O: usize>(pw: &mut [&mut [u64]], zs: &[u64],
     });
     let forms = rect_forms::<I, O>(j);
     let full: [usize; O] = core::array::from_fn(|k| power(j).len() + power(k + 1).len());
-    let mut guard = DynScratch::acquire();
-    let mut windows = guard.get_splits(full.map(|n| if n > p { p + 1 } else { 0 }));
+    let sizes = full.map(|n| if n > p { p + 1 } else { 0 });
+    let mut guard = DynScratch::acquire_for(sizes.into_iter().sum());
+    let mut windows = guard.get_splits_uninit(sizes).map(init_zero);
     {
         let (mut rows, mut scratch) = (new.iter_mut(), windows.iter_mut());
         let outs: [&mut [u64]; O] = core::array::from_fn(|k| {
@@ -2980,7 +3154,7 @@ fn hyper_horner<S: WideHyperSeries>(
     b: u64,
     zeros: usize,
     out: &mut [u64],
-    [acc, tmp, xs]: [&mut [u64]; 3],
+    (acc, tmp, xs): (&mut [MaybeUninit<u64>], &mut [u64], &mut [MaybeUninit<u64>]),
     hi_mul: HiMul,
 ) -> bool {
     let (k, x) = match x {
@@ -2999,7 +3173,7 @@ fn hyper_rect<S: WideHyperSeries>(
     b: u64,
     zeros: usize,
     out: &mut [u64],
-    [acc, tmp, xs]: [&mut [u64]; 3],
+    (acc, tmp, xs): (&mut [MaybeUninit<u64>], &mut [u64], &mut [MaybeUninit<u64>]),
     (pw, zs): (&mut [&mut [u64]], &mut [u64]),
     (powers, hi_mul): (RectPowers, HiMul),
 ) -> bool {
@@ -3028,11 +3202,15 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
     );
     let x = ctx.x.as_deref().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
-    let mut scratch = DynScratch::acquire();
-    let [acc, tmp, xs, zs] = scratch.get_splits([n, n, x.len(), m]);
-    let mut powers = DynScratch::acquire();
-    let mut pw = powers.get_split_vec(core::iter::repeat(n).take(m));
-    let (bufs, p) = ([acc, tmp, xs], (&mut pw[..], zs));
+    let mut scratch = DynScratch::acquire_for(2 * n + x.len() + m);
+    let [acc, tmp, xs, zs] = scratch.get_splits_uninit([n, n, x.len(), m]);
+    let mut powers = DynScratch::acquire_for(n.saturating_mul(m));
+    let mut pw: Vec<&mut [u64]> = powers
+        .get_split_vec_uninit(core::iter::repeat(n).take(m))
+        .into_iter()
+        .map(init_zero)
+        .collect();
+    let (bufs, p) = ((acc, init_zero(tmp), xs), (&mut pw[..], init_zero(zs)));
     hyper_rect::<S>(
         (ctx.shift, x),
         a,
@@ -3417,7 +3595,7 @@ impl Shape {
             let f = (v << (127 - b) >> 75) as f64 / (1u64 << 52) as f64 - 1.0;
             b as f64 + f + 0.344 * f * (1.0 - f)
         };
-        let at = |x: f64| (a as f64 + (b - a) as f64 * x) as u128;
+        let at = |x: f64| a as u128 + (((b - a) as f64 * x) as u128).min((b - a - 1) as u128);
         let (lo, hi) = (at(0.211_324_865), at(0.788_675_135));
         let gq = [log2(q(lo)), log2(q(hi))];
         let (lq, lr) = ((gq[0] + gq[1]) / 2.0, (log2(r(lo)) + log2(r(hi))) / 2.0);
@@ -3659,12 +3837,7 @@ impl Shape {
     // `rect_len.net`) on the pool the call is on.
     #[cfg(feature = "std")]
     fn decide_net(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
-        self.decide_at(
-            ok,
-            k::series::pick_net(),
-            k::rect_len::net(),
-            rayon::current_num_threads(),
-        )
+        self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), pool_width())
     }
 
     /// A dynamic node's decision at explicit networks and thread count (invariant 6): the
@@ -3745,7 +3918,7 @@ impl Shape {
     // The same for a dynamic run: its network's, on the pool the call is on.
     #[cfg(feature = "std")]
     fn rect_net_len(&self) -> usize {
-        self.rect_len_at(k::rect_len::net(), rayon::current_num_threads())
+        self.rect_len_at(k::rect_len::net(), pool_width())
     }
 
     fn stat(&self) -> bool {
@@ -4040,8 +4213,9 @@ impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, usize::MAX);
-        let mut scratch = DynScratch::acquire();
-        let [acc, t] = scratch.get_splits([n, n]);
+        let mut scratch = DynScratch::acquire_for(2 * n);
+        let [acc, t] = scratch.get_splits_uninit([n, n]);
+        let t = init_zero(t);
         let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
         horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
     }
@@ -4067,8 +4241,8 @@ impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, N);
         let mut scratch = StaticScratch::<N, 2>::new();
-        // SAFETY: Horner writes both before reading them, as its pooled pair needs too.
-        let [acc, t] = unsafe { scratch.get_splits([n, n]) };
+        let [acc, t] = scratch.get_splits_uninit([n, n]);
+        let t = init_zero(t);
         let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
         horner_run((ctx.0, a, zeros), out, acc, S::SIGNED, kernel)
     }
@@ -4107,8 +4281,9 @@ impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let mut scratch = DynScratch::acquire();
-        let acc = scratch.get(horner_room(out.len(), narrow, usize::MAX));
+        let n = horner_room(out.len(), narrow, usize::MAX);
+        let mut scratch = DynScratch::acquire_for(n);
+        let acc = scratch.get_uninit(n);
         let kernel = |bit: Bit, budget, acc: &mut [u64]| {
             horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
         };
@@ -4135,8 +4310,7 @@ impl<const N: usize, S: WideEngelSeries> SeriesNode for StaticNodeEngel<N, S> {
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let mut scratch = StaticScratch::<N>::new();
-        // SAFETY: Horner writes its accumulator before reading it, as its pooled one needs too.
-        let acc = unsafe { scratch.get(horner_room(out.len(), narrow, N)) };
+        let acc = scratch.get_uninit(horner_room(out.len(), narrow, N));
         let kernel = |bit: Bit, budget, acc: &mut [u64]| {
             horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
         };
@@ -4198,9 +4372,19 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
     fn horner(ctx: &DynHyperCtx, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
         let (n, x) = (horner_room(out.len(), narrow, usize::MAX), ctx.x.as_deref());
-        let mut scratch = DynScratch::acquire();
-        let bufs = scratch.get_splits([n, n, x.map_or(0, <[u64]>::len)]);
-        hyper_horner::<S>((ctx.shift, x), a, b, zeros, out, bufs, hi_mul_dyn)
+        let xl = x.map_or(0, <[u64]>::len);
+        let tmp_len = if x.is_some() { n } else { 0 };
+        let mut scratch = DynScratch::acquire_for(n + tmp_len + xl);
+        let [acc, tmp, xs] = scratch.get_splits_uninit([n, tmp_len, xl]);
+        hyper_horner::<S>(
+            (ctx.shift, x),
+            a,
+            b,
+            zeros,
+            out,
+            (acc, init_zero(tmp), xs),
+            hi_mul_dyn,
+        )
     }
 
     fn rect(
@@ -4251,10 +4435,19 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
         let n = horner_room(out.len(), narrow, N);
         let x = ctx.x.as_ref().map(|(x, l)| &x[..*l]);
+        let xl = x.map_or(0, <[u64]>::len);
+        let tmp_len = if x.is_some() { n } else { 0 };
         let mut scratch = StaticScratch::<N, 3>::new();
-        // SAFETY: Horner writes each before reading it, as its pooled buffers need too.
-        let bufs = unsafe { scratch.get_splits([n, n, x.map_or(0, <[u64]>::len)]) };
-        hyper_horner::<S>((ctx.shift, x), a, b, zeros, out, bufs, hi_mul_static::<N>)
+        let [acc, tmp, xs] = scratch.get_splits_uninit([n, tmp_len, xl]);
+        hyper_horner::<S>(
+            (ctx.shift, x),
+            a,
+            b,
+            zeros,
+            out,
+            (acc, init_zero(tmp), xs),
+            hi_mul_static::<N>,
+        )
     }
 
     #[inline(never)]
@@ -4293,14 +4486,15 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
         StaticScratch::<N, 3>::new(),
         StaticScratch::<N, RECT_MAX_M>::new(),
     );
-    // SAFETY: rect writes each buffer and each power before reading it, as its pooled ones need
-    // too.
-    let (bufs, mut pw) = unsafe {
-        (
-            scratch.get_splits([n, n, *l]),
-            store.get_splits([n; RECT_MAX_M]),
-        )
-    };
+    let [acc, tmp, xs] = scratch.get_splits_uninit([n, n, *l]);
+    let mut pw_rest = store.get_uninit(m * n);
+    let mut pw: [&mut [u64]; RECT_MAX_M] = core::array::from_fn(|i| {
+        if i < m {
+            init_zero(split_uninit_off(&mut pw_rest, n))
+        } else {
+            &mut [][..]
+        }
+    });
     let mut zs = [0; RECT_MAX_M];
     let x = (ctx.shift, &x[..*l]);
     let p = (&mut pw[..m], &mut zs[..m]);
@@ -4310,7 +4504,7 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
         b,
         zeros,
         out,
-        bufs,
+        (acc, init_zero(tmp), xs),
         p,
         (rect_powers_static::<N>, hi_mul_static::<N>),
     )
