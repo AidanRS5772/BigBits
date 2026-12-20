@@ -433,6 +433,403 @@ pub fn sub_prim(buf: &mut [u64], prim: u64) -> bool {
     aors_prim::<false>(buf, prim)
 }
 
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[cfg_attr(test, allow(dead_code))]
+#[inline]
+pub(crate) unsafe fn add_shl1_asm_portable(u: *mut u64, c: *const u64, len: usize) -> u64 {
+    let (mut prev, mut carry) = (0u64, false);
+    for i in 0..len {
+        let ui = *u.add(i);
+        let ci = *c.add(i);
+        let two_u = (ui << 1) | (prev >> 63);
+        prev = ui;
+        let (s1, c1) = two_u.overflowing_add(ci);
+        let (s2, c2) = s1.overflowing_add(carry as u64);
+        *u.add(i) = s2;
+        carry = c1 | c2;
+    }
+    (prev >> 63) + carry as u64
+}
+
+// u[..len] = 2 * u[..len] + c[..len] (len >= 1), returning carry out in 0..=2.
+// SAFETY: u and c valid for len limbs; u may equal c, must not otherwise overlap.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+pub(crate) unsafe fn add_shl1_asm(u: *mut u64, c: *const u64, len: usize) -> u64 {
+    debug_assert!(len >= 1);
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    {
+        let carry: u64;
+        asm!(
+            "cmn xzr, xzr",                         // C = 0
+            "mov {p}, xzr",
+            "tbz {n}, #0, 2f",
+            "ldr {a0}, [{u}]",
+            "ldr {b0}, [{c}], #8",
+            "extr {p}, {a0}, {p}, #63",
+            "adcs {p}, {p}, {b0}",
+            "str {p}, [{u}], #8",
+            "mov {p}, {a0}",
+            "2:",
+            "tbz {n}, #1, 3f",
+            "ldp {a0}, {a1}, [{u}]",
+            "ldp {b0}, {b1}, [{c}], #16",
+            "extr {p}, {a0}, {p}, #63",
+            "extr {a0}, {a1}, {a0}, #63",
+            "adcs {p}, {p}, {b0}",
+            "adcs {a0}, {a0}, {b1}",
+            "stp {p}, {a0}, [{u}], #16",
+            "mov {p}, {a1}",
+            "3:",
+            "lsr {n}, {n}, #2",
+            "cbz {n}, 5f",
+            "4:",
+            "ldp {a0}, {a1}, [{u}]",
+            "ldp {a2}, {a3}, [{u}, #16]",
+            "ldp {b0}, {b1}, [{c}], #16",
+            "ldp {b2}, {b3}, [{c}], #16",
+            "extr {p}, {a0}, {p}, #63",
+            "extr {a0}, {a1}, {a0}, #63",
+            "extr {a1}, {a2}, {a1}, #63",
+            "extr {a2}, {a3}, {a2}, #63",
+            "adcs {p}, {p}, {b0}",
+            "adcs {a0}, {a0}, {b1}",
+            "adcs {a1}, {a1}, {b2}",
+            "adcs {a2}, {a2}, {b3}",
+            "stp {p}, {a0}, [{u}], #16",
+            "stp {a1}, {a2}, [{u}], #16",
+            "mov {p}, {a3}",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 4b",
+            "5:",
+            "cset {o}, cs",
+            "add {o}, {o}, {p}, lsr #63",
+            u = inout(reg) u => _,
+            c = inout(reg) c => _,
+            n = inout(reg) len => _,
+            o = out(reg) carry,
+            p = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            b0 = out(reg) _,
+            b1 = out(reg) _,
+            b2 = out(reg) _,
+            b3 = out(reg) _,
+            options(nostack),
+        );
+        carry
+    }
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    {
+        let carry: u64;
+        asm!(
+            "test {n:e}, 1",
+            "jz 2f",
+            "mov {p}, [{u}]",
+            "lea {t0}, [{p} + {p}]",
+            "add {t0}, [{c}]",
+            "mov [{u}], {t0}",
+            "sbb {cb}, {cb}",
+            "lea {u}, [{u} + 8]",
+            "lea {c}, [{c} + 8]",
+            "2:",
+            "test {n:e}, 2",
+            "jz 3f",
+            "mov {t0}, [{u}]",
+            "mov {t1}, [{u} + 8]",
+            "mov {t2}, {t1}",
+            "shld {t1}, {t0}, 1",
+            "shld {t0}, {p}, 1",
+            "mov {p}, {t2}",
+            "add {cb}, {cb}",
+            "adc {t0}, [{c}]",
+            "adc {t1}, [{c} + 8]",
+            "mov [{u}], {t0}",
+            "mov [{u} + 8], {t1}",
+            "sbb {cb}, {cb}",
+            "lea {u}, [{u} + 16]",
+            "lea {c}, [{c} + 16]",
+            "3:",
+            "shr {n}, 2",
+            "jz 5f",
+            ".p2align 4",
+            "4:",
+            "mov {t0}, [{u}]",
+            "mov {t1}, [{u} + 8]",
+            "mov {t2}, [{u} + 16]",
+            "mov {t3}, {t2}",
+            "shld {t2}, {t1}, 1",
+            "shld {t1}, {t0}, 1",
+            "shld {t0}, {p}, 1",
+            "mov {p}, [{u} + 24]",
+            "shr {t3}, 63",
+            "lea {t3}, [{t3} + 2*{p}]",
+            "add {cb}, {cb}",
+            "adc {t0}, [{c}]",
+            "adc {t1}, [{c} + 8]",
+            "adc {t2}, [{c} + 16]",
+            "adc {t3}, [{c} + 24]",
+            "mov [{u}], {t0}",
+            "mov [{u} + 8], {t1}",
+            "mov [{u} + 16], {t2}",
+            "mov [{u} + 24], {t3}",
+            "sbb {cb}, {cb}",
+            "lea {u}, [{u} + 32]",
+            "lea {c}, [{c} + 32]",
+            "dec {n}",
+            "jnz 4b",
+            "5:",
+            "shr {p}, 63",
+            "sub {p}, {cb}",
+            u = inout(reg) u => _,
+            c = inout(reg) c => _,
+            n = inout(reg) len => _,
+            p = inout(reg) 0u64 => carry,
+            cb = inout(reg) 0u64 => _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(nostack),
+        );
+        carry
+    }
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        add_shl1_asm_portable(u, c, len)
+    }
+}
+
+/// Computes `u = 2 * u + c` in place (`u.len() >= c.len()`), returning the top carry in `0..=2`.
+/// Equivalent to `shl_buf(u, 1)` followed by `add_buf(u, c)` (with the two carries summed),
+/// fused into a single pass over the overlapping `c.len()` limbs.
+#[inline]
+pub fn add_shl1_buf(u: &mut [u64], c: &[u64]) -> u64 {
+    assert!(u.len() >= c.len(), "u must be at least as long as c");
+    if u.is_empty() {
+        return 0;
+    }
+    let m = c.len();
+    if m == 0 {
+        return shl_buf(u, 1);
+    }
+    // SAFETY: u and c are non-overlapping and each has at least m >= 1 limbs.
+    let carry = unsafe { add_shl1_asm(u.as_mut_ptr(), c.as_ptr(), m) };
+    if m == u.len() {
+        return carry;
+    }
+    // Upper limbs u[m..]: compute 2 * u[m..] + carry (carry in 0..=2).
+    // Bit 0 folds into the shift-left-by-1 pass for free; only carry == 2 needs +2 propagation.
+    let mut prev = carry & 1;
+    for x in &mut u[m..] {
+        let cur = *x;
+        *x = (cur << 1) | prev;
+        prev = cur >> 63;
+    }
+    if carry == 2 {
+        prev += add_prim(&mut u[m..], 2) as u64;
+    }
+    prev
+}
+
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[cfg_attr(test, allow(dead_code))]
+#[inline]
+pub(crate) unsafe fn avg_asm_portable(out: *mut u64, a: *const u64, b: *const u64, len: usize) {
+    debug_assert!(len >= 1);
+    let (mut prev, mut carry) = (*a).overflowing_add(*b);
+    for i in 1..len {
+        let (s1, c1) = (*a.add(i)).overflowing_add(*b.add(i));
+        let (s2, c2) = s1.overflowing_add(carry as u64);
+        carry = c1 | c2;
+        *out.add(i - 1) = (prev >> 1) | (s2 << 63);
+        prev = s2;
+    }
+    *out.add(len - 1) = (prev >> 1) | ((carry as u64) << 63);
+}
+
+// out[..len] = (a[..len] + b[..len]) >> 1 with exact carry bit shifted into top limb (len >= 1).
+// SAFETY: out, a, b valid for len limbs; out may equal a and/or b, must not otherwise overlap.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+pub(crate) unsafe fn avg_asm(out: *mut u64, a: *const u64, b: *const u64, len: usize) {
+    debug_assert!(len >= 1);
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    {
+        asm!(
+            "ldr {p}, [{a}], #8",
+            "ldr {a0}, [{b}], #8",
+            "adds {p}, {p}, {a0}",
+            "tbz {n}, #0, 2f",
+            "ldr {a0}, [{a}], #8",
+            "ldr {b0}, [{b}], #8",
+            "adcs {a0}, {a0}, {b0}",
+            "extr {p}, {a0}, {p}, #1",
+            "str {p}, [{o}], #8",
+            "mov {p}, {a0}",
+            "2:",
+            "tbz {n}, #1, 3f",
+            "ldp {a0}, {a1}, [{a}], #16",
+            "ldp {b0}, {b1}, [{b}], #16",
+            "adcs {a0}, {a0}, {b0}",
+            "adcs {a1}, {a1}, {b1}",
+            "extr {p}, {a0}, {p}, #1",
+            "extr {a0}, {a1}, {a0}, #1",
+            "stp {p}, {a0}, [{o}], #16",
+            "mov {p}, {a1}",
+            "3:",
+            "lsr {n}, {n}, #2",
+            "cbz {n}, 5f",
+            "4:",
+            "ldp {a0}, {a1}, [{a}], #16",
+            "ldp {a2}, {a3}, [{a}], #16",
+            "ldp {b0}, {b1}, [{b}], #16",
+            "ldp {b2}, {b3}, [{b}], #16",
+            "adcs {a0}, {a0}, {b0}",
+            "adcs {a1}, {a1}, {b1}",
+            "adcs {a2}, {a2}, {b2}",
+            "adcs {a3}, {a3}, {b3}",
+            "extr {p}, {a0}, {p}, #1",
+            "extr {a0}, {a1}, {a0}, #1",
+            "extr {a1}, {a2}, {a1}, #1",
+            "extr {a2}, {a3}, {a2}, #1",
+            "stp {p}, {a0}, [{o}], #16",
+            "stp {a1}, {a2}, [{o}], #16",
+            "mov {p}, {a3}",
+            "sub {n}, {n}, #1",
+            "cbnz {n}, 4b",
+            "5:",
+            "cset {a0}, cs",
+            "extr {p}, {a0}, {p}, #1",
+            "str {p}, [{o}]",
+            a = inout(reg) a => _,
+            b = inout(reg) b => _,
+            o = inout(reg) out => _,
+            n = inout(reg) len - 1 => _,
+            p = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            b0 = out(reg) _,
+            b1 = out(reg) _,
+            b2 = out(reg) _,
+            b3 = out(reg) _,
+            options(nostack),
+        );
+    }
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    {
+        asm!(
+            "mov {p}, [{a}]",
+            "add {p}, [{b}]",
+            "sbb {cb}, {cb}",
+            "lea {a}, [{a} + 8]",
+            "lea {b}, [{b} + 8]",
+            "test {n:e}, 1",
+            "jz 2f",
+            "add {cb}, {cb}",
+            "mov {t0}, [{a}]",
+            "adc {t0}, [{b}]",
+            "sbb {cb}, {cb}",
+            "shrd {p}, {t0}, 1",
+            "mov [{o}], {p}",
+            "mov {p}, {t0}",
+            "lea {a}, [{a} + 8]",
+            "lea {b}, [{b} + 8]",
+            "lea {o}, [{o} + 8]",
+            "2:",
+            "test {n:e}, 2",
+            "jz 3f",
+            "add {cb}, {cb}",
+            "mov {t0}, [{a}]",
+            "adc {t0}, [{b}]",
+            "mov {t1}, [{a} + 8]",
+            "adc {t1}, [{b} + 8]",
+            "sbb {cb}, {cb}",
+            "shrd {p}, {t0}, 1",
+            "mov [{o}], {p}",
+            "shrd {t0}, {t1}, 1",
+            "mov [{o} + 8], {t0}",
+            "mov {p}, {t1}",
+            "lea {a}, [{a} + 16]",
+            "lea {b}, [{b} + 16]",
+            "lea {o}, [{o} + 16]",
+            "3:",
+            "shr {n}, 2",
+            "jz 5f",
+            ".p2align 4",
+            "4:",
+            "add {cb}, {cb}",
+            "mov {t0}, [{a}]",
+            "adc {t0}, [{b}]",
+            "mov {t1}, [{a} + 8]",
+            "adc {t1}, [{b} + 8]",
+            "mov {t2}, [{a} + 16]",
+            "adc {t2}, [{b} + 16]",
+            "mov {t3}, [{a} + 24]",
+            "adc {t3}, [{b} + 24]",
+            "sbb {cb}, {cb}",
+            "shrd {p}, {t0}, 1",
+            "mov [{o}], {p}",
+            "shrd {t0}, {t1}, 1",
+            "mov [{o} + 8], {t0}",
+            "shrd {t1}, {t2}, 1",
+            "mov [{o} + 16], {t1}",
+            "shrd {t2}, {t3}, 1",
+            "mov [{o} + 24], {t2}",
+            "mov {p}, {t3}",
+            "lea {a}, [{a} + 32]",
+            "lea {b}, [{b} + 32]",
+            "lea {o}, [{o} + 32]",
+            "dec {n}",
+            "jnz 4b",
+            "5:",
+            "add {cb}, {cb}",
+            "rcr {p}, 1",
+            "mov [{o}], {p}",
+            a = inout(reg) a => _,
+            b = inout(reg) b => _,
+            o = inout(reg) out => _,
+            n = inout(reg) len - 1 => _,
+            p = out(reg) _,
+            cb = out(reg) _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(nostack),
+        );
+    }
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        avg_asm_portable(out, a, b, len);
+    }
+}
+
+/// Computes `out = (a + b) >> 1` with the carry bit of `a + b` shifted into `out`'s top bit.
+/// All three slices must have equal length.
+#[inline]
+pub fn avg_buf(a: &[u64], b: &[u64], out: &mut [u64]) {
+    assert!(
+        a.len() == b.len() && out.len() == a.len(),
+        "a, b, and out must have the same length"
+    );
+    if a.is_empty() {
+        return;
+    }
+    // SAFETY: out, a, b are valid for a.len() >= 1 limbs and out does not alias a or b.
+    unsafe { avg_asm(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), a.len()) }
+}
+
 // The row kernels behind Rows (mod.rs), shared by mul_buf, sqr_buf and the high products
 // (mul.rs), Knuth's division (div.rs), add_mul and sub_mul below, and the tuner.
 

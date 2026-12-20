@@ -13,7 +13,10 @@ use big_bits::utils::mul::{
     hi_mul_buf, hi_mul_dyn, hi_sqr_buf, hi_sqr_dyn, mid_mul_buf, mid_mul_dyn, mul_add_prim,
     mul_buf, mul_dyn, mul_elem, mul_prim2, sqr_buf, sqr_dyn,
 };
-use big_bits::utils::utils::{add_mul_limb, sub_mul_limb};
+use big_bits::utils::utils::{
+    add_buf, add_mul, add_mul_limb, add_shl1_buf, avg_buf, cmp_buf, eq_buf, fmath, fold_mod_bnm1,
+    shl_buf, shr_buf, sub_buf, sub_mul, sub_mul_limb, twos_comp,
+};
 use std::{cmp::Ordering, env, hint::black_box, time::Instant};
 
 const PAGE_BYTES: usize = 16 * 1024;
@@ -37,6 +40,23 @@ enum Alg {
     HiSqrBuf,
     HiSqrDyn,
     DivKnuth,
+    UtilsFoldBnm1,
+    UtilsTwosComp {
+        trailing_zeros: bool,
+    },
+    UtilsAddBuf1,
+    UtilsSubBuf1,
+    UtilsAddMulD {
+        d: u64,
+    },
+    UtilsSubMulD1,
+    UtilsCmpUnequal,
+    UtilsEqUnequal,
+    UtilsFmathSqrt,
+    UtilsAddShl1,
+    UtilsAddShl1Ref,
+    UtilsAvg,
+    UtilsAvgRef,
     Drawn {
         lo: usize,
         hi: usize,
@@ -158,6 +178,119 @@ fn cases() -> Vec<Case> {
     for &n in &[32, 64] {
         add(format!("pagecross/mul_buf/{n}"), Alg::MulBuf, n, n, true);
         add(format!("pagecross/sqr_buf/{n}"), Alg::SqrBuf, n, n, true);
+    }
+
+    for &(m, len) in &[(8, 16), (32, 48), (32, 64), (128, 256), (512, 1024)] {
+        add(
+            format!("utils/fold_bnm1/{m}x{len}"),
+            Alg::UtilsFoldBnm1,
+            len,
+            m,
+            false,
+        );
+    }
+    for &n in &[8, 32, 128, 512] {
+        add(
+            format!("utils/twos_comp_tz/{n}"),
+            Alg::UtilsTwosComp {
+                trailing_zeros: true,
+            },
+            n,
+            1,
+            false,
+        );
+        add(
+            format!("utils/twos_comp_nz/{n}"),
+            Alg::UtilsTwosComp {
+                trailing_zeros: false,
+            },
+            n,
+            1,
+            false,
+        );
+    }
+    for &n in &[4, 16, 64] {
+        add(
+            format!("utils/add_buf_1/{n}"),
+            Alg::UtilsAddBuf1,
+            n,
+            1,
+            false,
+        );
+        add(
+            format!("utils/sub_buf_1/{n}"),
+            Alg::UtilsSubBuf1,
+            n,
+            1,
+            false,
+        );
+    }
+    for &n in &[8, 32, 128] {
+        add(
+            format!("utils/add_mul_d0/{n}"),
+            Alg::UtilsAddMulD { d: 0 },
+            n,
+            n,
+            false,
+        );
+        add(
+            format!("utils/add_mul_d1/{n}"),
+            Alg::UtilsAddMulD { d: 1 },
+            n,
+            n,
+            false,
+        );
+        add(
+            format!("utils/sub_mul_d1/{n}"),
+            Alg::UtilsSubMulD1,
+            n,
+            n,
+            false,
+        );
+    }
+    for &n in &[16, 64, 256] {
+        add(
+            format!("utils/cmp_buf_unequal/{n}"),
+            Alg::UtilsCmpUnequal,
+            n + 16,
+            n,
+            false,
+        );
+        add(
+            format!("utils/eq_buf_unequal/{n}"),
+            Alg::UtilsEqUnequal,
+            n + 16,
+            n,
+            false,
+        );
+    }
+    add(
+        "utils/fmath_sqrt/64".into(),
+        Alg::UtilsFmathSqrt,
+        64,
+        1,
+        false,
+    );
+    for &n in &[5, 6, 7, 9, 13, 14, 15] {
+        add(format!("utils/sub_tail/{n}"), Alg::LinSub, n, 1, false);
+    }
+    for &n in &[4, 8, 16, 32, 64, 256, 1024] {
+        add(
+            format!("utils/add_shl1/{n}"),
+            Alg::UtilsAddShl1,
+            n,
+            n,
+            false,
+        );
+        add(
+            format!("utils/add_shl1_ref/{n}"),
+            Alg::UtilsAddShl1Ref,
+            n,
+            n,
+            false,
+        );
+        add(format!("utils/avg/{n}"), Alg::UtilsAvg, n, n, false);
+        add(format!("utils/avg_ref/{n}"), Alg::UtilsAvgRef, n, n, false);
     }
 
     v
@@ -374,7 +507,20 @@ impl Fixture {
             | Alg::HiBuf
             | Alg::HiDyn
             | Alg::HiSqrBuf
-            | Alg::HiSqrDyn => c.l,
+            | Alg::HiSqrDyn
+            | Alg::UtilsTwosComp { .. }
+            | Alg::UtilsAddBuf1
+            | Alg::UtilsSubBuf1
+            | Alg::UtilsAddMulD { .. }
+            | Alg::UtilsSubMulD1
+            | Alg::UtilsCmpUnequal
+            | Alg::UtilsEqUnequal
+            | Alg::UtilsFmathSqrt
+            | Alg::UtilsAddShl1
+            | Alg::UtilsAddShl1Ref
+            | Alg::UtilsAvg
+            | Alg::UtilsAvgRef => c.l,
+            Alg::UtilsFoldBnm1 => c.s,
             Alg::DivKnuth => c.l - c.s,
             _ => a_len + b_len - 1,
         };
@@ -387,6 +533,32 @@ impl Fixture {
         if matches!(c.alg, Alg::DivKnuth) {
             b.as_mut_slice()[c.s - 1] |= 1u64 << 63;
             a.as_mut_slice()[c.l - 1] = b.as_slice()[c.s - 1] - 1;
+        }
+        if let Alg::UtilsTwosComp { trailing_zeros } = c.alg {
+            if trailing_zeros {
+                out.as_mut_slice()[..c.l / 2].fill(0);
+                out.as_mut_slice()[c.l / 2] |= 1;
+            } else {
+                out.as_mut_slice()[0] |= 1;
+            }
+        }
+        if matches!(c.alg, Alg::UtilsCmpUnequal | Alg::UtilsEqUnequal) {
+            // Matching lower `s` limbs and nonzero top limb in `a[s..]`.
+            let b_slice = b.as_slice().to_vec();
+            a.as_mut_slice()[..c.s].copy_from_slice(&b_slice);
+            a.as_mut_slice()[c.s..c.l - 1].fill(0);
+            a.as_mut_slice()[c.l - 1] = 1;
+        }
+        if matches!(c.alg, Alg::UtilsFmathSqrt) {
+            // Diverse positive finite IEEE-754 floats (normals + subnormals).
+            for (i, slot) in a.as_mut_slice().iter_mut().enumerate() {
+                let x = if i % 8 == 0 {
+                    f64::from_bits(1 + (i as u64) * 0x0001_0000_0001)
+                } else {
+                    (i as f64 + 1.25) * 2.0f64.powi((i as i32 % 40) - 20)
+                };
+                *slot = x.to_bits();
+            }
         }
         let (s0, s1) = (rng.next() | 1, rng.next() | 1);
         let drawn = match c.alg {
@@ -513,6 +685,75 @@ impl Fixture {
                 );
                 self.out.as_slice()[0]
             }
+            Alg::UtilsFoldBnm1 => {
+                fold_mod_bnm1(
+                    black_box(self.a.as_slice()),
+                    black_box(self.out.as_mut_slice()),
+                );
+                self.out.as_slice()[0]
+            }
+            Alg::UtilsTwosComp { .. } => {
+                twos_comp(black_box(self.out.as_mut_slice()));
+                self.out.as_slice()[self.out.len - 1]
+            }
+            Alg::UtilsAddBuf1 => add_buf(
+                black_box(self.out.as_mut_slice()),
+                black_box(&self.b.as_slice()[..1]),
+            ) as u64,
+            Alg::UtilsSubBuf1 => sub_buf(
+                black_box(self.out.as_mut_slice()),
+                black_box(&self.b.as_slice()[..1]),
+            ) as u64,
+            Alg::UtilsAddMulD { d } => add_mul(
+                black_box(self.out.as_mut_slice()),
+                black_box(self.a.as_slice()),
+                black_box(d),
+            ),
+            Alg::UtilsSubMulD1 => sub_mul(
+                black_box(self.out.as_mut_slice()),
+                black_box(self.a.as_slice()),
+                black_box(1),
+            ),
+            Alg::UtilsCmpUnequal => {
+                cmp_buf(black_box(self.a.as_slice()), black_box(self.b.as_slice())) as u64
+            }
+            Alg::UtilsEqUnequal => {
+                eq_buf(black_box(self.a.as_slice()), black_box(self.b.as_slice())) as u64
+            }
+            Alg::UtilsFmathSqrt => {
+                let mut acc = 0u64;
+                for &bits in self.a.as_slice() {
+                    acc ^= fmath::sqrt(black_box(f64::from_bits(bits))).to_bits();
+                }
+                acc
+            }
+            Alg::UtilsAddShl1 => add_shl1_buf(
+                black_box(self.out.as_mut_slice()),
+                black_box(self.a.as_slice()),
+            ),
+            Alg::UtilsAddShl1Ref => {
+                let out = black_box(self.out.as_mut_slice());
+                let c1 = shl_buf(out, 1);
+                c1 + add_buf(out, black_box(self.a.as_slice())) as u64
+            }
+            Alg::UtilsAvg => {
+                avg_buf(
+                    black_box(self.a.as_slice()),
+                    black_box(self.b.as_slice()),
+                    black_box(self.out.as_mut_slice()),
+                );
+                self.out.as_slice()[0]
+            }
+            Alg::UtilsAvgRef => {
+                let out = black_box(self.out.as_mut_slice());
+                out.copy_from_slice(black_box(self.a.as_slice()));
+                let carry = add_buf(out, black_box(self.b.as_slice()));
+                shr_buf(out, 1);
+                if carry {
+                    out[out.len() - 1] |= 1u64 << 63;
+                }
+                out[0]
+            }
             Alg::Drawn { sqr: false, .. } => {
                 let (a, b, out) = (
                     self.a.as_slice(),
@@ -540,9 +781,24 @@ impl Fixture {
 fn time_case(c: &Case) -> (f64, f64, f64, f64, &'static str) {
     let mut f = Fixture::for_case(c);
     let (units, unit_label) = match c.alg {
-        Alg::LinAdd | Alg::LinSub | Alg::LinPrim | Alg::LinPrim2 | Alg::LinCol => {
-            (c.l as f64, "cyc/l")
-        }
+        Alg::LinAdd
+        | Alg::LinSub
+        | Alg::LinPrim
+        | Alg::LinPrim2
+        | Alg::LinCol
+        | Alg::UtilsFoldBnm1
+        | Alg::UtilsTwosComp { .. }
+        | Alg::UtilsAddBuf1
+        | Alg::UtilsSubBuf1
+        | Alg::UtilsAddMulD { .. }
+        | Alg::UtilsSubMulD1
+        | Alg::UtilsCmpUnequal
+        | Alg::UtilsEqUnequal
+        | Alg::UtilsAddShl1
+        | Alg::UtilsAddShl1Ref
+        | Alg::UtilsAvg
+        | Alg::UtilsAvgRef => (c.l as f64, "cyc/l"),
+        Alg::UtilsFmathSqrt => (c.l as f64, "cyc/op"),
         Alg::MulBuf | Alg::MulDyn => ((c.l * c.s) as f64, "cyc/ls"),
         Alg::DivKnuth => ((c.s * (c.l - c.s)) as f64, "cyc/qd"),
         Alg::Drawn { .. } => (
@@ -747,6 +1003,124 @@ fn check_case(c: &Case) -> u64 {
             let prod = oracle_add(&oracle_mul(q, f.b.as_slice()), r);
             assert_eq!(oracle_cmp(&prod, &orig_n), Ordering::Equal, "{}", c.name);
             mix(&mut h, q[0] ^ r[0]);
+        }
+        Alg::UtilsFoldBnm1 => {
+            fold_mod_bnm1(f.a.as_slice(), f.out.as_mut_slice());
+            let mut want = vec![0u64; c.s];
+            for ch in f.a.as_slice().chunks(c.s) {
+                let mut sum = oracle_add(&want, ch);
+                if sum.len() > c.s {
+                    sum.truncate(c.s);
+                    sum = oracle_add(&sum, &[1]);
+                }
+                sum.resize(c.s, 0);
+                want = sum;
+            }
+            if want.iter().all(|&x| x == u64::MAX) {
+                want.fill(0);
+            }
+            assert_eq!(f.out.as_slice(), want.as_slice(), "{}", c.name);
+        }
+        Alg::UtilsTwosComp { .. } => {
+            let orig = f.out.as_slice().to_vec();
+            twos_comp(f.out.as_mut_slice());
+            let sum = oracle_add(&orig, f.out.as_slice());
+            assert!(sum[..c.l].iter().all(|&x| x == 0), "{}", c.name);
+            assert_eq!(sum.get(c.l).copied().unwrap_or(0), 1, "{}", c.name);
+        }
+        Alg::UtilsAddBuf1 => {
+            let before = f.out.as_slice().to_vec();
+            let carry = add_buf(f.out.as_mut_slice(), &f.b.as_slice()[..1]);
+            let mut want = oracle_add(&before, &f.b.as_slice()[..1]);
+            want.resize(c.l + 1, 0);
+            assert_eq!(
+                (f.out.as_slice(), carry),
+                (&want[..c.l], want[c.l] != 0),
+                "{}",
+                c.name
+            );
+        }
+        Alg::UtilsSubBuf1 => {
+            let before = f.out.as_slice().to_vec();
+            let borrow = sub_buf(f.out.as_mut_slice(), &f.b.as_slice()[..1]);
+            let (want, wb) = oracle_sub(&before, &f.b.as_slice()[..1]);
+            assert_eq!(
+                (f.out.as_slice(), borrow),
+                (want.as_slice(), wb),
+                "{}",
+                c.name
+            );
+        }
+        Alg::UtilsAddMulD { d } => {
+            let before = f.out.as_slice().to_vec();
+            let carry = add_mul(f.out.as_mut_slice(), f.a.as_slice(), d);
+            let mut want = if d == 0 {
+                before
+            } else {
+                oracle_add(&before, f.a.as_slice())
+            };
+            want.resize(c.l + 1, 0);
+            assert_eq!(
+                (f.out.as_slice(), carry),
+                (&want[..c.l], want[c.l]),
+                "{}",
+                c.name
+            );
+        }
+        Alg::UtilsSubMulD1 => {
+            let before = f.out.as_slice().to_vec();
+            let borrow = sub_mul(f.out.as_mut_slice(), f.a.as_slice(), 1);
+            let (want, wb) = oracle_sub(&before, f.a.as_slice());
+            assert_eq!(
+                (f.out.as_slice(), borrow),
+                (want.as_slice(), wb as u64),
+                "{}",
+                c.name
+            );
+        }
+        Alg::UtilsCmpUnequal => {
+            assert_eq!(
+                cmp_buf(f.a.as_slice(), f.b.as_slice()),
+                Ordering::Greater,
+                "{}",
+                c.name
+            );
+        }
+        Alg::UtilsEqUnequal => {
+            assert!(!eq_buf(f.a.as_slice(), f.b.as_slice()), "{}", c.name);
+        }
+        Alg::UtilsFmathSqrt => {
+            for &bits in f.a.as_slice() {
+                let x = f64::from_bits(bits);
+                assert_eq!(
+                    fmath::sqrt(x).to_bits(),
+                    x.sqrt().to_bits(),
+                    "{} x={x:e}",
+                    c.name
+                );
+            }
+        }
+        Alg::UtilsAddShl1 | Alg::UtilsAddShl1Ref => {
+            let orig = f.out.as_slice().to_vec();
+            let carry = f.run_once(c);
+            let mut want = oracle_add(&oracle_add(&orig, &orig), f.a.as_slice());
+            want.resize(c.l + 1, 0);
+            assert_eq!(
+                (f.out.as_slice(), carry),
+                (&want[..c.l], want[c.l]),
+                "{}",
+                c.name
+            );
+        }
+        Alg::UtilsAvg | Alg::UtilsAvgRef => {
+            f.run_once(c);
+            let mut sum = oracle_add(f.a.as_slice(), f.b.as_slice());
+            sum.resize(c.l + 1, 0);
+            let mut want = vec![0u64; c.l];
+            for i in 0..c.l {
+                want[i] = (sum[i] >> 1) | (sum[i + 1] << 63);
+            }
+            assert_eq!(f.out.as_slice(), want.as_slice(), "{}", c.name);
         }
         Alg::Drawn { sqr, .. } => {
             for &n in f.drawn.iter().take(64) {

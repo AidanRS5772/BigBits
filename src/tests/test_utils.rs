@@ -3406,3 +3406,287 @@ fn test_double_add_sqr_diag_edges() {
         }
     }
 }
+
+// ─── add_shl1_buf & avg_buf ─────────────────────────────────────────────────
+
+#[test]
+#[should_panic(expected = "u must be at least as long as c")]
+fn test_add_shl1_buf_rejects_short_u() {
+    add_shl1_buf(&mut [1], &[2, 3]);
+}
+
+#[test]
+#[should_panic(expected = "a, b, and out must have the same length")]
+fn test_avg_buf_rejects_mismatched_ab() {
+    avg_buf(&[1], &[2, 3], &mut [0]);
+}
+
+#[test]
+#[should_panic(expected = "a, b, and out must have the same length")]
+fn test_avg_buf_rejects_mismatched_out() {
+    avg_buf(&[1, 2], &[3, 4], &mut [0]);
+}
+
+#[test]
+fn test_add_shl1_buf_and_portable_parity() {
+    use rand::{rngs::StdRng, SeedableRng};
+    const GUARD: u64 = 0x51A1_A55A_C0FF_EE11;
+    let mut rng = StdRng::seed_from_u64(0xadd_5b11);
+
+    fn reference(u: &mut [u64], c: &[u64]) -> u64 {
+        let c1 = shl_buf(u, 1);
+        let c2 = add_buf(u, c) as u64;
+        c1 + c2
+    }
+
+    // Empty inputs.
+    assert_eq!(add_shl1_buf(&mut [], &[]), 0);
+
+    let mut hit_carry = [0usize; 3];
+    let mut hit_tail_carry = [0usize; 3];
+
+    for len in 1..=64usize {
+        let mut one = vec![0u64; len];
+        one[0] = 1;
+        let alt0: Vec<u64> = (0..len)
+            .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+            .collect();
+        let alt1: Vec<u64> = (0..len)
+            .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+            .collect();
+        let pairs = [
+            (vec![0u64; len], vec![0u64; len]),
+            (vec![u64::MAX; len], vec![u64::MAX; len]),
+            (vec![u64::MAX; len], one.clone()),
+            (vec![1u64 << 63; len], vec![u64::MAX; len]),
+            (alt0, alt1),
+            (structured_vec(len, &mut rng), structured_vec(len, &mut rng)),
+            (
+                rand_vec(len, len as u64 * 29 + 1),
+                rand_vec(len, len as u64 * 31 + 5),
+            ),
+        ];
+
+        for (u0, c0) in &pairs {
+            // Equal-length add_shl1_buf vs shl_buf + add_buf, plus portable & self-alias parity.
+            let mut want = u0.clone();
+            let want_c = reference(&mut want, c0);
+            assert!(want_c <= 2);
+            hit_carry[want_c as usize] += 1;
+
+            let mut got = vec![GUARD; len + 2];
+            got[1..1 + len].copy_from_slice(u0);
+            let got_c = add_shl1_buf(&mut got[1..1 + len], c0);
+            assert_eq!(
+                (&got[1..1 + len], got_c),
+                (want.as_slice(), want_c),
+                "add_shl1_buf eq len={len}"
+            );
+            assert_eq!((got[0], got[1 + len]), (GUARD, GUARD), "guards len={len}");
+
+            let mut port = vec![GUARD; len + 2];
+            port[1..1 + len].copy_from_slice(u0);
+            let port_c =
+                unsafe { add_shl1_asm_portable(port[1..1 + len].as_mut_ptr(), c0.as_ptr(), len) };
+            assert_eq!(
+                (port, port_c),
+                (got, got_c),
+                "add_shl1_asm portable parity len={len}"
+            );
+
+            // In-place self-aliasing u == c (`2*u + u = 3*u`).
+            let mut hw_self = vec![GUARD; len + 2];
+            let mut port_self = vec![GUARD; len + 2];
+            hw_self[1..1 + len].copy_from_slice(u0);
+            port_self[1..1 + len].copy_from_slice(u0);
+            let (hc, pc) = unsafe {
+                let hp = hw_self[1..1 + len].as_mut_ptr();
+                let pp = port_self[1..1 + len].as_mut_ptr();
+                (
+                    add_shl1_asm(hp, hp, len),
+                    add_shl1_asm_portable(pp, pp, len),
+                )
+            };
+            let mut want_self = u0.clone();
+            let wc = reference(&mut want_self, u0);
+            assert_eq!(
+                (&hw_self[1..1 + len], hc),
+                (want_self.as_slice(), wc),
+                "self-alias oracle len={len}"
+            );
+            assert_eq!(
+                (port_self, pc),
+                (hw_self, hc),
+                "self-alias parity len={len}"
+            );
+        }
+
+        // Unequal lengths: c shorter than u, exercising upper-tail shift + carry in 0..=2.
+        if len <= 16 || len % 8 == 0 || len == 64 {
+            let mut c_lens = vec![0usize, 1, len / 2, len - 1];
+            c_lens.sort_unstable();
+            c_lens.dedup();
+            for clen in c_lens {
+                for fill in [0u64, u64::MAX, 1u64 << 63, (1u64 << 63) - 1] {
+                    let mut u0 = vec![u64::MAX; len];
+                    u0[clen..].fill(fill);
+                    let c0 = vec![u64::MAX; clen];
+                    let mut want = u0.clone();
+                    let want_c = reference(&mut want, &c0);
+                    assert!(want_c <= 2);
+                    hit_tail_carry[want_c as usize] += 1;
+
+                    let mut got = vec![GUARD; len + 2];
+                    got[1..1 + len].copy_from_slice(&u0);
+                    let got_c = add_shl1_buf(&mut got[1..1 + len], &c0);
+                    assert_eq!(
+                        (&got[1..1 + len], got_c),
+                        (want.as_slice(), want_c),
+                        "unequal len={len} clen={clen} fill={fill:#x}"
+                    );
+                    assert_eq!((got[0], got[1 + len]), (GUARD, GUARD));
+                }
+                // Targeted carry==2 boundary: u[clen] = (1<<63)-1 (MSB=0, yet 2*u[clen]+2 overflows)
+                // followed by u64::MAX limbs in u[clen+1..].
+                if clen >= 1 && clen + 2 <= len {
+                    let mut u0 = vec![u64::MAX; len];
+                    u0[clen] = (1u64 << 63) - 1;
+                    let c0 = vec![u64::MAX; clen];
+                    let mut want = u0.clone();
+                    let want_c = reference(&mut want, &c0);
+                    let mut got = u0.clone();
+                    let got_c = add_shl1_buf(&mut got, &c0);
+                    assert_eq!(
+                        (got, got_c),
+                        (want, want_c),
+                        "carry2-msb0 boundary len={len} clen={clen}"
+                    );
+                }
+                let u0 = rand_vec(len, len as u64 * 43 + clen as u64);
+                let c0 = rand_vec(clen, len as u64 * 47 + clen as u64 + 1);
+                let mut want = u0.clone();
+                let want_c = reference(&mut want, &c0);
+                let mut got = u0.clone();
+                let got_c = add_shl1_buf(&mut got, &c0);
+                assert_eq!(
+                    (got, got_c),
+                    (want, want_c),
+                    "unequal rand len={len} clen={clen}"
+                );
+            }
+        }
+    }
+
+    for k in 0..3 {
+        assert!(hit_carry[k] > 0, "equal-len did not hit carry={k}");
+        assert!(hit_tail_carry[k] > 0, "unequal-len did not hit carry={k}");
+    }
+}
+
+#[test]
+fn test_avg_buf_and_portable_parity() {
+    use rand::{rngs::StdRng, SeedableRng};
+    const GUARD: u64 = 0xA760_5AA5_BEEF_CAFE;
+    let mut rng = StdRng::seed_from_u64(0xa76_b0f0);
+
+    fn reference(a: &[u64], b: &[u64]) -> Vec<u64> {
+        let mut out = a.to_vec();
+        if out.is_empty() {
+            return out;
+        }
+        let carry = add_buf(&mut out, b);
+        shr_buf(&mut out, 1);
+        if carry {
+            *out.last_mut().unwrap() |= 1u64 << 63;
+        }
+        out
+    }
+
+    // Empty inputs.
+    avg_buf(&[], &[], &mut []);
+
+    for len in 1..=64usize {
+        let mut one = vec![0u64; len];
+        one[0] = 1;
+        let alt0: Vec<u64> = (0..len)
+            .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+            .collect();
+        let alt1: Vec<u64> = (0..len)
+            .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+            .collect();
+        let pairs = [
+            (vec![0u64; len], vec![0u64; len]),
+            (vec![u64::MAX; len], vec![u64::MAX; len]),
+            (vec![u64::MAX; len], one.clone()),
+            (one.clone(), vec![u64::MAX; len]),
+            (vec![1u64 << 63; len], vec![1u64 << 63; len]),
+            (alt0, alt1),
+            (structured_vec(len, &mut rng), structured_vec(len, &mut rng)),
+            (
+                rand_vec(len, len as u64 * 53 + 3),
+                rand_vec(len, len as u64 * 59 + 7),
+            ),
+        ];
+
+        for (a, b) in &pairs {
+            let want = reference(a, b);
+
+            // Out-of-place avg_buf with guards + portable parity.
+            let mut got = vec![GUARD; len + 2];
+            avg_buf(a, b, &mut got[1..1 + len]);
+            assert_eq!(&got[1..1 + len], want.as_slice(), "avg_buf len={len}");
+            assert_eq!((got[0], got[1 + len]), (GUARD, GUARD), "guards len={len}");
+
+            let mut port = vec![GUARD; len + 2];
+            unsafe {
+                avg_asm_portable(port[1..1 + len].as_mut_ptr(), a.as_ptr(), b.as_ptr(), len);
+            }
+            assert_eq!(port, got, "avg_asm portable parity len={len}");
+
+            // Aliasing: out == a, out == b, and out == a == b (avg(a, a) == a).
+            let mut hw_a = vec![GUARD; len + 2];
+            let mut port_a = vec![GUARD; len + 2];
+            hw_a[1..1 + len].copy_from_slice(a);
+            port_a[1..1 + len].copy_from_slice(a);
+            unsafe {
+                let hp = hw_a[1..1 + len].as_mut_ptr();
+                let pp = port_a[1..1 + len].as_mut_ptr();
+                avg_asm(hp, hp, b.as_ptr(), len);
+                avg_asm_portable(pp, pp, b.as_ptr(), len);
+            }
+            assert_eq!(&hw_a[1..1 + len], want.as_slice(), "out==a len={len}");
+            assert_eq!(port_a, hw_a, "out==a portable parity len={len}");
+
+            let mut hw_b = vec![GUARD; len + 2];
+            let mut port_b = vec![GUARD; len + 2];
+            hw_b[1..1 + len].copy_from_slice(b);
+            port_b[1..1 + len].copy_from_slice(b);
+            unsafe {
+                let hp = hw_b[1..1 + len].as_mut_ptr();
+                let pp = port_b[1..1 + len].as_mut_ptr();
+                avg_asm(hp, a.as_ptr(), hp, len);
+                avg_asm_portable(pp, a.as_ptr(), pp, len);
+            }
+            assert_eq!(&hw_b[1..1 + len], want.as_slice(), "out==b len={len}");
+            assert_eq!(port_b, hw_b, "out==b portable parity len={len}");
+
+            let mut hw_aa = vec![GUARD; len + 2];
+            let mut port_aa = vec![GUARD; len + 2];
+            hw_aa[1..1 + len].copy_from_slice(a);
+            port_aa[1..1 + len].copy_from_slice(a);
+            unsafe {
+                let hp = hw_aa[1..1 + len].as_mut_ptr();
+                let pp = port_aa[1..1 + len].as_mut_ptr();
+                avg_asm(hp, hp, hp, len);
+                avg_asm_portable(pp, pp, pp, len);
+            }
+            assert_eq!(&hw_aa[1..1 + len], a.as_slice(), "out==a==b len={len}");
+            assert_eq!(port_aa, hw_aa, "out==a==b portable parity len={len}");
+
+            // Safe API a == b: avg_buf(a, a, out) == a.
+            let mut self_out = vec![0u64; len];
+            avg_buf(a, a, &mut self_out);
+            assert_eq!(self_out, *a, "avg_buf(a, a) len={len}");
+        }
+    }
+}
