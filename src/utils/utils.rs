@@ -354,8 +354,8 @@ pub(crate) unsafe fn carry_asm<const ADD: bool>(buf: *mut u64, len: usize) -> bo
 fn aors_buf<const ADD: bool>(lhs: &mut [u64], rhs: &[u64]) -> bool {
     let (lhs_len, rhs_len) = (lhs.len(), rhs.len());
     assert!(lhs_len >= rhs_len, "lhs must be longer than rhs");
-    if rhs_len == 0 {
-        return false;
+    if rhs_len <= 1 {
+        return rhs_len == 1 && aors_prim::<ADD>(lhs, rhs[0]);
     }
     let lp = lhs.as_mut_ptr();
     unsafe {
@@ -1556,12 +1556,11 @@ pub(crate) fn double_add_sqr_diag(x: &[u64], out: &mut [u64], mut bit: u64) -> u
         let t = (o[1] as u128) << 64 | o[0] as u128;
         let doubled = t << 1 | bit as u128;
         bit = o[1] >> 63;
-        // At most one of these carries: doubled + v² + 1 < 2^129.
-        let (sum, c1) = doubled.overflowing_add(v as u128 * v as u128);
-        let (sum, c2) = sum.overflowing_add(carry as u128);
+        // v² + carry <= (2^64 - 1)² + 1 < 2^128, so the single overflowing_add captures the carry.
+        let (sum, c) = doubled.overflowing_add(v as u128 * v as u128 + carry as u128);
         o[0] = sum as u64;
         o[1] = (sum >> 64) as u64;
-        carry = (c1 | c2) as u64;
+        carry = c as u64;
     }
     let sq = last as u128 * last as u128;
     let o = out.last_mut().unwrap();
@@ -1607,6 +1606,12 @@ fn aors_mul_rows<K: Rows, const ADD: bool>(x: &mut [u64], s: &[u64], d: u64) -> 
 #[inline(always)]
 fn aors_mul<const ADD: bool>(x: &mut [u64], s: &[u64], d: u64) -> u64 {
     assert!(x.len() >= s.len(), "x must be at least as long as s");
+    if d == 0 {
+        return 0;
+    }
+    if d == 1 {
+        return aors_buf::<ADD>(x, s) as u64;
+    }
     let (lo, hi) = x.split_at_mut(s.len());
     let carry = if ADD {
         add_mul_limb(lo, s, d)

@@ -725,6 +725,51 @@ fn test_add_buf_rejects_short_lhs() {
     add_buf(&mut [0], &[1, 2]);
 }
 
+#[test]
+#[should_panic(expected = "lhs must be longer than rhs")]
+fn test_add_buf_rejects_empty_lhs_len1_rhs() {
+    add_buf(&mut [], &[0]);
+}
+
+#[test]
+#[should_panic(expected = "lhs must be longer than rhs")]
+fn test_sub_buf_rejects_empty_lhs_len1_rhs() {
+    sub_buf(&mut [], &[0]);
+}
+
+#[test]
+fn test_add_sub_buf_rhs_len1_fast_path() {
+    for lhs_len in 1..=6 {
+        for rhs0 in [0u64, 1, 2, 1u64 << 63, u64::MAX - 1, u64::MAX] {
+            for init in [
+                vec![0u64; lhs_len],
+                vec![u64::MAX; lhs_len],
+                rand_vec(lhs_len, lhs_len as u64 * 17 ^ rhs0),
+            ] {
+                let mut got = init.clone();
+                let gc = add_buf(&mut got, &[rhs0]);
+                let mut want = init.clone();
+                let wc = add_prim(&mut want, rhs0);
+                assert_eq!(
+                    (got, gc),
+                    (want, wc),
+                    "add lhs_len={lhs_len} rhs0={rhs0:#x}"
+                );
+
+                let mut got = init.clone();
+                let gb = sub_buf(&mut got, &[rhs0]);
+                let mut want = init;
+                let wb = sub_prim(&mut want, rhs0);
+                assert_eq!(
+                    (got, gb),
+                    (want, wb),
+                    "sub lhs_len={lhs_len} rhs0={rhs0:#x}"
+                );
+            }
+        }
+    }
+}
+
 // Subtraction (comp = 1): lhs ≥ rhs
 #[test]
 fn test_sub_buf_basic() {
@@ -1083,6 +1128,34 @@ fn test_add_mul_empty_s() {
 fn test_add_mul_rejects_shorter_x() {
     let mut x = vec![0u64; 1];
     add_mul(&mut x, &[1, 2], 3);
+}
+
+#[test]
+#[should_panic(expected = "x must be at least as long as s")]
+fn test_add_mul_d0_rejects_shorter_x() {
+    let mut x = vec![0u64; 1];
+    add_mul(&mut x, &[1, 2], 0);
+}
+
+#[test]
+#[should_panic(expected = "x must be at least as long as s")]
+fn test_add_mul_d1_rejects_shorter_x() {
+    let mut x = vec![0u64; 1];
+    add_mul(&mut x, &[1, 2], 1);
+}
+
+#[test]
+#[should_panic(expected = "x must be at least as long as s")]
+fn test_sub_mul_d0_rejects_shorter_x() {
+    let mut x = vec![0u64; 1];
+    sub_mul(&mut x, &[1, 2], 0);
+}
+
+#[test]
+#[should_panic(expected = "x must be at least as long as s")]
+fn test_sub_mul_d1_rejects_shorter_x() {
+    let mut x = vec![0u64; 1];
+    sub_mul(&mut x, &[1, 2], 1);
 }
 
 #[test]
@@ -3226,4 +3299,63 @@ fn test_div_prim2_asm_portable_parity() {
     assert!(hit_r1_gt_d1 > 0, "did not exercise r1 > d1 branch");
     assert!(hit_q_max > 0, "did not exercise q == u64::MAX");
     assert!(hit_q_zero > 0, "did not exercise q == 0");
+}
+
+#[test]
+fn test_double_add_sqr_diag_edges() {
+    use crate::utils::utils::double_add_sqr_diag;
+
+    fn oracle_diag(x: &[u64], out: &mut [u64], mut bit: u64) -> u64 {
+        let (&last, rest) = x.split_last().unwrap();
+        let mut carry = 0u64;
+        for (o, &v) in out.chunks_exact_mut(2).zip(rest) {
+            let t = ((o[1] as u128) << 64) | (o[0] as u128);
+            let doubled = (t << 1) | (bit as u128);
+            bit = o[1] >> 63;
+            let (s1, c1) = doubled.overflowing_add(v as u128 * v as u128);
+            let (s2, c2) = s1.overflowing_add(carry as u128);
+            o[0] = s2 as u64;
+            o[1] = (s2 >> 64) as u64;
+            carry = (c1 | c2) as u64;
+        }
+        let sq = last as u128 * last as u128;
+        let o = out.last_mut().unwrap();
+        let top_bit = *o >> 63;
+        let lo = (((*o << 1) | bit) as u128) + (sq as u64 as u128) + (carry as u128);
+        *o = lo as u64;
+        top_bit + (sq >> 64) as u64 + (lo >> 64) as u64
+    }
+
+    for n in 1..=9usize {
+        let out_len = 2 * n - 1;
+        let mut o_max_valid = vec![u64::MAX; out_len];
+        o_max_valid[out_len - 1] = (1u64 << 63) - 1;
+        let xs = [
+            vec![0u64; n],
+            vec![u64::MAX; n],
+            vec![(1u64 << 63) - 1; n],
+            rand_vec(n, 0xd1a9_0000 + n as u64),
+        ];
+        let os = [
+            vec![0u64; out_len],
+            o_max_valid,
+            rand_vec(out_len, 0xd1a9_1000 + n as u64),
+        ];
+        for x in &xs {
+            let top_hi = ((x[n - 1] as u128 * x[n - 1] as u128) >> 64) as u64;
+            for init_o in &os {
+                let mut valid_o = init_o.clone();
+                if top_hi == u64::MAX - 1 {
+                    valid_o[out_len - 1] &= (1u64 << 63) - 1;
+                }
+                for bit in [0u64, 1u64] {
+                    let mut got = valid_o.clone();
+                    let mut want = valid_o.clone();
+                    let gt = double_add_sqr_diag(x, &mut got, bit);
+                    let wt = oracle_diag(x, &mut want, bit);
+                    assert_eq!((got, gt), (want, wt), "n={n} bit={bit}");
+                }
+            }
+        }
+    }
 }
