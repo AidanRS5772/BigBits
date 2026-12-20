@@ -217,8 +217,8 @@ pub const SCHEMA: &[Section] = &[
                  (values >= BASE_NEVER disable SIMD strips).",
             ),
             Knob::usize("simd_hi_min", "", BASE_NEVER).min(4).kind(Kind::Sweep).doc(
-                "Window limbs from which hi_mul_buf uses output-strip SIMD (values >= BASE_NEVER \
-                 disable SIMD strips).",
+                "Window limbs from which hi_mul_buf (and scaled hi_sqr_buf) uses output-strip SIMD \
+                 (values >= BASE_NEVER disable SIMD strips).",
             ),
             Knob::bool("x86_fma_strips", "", true).arch("x86_64").kind(Kind::Sweep).doc(
                 "On x86-64 CPUs with both AVX2 and FMA, true selects 48-bit FMA split strips and \

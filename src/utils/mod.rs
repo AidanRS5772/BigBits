@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicU64;
 #[cfg(feature = "std")]
 use core::sync::atomic::AtomicUsize;
-#[cfg(any(debug_assertions, feature = "std", target_arch = "x86_64"))]
+#[cfg(any(debug_assertions, feature = "std"))]
 use core::sync::atomic::Ordering;
 
 pub mod consts;
@@ -84,6 +84,12 @@ pub(crate) trait Rows {
     }
 
     #[inline(always)]
+    unsafe fn set4(a: &[u64], b: [u64; 4], out: &mut [u64], init: [u64; 4]) -> [u64; 4] {
+        out[..a.len()].fill(0);
+        Self::add4(a, b, out, init)
+    }
+
+    #[inline(always)]
     unsafe fn add4(a: &[u64], b: [u64; 4], out: &mut [u64], mut w: [u64; 4]) -> [u64; 4] {
         let (ap, op) = (a.as_ptr(), out.as_mut_ptr());
         for j in 0..a.len() {
@@ -123,10 +129,13 @@ compile_error!(
 // Bitmask of x86-64 ISA extensions detected via CPUID + XGETBV(0) in `core` alone (no `std`, so
 // static / `#![no_std]` entries share the exact same runtime dispatch).
 #[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
 pub(crate) const X86_FEAT_ADX_BMI2: u32 = 1 << 0;
 #[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
 pub(crate) const X86_FEAT_AVX2: u32 = 1 << 1;
 #[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
 pub(crate) const X86_FEAT_FMA: u32 = 1 << 2;
 #[cfg(any(target_arch = "x86_64", test))]
 #[allow(dead_code)]
@@ -147,6 +156,7 @@ pub(crate) const X86_FEAT_AVX_IFMA: u32 = 1 << 7;
 // Pure CPUID + XCR0 feature decoder (compiled on x86-64 and tests so every gate is tested on all hosts).
 // `xcr0` is XGETBV(0) when XSAVE+OSXSAVE are set in `leaf1_ecx`, else 0.
 #[cfg(any(target_arch = "x86_64", test))]
+#[allow(dead_code)]
 pub(crate) const fn decode_x86_features(
     max_leaf: u32,
     leaf1_ecx: u32,
@@ -193,7 +203,7 @@ pub(crate) const fn decode_x86_features(
 
 // Queries CPUID and XGETBV(0) directly; returns 0 under SGX (CPUID faults inside enclaves).
 #[cfg(target_arch = "x86_64")]
-#[allow(unused_unsafe)]
+#[allow(dead_code, unused_unsafe)]
 pub(crate) fn x86_features_on_cpu() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     if cfg!(target_env = "sgx") {
@@ -239,9 +249,10 @@ pub(crate) fn x86_features_on_cpu() -> u32 {
 
 // Cached x86-64 feature mask: asked of the CPU once, then a single relaxed atomic load.
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn cpu_features() -> u32 {
-    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::{AtomicU32, Ordering};
     const INIT: u32 = 1 << 31;
     static CACHED: AtomicU32 = AtomicU32::new(0);
     #[cold]

@@ -78,8 +78,15 @@ leaf 7.1 `eax` gating. `test_adx_is_found_as_std_finds_it` (x86-64): verifies
 `utils::adx_available`, `avx2_available`, `avx2_fma_available`, and `x86_features_on_cpu`
 against `is_x86_feature_detected!`, which static code cannot name.
 `test_rows_linear_kernels_against_u128_oracle`: tests `Rows::add_c`, `set_c`, `set2`, `sub`,
-and `add4` (on `Base`, and `Adx` where supported) at lengths `1..=33`, `48`, `64`, `96`, `129`
-on structured, all-ones, and random inputs with boundary guard limbs against a `u128` oracle.
+`set4`, and `add4` (on `Base`, and `Adx` where supported) at lengths `0..=33`, `47..=49`, `63..=65`,
+`96`, `128`, `129` on structured, alternating, 8-limb block-boundary, all-ones, max-saturation
+`set4`/`add4` (with poisoned output buffers for `set4`), exact-cancellation/`±1` borrow-ripple `sub`,
+and random inputs with leading/trailing guard limbs and oversized `out` slices (`out.len() > l.len()`)
+against a `u128` oracle.
+`test_rows_inplace_aliasing_all_lengths`: tests in-place (`l == out`) aliasing directly on the
+`x86_base_set_row`, `adx_set_row`, and `adx_set2_row` (x86-64) / `aarch64_set_row` and
+`aarch64_set2_row` (AArch64) assembly kernels across `0..=65, 96, 128, 129` with surrounding
+guard limbs, independent of `k::base::prim_adx()`.
 
 **`test_fmath.rs`** — the float functions static code uses in place of `std`'s
 (`utils::utils::fmath` in `utils/utils.rs`), each against `std`'s: `trunc`, `floor`, `ceil` and `round` give its value
@@ -412,20 +419,35 @@ boundary finders for algorithm transitions.
     in place of the tail's `adcx`.
 - *Schoolbook basecase extensions:*
   - `test_copy_free_thin_products_s1_s2`: copy-free `s = 1, 2` thin paths (`mul_dyn`, `mul_static`,
-    `karatsuba_entry_dyn`) at lengths `1..=65`, `128`, `256` on all-ones, structured, and random
-    operands into exact and wider dirty outputs against `mul_buf`.
+    `karatsuba_entry_dyn`) at lengths `1..=129` on all-ones, structured, and random operands into
+    exact and wider dirty outputs against an independent 32-bit schoolbook oracle.
   - `test_mid_mul_buf_rows_matches_cols_bit_identically`: `mid_mul_buf_by_rows` vs `mid_mul_buf_cols`
-    at `n = 2..=40, 48, 64, 96` on all-ones, powers-of-two, structured, and random operands (must
-    be bit-identical).
-  - `test_four_row_mul_and_doubled_sqr_exhaustive`: `mul_buf_by_four_rows` (`al = 1..=25`,
-    `bl = 4..=17`, plus `64×16`) and `sqr_buf_doubled` (`n = 1..=64`), plus `mul_buf` (`N = 1..=4`)
-    and `sqr_buf` (`N = 1..=3`) tiny fixed paths, into exact and dirty wider outputs.
-  - `test_simd_output_strips_exhaustive`: tests `mul::strips` directly against an independent 32-bit
-    schoolbook oracle — AArch64 NEON 28-bit (`mul`, `sqr`, `mid`, `hi`) on ARM64, and x86-64 AVX2
-    28-bit + AVX2+FMA 48-bit on x86-64 (exercised locally via `ROSETTA_ADVERTISE_AVX=1`), covering
-    all-`u64::MAX` headroom and panel boundaries up to `231×112` / `199×96`, exact & dirty wide
-    outputs, strict `<= 1` unit error bounds for `mid`/`hi`, and all 4 IEEE 754 FP rounding modes
-    (via `stmxcsr`/`ldmxcsr`) on FMA 48-bit strips.
+    and an independent exact schoolbook middle-product oracle at `n = 1..=48, 63, 64, 65, 96` on
+    all-ones, powers-of-two, zero, structured, and random operands (must be bit-identical).
+  - `test_four_row_mul_and_doubled_sqr_exhaustive`: `mul_buf_by_four_rows`, `sqr_buf_doubled`
+    (`n = 1..=64`), and tiny fixed `mul_buf` (`1..=4`) / `sqr_buf` (`1..=4`) paths into exact and
+    dirty wider outputs against the independent 32-bit schoolbook oracle.
+  - `test_simd_output_strips_exhaustive`: tests `mul::strips` directly against the independent 32-bit
+    schoolbook oracle — AArch64 NEON 28-bit (`mul`, `sqr`, `mid`, `hi`, `hi_sqr`) on ARM64, and
+    x86-64 AVX2 28-bit + AVX2+FMA 48-bit (`mul`, `sqr`, `mid`, `hi`, `hi_sqr`) on x86-64, covering
+    all-`u64::MAX` headroom, `95..=98` / `111..=115` engine-cap and panel boundaries up to
+    `231×112` / `235×114`, exact & dirty wide outputs, strict `<= 1` unit error bounds for
+    `mid`/`hi`/`hi_sqr`, and all 4 IEEE 754 FP rounding modes plus FTZ+DAZ (via
+    `stmxcsr`/`ldmxcsr`) on FMA 48-bit strips.
+  - `test_mul_elem_col_dot_product_exhaustive`: tests `mul_elem` / `mul_col` (including the 8-limb
+    dual-chain `mul_col_adx` path and `len % 8` tails) across lengths `1..=65, 96, 127..=129, 256`
+    on zero, all-ones, alternating, and random operands with nonzero initial `(acc0, acc1, acc2)`
+    carries against an exact `u128` oracle.
+  - `test_hi_mul_strips_two_sided_truncation_bound`: adversarial saturated operands exercising
+    `hi_mul_buf`'s two-sided `w + HI_MUL_GUARD_LIMBS` (`w + 2`) truncation and `hi_*_strips`'s
+    internal `skip = d.saturating_sub(bl + 1)` across `w = 16..=112` (including `w == max_s`
+    `HI_DIG` bounds), holding every strip engine to `<= 1` ulp.
+  - `base_random_knob_check` (registered in `SECTION_CHECKS` as `"base"`): exercises live `base.*`
+    knobs (`prim_adx`, `limb_adx`, `mid_row_min`, `four_row_max`, `sqr_doubled_max`,
+    `simd_{mul,sqr,mid,hi}_min`, `x86_fma_strips`) across `mul_add_prim`, `mul_prim2`,
+    `add_mul_limb`, `sub_mul_limb`, `mul_buf`, thin `mul_dyn`, `sqr_buf`, `mid_mul_buf`,
+    `hi_mul_buf`, and `hi_sqr_buf` (including `112..=115` engine switches) against independent
+    oracles.
 - *Karatsuba's split* (`test_karatsuba_split_boundary_shapes`): every short length from two under
   half of the long side to three past it, on both parities, as the product itself and as what
   halving a longer one lands on, with all-ones and structured operands, into an exact output

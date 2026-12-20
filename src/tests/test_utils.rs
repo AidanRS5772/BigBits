@@ -1796,11 +1796,16 @@ fn test_adx_is_found_as_std_finds_it() {
     );
 }
 
-// Exhaustive structured & boundary check of every `Rows` linear kernel (add_c, set_c, set2, sub)
-// on Base (and Adx on x86-64 when available) against an independent u128 reference.
+// Exhaustive structured & boundary check of every `Rows` linear kernel (add_c, set_c, set2, sub,
+// add4) on Base (and Adx on x86-64 when available) against an independent u128 reference, with
+// leading/trailing guard limbs, oversized `out` slices (`out.len() > l.len()`), max-saturation
+// `add4` inputs, and exact-cancellation / 1-below `sub` borrow-ripple cases across 8-limb blocks.
 #[test]
 fn test_rows_linear_kernels_against_u128_oracle() {
     use crate::utils::{Base, Rows};
+
+    const GUARD: u64 = 0xA55A_A55A_5AA5_5AA5;
+    const DIRTY: u64 = 0xDEAD_BEEF_CAFE_BABE;
 
     fn oracle_add_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
         for (o, &x) in out.iter_mut().zip(l) {
@@ -1841,75 +1846,6 @@ fn test_rows_linear_kernels_against_u128_oracle() {
         c
     }
 
-    fn run_backend<K: Rows>(label: &str) {
-        let carries = [0u64, 1, u64::MAX - 1, u64::MAX, 1u64 << 63];
-        let lens: Vec<usize> = (0..=33).chain([47, 48, 63, 64, 65, 96, 128]).collect();
-        let mut seed = 0x1234_5678_9abc_def0u64;
-        let mut next = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed
-        };
-
-        for &len in &lens {
-            let mut cases: Vec<(Vec<u64>, Vec<u64>, u64, u64)> = Vec::new();
-            for &pat in &[0u64, u64::MAX, 1u64 << 63, 0xAAAA_AAAA_AAAA_AAAA] {
-                cases.push((vec![pat; len], vec![!pat; len], u64::MAX, u64::MAX));
-                cases.push((vec![pat; len], vec![pat; len], pat, !pat));
-            }
-            for _ in 0..3 {
-                let l: Vec<u64> = (0..len).map(|_| next()).collect();
-                let o: Vec<u64> = (0..len).map(|_| next()).collect();
-                cases.push((l, o, next(), next()));
-            }
-            for (l, init_o, s, p1) in cases {
-                for &c in &carries {
-                    let (mut got, mut want) = (init_o.clone(), init_o.clone());
-                    let gc = unsafe { K::add_c(s, &l, &mut got, c) };
-                    let wc = oracle_add_c(s, &l, &mut want, c);
-                    assert_eq!(
-                        (&got, gc),
-                        (&want, wc),
-                        "{label} add_c len={len} s={s:#x} c={c:#x}"
-                    );
-
-                    let mut got = vec![0xDEAD_BEEF_CAFE_BABEu64; len];
-                    let mut want = got.clone();
-                    let gc = unsafe { K::set_c(s, &l, &mut got, c) };
-                    let wc = oracle_set_c(s, &l, &mut want, c);
-                    assert_eq!(
-                        (&got, gc),
-                        (&want, wc),
-                        "{label} set_c len={len} s={s:#x} c={c:#x}"
-                    );
-                }
-                let (mut got, mut want) = (init_o.clone(), init_o.clone());
-                let gb = unsafe { K::sub(s, &l, &mut got) };
-                let wb = oracle_sub(s, &l, &mut want);
-                assert_eq!((&got, gb), (&want, wb), "{label} sub len={len} s={s:#x}");
-
-                let mut got = vec![0xDEAD_BEEF_CAFE_BABEu64; len];
-                let mut want = got.clone();
-                let gt = unsafe { K::set2(s, p1, &l, &mut got) };
-                let wt = oracle_set2(s, p1, &l, &mut want);
-                assert_eq!(
-                    (&got, gt),
-                    (&want, wt),
-                    "{label} set2 len={len} p0={s:#x} p1={p1:#x}"
-                );
-
-                let b4 = [s, p1, s ^ 0x5555_5555_5555_5555, p1 ^ u64::MAX];
-                let mix = |x: u64| x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 32);
-                let init_w = [mix(s), mix(p1), s, p1];
-                let (mut got, mut want) = (init_o.clone(), init_o.clone());
-                let gw = unsafe { K::add4(&l, b4, &mut got, init_w) };
-                let ww = oracle_add4(&l, b4, &mut want, init_w);
-                assert_eq!((&got, gw), (&want, ww), "{label} add4 len={len}");
-            }
-        }
-    }
-
     fn oracle_add4(a: &[u64], b: [u64; 4], out: &mut [u64], mut w: [u64; 4]) -> [u64; 4] {
         for (o, &aj) in out.iter_mut().zip(a) {
             let aj = aj as u128;
@@ -1926,6 +1862,188 @@ fn test_rows_linear_kernels_against_u128_oracle() {
         w
     }
 
+    // Wrap `init` in [GUARD, init..., GUARD, GUARD, GUARD] and pass `&mut buf[1..len + 3]`
+    // so kernels see `out.len() == len + 2 > l.len()` and must leave every guard untouched.
+    fn with_guards(init: &[u64]) -> Vec<u64> {
+        let mut buf = vec![GUARD; init.len() + 4];
+        buf[1..1 + init.len()].copy_from_slice(init);
+        buf
+    }
+
+    fn check_guards(buf: &[u64], len: usize, msg: &str) {
+        assert_eq!(buf[0], GUARD, "{msg}: leading guard clobbered");
+        assert!(
+            buf[1 + len..].iter().all(|&x| x == GUARD),
+            "{msg}: trailing guard clobbered: {:x?}",
+            &buf[1 + len..]
+        );
+    }
+
+    fn run_backend<K: Rows>(label: &str) {
+        let carries = [0u64, 1, u64::MAX - 1, u64::MAX, 1u64 << 63];
+        let lens: Vec<usize> = (0..=33)
+            .chain([47, 48, 49, 63, 64, 65, 96, 128, 129])
+            .collect();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for &len in &lens {
+            let mut cases: Vec<(Vec<u64>, Vec<u64>, u64, u64)> = Vec::new();
+            for &pat in &[0u64, u64::MAX, 1u64 << 63, 0xAAAA_AAAA_AAAA_AAAA] {
+                cases.push((vec![pat; len], vec![!pat; len], u64::MAX, u64::MAX));
+                cases.push((vec![pat; len], vec![pat; len], pat, !pat));
+            }
+            // Alternating and 8-limb block-boundary transition patterns.
+            let alt0: Vec<u64> = (0..len)
+                .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                .collect();
+            let alt1: Vec<u64> = (0..len)
+                .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+                .collect();
+            let blk0: Vec<u64> = (0..len)
+                .map(|i| if (i / 8) % 2 == 0 { u64::MAX } else { 0 })
+                .collect();
+            let blk1: Vec<u64> = (0..len)
+                .map(|i| if (i / 8) % 2 == 0 { 0 } else { u64::MAX })
+                .collect();
+            cases.push((alt0.clone(), alt1.clone(), u64::MAX, u64::MAX));
+            cases.push((blk0, blk1, u64::MAX, u64::MAX));
+            for _ in 0..3 {
+                let l: Vec<u64> = (0..len).map(|_| next()).collect();
+                let o: Vec<u64> = (0..len).map(|_| next()).collect();
+                cases.push((l, o, next(), next()));
+            }
+
+            for (l, init_o, s, p1) in cases {
+                for &c in &carries {
+                    let mut got = with_guards(&init_o);
+                    let mut want = init_o.clone();
+                    let gc = unsafe { K::add_c(s, &l, &mut got[1..len + 3], c) };
+                    let wc = oracle_add_c(s, &l, &mut want, c);
+                    let msg = format!("{label} add_c len={len} s={s:#x} c={c:#x}");
+                    assert_eq!((&got[1..1 + len], gc), (want.as_slice(), wc), "{msg}");
+                    check_guards(&got, len, &msg);
+
+                    let mut got = with_guards(&vec![DIRTY; len]);
+                    let mut want = vec![DIRTY; len];
+                    let gc = unsafe { K::set_c(s, &l, &mut got[1..len + 3], c) };
+                    let wc = oracle_set_c(s, &l, &mut want, c);
+                    let msg = format!("{label} set_c len={len} s={s:#x} c={c:#x}");
+                    assert_eq!((&got[1..1 + len], gc), (want.as_slice(), wc), "{msg}");
+                    check_guards(&got, len, &msg);
+                }
+
+                let mut got = with_guards(&init_o);
+                let mut want = init_o.clone();
+                let gb = unsafe { K::sub(s, &l, &mut got[1..len + 3]) };
+                let wb = oracle_sub(s, &l, &mut want);
+                let msg = format!("{label} sub len={len} s={s:#x}");
+                assert_eq!((&got[1..1 + len], gb), (want.as_slice(), wb), "{msg}");
+                check_guards(&got, len, &msg);
+
+                let mut got = with_guards(&vec![DIRTY; len]);
+                let mut want = vec![DIRTY; len];
+                let gt = unsafe { K::set2(s, p1, &l, &mut got[1..len + 3]) };
+                let wt = oracle_set2(s, p1, &l, &mut want);
+                let msg = format!("{label} set2 len={len} p0={s:#x} p1={p1:#x}");
+                assert_eq!((&got[1..1 + len], gt), (want.as_slice(), wt), "{msg}");
+                check_guards(&got, len, &msg);
+
+                let b4 = [s, p1, s ^ 0x5555_5555_5555_5555, p1 ^ u64::MAX];
+                let mix = |x: u64| x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 32);
+                let init_w = [mix(s), mix(p1), s, p1];
+                let mut got = with_guards(&init_o);
+                let mut want = init_o.clone();
+                let gw = unsafe { K::add4(&l, b4, &mut got[1..len + 3], init_w) };
+                let ww = oracle_add4(&l, b4, &mut want, init_w);
+                let msg = format!("{label} add4 len={len}");
+                assert_eq!((&got[1..1 + len], gw), (want.as_slice(), ww), "{msg}");
+                check_guards(&got, len, &msg);
+
+                let mut got_s4 = with_guards(&init_o);
+                let mut want_s4 = vec![0u64; len];
+                let gsw = unsafe { K::set4(&l, b4, &mut got_s4[1..len + 3], init_w) };
+                let wsw = oracle_add4(&l, b4, &mut want_s4, init_w);
+                let msg = format!("{label} set4 len={len}");
+                assert_eq!(
+                    (&got_s4[1..1 + len], gsw),
+                    (want_s4.as_slice(), wsw),
+                    "{msg}"
+                );
+                check_guards(&got_s4, len, &msg);
+            }
+
+            // Explicit worst-case saturation for `add4` and `set4` (both carry chains saturated
+            // across all 4 rotated steps, loop iterations, and the len % 4 tail).
+            let sat_l = vec![u64::MAX; len];
+            let sat_o = vec![u64::MAX; len];
+            for (b4, init_w) in [
+                ([u64::MAX; 4], [u64::MAX; 4]),
+                ([u64::MAX; 4], [0; 4]),
+                ([u64::MAX, 0, u64::MAX, 0], [u64::MAX; 4]),
+                ([0, 0, 0, u64::MAX], [1, u64::MAX, u64::MAX, u64::MAX]),
+            ] {
+                let mut got = with_guards(&sat_o);
+                let mut want = sat_o.clone();
+                let gw = unsafe { K::add4(&sat_l, b4, &mut got[1..len + 3], init_w) };
+                let ww = oracle_add4(&sat_l, b4, &mut want, init_w);
+                let msg = format!("{label} add4 saturated len={len} b4={b4:x?} w={init_w:x?}");
+                assert_eq!((&got[1..1 + len], gw), (want.as_slice(), ww), "{msg}");
+                check_guards(&got, len, &msg);
+
+                let mut got_s4 = with_guards(&sat_o);
+                let mut want_s4 = vec![0u64; len];
+                let gsw = unsafe { K::set4(&sat_l, b4, &mut got_s4[1..len + 3], init_w) };
+                let wsw = oracle_add4(&sat_l, b4, &mut want_s4, init_w);
+                let msg = format!("{label} set4 saturated len={len} b4={b4:x?} w={init_w:x?}");
+                assert_eq!(
+                    (&got_s4[1..1 + len], gsw),
+                    (want_s4.as_slice(), wsw),
+                    "{msg}"
+                );
+                check_guards(&got_s4, len, &msg);
+            }
+
+            // Explicit `sub` flag-boundary cases: exact cancellation (CF = 1 at every block edge),
+            // 1 below (borrow ripples across 8-limb block boundaries and rem tail into cmovc), and
+            // 1 above (CF = 1 after low-limb carry).
+            if len > 0 {
+                let sub_l: Vec<u64> = (0..len).map(|_| next()).collect();
+                for (l_vec, s) in [
+                    (vec![u64::MAX; len], u64::MAX),
+                    (alt0, u64::MAX),
+                    (sub_l, 0x9e37_79b9_7f4a_7c15),
+                ] {
+                    let mut prod = vec![0u64; len];
+                    let _ = oracle_set_c(s, &l_vec, &mut prod, 0);
+                    let mut minus_one = prod.clone();
+                    let _ = dec_buf(&mut minus_one);
+                    let mut plus_one = prod.clone();
+                    let _ = inc_buf(&mut plus_one);
+                    for (tag, init_o) in [
+                        ("exact", prod),
+                        ("minus1", minus_one),
+                        ("plus1", plus_one),
+                        ("zero", vec![0u64; len]),
+                    ] {
+                        let mut got = with_guards(&init_o);
+                        let mut want = init_o.clone();
+                        let gb = unsafe { K::sub(s, &l_vec, &mut got[1..len + 3]) };
+                        let wb = oracle_sub(s, &l_vec, &mut want);
+                        let msg = format!("{label} sub boundary {tag} len={len} s={s:#x}");
+                        assert_eq!((&got[1..1 + len], gb), (want.as_slice(), wb), "{msg}");
+                        check_guards(&got, len, &msg);
+                    }
+                }
+            }
+        }
+    }
+
     run_backend::<Base>("Base");
 
     #[cfg(target_arch = "x86_64")]
@@ -1936,4 +2054,175 @@ fn test_rows_linear_kernels_against_u128_oracle() {
         }
         unsafe { run_adx() };
     }
+}
+
+// Direct in-place (`l == out`) aliasing verification for every architecture's set_c and set2 asm
+// kernels across all lengths `0..=65, 96, 128, 129`, independent of `base.prim_adx`, with guard
+// limbs on both sides.
+#[test]
+fn test_rows_inplace_aliasing_all_lengths() {
+    const GUARD: u64 = 0x5AA5_5AA5_A55A_A55A;
+
+    fn oracle_set_c(s: u64, buf: &mut [u64], mut c: u64) -> u64 {
+        for x in buf {
+            let t = *x as u128 * s as u128 + c as u128;
+            *x = t as u64;
+            c = (t >> 64) as u64;
+        }
+        c
+    }
+
+    fn oracle_set2(p0: u64, p1: u64, buf: &mut [u64]) -> u128 {
+        let mut c = 0u128;
+        for x in buf {
+            let lo = (*x as u128) * (p0 as u128) + (c & (u64::MAX as u128));
+            let hi = (*x as u128) * (p1 as u128) + (c >> 64) + (lo >> 64);
+            *x = lo as u64;
+            c = hi;
+        }
+        c
+    }
+
+    fn check_set_inplace(label: &str, f: unsafe fn(u64, *const u64, *mut u64, usize, u64) -> u64) {
+        let mut seed = 0xfeed_face_dead_beefu64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for len in (0..=65).chain([96, 128, 129]) {
+            let inputs = [
+                vec![0u64; len],
+                vec![u64::MAX; len],
+                (0..len)
+                    .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                    .collect(),
+                (0..len).map(|_| next()).collect(),
+            ];
+            for data in &inputs {
+                for &(s, c) in &[
+                    (0u64, 0u64),
+                    (0, u64::MAX),
+                    (1, u64::MAX),
+                    (u64::MAX, 0),
+                    (u64::MAX, 1),
+                    (u64::MAX, u64::MAX),
+                    (next(), next()),
+                ] {
+                    let mut buf = vec![GUARD; len + 2];
+                    buf[1..1 + len].copy_from_slice(data);
+                    let mut want = data.clone();
+                    let ptr = buf[1..1 + len].as_mut_ptr();
+                    let gc = unsafe { f(s, ptr, ptr, len, c) };
+                    let wc = oracle_set_c(s, &mut want, c);
+                    assert_eq!(
+                        (&buf[1..1 + len], gc),
+                        (want.as_slice(), wc),
+                        "{label} len={len} s={s:#x} c={c:#x}"
+                    );
+                    assert_eq!(buf[0], GUARD, "{label} leading guard len={len}");
+                    assert_eq!(buf[1 + len], GUARD, "{label} trailing guard len={len}");
+                }
+            }
+        }
+    }
+
+    fn check_set2_inplace(
+        label: &str,
+        f: unsafe fn(*const u64, *mut u64, usize, u64, u64) -> u128,
+    ) {
+        let mut seed = 0xcafe_babe_0123_4567u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for len in (0..=65).chain([96, 128, 129]) {
+            let inputs = [
+                vec![0u64; len],
+                vec![u64::MAX; len],
+                (0..len)
+                    .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                    .collect(),
+                (0..len).map(|_| next()).collect(),
+            ];
+            for data in &inputs {
+                for &(p0, p1) in &[
+                    (0u64, 0u64),
+                    (0, u64::MAX),
+                    (u64::MAX, 0),
+                    (1, u64::MAX),
+                    (u64::MAX, 1),
+                    (u64::MAX, u64::MAX),
+                    (next(), next()),
+                ] {
+                    let mut buf = vec![GUARD; len + 2];
+                    buf[1..1 + len].copy_from_slice(data);
+                    let mut want = data.clone();
+                    let ptr = buf[1..1 + len].as_mut_ptr();
+                    let gt = unsafe { f(ptr, ptr, len, p0, p1) };
+                    let wt = oracle_set2(p0, p1, &mut want);
+                    assert_eq!(
+                        (&buf[1..1 + len], gt),
+                        (want.as_slice(), wt),
+                        "{label} len={len} p0={p0:#x} p1={p1:#x}"
+                    );
+                    assert_eq!(buf[0], GUARD, "{label} leading guard len={len}");
+                    assert_eq!(buf[1 + len], GUARD, "{label} trailing guard len={len}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe fn call_x86_base_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
+            x86_base_set_row(s, l, o, len, c)
+        }
+        check_set_inplace("x86_base_set_row", call_x86_base_set);
+
+        if crate::utils::adx_available() {
+            #[target_feature(enable = "bmi2,adx")]
+            unsafe fn call_adx_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
+                adx_set_row(s, l, o, len, c)
+            }
+            unsafe fn wrap_adx_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
+                call_adx_set(s, l, o, len, c)
+            }
+            unsafe fn wrap_adx_set2(
+                l: *const u64,
+                o: *mut u64,
+                len: usize,
+                p0: u64,
+                p1: u64,
+            ) -> u128 {
+                adx_set2_row(l, o, len, p0, p1)
+            }
+            check_set_inplace("adx_set_row", wrap_adx_set);
+            check_set2_inplace("adx_set2_row", wrap_adx_set2);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe fn call_aarch64_set(s: u64, l: *const u64, o: *mut u64, len: usize, c: u64) -> u64 {
+            aarch64_set_row(s, l, o, len, c)
+        }
+        unsafe fn call_aarch64_set2(
+            l: *const u64,
+            o: *mut u64,
+            len: usize,
+            p0: u64,
+            p1: u64,
+        ) -> u128 {
+            aarch64_set2_row(l, o, len, p0, p1)
+        }
+        check_set_inplace("aarch64_set_row", call_aarch64_set);
+        check_set2_inplace("aarch64_set2_row", call_aarch64_set2);
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = (check_set_inplace, check_set2_inplace);
 }

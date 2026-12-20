@@ -5759,6 +5759,410 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
     );
 }
 
+// Independent 32-bit-digit schoolbook oracle (zero shared code with BigBits).
+fn independent_mul_oracle(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let to_u32 = |s: &[u64]| -> Vec<u32> {
+        s.iter()
+            .flat_map(|&x| [x as u32, (x >> 32) as u32])
+            .collect()
+    };
+    let (a32, b32) = (to_u32(a), to_u32(b));
+    let mut c32 = vec![0u32; a32.len() + b32.len()];
+    for (i, &av) in a32.iter().enumerate() {
+        let mut carry = 0u64;
+        for (j, &bv) in b32.iter().enumerate() {
+            let sum = c32[i + j] as u64 + av as u64 * bv as u64 + carry;
+            c32[i + j] = sum as u32;
+            carry = sum >> 32;
+        }
+        c32[i + b32.len()] = carry as u32;
+    }
+    c32.chunks_exact(2)
+        .map(|p| p[0] as u64 | ((p[1] as u64) << 32))
+        .collect()
+}
+
+fn independent_mul_parts(a: &[u64], b: &[u64]) -> (Vec<u64>, u64) {
+    if a.is_empty() || b.is_empty() {
+        return (vec![0], 0);
+    }
+    let full = independent_mul_oracle(a, b);
+    let len = a.len() + b.len() - 1;
+    (full[..len].to_vec(), full[len])
+}
+
+fn independent_add_term(dst: &mut Vec<u64>, pos: usize, val: u128) {
+    if dst.len() < pos + 2 {
+        dst.resize(pos + 2, 0);
+    }
+    let mut c = val;
+    let mut i = pos;
+    while c != 0 {
+        if i == dst.len() {
+            dst.push(0);
+        }
+        let s = dst[i] as u128 + (c & (u64::MAX as u128));
+        dst[i] = s as u64;
+        c = (c >> 64) + (s >> 64);
+        i += 1;
+    }
+}
+
+fn independent_cmp(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
+    for i in (0..a.len().max(b.len())).rev() {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av != bv {
+            return av.cmp(&bv);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+// Returns a - b assuming a >= b.
+fn independent_sub_nonneg(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    let mut borrow = 0i128;
+    for i in 0..n {
+        let diff = *a.get(i).unwrap_or(&0) as i128 - *b.get(i).unwrap_or(&0) as i128 - borrow;
+        if diff < 0 {
+            out.push((diff + (1i128 << 64)) as u64);
+            borrow = 1;
+        } else {
+            out.push(diff as u64);
+            borrow = 0;
+        }
+    }
+    assert_eq!(borrow, 0, "underflow in independent_sub_nonneg");
+    out
+}
+
+// Exact (band, true_mid) for a (2n-1) x n middle product using zero BigBits code.
+fn independent_mid_bounds(long: &[u64], short: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let n = short.len();
+    let full = independent_mul_oracle(long, short);
+    let mut band = vec![0u64; n + 2];
+    let mut upper = vec![0u64; n + 2];
+    for (i, &lv) in long.iter().enumerate() {
+        for (j, &sv) in short.iter().enumerate() {
+            let col = i + j;
+            if col >= n - 1 && col <= 2 * n - 2 {
+                independent_add_term(&mut band, col - (n - 1), lv as u128 * sv as u128);
+            } else if col >= 2 * n - 1 {
+                independent_add_term(&mut upper, col - (n - 1), lv as u128 * sv as u128);
+            }
+        }
+    }
+    let true_mid = independent_sub_nonneg(&full[n - 1..], &upper);
+    (band, true_mid)
+}
+
+// Exact schoolbook middle product: floor(C[n-2] / B) + sum_{t=0}^{n-1} C[n-1+t] * B^t.
+fn independent_mid_exact_school(long: &[u64], short: &[u64]) -> (Vec<u64>, (u64, u64)) {
+    let n = short.len();
+    let mut acc = vec![0u64; n + 2];
+    if n >= 2 {
+        let mut prev_col = vec![0u64; 3];
+        for (i, &lv) in long.iter().enumerate() {
+            if i <= n - 2 {
+                let j = (n - 2) - i;
+                if j < n {
+                    independent_add_term(&mut prev_col, 0, lv as u128 * short[j] as u128);
+                }
+            }
+        }
+        for (k, &limb) in prev_col.iter().enumerate().skip(1) {
+            if limb != 0 {
+                independent_add_term(&mut acc, k - 1, limb as u128);
+            }
+        }
+    }
+    for (i, &lv) in long.iter().enumerate() {
+        for (j, &sv) in short.iter().enumerate() {
+            let col = i + j;
+            if col >= n - 1 && col <= 2 * n - 2 {
+                independent_add_term(&mut acc, col - (n - 1), lv as u128 * sv as u128);
+            }
+        }
+    }
+    assert!(
+        acc[n + 2..].iter().all(|&x| x == 0),
+        "mid school oracle overflowed n + 2 limbs"
+    );
+    (acc[..n].to_vec(), (acc[n], acc[n + 1]))
+}
+
+// Independent-oracle check for section `base` under live random knobs (never calls mul_ref).
+#[cfg(feature = "tune")]
+pub(super) fn base_random_knob_check(rng: &mut rand::rngs::StdRng) {
+    use rand::Rng;
+
+    // 1. Linear row primitives gated by `base.prim_adx` and `base.limb_adx`.
+    for &len in &[1usize, 2, 3, 4, 8, 15, 16, 17, 32, 65] {
+        let src = super::structured_vec(len, rng);
+        let prim: u64 = rng.gen();
+        let add_in: u64 = rng.gen();
+        let mut got = src.clone();
+        let c = mul_add_prim(&mut got, prim, add_in);
+        let mut want = vec![0u64; len + 1];
+        let mut carry = add_in as u128;
+        for i in 0..len {
+            let s = src[i] as u128 * prim as u128 + carry;
+            want[i] = s as u64;
+            carry = s >> 64;
+        }
+        want[len] = carry as u64;
+        assert_eq_result(
+            &got,
+            c,
+            &want[..len],
+            want[len],
+            &format!("base mul_add_prim {len}"),
+        );
+
+        let prim2: u128 = rng.gen();
+        let mut got2 = src.clone();
+        let top2 = mul_prim2(&mut got2, prim2);
+        let want2 = independent_mul_oracle(&src, &[prim2 as u64, (prim2 >> 64) as u64]);
+        assert_eq!(got2, want2[..len], "base mul_prim2 {len} limbs");
+        assert_eq!(
+            top2,
+            want2[len] as u128 | ((want2[len + 1] as u128) << 64),
+            "base mul_prim2 {len} top"
+        );
+
+        let init = super::structured_vec(len + 2, rng);
+        let mut got_add = init.clone();
+        let c_add = crate::utils::utils::add_mul(&mut got_add, &src, prim);
+        let mut want_add = init.clone();
+        let mut carry = 0u128;
+        for i in 0..len {
+            let s = want_add[i] as u128 + src[i] as u128 * prim as u128 + carry;
+            want_add[i] = s as u64;
+            carry = s >> 64;
+        }
+        for i in len..want_add.len() {
+            let s = want_add[i] as u128 + carry;
+            want_add[i] = s as u64;
+            carry = s >> 64;
+        }
+        assert_eq_result(
+            &got_add,
+            c_add,
+            &want_add,
+            carry as u64,
+            &format!("base add_mul_limb {len}"),
+        );
+
+        // `sub_mul_limb` needs x >= s * d; construct x = s * d + rem so it never underflows,
+        // and also test exact cancellation (rem = 0).
+        let rem = if len % 2 == 0 {
+            vec![0u64; len + 1]
+        } else {
+            super::structured_vec(len + 1, rng)
+        };
+        let mut x = vec![0u64; len + 2];
+        let mut carry = 0u128;
+        for i in 0..len {
+            let s = src[i] as u128 * prim as u128 + rem[i] as u128 + carry;
+            x[i] = s as u64;
+            carry = s >> 64;
+        }
+        let s = rem[len] as u128 + carry;
+        x[len] = s as u64;
+        x[len + 1] = (s >> 64) as u64;
+        let borrow = crate::utils::utils::sub_mul(&mut x, &src, prim);
+        assert_eq!(borrow, 0, "base sub_mul_limb {len} borrow");
+        assert_eq!(&x[..len + 1], &rem[..], "base sub_mul_limb {len} limbs");
+        assert_eq!(x[len + 1], 0, "base sub_mul_limb {len} top");
+    }
+
+    // 2. Full products (`mul_buf` + thin copy-free `mul_dyn`) across tiny, 4-row, and SIMD engine
+    //    switch boundaries (`96 -> 97` for fma48 -> avx2_28, `112 -> 113` for avx2_28 -> scalar).
+    let rand_l = rng.gen_range(1..=120);
+    let rand_s = rng.gen_range(1..=rand_l);
+    for &(l, s) in &[
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (17, 1),
+        (17, 2),
+        (17, 3),
+        (17, 4),
+        (17, 5),
+        (32, 16),
+        (65, 33),
+        (96, 96),
+        (97, 96),
+        (97, 97),
+        (112, 112),
+        (113, 112),
+        (113, 113),
+        (rand_l, rand_s),
+    ] {
+        let a = super::structured_vec(l, rng);
+        let b = super::structured_vec(s, rng);
+        let (want, want_top) = independent_mul_parts(&a, &b);
+        assert_exact_and_wide(
+            l + s - 1,
+            3,
+            &want,
+            want_top,
+            &format!("base mul_buf {l}x{s}"),
+            |o| mul_buf(&a, &b, o),
+        );
+        if s <= 2 {
+            assert_exact_and_wide(
+                l + s - 1,
+                3,
+                &want,
+                want_top,
+                &format!("base mul_dyn thin {l}x{s}"),
+                |o| mul_dyn(&a, &b, o),
+            );
+        }
+    }
+
+    // 3. Squares (`sqr_buf`) across tiny fixed, doubled-row, and SIMD switch boundaries.
+    for &n in &[1usize, 2, 3, 4, 8, 16, 33, 64, 96, 97, 112, 113] {
+        let a = super::structured_vec(n, rng);
+        let (want, want_top) = independent_mul_parts(&a, &a);
+        assert_exact_and_wide(
+            2 * n - 1,
+            3,
+            &want,
+            want_top,
+            &format!("base sqr_buf {n}"),
+            |o| sqr_buf(&a, o),
+        );
+    }
+
+    // 4. Middle products (`mid_mul_buf`) across cols / rows / fma48 / avx2_28 switches.
+    for &n in &[2usize, 4, 8, 16, 32, 64, 96, 97, 112, 113] {
+        let long = super::structured_vec(2 * n - 1, rng);
+        let short = super::structured_vec(n, rng);
+        let mut out = vec![0x5A5A_5A5A_5A5A_5A5Au64; n];
+        let (of0, of1) = mid_mul_buf(&long, &short, &mut out);
+        let mut got = out;
+        got.push(of0);
+        got.push(of1);
+        let (band, true_mid) = independent_mid_bounds(&long, &short);
+        assert!(
+            independent_cmp(&got, &band) != core::cmp::Ordering::Less,
+            "base mid_mul_buf n={n}: got < band"
+        );
+        assert!(
+            independent_cmp(&got, &true_mid) != core::cmp::Ordering::Greater,
+            "base mid_mul_buf n={n}: got > true_mid"
+        );
+        let gap = independent_sub_nonneg(&true_mid, &got);
+        assert!(
+            independent_cmp(&gap, &[n as u64]) != core::cmp::Ordering::Greater,
+            "base mid_mul_buf n={n}: gap > n: {gap:?}"
+        );
+    }
+
+    // 5. High products (`hi_mul_buf`), including two-sided truncation (`a.len() > w+1 && b.len() > w+1`)
+    //    and engine switch boundaries (`w = 95, 96, 97, 111, 112, 113`).
+    for &(l, s, w) in &[
+        (8, 8, 8),
+        (16, 16, 16),
+        (48, 32, 24),
+        (80, 70, 32),
+        (96, 96, 95),
+        (98, 98, 95),
+        (96, 96, 96),
+        (98, 98, 96),
+        (97, 97, 97),
+        (112, 112, 112),
+        (113, 113, 113),
+        (12, 12, 23), // d == 0 exact fallback
+    ] {
+        let a = super::structured_vec(l, rng);
+        let b = super::structured_vec(s, rng);
+        let mut out = vec![0x9999_9999_9999_9999u64; w];
+        let top = hi_mul_buf(&a, &b, &mut out);
+        let full = independent_mul_oracle(&a, &b);
+        let d = (l + s - 1).saturating_sub(w);
+        let mut got = out;
+        got.push(top);
+        let want = &full[d..];
+        assert!(
+            independent_cmp(&got, want) != core::cmp::Ordering::Greater,
+            "base hi_mul_buf {l}x{s} w={w}: got > exact"
+        );
+        let gap = independent_sub_nonneg(want, &got);
+        let max_ulps = if d == 0 { 0u64 } else { 1u64 };
+        assert!(
+            independent_cmp(&gap, &[max_ulps]) != core::cmp::Ordering::Greater,
+            "base hi_mul_buf {l}x{s} w={w}: gap > {max_ulps}: {gap:?}"
+        );
+
+        // Also check `hi_sqr_buf` on square shapes (`l == s`) across all strip/row/col boundaries.
+        if l == s && w < 2 * l {
+            let mut out_sq = vec![0x9999_9999_9999_9999u64; w];
+            let top_sq = hi_sqr_buf(&a, &mut out_sq);
+            let full_sq = independent_mul_oracle(&a, &a);
+            let d_sq = (2 * l - 1).saturating_sub(w);
+            let mut got_sq = out_sq;
+            got_sq.push(top_sq);
+            let want_sq = &full_sq[d_sq..];
+            assert!(
+                independent_cmp(&got_sq, want_sq) != core::cmp::Ordering::Greater,
+                "base hi_sqr_buf {l} w={w}: got > exact"
+            );
+            let gap_sq = independent_sub_nonneg(want_sq, &got_sq);
+            let max_sq = if d_sq == 0 { 0u64 } else { 1u64 };
+            assert!(
+                independent_cmp(&gap_sq, &[max_sq]) != core::cmp::Ordering::Greater,
+                "base hi_sqr_buf {l} w={w}: gap > {max_sq}: {gap_sq:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_mul_elem_col_dot_product_exhaustive() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0x7a4d_2e1b_9c3f_8051);
+    for len in (1..=33).chain([47, 48, 49, 63, 64, 65, 96, 128, 129]) {
+        let cases = [
+            (vec![u64::MAX; len], vec![u64::MAX; len]),
+            (vec![0u64; len], vec![u64::MAX; len]),
+            (
+                super::structured_vec(len, &mut rng),
+                super::structured_vec(len, &mut rng),
+            ),
+            (
+                rand_nonzero_vec(len, len as u64 * 61 + 1),
+                rand_nonzero_vec(len, len as u64 * 73 + 2),
+            ),
+        ];
+        for (a, b) in cases {
+            for init in [
+                (0u64, 0u64, 0u64),
+                (u64::MAX, u64::MAX, 0u64),
+                (u64::MAX, u64::MAX, 7u64),
+                (1u64 << 63, (1u64 << 63) - 1, 3u64),
+            ] {
+                let (mut a0, mut a1, mut a2) = init;
+                let lo = mul_elem(&a, &b, len - 1, &mut a0, &mut a1, &mut a2);
+                let mut want = vec![init.0, init.1, init.2];
+                for k in 0..len {
+                    independent_add_term(&mut want, 0, a[k] as u128 * b[len - 1 - k] as u128);
+                }
+                assert_eq!(
+                    (lo, a0, a1, a2),
+                    (want[0], want[1], want[2], 0),
+                    "mul_elem len={len} init={init:x?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn test_mid_mul_buf_rows_matches_cols_bit_identically() {
     use rand::{rngs::StdRng, SeedableRng};
@@ -5783,6 +6187,15 @@ fn test_mid_mul_buf_rows_matches_cols_bit_identically() {
             let c_rows = mid_mul_buf_by_rows(&long, &short, &mut out_rows);
             assert_eq!(out_rows, out_cols, "mid_mul_buf_rows != cols at n={n}");
             assert_eq!(c_rows, c_cols, "mid_mul_buf_rows carry != cols at n={n}");
+            let (want, want_c) = independent_mid_exact_school(&long, &short);
+            assert_eq!(
+                out_rows, want,
+                "mid_mul_buf_rows != independent oracle at n={n}"
+            );
+            assert_eq!(
+                c_rows, want_c,
+                "mid_mul_buf_rows carry != independent oracle at n={n}"
+            );
         }
     }
 }
@@ -5833,7 +6246,7 @@ fn test_copy_free_thin_products_s1_s2() {
             for &short in shorts {
                 let s = short.len();
                 let n = l + s - 1;
-                let (want, want_top) = mul_ref_parts(long, short);
+                let (want, want_top) = independent_mul_parts(long, short);
                 for &(a, b) in &[(long.as_slice(), short), (short, long.as_slice())] {
                     assert_exact_and_wide(
                         n,
@@ -5881,7 +6294,7 @@ fn test_four_row_mul_and_doubled_sqr_exhaustive() {
             ),
         ];
         for (a, b) in cases {
-            let (want, want_top) = mul_ref_parts(&a, &b);
+            let (want, want_top) = independent_mul_parts(&a, &b);
             assert_exact_and_wide(
                 2 * n - 1,
                 4,
@@ -5889,6 +6302,15 @@ fn test_four_row_mul_and_doubled_sqr_exhaustive() {
                 want_top,
                 &format!("fixed {n}x{n}"),
                 |o| mul_buf(&a, &b, o),
+            );
+            let (want_sq, want_sq_top) = independent_mul_parts(&a, &a);
+            assert_exact_and_wide(
+                2 * n - 1,
+                4,
+                &want_sq,
+                want_sq_top,
+                &format!("fixed sqr {n}"),
+                |o| sqr_buf(&a, o),
             );
         }
     }
@@ -5907,7 +6329,7 @@ fn test_four_row_mul_and_doubled_sqr_exhaustive() {
                 ),
             ];
             for (a, b) in cases {
-                let (want, want_top) = mul_ref_parts(&a, &b);
+                let (want, want_top) = independent_mul_parts(&a, &b);
                 assert_exact_and_wide(
                     l + s - 1,
                     3,
@@ -5931,7 +6353,7 @@ fn test_four_row_mul_and_doubled_sqr_exhaustive() {
             rand_nonzero_vec(n, n as u64 * 193 + 7),
         ];
         for a in cases {
-            let (want, want_top) = mul_ref_parts(&a, &a);
+            let (want, want_top) = independent_mul_parts(&a, &a);
             assert_exact_and_wide(
                 2 * n - 1,
                 4,
@@ -5949,76 +6371,6 @@ fn test_four_row_mul_and_doubled_sqr_exhaustive() {
 fn test_simd_output_strips_exhaustive() {
     use rand::{rngs::StdRng, SeedableRng};
 
-    // Independent 32-bit-digit schoolbook oracle (zero shared code with BigBits).
-    fn oracle_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
-        let to_u32 = |s: &[u64]| -> Vec<u32> {
-            s.iter()
-                .flat_map(|&x| [x as u32, (x >> 32) as u32])
-                .collect()
-        };
-        let (a32, b32) = (to_u32(a), to_u32(b));
-        let mut c32 = vec![0u32; a32.len() + b32.len()];
-        for (i, &av) in a32.iter().enumerate() {
-            let mut carry = 0u64;
-            for (j, &bv) in b32.iter().enumerate() {
-                let sum = c32[i + j] as u64 + av as u64 * bv as u64 + carry;
-                c32[i + j] = sum as u32;
-                carry = sum >> 32;
-            }
-            c32[i + b32.len()] = carry as u32;
-        }
-        c32.chunks_exact(2)
-            .map(|p| p[0] as u64 | ((p[1] as u64) << 32))
-            .collect()
-    }
-
-    fn oracle_add_term(dst: &mut Vec<u64>, pos: usize, val: u128) {
-        if dst.len() < pos + 2 {
-            dst.resize(pos + 2, 0);
-        }
-        let mut c = val;
-        let mut i = pos;
-        while c != 0 {
-            if i == dst.len() {
-                dst.push(0);
-            }
-            let s = dst[i] as u128 + (c & (u64::MAX as u128));
-            dst[i] = s as u64;
-            c = (c >> 64) + (s >> 64);
-            i += 1;
-        }
-    }
-
-    fn oracle_cmp(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
-        for i in (0..a.len().max(b.len())).rev() {
-            let av = *a.get(i).unwrap_or(&0);
-            let bv = *b.get(i).unwrap_or(&0);
-            if av != bv {
-                return av.cmp(&bv);
-            }
-        }
-        core::cmp::Ordering::Equal
-    }
-
-    // Returns a - b assuming a >= b.
-    fn oracle_sub_nonneg(a: &[u64], b: &[u64]) -> Vec<u64> {
-        let n = a.len().max(b.len());
-        let mut out = Vec::with_capacity(n);
-        let mut borrow = 0i128;
-        for i in 0..n {
-            let diff = *a.get(i).unwrap_or(&0) as i128 - *b.get(i).unwrap_or(&0) as i128 - borrow;
-            if diff < 0 {
-                out.push((diff + (1i128 << 64)) as u64);
-                borrow = 1;
-            } else {
-                out.push(diff as u64);
-                borrow = 0;
-            }
-        }
-        assert_eq!(borrow, 0, "underflow in oracle_sub_nonneg");
-        out
-    }
-
     fn check_engine(
         name: &str,
         max_s: usize,
@@ -6026,6 +6378,7 @@ fn test_simd_output_strips_exhaustive() {
         sqr_fn: impl Fn(&[u64], &mut [u64]) -> u64,
         mid_fn: impl Fn(&[u64], &[u64], &mut [u64]) -> (u64, u64),
         hi_fn: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
+        hi_sqr_fn: impl Fn(&[u64], &mut [u64]) -> u64,
     ) {
         let mut rng = StdRng::seed_from_u64(0xCAFE_F00D_1234_5678);
 
@@ -6044,7 +6397,13 @@ fn test_simd_output_strips_exhaustive() {
             (95, 95),
             (96, 96),
             (97, 96),
+            (97, 97),
+            (98, 97),
+            (111, 111),
+            (112, 112),
+            (113, 112),
             (192, 96),
+            (193, 96),
             (193, 37),
             (256, 32),
             (max_s, max_s),
@@ -6069,7 +6428,7 @@ fn test_simd_output_strips_exhaustive() {
                 ),
             ];
             for (a, b) in cases {
-                let want = oracle_mul(&a, &b);
+                let want = independent_mul_oracle(&a, &b);
                 let len = l + s - 1;
                 assert_exact_and_wide(
                     len,
@@ -6084,7 +6443,7 @@ fn test_simd_output_strips_exhaustive() {
 
         // 2. Squares: 1..=28 plus boundaries up to max_s.
         let mut sqr_sizes: Vec<usize> = (1..=28).collect();
-        for &n in &[32, 35, 36, 48, 63, 64, 65, 95, 96, max_s - 1, max_s] {
+        for &n in &[32, 35, 36, 48, 63, 64, 65, 95, 96, 97, 98, max_s - 1, max_s] {
             if n <= max_s {
                 sqr_sizes.push(n);
             }
@@ -6098,7 +6457,7 @@ fn test_simd_output_strips_exhaustive() {
                 rand_nonzero_vec(n, n as u64 * 251 + 9),
             ];
             for a in cases {
-                let want = oracle_mul(&a, &a);
+                let want = independent_mul_oracle(&a, &a);
                 let len = 2 * n - 1;
                 assert_exact_and_wide(
                     len,
@@ -6113,7 +6472,7 @@ fn test_simd_output_strips_exhaustive() {
 
         // 3. Middle products: strict band <= got <= true_mid and true_mid - got <= 1 unit of out[0].
         let mut mid_sizes: Vec<usize> = (2..=28).collect();
-        for &n in &[32, 48, 63, 64, 65, 95, 96, max_s - 1, max_s] {
+        for &n in &[32, 48, 63, 64, 65, 95, 96, 97, 98, max_s - 1, max_s] {
             if n <= max_s {
                 mid_sizes.push(n);
             }
@@ -6139,40 +6498,18 @@ fn test_simd_output_strips_exhaustive() {
                 got.push(of0);
                 got.push(of1);
 
-                // Compute exact band (i + j in n - 1 ..= 2n - 2) and exact true_mid (full[n-1..] - upper).
-                let full = oracle_mul(&long, &short);
-                let mut band = vec![0u64; n + 2];
-                let mut upper = vec![0u64; n + 2];
-                for i in 0..long.len() {
-                    for j in 0..n {
-                        let col = i + j;
-                        if col >= n - 1 && col <= 2 * n - 2 {
-                            oracle_add_term(
-                                &mut band,
-                                col - (n - 1),
-                                long[i] as u128 * short[j] as u128,
-                            );
-                        } else if col >= 2 * n - 1 {
-                            oracle_add_term(
-                                &mut upper,
-                                col - (n - 1),
-                                long[i] as u128 * short[j] as u128,
-                            );
-                        }
-                    }
-                }
-                let true_mid = oracle_sub_nonneg(&full[n - 1..], &upper);
+                let (band, true_mid) = independent_mid_bounds(&long, &short);
                 assert!(
-                    oracle_cmp(&got, &band) != core::cmp::Ordering::Less,
+                    independent_cmp(&got, &band) != core::cmp::Ordering::Less,
                     "{name} mid n={n}: got < band"
                 );
                 assert!(
-                    oracle_cmp(&got, &true_mid) != core::cmp::Ordering::Greater,
+                    independent_cmp(&got, &true_mid) != core::cmp::Ordering::Greater,
                     "{name} mid n={n}: got > true_mid"
                 );
-                let gap = oracle_sub_nonneg(&true_mid, &got);
+                let gap = independent_sub_nonneg(&true_mid, &got);
                 assert!(
-                    oracle_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
+                    independent_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
                     "{name} mid n={n}: true_mid - got > 1 unit: {gap:?}"
                 );
             }
@@ -6188,8 +6525,10 @@ fn test_simd_output_strips_exhaustive() {
             (32, 32, 32),
             (48, 24, 30),
             (64, 64, 64),
+            (95, 95, 95),
             (96, 96, 96),
             (96, 48, 32),
+            (97, 97, 97),
             (140, 48, 64),
             (max_s, max_s, max_s),
             (max_s + 20, max_s, max_s),
@@ -6216,18 +6555,67 @@ fn test_simd_output_strips_exhaustive() {
             for (a, b) in cases {
                 let mut out = vec![0x9999_9999_9999_9999u64; w];
                 let top = hi_fn(&a, &b, &mut out);
-                let full = oracle_mul(&a, &b);
+                let full = independent_mul_oracle(&a, &b);
                 let mut got = out.clone();
                 got.push(top);
                 let want = &full[d..];
                 assert!(
-                    oracle_cmp(&got, want) != core::cmp::Ordering::Greater,
+                    independent_cmp(&got, want) != core::cmp::Ordering::Greater,
                     "{name} hi {l}x{s} w={w} d={d}: got > exact"
                 );
-                let gap = oracle_sub_nonneg(want, &got);
+                let gap = independent_sub_nonneg(want, &got);
                 assert!(
-                    oracle_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
+                    independent_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
                     "{name} hi {l}x{s} w={w} d={d}: gap > 1: {gap:?}"
+                );
+            }
+        }
+
+        // 5. High squares: 0 <= full[d..] - got <= 1 unit of out[0] across residues mod 6/7.
+        for &(n, w) in &[
+            (8, 8),
+            (10, 18), // d = 1
+            (10, 17), // d = 2
+            (12, 1),
+            (16, 16),
+            (20, 17),
+            (24, 24),
+            (32, 32),
+            (48, 30),
+            (64, 64),
+            (95, 95),
+            (96, 96),
+            (97, 97),
+            (112, 112),
+            (max_s, max_s),
+            (max_s, max_s - 2),
+        ] {
+            if n > max_s || w > max_s || w >= 2 * n - 1 {
+                continue;
+            }
+            let d = (2 * n - 1) - w;
+            let cases = [
+                vec![0u64; n],
+                vec![u64::MAX; n],
+                vec![1u64 << 63; n],
+                super::structured_vec(n, &mut rng),
+                rand_nonzero_vec(n, (n * 503 + w) as u64),
+            ];
+            for a in cases {
+                let mut out = vec![0x9999_9999_9999_9999u64; w];
+                let top = hi_sqr_fn(&a, &mut out);
+                let full = independent_mul_oracle(&a, &a);
+                let mut got = out;
+                got.push(top);
+                let want = &full[d..];
+                assert!(
+                    independent_cmp(&got, want) != core::cmp::Ordering::Greater,
+                    "{name} hi_sqr {n} w={w} d={d}: got > exact"
+                );
+                let gap = independent_sub_nonneg(want, &got);
+                assert!(
+                    independent_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
+                    "{name} hi_sqr {n} w={w} d={d}: gap > 1: {gap:?}"
                 );
             }
         }
@@ -6241,6 +6629,7 @@ fn test_simd_output_strips_exhaustive() {
         crate::utils::mul::strips::sqr_neon_strips,
         crate::utils::mul::strips::mid_neon_strips,
         crate::utils::mul::strips::hi_neon_strips,
+        crate::utils::mul::strips::hi_sqr_neon_strips,
     );
 
     #[cfg(target_arch = "x86_64")]
@@ -6253,6 +6642,7 @@ fn test_simd_output_strips_exhaustive() {
                 |x, o| unsafe { crate::utils::mul::strips::sqr_avx2_strips(x, o) },
                 |l, s, o| unsafe { crate::utils::mul::strips::mid_avx2_strips(l, s, o) },
                 |a, b, o| unsafe { crate::utils::mul::strips::hi_avx2_strips(a, b, o) },
+                |x, o| unsafe { crate::utils::mul::strips::hi_sqr_avx2_strips(x, o) },
             );
         }
         if crate::utils::avx2_fma_available() {
@@ -6270,17 +6660,21 @@ fn test_simd_output_strips_exhaustive() {
                     unsafe { set_mxcsr(self.0) };
                 }
             }
-            // Test all four IEEE 754 FP rounding modes (MXCSR bits 14:13):
-            // 0 = Nearest, 1 = Toward -inf, 2 = Toward +inf, 3 = Toward 0.
+            // Test all four IEEE 754 FP rounding modes (MXCSR bits 14:13) plus FTZ (bit 15) and
+            // DAZ (bit 6), verifying fma48's biased-integer splitting stays exact even under
+            // non-default FPU environments.
+            const FTZ_DAZ: u32 = (1 << 15) | (1 << 6);
             let orig = unsafe { get_mxcsr() };
             let _guard = MxcsrGuard(orig);
-            for (rc, label) in [
+            for (bits, label) in [
                 (0u32 << 13, "fma48_nearest"),
                 (1u32 << 13, "fma48_down"),
                 (2u32 << 13, "fma48_up"),
                 (3u32 << 13, "fma48_zero"),
+                ((0u32 << 13) | FTZ_DAZ, "fma48_nearest_ftz_daz"),
+                ((1u32 << 13) | FTZ_DAZ, "fma48_down_ftz_daz"),
             ] {
-                unsafe { set_mxcsr((orig & !(3u32 << 13)) | rc) };
+                unsafe { set_mxcsr((orig & !((3u32 << 13) | FTZ_DAZ)) | bits) };
                 check_engine(
                     label,
                     crate::utils::mul::strips::STRIP48_MAX_S,
@@ -6288,8 +6682,107 @@ fn test_simd_output_strips_exhaustive() {
                     |x, o| unsafe { crate::utils::mul::strips::sqr_fma48_strips(x, o) },
                     |l, s, o| unsafe { crate::utils::mul::strips::mid_fma48_strips(l, s, o) },
                     |a, b, o| unsafe { crate::utils::mul::strips::hi_fma48_strips(a, b, o) },
+                    |x, o| unsafe { crate::utils::mul::strips::hi_sqr_fma48_strips(x, o) },
                 );
             }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn test_hi_mul_strips_two_sided_truncation_bound() {
+    // Adversarial operands for `hi_mul_buf`'s two-sided truncation (`a.len() > w + 2` and
+    // `b.len() > w + 2`, or `w + 1` before the guard fix): with `HI_MUL_GUARD_LIMBS = 2` kept on
+    // both operands (and `skip = d.saturating_sub(bl + 1)` inside `hi_*_strips`), total dropped
+    // weight is `< 2/B + 2^-9 < 1`, guaranteeing `<= 1` ulp across all engines.
+    fn probe_engine(name: &str, max_s: usize, hi_fn: impl Fn(&[u64], &[u64], &mut [u64]) -> u64) {
+        for &w in &[16usize, 32, 64, 94, 95, 96, 110, 111, 112] {
+            // 1. Two-sided truncation mirroring `hi_mul_buf` (`a.len() = b.len() = w + 3`,
+            //    trimmed to `w + HI_MUL_GUARD_LIMBS = w + 2`).
+            if w + 2 <= max_s {
+                for extra in [0usize, 1] {
+                    let len = w + 2 + extra;
+                    let mut a = vec![u64::MAX; len];
+                    let mut b = vec![u64::MAX; len];
+                    a[2] = u64::MAX - 3;
+                    b[len - 2] = u64::MAX - 1;
+
+                    let full = independent_mul_oracle(&a, &b);
+                    let d = (a.len() + b.len() - 1) - w;
+                    let want = &full[d..];
+
+                    let a_eff = &a[a.len().saturating_sub(w + 2)..];
+                    let b_eff = &b[b.len().saturating_sub(w + 2)..];
+                    let mut out = vec![0u64; w];
+                    let top = hi_fn(a_eff, b_eff, &mut out);
+                    let mut got = out;
+                    got.push(top);
+                    assert!(
+                        independent_cmp(&got, want) != core::cmp::Ordering::Greater,
+                        "{name} two-sided trunc w={w} extra={extra}: got > exact"
+                    );
+                    let gap = independent_sub_nonneg(want, &got);
+                    assert!(
+                        independent_cmp(&gap, &[1]) != core::cmp::Ordering::Greater,
+                        "{name} two-sided trunc w={w} extra={extra}: gap > 1 ulp: {gap:?}"
+                    );
+                }
+            }
+
+            // 2. Single-sided `skip = d.saturating_sub(bl + 1)` directly inside `hi_*_strips`,
+            //    including max-`w` (`w == max_s`, `a.len() = max_s + 5`, `b.len() = max_s`) to
+            //    also exercise `HI_DIG` buffer bounds at the maximum `a_eff.len() = w + 2`.
+            if w <= max_s {
+                let bl = (w + 1).min(max_s);
+                for al in [w + 2, w + 3, w + 5] {
+                    let mut a1 = vec![u64::MAX; al];
+                    let mut b1 = vec![u64::MAX; bl];
+                    a1[2] = u64::MAX - 2;
+                    b1[bl - 2] = u64::MAX - 1;
+                    let full1 = independent_mul_oracle(&a1, &b1);
+                    let d1 = (a1.len() + b1.len() - 1) - w;
+                    let want1 = &full1[d1..];
+                    let mut out1 = vec![0u64; w];
+                    let top1 = hi_fn(&a1, &b1, &mut out1);
+                    let mut got1 = out1;
+                    got1.push(top1);
+                    assert!(
+                        independent_cmp(&got1, want1) != core::cmp::Ordering::Greater,
+                        "{name} direct skip {al}x{bl} w={w}: got > exact"
+                    );
+                    let gap1 = independent_sub_nonneg(want1, &got1);
+                    assert!(
+                        independent_cmp(&gap1, &[1]) != core::cmp::Ordering::Greater,
+                        "{name} direct skip {al}x{bl} w={w}: gap > 1 ulp: {gap1:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    probe_engine(
+        "neon28",
+        crate::utils::mul::strips::STRIP28_MAX_S,
+        crate::utils::mul::strips::hi_neon_strips,
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::utils::avx2_available() {
+            probe_engine(
+                "avx2_28",
+                crate::utils::mul::strips::STRIP28_MAX_S,
+                |a, b, o| unsafe { crate::utils::mul::strips::hi_avx2_strips(a, b, o) },
+            );
+        }
+        if crate::utils::avx2_fma_available() {
+            probe_engine(
+                "fma48",
+                crate::utils::mul::strips::STRIP48_MAX_S,
+                |a, b, o| unsafe { crate::utils::mul::strips::hi_fma48_strips(a, b, o) },
+            );
         }
     }
 }
