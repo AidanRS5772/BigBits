@@ -2135,9 +2135,7 @@ fn test_rows_linear_kernels_against_u128_oracle() {
 
     fn run_backend<K: Rows>(label: &str) {
         let carries = [0u64, 1, u64::MAX - 1, u64::MAX, 1u64 << 63];
-        let lens: Vec<usize> = (0..=33)
-            .chain([47, 48, 49, 63, 64, 65, 96, 128, 129])
-            .collect();
+        let lens: Vec<usize> = (0..=65).chain([96, 128, 129]).collect();
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             seed = seed

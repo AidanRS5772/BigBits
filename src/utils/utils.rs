@@ -1174,7 +1174,7 @@ macro_rules! aarch64_aors_row {
 
 // Four-row fused pass on AArch64: keeps rolling four-limb carry W in (w0, w1, w2, w3) and
 // rotates register names across four steps per block (zero `mov`s in the hot loop).
-// Mode-parameterized (`add`, ready for `Base::set4` via mode-specific `@step` and `extra` regs).
+// Mode-parameterized (`add` for read-modify-write `Base::add4`, `set` for write-only `Base::set4`).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 macro_rules! aarch64_row4_impl {
     (@step add, $ap:literal, $op_ld:literal, $op_st:literal, $r0:literal, $r1:literal, $r2:literal, $r3:literal) => {
@@ -1196,6 +1196,28 @@ macro_rules! aarch64_row4_impl {
             "adc {h3}, {h3}, xzr\n",
             "adds {", $r0, "}, {", $r0, "}, {d}\n",
             "adcs {", $r1, "}, {", $r1, "}, {h0}\n",
+            "adcs {", $r2, "}, {", $r2, "}, {h1}\n",
+            "adcs {", $r3, "}, {", $r3, "}, {h2}\n",
+            "str {", $r0, "}, ", $op_st,
+        )
+    };
+    (@step set, $ap:literal, $_op_ld:literal, $op_st:literal, $r0:literal, $r1:literal, $r2:literal, $r3:literal) => {
+        concat!(
+            "ldr {a}, ", $ap, "\n",
+            "umulh {h0}, {a}, {v0}\n",
+            "mul {l0}, {a}, {v0}\n",
+            "umulh {h1}, {a}, {v1}\n",
+            "mul {l1}, {a}, {v1}\n",
+            "umulh {h2}, {a}, {v2}\n",
+            "mul {l2}, {a}, {v2}\n",
+            "umulh {h3}, {a}, {v3}\n",
+            "mul {l3}, {a}, {v3}\n",
+            "adds {", $r0, "}, {", $r0, "}, {l0}\n",
+            "adcs {", $r1, "}, {", $r1, "}, {l1}\n",
+            "adcs {", $r2, "}, {", $r2, "}, {l2}\n",
+            "adcs {", $r3, "}, {", $r3, "}, {l3}\n",
+            "adc {h3}, {h3}, xzr\n",
+            "adds {", $r1, "}, {", $r1, "}, {h0}\n",
             "adcs {", $r2, "}, {", $r2, "}, {h1}\n",
             "adcs {", $r3, "}, {", $r3, "}, {h2}\n",
             "str {", $r0, "}, ", $op_st,
@@ -1261,6 +1283,9 @@ macro_rules! aarch64_row4_impl {
     (add, $a:expr, $b:expr, $out:expr, $init:expr) => {
         aarch64_row4_impl!(@body add, $a, $b, $out, $init, extra: [d = out(reg) _,])
     };
+    (set, $a:expr, $b:expr, $out:expr, $init:expr) => {
+        aarch64_row4_impl!(@body set, $a, $b, $out, $init, extra: [])
+    };
 }
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
@@ -1295,6 +1320,11 @@ impl Rows for Base {
     #[inline(always)]
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
         aarch64_aors_row!(sub, s, l, out)
+    }
+
+    #[inline(always)]
+    unsafe fn set4(a: &[u64], b: [u64; 4], out: &mut [u64], init: [u64; 4]) -> [u64; 4] {
+        aarch64_row4_impl!(set, a, b, out, init)
     }
 
     #[inline(always)]
