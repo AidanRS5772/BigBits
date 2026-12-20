@@ -1,14 +1,33 @@
-#![allow(dead_code)]
 use crate::tuning::k;
 use crate::utils::{utils::*, *};
 use bigbits_fft::{limb as fft_limb, FftError, Product as FftProduct, Tuning as FftTuning};
 #[cfg(feature = "gpu")]
 use bigbits_ntt::DeviceStorage;
-use bigbits_ntt::{
-    Bound, Convolution, Product, Shape as NttShape, Sign, Spectrum, SpectrumPlan, Tuning,
-};
+#[cfg(feature = "std")]
+use bigbits_ntt::Shape as NttShape;
+use bigbits_ntt::{Bound, Convolution, Product, Sign, Spectrum, SpectrumPlan, Tuning};
 #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::arch::asm;
+use core::mem::MaybeUninit;
+
+// Reinterprets an initialized `&mut [u64]` as `&mut [MaybeUninit<u64>]`.
+// SAFETY: caller must never write uninitialized bytes through the returned slice.
+#[inline(always)]
+unsafe fn as_uninit_mut(buf: &mut [u64]) -> &mut [MaybeUninit<u64>] {
+    // SAFETY: `MaybeUninit<u64>` has identical layout to `u64`.
+    unsafe {
+        core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u64>>(), buf.len())
+    }
+}
+
+#[inline(always)]
+fn split_uninit_buf<const N: usize>(
+    mut buf: &mut [MaybeUninit<u64>],
+    sizes: [usize; N],
+) -> ([&mut [MaybeUninit<u64>]; N], &mut [MaybeUninit<u64>]) {
+    let pieces = sizes.map(|sz| split_uninit_off(&mut buf, sz));
+    (pieces, buf)
+}
 
 // SCHOOLBOOK MULTIPLICATION: O(ls) general, O(l) primitive passes.
 
@@ -32,6 +51,9 @@ pub fn mul_prim(buf: &mut [u64], prim: u64) -> u64 {
 // buf = buf * prim + add in place, returning the top carry limb.
 #[inline]
 pub fn mul_add_prim(buf: &mut [u64], prim: u64, add: u64) -> u64 {
+    if buf.is_empty() {
+        return add;
+    }
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if buf.len() >= k::base::prim_adx() && adx_available() {
@@ -398,18 +420,20 @@ fn mul_elem_with<const ADX: bool>(
     acc1: &mut u64,
     acc2: &mut u64,
 ) -> u64 {
-    let mi = n.saturating_sub(b.len() - 1);
-    let mf = n.min(a.len() - 1);
-    if mi <= mf {
-        unsafe {
-            mul_col::<ADX>(
-                a.as_ptr().add(mi),
-                b.as_ptr().add(n - mi),
-                mf - mi + 1,
-                acc0,
-                acc1,
-                acc2,
-            );
+    if !a.is_empty() && !b.is_empty() {
+        let mi = n.saturating_sub(b.len() - 1);
+        let mf = n.min(a.len() - 1);
+        if mi <= mf {
+            unsafe {
+                mul_col::<ADX>(
+                    a.as_ptr().add(mi),
+                    b.as_ptr().add(n - mi),
+                    mf - mi + 1,
+                    acc0,
+                    acc1,
+                    acc2,
+                );
+            }
         }
     }
     let out = *acc0;
@@ -671,9 +695,9 @@ pub(crate) mod strips {
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[inline(always)]
-    fn store_tail(out: &mut [u64], at: usize, len: usize, vals: &[u64], top: &mut u64) {
+    unsafe fn store_tail(out: *mut u64, at: usize, len: usize, vals: &[u64], top: &mut u64) {
         if at < len {
-            out[at..len].copy_from_slice(&vals[..len - at]);
+            core::ptr::copy_nonoverlapping(vals.as_ptr(), out.add(at), len - at);
         }
         if len >= at && len < at + vals.len() {
             *top = vals[len - at];
@@ -782,20 +806,23 @@ pub(crate) mod strips {
                     let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let q = unpack_padded(0, b, db);
                     if al <= $max_s {
-                        $panel(a, da, db, q, al + bl, out)
+                        $panel(a, da, db, q, al + bl, out.as_mut_ptr())
                     } else {
                         let mut prod_buf = MaybeUninit::<[u64; 2 * $max_s]>::uninit();
-                        let prod = core::slice::from_raw_parts_mut(prod_buf.as_mut_ptr() as *mut u64, 2 * $max_s);
-                        out[$max_s + bl - 1] = $panel(&a[..$max_s], da, db, q, $max_s + bl, out);
+                        let prod_ptr = prod_buf.as_mut_ptr() as *mut u64;
+                        out[$max_s + bl - 1] =
+                            $panel(&a[..$max_s], da, db, q, $max_s + bl, out.as_mut_ptr());
                         let (mut top, mut off) = (0u64, $max_s);
                         while off < al {
                             let pl = (al - off).min($max_s);
                             let pn = pl + bl;
-                            prod[pn - 1] = $panel(&a[off..off + pl], da, db, q, pn, &mut prod[..pn - 1]);
-                            let c = add_buf(&mut prod[..pn], &out[off..off + bl]);
+                            let hi = $panel(&a[off..off + pl], da, db, q, pn, prod_ptr);
+                            prod_ptr.add(pn - 1).write(hi);
+                            let prod = core::slice::from_raw_parts_mut(prod_ptr, pn);
+                            let c = add_buf(prod, &out[off..off + bl]);
                             debug_assert!(!c);
                             if off + pl < al {
-                                out[off..off + pn].copy_from_slice(&prod[..pn]);
+                                out[off..off + pn].copy_from_slice(prod);
                             } else {
                                 out[off..len].copy_from_slice(&prod[..pn - 1]);
                                 top = prod[pn - 1];
@@ -959,7 +986,7 @@ pub(crate) mod strips {
             db: *const u32,
             q: usize,
             n: usize,
-            out: &mut [u64],
+            out: *mut u64,
         ) -> u64 {
             let p = unpack_padded(0, a, da);
             let (len, mut carry, mut top) = (n - 1, 0u64, 0u64);
@@ -971,7 +998,7 @@ pub(crate) mod strips {
                 let hi = k + 16 <= q && j1 - j0 >= if lo { 24 } else { 12 };
                 let c = strip(da, db, k, j0, j1, lo, hi);
                 if at + 7 <= len {
-                    carry = pack(&c, carry, out.as_mut_ptr().add(at));
+                    carry = pack(&c, carry, out.add(at));
                 } else {
                     let mut t = [0u64; 7];
                     carry = pack(&c, carry, t.as_mut_ptr());
@@ -1060,7 +1087,7 @@ pub(crate) mod strips {
                     } else {
                         let mut t = [0u64; 7];
                         carry = pack(&c, carry, t.as_mut_ptr());
-                        store_tail(out, at, len, &t, &mut top);
+                        store_tail(out.as_mut_ptr(), at, len, &t, &mut top);
                     }
                 }
                 top
@@ -1225,7 +1252,7 @@ pub(crate) mod strips {
             db: *const u32,
             q: usize,
             n: usize,
-            out: &mut [u64],
+            out: *mut u64,
         ) -> u64 {
             let p = unpack_padded(0, a, da);
             let (len, mut carry, mut top) = (n - 1, 0u64, 0u64);
@@ -1236,7 +1263,7 @@ pub(crate) mod strips {
                 let mut s = [_mm256_setzero_si256(); 4];
                 strip_add(da.offset(k - j0), db.offset(j0), (j1 - j0) as usize, &mut s);
                 if at + 7 <= len {
-                    carry = pack!(s, carry, out.as_mut_ptr().add(at));
+                    carry = pack!(s, carry, out.add(at));
                 } else {
                     let mut t = [0u64; 7];
                     carry = pack!(s, carry, t.as_mut_ptr());
@@ -1336,7 +1363,7 @@ pub(crate) mod strips {
                 } else {
                     let mut t = [0u64; 7];
                     carry = pack!(s, carry, t.as_mut_ptr());
-                    store_tail(out, at, len, &t, &mut top);
+                    store_tail(out.as_mut_ptr(), at, len, &t, &mut top);
                 }
             }
             absorb_top(out, len, top)
@@ -1593,7 +1620,7 @@ pub(crate) mod strips {
             db: *const f64,
             q: usize,
             n: usize,
-            out: &mut [u64],
+            out: *mut u64,
         ) -> u64 {
             let p = unpack_padded(0, a, da);
             let (len, mut carry, mut top) = (n - 1, Q, 0u64);
@@ -1613,7 +1640,7 @@ pub(crate) mod strips {
                 let (r, nh, nc) = pack(&acc, prev_h1, carry);
                 (prev_h1, carry) = (nh, nc);
                 if at + 6 <= len {
-                    (out.as_mut_ptr().add(at) as *mut [u64; 6]).write(r);
+                    (out.add(at) as *mut [u64; 6]).write(r);
                 } else {
                     store_tail(out, at, len, &r, &mut top);
                 }
@@ -1715,7 +1742,7 @@ pub(crate) mod strips {
                 if at + 6 <= len {
                     (out.as_mut_ptr().add(at) as *mut [u64; 6]).write(r);
                 } else {
-                    store_tail(out, at, len, &r, &mut top);
+                    store_tail(out.as_mut_ptr(), at, len, &r, &mut top);
                 }
             }
             absorb_top(out, len, top)
@@ -1874,6 +1901,10 @@ pub(crate) fn mul_buf_by_four_rows(a: &[u64], b: &[u64], out: &mut [u64]) -> u64
 // `out` first.
 #[inline(always)]
 fn mul_set1_rows<K: Rows>(long: &[u64], s0: u64, out: &mut [u64]) -> u64 {
+    assert!(
+        out.len() >= long.len(),
+        "out is not large enough for multiplication"
+    );
     let top = if s0 == 0 {
         out[..long.len()].fill(0);
         0
@@ -1891,6 +1922,10 @@ rows_dispatch!(
 #[inline(always)]
 fn mul_set2_rows<K: Rows>(long: &[u64], p0: u64, p1: u64, out: &mut [u64]) -> u64 {
     let l = long.len();
+    assert!(
+        out.len() >= l + 1,
+        "out is not large enough for multiplication"
+    );
     let top = if p1 == 0 {
         out[l] = if p0 == 0 {
             out[..l].fill(0);
@@ -1960,6 +1995,46 @@ fn addsub_into<const ADD: bool>(d: &mut [u64], x: &[u64], y: &[u64]) -> bool {
     c
 }
 
+#[inline(always)]
+fn addsub_into_uninit<'a, const ADD: bool>(
+    d: &'a mut [MaybeUninit<u64>],
+    x: &[u64],
+    y: &[u64],
+) -> (&'a mut [u64], bool) {
+    assert!(d.len() == x.len() && x.len() >= y.len());
+    let n = y.len();
+    if n == 0 {
+        return (init_copy(d, x), false);
+    }
+    let mut c = unsafe {
+        if ADD {
+            add_asm(d.as_mut_ptr().cast::<u64>(), x.as_ptr(), y.as_ptr(), n)
+        } else {
+            sub_asm(d.as_mut_ptr().cast::<u64>(), x.as_ptr(), y.as_ptr(), n)
+        }
+    };
+    if n < x.len() {
+        let (xh, dh) = (&x[n..], &mut d[n..]);
+        let mut i = 0;
+        while c && i < xh.len() {
+            let v;
+            (v, c) = if ADD {
+                xh[i].overflowing_add(1)
+            } else {
+                xh[i].overflowing_sub(1)
+            };
+            dh[i].write(v);
+            i += 1;
+        }
+        if i < xh.len() {
+            init_copy(&mut dh[i..], &xh[i..]);
+        }
+    }
+    // SAFETY: `d[..n]` was written by `add_asm`/`sub_asm`, `d[n..n + i]` by `.write`, and
+    // `d[n + i..]` by `init_copy`. Every limb of `d` is initialized.
+    (unsafe { assume_init_mut(d) }, c)
+}
+
 // long + short into sum (long no shorter, sum a limb longer): the sum, a limb longer if it carries.
 #[inline(always)]
 fn sum_into<'a>(sum: &'a mut [u64], long: &[u64], short: &[u64]) -> &'a [u64] {
@@ -1978,32 +2053,26 @@ fn split_mul(
     b: &[u64],
     split: usize,
     out: &mut [u64],
-    keep: &mut [u64],
-    tmp: &mut [u64],
-    mut mul: impl FnMut(&[u64], &[u64], &mut [u64], &mut [u64]) -> u64,
+    keep: &mut [MaybeUninit<u64>],
+    tmp: &mut [MaybeUninit<u64>],
+    mut mul: impl FnMut(&[u64], &[u64], &mut [u64], &mut [MaybeUninit<u64>]) -> u64,
 ) -> u64 {
     let s = b.len();
     let (a0, a1) = a.split_at(split);
     mul(a0, b, &mut out[..split + s], tmp);
-    let overlap = &mut keep[..s];
-    overlap.copy_from_slice(&out[split..split + s]);
+    let overlap = init_copy(&mut keep[..s], &out[split..split + s]);
     let of = mul(a1, b, &mut out[split..], tmp);
     of + add_buf(&mut out[split..], overlap) as u64
 }
 
-// a x b (a no shorter) cut at karatsuba_split's split, into out (>= a + b - 1 limbs); cross is
-// at least karatsuba_split's length.
-pub fn karatsuba_core(
+fn karatsuba_core_balanced(
     a: &[u64],
     b: &[u64],
     split: usize,
     out: &mut [u64],
     cross: &mut [u64],
-    scratch: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
 ) -> u64 {
-    if b.len() <= split {
-        return split_mul(a, b, split, out, cross, scratch, karatsuba_mul);
-    }
     let (a0, a1) = a.split_at(split);
     // z0 + (cx - z0 - z2) B^split + z2 B^(2 split) for z0 = a0 b0, z2 = a1 b1 and
     // cx = (a0 + a1)(b0 + b1). Each sum starts from its longer part (b1 passes b0 only at an odd
@@ -2030,6 +2099,42 @@ pub fn karatsuba_core(
         sub_prim(&mut cross[z2.len()..], of);
     }
     of + add_buf(&mut out[split..], cross) as u64
+}
+
+fn karatsuba_core_uninit(
+    a: &[u64],
+    b: &[u64],
+    split: usize,
+    out: &mut [u64],
+    cross: &mut [MaybeUninit<u64>],
+    scratch: &mut [MaybeUninit<u64>],
+) -> u64 {
+    if b.len() <= split {
+        return split_mul(a, b, split, out, cross, scratch, karatsuba_mul);
+    }
+    let a1_len = a.len() - split;
+    let b_long_len = (b.len() - split).max(split);
+    let cross = init_zero(&mut cross[..a1_len + b_long_len + 1]);
+    karatsuba_core_balanced(a, b, split, out, cross, scratch)
+}
+
+// a x b (a no shorter) cut at karatsuba_split's split, into out (>= a + b - 1 limbs); cross is
+// at least karatsuba_split's length.
+pub fn karatsuba_core(
+    a: &[u64],
+    b: &[u64],
+    split: usize,
+    out: &mut [u64],
+    cross: &mut [u64],
+    scratch: &mut [u64],
+) -> u64 {
+    // SAFETY: `karatsuba_mul` and `split_mul` only write initialized limbs into `cross`/`scratch`.
+    let scratch_u = unsafe { as_uninit_mut(scratch) };
+    if b.len() <= split {
+        let cross_u = unsafe { as_uninit_mut(cross) };
+        return split_mul(a, b, split, out, cross_u, scratch_u, karatsuba_mul);
+    }
+    karatsuba_core_balanced(a, b, split, out, cross, scratch_u)
 }
 
 // karatsuba_core's split of l x s (l >= s, l >= 4) and its cross buffer's length. A short side two
@@ -2070,9 +2175,12 @@ pub fn school_at(kara: &crate::tuning::table::Table2, l: usize, s: usize) -> boo
     kara.pick(s, l) == 0
 }
 
-fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
+fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [MaybeUninit<u64>]) -> u64 {
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let (l, s) = (long.len(), short.len());
+    if s == 0 {
+        return 0;
+    }
     if s == 1 {
         return mul_set1_buf(long, short[0], out);
     }
@@ -2084,7 +2192,7 @@ fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> 
     }
     let (split, cross_len) = karatsuba_split(l, s);
     let (cross, rest) = scratch.split_at_mut(cross_len);
-    karatsuba_core(long, short, split, out, cross, rest)
+    karatsuba_core_uninit(long, short, split, out, cross, rest)
 }
 
 // The scratch karatsuba_mul needs for l x s, either order: none where it takes no Karatsuba level.
@@ -2123,16 +2231,30 @@ pub fn karatsuba_level_scratch(l: usize, s: usize) -> usize {
 
 #[cfg(feature = "std")]
 pub fn karatsuba_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
+    if long.is_empty() || short.is_empty() {
+        return 0;
+    }
+    assert!(
+        out.len() >= long.len() + short.len() - 1,
+        "out is not large enough for multiplication"
+    );
     let n = find_karatsuba_scratch(long.len(), short.len());
-    karatsuba_mul(long, short, out, DynScratch::acquire().get(n))
+    let mut scratch = DynScratch::acquire_for(n);
+    karatsuba_mul(long, short, out, scratch.get_uninit(n))
 }
 
 // karatsuba_entry_dyn on stack scratch (under 2 N for any product fitting N).
 pub fn karatsuba_entry_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
+    if long.is_empty() || short.is_empty() {
+        return 0;
+    }
+    assert!(
+        out.len() >= long.len() + short.len() - 1,
+        "out is not large enough for multiplication"
+    );
     let n = find_karatsuba_scratch(long.len(), short.len()).min(StaticScratch::<N, 2>::LEN);
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: karatsuba_mul writes every scratch limb before reading it.
-    karatsuba_mul(long, short, out, unsafe { scratch.get(n) })
+    karatsuba_mul(long, short, out, scratch.get_uninit(n))
 }
 
 // TOOM-3 LIMB KERNELS
@@ -2896,15 +3018,23 @@ fn add_at(out: &mut [u64], at: usize, src: &[u64]) -> u64 {
 
 // x0 + x1 X + x2 X^2 (x0, x1 of k limbs, x2 at most k; g of k limbs) at 1 and -1, into k + 1
 // limbs by way of g = x0 + x2 (tops at most 2 and 1), and whether the value at -1 is negative.
-fn toom_3_eval([x0, x1, x2]: [&[u64]; 3], g: &mut [u64], s1: &mut [u64], sm1: &mut [u64]) -> bool {
+// Initializes `g[..k]`, `s1[..=k]`, and `sm1[..=k]`.
+fn toom_3_eval(
+    [x0, x1, x2]: [&[u64]; 3],
+    g: &mut [MaybeUninit<u64>],
+    s1: &mut [MaybeUninit<u64>],
+    sm1: &mut [MaybeUninit<u64>],
+) -> bool {
     let k = x0.len();
-    let (g, x1) = (&mut g[..k], &x1[..k]);
-    let gk = add_into(g, x0, x2) as u64;
-    s1[k] = gk + add_into(&mut s1[..k], g, x1) as u64;
+    let x1 = &x1[..k];
+    let (g, gk) = addsub_into_uninit::<true>(&mut g[..k], x0, x2);
+    let gk = gk as u64;
+    let (_, c1) = addsub_into_uninit::<true>(&mut s1[..k], g, x1);
+    s1[k].write(gk + c1 as u64);
     let neg = gk == 0 && cmp_buf(g, x1) == core::cmp::Ordering::Less;
     let (hi, lo) = if neg { (x1, &*g) } else { (&*g, x1) };
-    let borrow = sub_into(&mut sm1[..k], hi, lo) as u64;
-    sm1[k] = if neg { 0 } else { gk - borrow };
+    let (_, borrow) = addsub_into_uninit::<false>(&mut sm1[..k], hi, lo);
+    sm1[k].write(if neg { 0 } else { gk - borrow as u64 });
     neg
 }
 
@@ -2912,21 +3042,44 @@ fn toom_3_eval([x0, x1, x2]: [&[u64]; 3], g: &mut [u64], s1: &mut [u64], sm1: &m
 // and vinf in out, v1's top limb under vinf's first. Never inlined, nor toom_32: inlined in
 // toom_3_mul, their asm add and sub loops ran up to half again as long.
 #[inline(never)]
-fn toom_33(a: &[u64], b: &[u64], k: usize, out: &mut [u64], tmp: &mut [u64], leaf: usize) -> u64 {
+fn toom_33(
+    a: &[u64],
+    b: &[u64],
+    k: usize,
+    out: &mut [u64],
+    tmp: &mut [MaybeUninit<u64>],
+    leaf: usize,
+) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(a, [k, k]);
     let ([b0, b1], b2) = split_buf(b, [k, k]);
     // Scratch: vm1 (g before it), v2 (asm1 and bsm1 before it, a limb past its end), as1. Out: bs1,
     // as2 and bs2 until the products land on them.
-    let ([wm, mid, as1], rest) = split_buf_mut(tmp, [w, w + 1, kk]);
+    let ([wm, mid, as1], rest) = split_uninit_buf(tmp, [w, w + 1, kk]);
     let ([bs1, as2, bs2], _) = split_buf_mut(&mut *out, [kk, kk, kk]);
     let (asm1, bsm1) = mid.split_at_mut(kk);
     let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
+    // SAFETY: `toom_3_eval` initialized all `kk` limbs of `as1`.
+    let as1 = unsafe { assume_init_ref(as1) };
     as2[k] = as1[k] + add_into(&mut as2[..k], &as1[..k], a1) as u64; // at 2: s1 + x1 + 3 x2, its top at most 6
     add_mul(as2, a2, 3);
-    let neg = sa != toom_3_eval([b0, b1, b2], &mut wm[..k], bs1, bsm1);
+    // SAFETY: `toom_3_eval` only writes initialized limbs into `bs1`.
+    let neg = sa
+        != toom_3_eval(
+            [b0, b1, b2],
+            &mut wm[..k],
+            unsafe { as_uninit_mut(bs1) },
+            bsm1,
+        );
     bs2[k] = bs1[k] + add_into(&mut bs2[..k], &bs1[..k], b1) as u64;
     add_mul(bs2, b2, 3);
+    init_zero(&mut wm[k..]);
+    // SAFETY: `wm[..k]` initialized by `toom_3_eval`, `wm[k..]` by `init_zero`.
+    let wm = unsafe { assume_init_mut(wm) };
+    // SAFETY: `asm1` (`mid[..kk]`) and `bsm1` (`mid[kk..2*kk]`) cover all `w + 1 == 2*kk` limbs
+    // of `mid` and were initialized by `toom_3_eval`.
+    let mid = unsafe { assume_init_mut(mid) };
+    let (asm1, bsm1) = mid.split_at(kk);
     // Each product of evaluations fits its 2k + 1 limbs, so returns 0.
     toom_3_mul_at(trim_top(asm1), trim_top(bsm1), wm, rest, leaf);
     toom_3_mul_at(trim_top(as2), trim_top(bs2), &mut mid[..w], rest, leaf);
@@ -2977,23 +3130,36 @@ fn toom_32(
     b: &[u64],
     k: usize,
     out: &mut [u64],
-    scratch: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
     leaf: usize,
 ) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(a, [k, k]);
     let ([b0], b1) = split_buf(b, [k]);
     // Scratch: v1 (asm1 and bsm1 before it) and vm1 (g before it). Out: as1 and bs1.
-    let ([w1, wm], rest) = split_buf_mut(scratch, [w, w]);
+    let ([w1, wm], rest) = split_uninit_buf(scratch, [w, w]);
     let ([as1, bs1], _) = split_buf_mut(&mut *out, [kk, kk]);
     let (asm1, bsm1) = w1.split_at_mut(kk);
-    let sa = toom_3_eval([a0, a1, a2], &mut wm[..k], as1, asm1);
+    // SAFETY: `toom_3_eval` only writes initialized limbs into `as1`.
+    let sa = toom_3_eval(
+        [a0, a1, a2],
+        &mut wm[..k],
+        unsafe { as_uninit_mut(as1) },
+        asm1,
+    );
     bs1[k] = add_into(&mut bs1[..k], b0, b1) as u64;
     let sb = cmp_buf(b0, b1) == core::cmp::Ordering::Less;
     let (hi, lo) = if sb { (b1, &b0[..b1.len()]) } else { (b0, b1) };
-    sub_into(&mut bsm1[..hi.len()], hi, lo);
-    bsm1[hi.len()..].fill(0);
+    addsub_into_uninit::<false>(&mut bsm1[..hi.len()], hi, lo);
+    init_zero(&mut bsm1[hi.len()..]);
     let neg = sa != sb;
+    init_zero(&mut wm[k..]);
+    // SAFETY: `wm[..k]` initialized by `toom_3_eval`, `wm[k..]` by `init_zero`.
+    let wm = unsafe { assume_init_mut(wm) };
+    // SAFETY: `w1[..kk]` (`asm1`) initialized by `toom_3_eval`, `w1[kk..]` (`bsm1`) by
+    // `addsub_into_uninit` + `init_zero`.
+    let w1 = unsafe { assume_init_mut(w1) };
+    let (asm1, bsm1) = w1.split_at(kk);
     toom_3_mul_at(trim_top(asm1), bsm1, wm, rest, leaf);
     toom_3_mul_at(trim_top(as1), trim_top(bs1), w1, rest, leaf);
     toom_3_mul_at(a0, b0, &mut out[..2 * k], rest, leaf);
@@ -3019,7 +3185,13 @@ fn toom_32(
 
 // a x b, either order, into out (>= a + b - 1 limbs): under `leaf` karatsuba_mul, for s <= l / 2
 // a 2-way half-cut on the long side, else Toom-(3,3) or Toom-(3,2) at k = ceil(l / 3).
-fn toom_3_mul_at(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64], leaf: usize) -> u64 {
+fn toom_3_mul_at(
+    a: &[u64],
+    b: &[u64],
+    out: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
+    leaf: usize,
+) -> u64 {
     let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     let (l, s) = (a.len(), b.len());
     if !is_toom_3_at(l, s, leaf) {
@@ -3104,8 +3276,16 @@ pub fn toom_3_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn toom_3_entry_dyn_at(long: &[u64], short: &[u64], out: &mut [u64], leaf: usize) -> u64 {
+    if long.is_empty() || short.is_empty() {
+        return 0;
+    }
+    assert!(
+        out.len() >= long.len() + short.len() - 1,
+        "out is not large enough for multiplication"
+    );
     let n = find_toom_3_scratch(long.len(), short.len());
-    toom_3_mul_at(long, short, out, DynScratch::acquire().get(n), leaf)
+    let mut scratch = DynScratch::acquire_for(n);
+    toom_3_mul_at(long, short, out, scratch.get_uninit(n), leaf)
 }
 
 // toom_3_entry_dyn on stack scratch: up to 2N limbs.
@@ -3120,13 +3300,19 @@ pub fn toom_3_entry_static_at<const N: usize>(
     out: &mut [u64],
     leaf: usize,
 ) -> u64 {
+    if long.is_empty() || short.is_empty() {
+        return 0;
+    }
+    assert!(
+        out.len() >= long.len() + short.len() - 1,
+        "out is not large enough for multiplication"
+    );
     let n = find_toom_3_scratch(long.len(), short.len());
     if n > StaticScratch::<N, 2>::LEN {
         return karatsuba_entry_static::<N>(long, short, out);
     }
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: toom_3_mul_at writes each scratch limb it reads, as the pooled scratch needs too.
-    toom_3_mul_at(long, short, out, unsafe { scratch.get(n) }, leaf)
+    toom_3_mul_at(long, short, out, scratch.get_uninit(n), leaf)
 }
 
 // FFT MULTIPLICATION (delegated to `bigbits-fft`; unproven/out-of-reach calls reroute to NTT).
@@ -3169,8 +3355,9 @@ fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 
     );
     let res = FftProduct::new(la, lb, t).and_then(|plan| {
         let plan = plan.with_verification(FFT_VERIFICATION);
-        let mut guard = DynScratch::acquire();
-        let scratch = guard.get(plan.scratch_len());
+        let need = plan.scratch_len();
+        let mut guard = DynScratch::acquire_for(need);
+        let scratch = init_zero(guard.get_uninit(need));
         match b {
             Some(b) => plan.mul(a, b, out, scratch),
             None => plan.sqr(a, out, scratch),
@@ -3260,14 +3447,14 @@ fn fft_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
     let work = FftProduct::SCRATCH_SLOPE / 2 * (la + lb) + FftProduct::SCRATCH_EXTRA;
     let res = {
         let mut guard = FftScratch::<N>::new();
-        // SAFETY: `new_in` writes `tables` before reading; `mul`/`sqr` writes `scratch` before reading.
-        let [tables, scratch] = unsafe { guard.get_splits([table_len, work]) };
-        FftProduct::new_in(la, lb, tables, t).and_then(|plan| {
+        let [tables, scratch] = guard.get_splits_uninit([table_len, work]);
+        FftProduct::new_in(la, lb, init_zero(tables), t).and_then(|plan| {
             let plan = plan.with_verification(FFT_VERIFICATION);
             let need = plan.scratch_len();
+            let scratch = init_zero(&mut scratch[..need]);
             match b {
-                Some(b) => plan.mul(a, b, out, &mut scratch[..need]),
-                None => plan.sqr(a, out, &mut scratch[..need]),
+                Some(b) => plan.mul(a, b, out, scratch),
+                None => plan.sqr(a, out, scratch),
             }
         })
     };
@@ -3362,10 +3549,15 @@ fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
         "out is not large enough for multiplication"
     );
     let product = Product::new(la, lb, t).expect(NTT_REACH);
-    let mut guard = DynScratch::acquire();
+    let need = match b {
+        Some(_) => product.scratch_len(),
+        None => product.sqr_scratch_len(),
+    };
+    let mut guard = DynScratch::acquire_for(need);
+    let scratch = init_zero(guard.get_uninit(need));
     match b {
-        Some(b) => product.mul(a, b, out, guard.get(product.scratch_len())),
-        None => product.sqr(a, out, guard.get(product.sqr_scratch_len())),
+        Some(b) => product.mul(a, b, out, scratch),
+        None => product.sqr(a, out, scratch),
     }
 }
 
@@ -3407,12 +3599,11 @@ fn ntt_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
     );
     let (tables, work) = Product::lens(la, lb, t).expect(NTT_REACH);
     let mut guard = NttScratch::<N>::new();
-    // SAFETY: `new_in` initializes `tables`; `mul`/`sqr` writes `scratch` before reading.
-    let [tables, scratch] = unsafe { guard.get_splits([tables, work]) };
-    let product = Product::new_in(la, lb, tables, t).expect(NTT_REACH);
+    let [tables, scratch] = guard.get_splits_uninit([tables, work]);
+    let product = Product::new_in(la, lb, init_zero(tables), t).expect(NTT_REACH);
     match b {
-        Some(b) => product.mul(a, b, out, &mut scratch[..product.scratch_len()]),
-        None => product.sqr(a, out, &mut scratch[..product.sqr_scratch_len()]),
+        Some(b) => product.mul(a, b, out, init_zero(&mut scratch[..product.scratch_len()])),
+        None => product.sqr(a, out, init_zero(&mut scratch[..product.sqr_scratch_len()])),
     }
 }
 
@@ -3718,7 +3909,7 @@ pub fn mul_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         return 0;
     }
     let out_len = a.len() + b.len() - 1;
-    debug_assert!(
+    assert!(
         out.len() >= out_len,
         "out is not large enough for multiplication"
     );
@@ -3898,9 +4089,13 @@ pub fn mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 
         return 0;
     }
     let out_len = a.len() + b.len() - 1;
-    debug_assert!(
+    assert!(
         out_len <= out.len(),
         "out is not large enough for multiplication"
+    );
+    debug_assert!(
+        out_len <= N,
+        "multiplication exceeds static capacity N: {N}"
     );
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let out_core = &mut out[..out_len];
@@ -4218,14 +4413,12 @@ pub(crate) fn sqr_buf_doubled(buf: &[u64], out: &mut [u64]) -> u64 {
 // cross term fits out[split..] of an exact output from n = 4. A level's sizing asks for its
 // largest sub-square, the cross square.
 
-// x² cut at split into out (>= 2n - 1 limbs), cross of karatsuba_split's length (n >= 4).
-// pub(crate): the tuner times one level.
-pub(crate) fn karatsuba_sqr_core(
+fn karatsuba_sqr_core_impl(
     buf: &[u64],
     split: usize,
     out: &mut [u64],
     cross: &mut [u64],
-    scratch: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
 ) -> u64 {
     let (x0, x1) = buf.split_at(split);
     // z0 + ((x0 + x1)² - z0 - z2) B^split + z2 B^(2 split); z0 = x0² and z2 = x1² tile out.
@@ -4242,6 +4435,20 @@ pub(crate) fn karatsuba_sqr_core(
     of + add_buf(&mut out[split..], cross) as u64
 }
 
+// x² cut at split into out (>= 2n - 1 limbs), cross of karatsuba_split's length (n >= 4).
+// pub(crate): the tuner times one level.
+#[cfg(feature = "tune")]
+pub(crate) fn karatsuba_sqr_core(
+    buf: &[u64],
+    split: usize,
+    out: &mut [u64],
+    cross: &mut [u64],
+    scratch: &mut [u64],
+) -> u64 {
+    // SAFETY: `karatsuba_sqr_core_impl` only writes initialized limbs into `scratch`.
+    karatsuba_sqr_core_impl(buf, split, out, cross, unsafe { as_uninit_mut(scratch) })
+}
+
 #[inline(always)]
 fn karatsuba_sqr_is_school(n: usize) -> bool {
     if n <= 5 {
@@ -4254,14 +4461,14 @@ fn karatsuba_sqr_is_school(n: usize) -> bool {
     }
 }
 
-fn karatsuba_sqr_mul(buf: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
+fn karatsuba_sqr_mul(buf: &[u64], out: &mut [u64], scratch: &mut [MaybeUninit<u64>]) -> u64 {
     let n = buf.len();
     if karatsuba_sqr_is_school(n) {
         return sqr_buf(buf, out);
     }
     let (split, cross_len) = karatsuba_split(n, n);
     let (cross, rest) = scratch.split_at_mut(cross_len);
-    karatsuba_sqr_core(buf, split, out, cross, rest)
+    karatsuba_sqr_core_impl(buf, split, out, init_zero(cross), rest)
 }
 
 // Knob-independent upper bound on `karatsuba_sqr_mul`'s scratch for n limbs over every valid
@@ -4291,28 +4498,47 @@ pub fn karatsuba_sqr_level_scratch(n: usize) -> usize {
 // One Karatsuba level at the top, at any buf.len() from 4.
 #[cfg(feature = "std")]
 pub fn karatsuba_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
     let n = buf.len();
+    assert!(
+        out.len() >= 2 * n - 1,
+        "out is not large enough for multiplication"
+    );
+    if n < 4 {
+        return sqr_buf(buf, out);
+    }
     let (split, cross_len) = karatsuba_split(n, n);
-    let mut scratch_guard = DynScratch::acquire();
-    let scratch = scratch_guard.get(karatsuba_sqr_level_scratch(n));
-    let (cross, rest) = scratch.split_at_mut(cross_len);
-    karatsuba_sqr_core(buf, split, out, cross, rest)
+    let need = karatsuba_sqr_level_scratch(n);
+    let mut scratch_guard = DynScratch::acquire_for(need);
+    let (cross, rest) = scratch_guard.get_uninit(need).split_at_mut(cross_len);
+    karatsuba_sqr_core_impl(buf, split, out, init_zero(cross), rest)
 }
 
 // karatsuba_sqr_entry_dyn on stack scratch: N and about three limbs a level; schoolbook past the
 // guard (out of contract).
 pub fn karatsuba_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
     type Scratch<const N: usize> = StaticScratch<N, 1, 192>;
+    if buf.is_empty() {
+        return 0;
+    }
     let n = buf.len();
+    assert!(
+        out.len() >= 2 * n - 1,
+        "out is not large enough for multiplication"
+    );
+    if n < 4 {
+        return sqr_buf(buf, out);
+    }
     let (split, cross_len) = karatsuba_split(n, n);
     let scratch_sz = karatsuba_sqr_level_scratch(n);
     if scratch_sz > Scratch::<N>::LEN {
         return sqr_buf(buf, out);
     }
     let mut scratch = Scratch::<N>::new();
-    // SAFETY: karatsuba_sqr_core writes each scratch limb it reads, as the pooled scratch needs.
-    let (cross, rest) = unsafe { scratch.get(scratch_sz) }.split_at_mut(cross_len);
-    karatsuba_sqr_core(buf, split, out, cross, rest)
+    let (cross, rest) = scratch.get_uninit(scratch_sz).split_at_mut(cross_len);
+    karatsuba_sqr_core_impl(buf, split, out, init_zero(cross), rest)
 }
 
 //TOOM-3 SQUARE
@@ -4339,16 +4565,27 @@ fn toom_3_sqr_core<const TABLE: bool>(
     x: &[u64],
     k: usize,
     out: &mut [u64],
-    scratch: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
     leaf: usize,
 ) -> u64 {
     let (kk, w) = (k + 1, 2 * k + 1);
     let ([a0, a1], a2) = split_buf(x, [k, k]);
-    let ([wm, w2], rest) = split_buf_mut(scratch, [w, w]);
+    let ([wm, w2], rest) = split_uninit_buf(scratch, [w, w]);
     let (v0, w1) = out.split_at_mut(2 * k);
     // a(1), |a(-1)| and a(2) = a(1) + a1 + 3 a2: k + 1 limbs, tops at most 2, 1 and 6. Each square
     // fits its 2k + 1 limbs, so returns 0.
-    toom_3_eval([a0, a1, a2], wm, &mut v0[..kk], &mut w2[..kk]);
+    // SAFETY: `toom_3_eval` only writes initialized limbs into `v0[..kk]`.
+    toom_3_eval(
+        [a0, a1, a2],
+        &mut wm[..k],
+        unsafe { as_uninit_mut(&mut v0[..kk]) },
+        &mut w2[..kk],
+    );
+    init_zero(&mut wm[k..]);
+    init_zero(&mut w2[kk..]);
+    // SAFETY: `wm[..k]` and `w2[..kk]` initialized by `toom_3_eval`; tails by `init_zero`.
+    let wm = unsafe { assume_init_mut(wm) };
+    let w2 = unsafe { assume_init_mut(w2) };
     w1[k] = v0[k] + add_into(&mut w1[..k], &v0[..k], a1) as u64;
     add_mul(&mut w1[..kk], a2, 3);
     toom_3_sqr_step::<TABLE>(trim_top(&w2[..kk]), wm, rest, leaf);
@@ -4385,7 +4622,7 @@ fn toom_3_sqr_core<const TABLE: bool>(
 fn toom_3_sqr_step<const TABLE: bool>(
     x: &[u64],
     out: &mut [u64],
-    scratch: &mut [u64],
+    scratch: &mut [MaybeUninit<u64>],
     leaf: usize,
 ) -> u64 {
     if TABLE {
@@ -4398,7 +4635,7 @@ fn toom_3_sqr_step<const TABLE: bool>(
 // Recursive sub-square dispatch for Toom-3 squaring: reads `mul.sqr_small` directly so small
 // sub-squares pick School, Karatsuba, or Toom-3 in one scan; past the table (`model`), falls back
 // to `mul.toom3_sqr_leaf` without reading the neural network inside recursion.
-fn toom_3_sqr_sub(x: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
+fn toom_3_sqr_sub(x: &[u64], out: &mut [u64], scratch: &mut [MaybeUninit<u64>]) -> u64 {
     let n = x.len();
     if n < TOOM_3_MIN_LEAF {
         return sqr_buf(x, out);
@@ -4418,7 +4655,7 @@ fn toom_3_sqr_sub(x: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
 }
 
 // x² into out (>= 2n - 1 limbs) at an explicit Toom-3 leaf cutoff.
-fn toom_3_sqr_at(x: &[u64], out: &mut [u64], scratch: &mut [u64], leaf: usize) -> u64 {
+fn toom_3_sqr_at(x: &[u64], out: &mut [u64], scratch: &mut [MaybeUninit<u64>], leaf: usize) -> u64 {
     if !is_toom_3_sqr_at(x.len(), leaf) {
         return karatsuba_sqr_mul(x, out, scratch);
     }
@@ -4438,24 +4675,47 @@ pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
 
 #[cfg(feature = "std")]
 pub fn toom_3_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
     let n = buf.len();
+    assert!(
+        out.len() >= 2 * n - 1,
+        "out is not large enough for multiplication"
+    );
     if n < TOOM_3_MIN_LEAF {
         return sqr_buf(buf, out);
     }
     let need = find_toom_3_sqr_scratch(n);
-    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, DynScratch::acquire().get(need), 0)
+    let mut scratch = DynScratch::acquire_for(need);
+    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), 0)
 }
 
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn toom_3_sqr_entry_dyn_at(buf: &[u64], out: &mut [u64], leaf: usize) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    assert!(
+        out.len() >= 2 * buf.len() - 1,
+        "out is not large enough for multiplication"
+    );
     let n = find_toom_3_sqr_scratch(buf.len());
-    toom_3_sqr_at(buf, out, DynScratch::acquire().get(n), leaf)
+    let mut scratch = DynScratch::acquire_for(n);
+    toom_3_sqr_at(buf, out, scratch.get_uninit(n), leaf)
 }
 
 // toom_3_sqr_entry_dyn on stack scratch: up to 2N limbs.
 pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
     let n = buf.len();
+    assert!(
+        out.len() >= 2 * n - 1,
+        "out is not large enough for multiplication"
+    );
     if n < TOOM_3_MIN_LEAF {
         return sqr_buf(buf, out);
     }
@@ -4464,8 +4724,7 @@ pub fn toom_3_sqr_entry_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> 
         return karatsuba_sqr_entry_static::<N>(buf, out);
     }
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: toom_3_sqr_core writes each scratch limb it reads, as the pooled scratch needs too.
-    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, unsafe { scratch.get(need) }, 0)
+    toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), 0)
 }
 
 #[doc(hidden)]
@@ -4474,13 +4733,19 @@ pub fn toom_3_sqr_entry_static_at<const N: usize>(
     out: &mut [u64],
     leaf: usize,
 ) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    assert!(
+        out.len() >= 2 * buf.len() - 1,
+        "out is not large enough for multiplication"
+    );
     let n = find_toom_3_sqr_scratch(buf.len());
     if n > StaticScratch::<N, 2>::LEN {
         return karatsuba_sqr_entry_static::<N>(buf, out);
     }
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: toom_3_sqr_at writes each scratch limb it reads, as the pooled scratch needs too.
-    toom_3_sqr_at(buf, out, unsafe { scratch.get(n) }, leaf)
+    toom_3_sqr_at(buf, out, scratch.get_uninit(n), leaf)
 }
 
 //FFT SQUARE
@@ -4538,6 +4803,7 @@ pub fn bnm1_size(min: usize) -> usize {
 }
 
 /// Whether `m` is a valid cyclic square size for `bigbits_fft::limb::SpectrumPlan::cyclic`.
+#[cfg(feature = "std")]
 pub(crate) fn bnm1_fft_can(m: usize) -> bool {
     m > 0
         && m <= FFT_BNM1_16BIT_CUTOFF
@@ -4736,8 +5002,9 @@ pub fn fft_sqr_mod_bnm1_dyn_at(a: &[u64], out: &mut [u64], t: &FftTuning) {
     }
     let terms = fft_limb::SpectrumPlan::term_weight(a.len(), a.len());
     let res = fft_limb::SpectrumPlan::cyclic(m, terms, t).and_then(|plan| {
-        let mut guard = DynScratch::acquire();
-        let mut x = plan.forward(a, guard.get(plan.spectrum_len()));
+        let spec_len = plan.spectrum_len();
+        let mut guard = DynScratch::acquire_for(spec_len);
+        let mut x = plan.forward(a, init_zero(guard.get_uninit(spec_len)));
         x.square();
         plan.invert_carried(x, 0, out)
     });
@@ -4784,10 +5051,9 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
         let spec_max =
             fft_limb::SpectrumPlan::SPECTRUM_SLOPE / 2 * m + fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
         let mut guard = FftCyclicScratch::<N>::new();
-        // SAFETY: `cyclic_in` initializes tables; `forward` writes spectrum.
-        let [tables, spec] = unsafe { guard.get_splits([table_len, spec_max]) };
-        let plan = fft_limb::SpectrumPlan::cyclic_in(m, terms, tables, t)?;
-        let mut x = plan.forward(a, &mut spec[..plan.spectrum_len()]);
+        let [tables, spec] = guard.get_splits_uninit([table_len, spec_max]);
+        let plan = fft_limb::SpectrumPlan::cyclic_in(m, terms, init_zero(tables), t)?;
+        let mut x = plan.forward(a, init_zero(&mut spec[..plan.spectrum_len()]));
         x.square();
         plan.invert_carried(x, 0, out)
     });
@@ -4796,8 +5062,7 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
         Err(_) => {
             note_reroute();
             let mut scratch = StaticScratch::<N, 2>::new();
-            // SAFETY: `sqr_static` writes `2 * a.len()` limbs (or 2a-1 + top).
-            let full = unsafe { scratch.get(2 * a.len()) };
+            let full = init_zero(scratch.get_uninit(2 * a.len()));
             if 2 * a.len() <= N {
                 sqr_static::<N>(a, full);
             } else {
@@ -4824,8 +5089,8 @@ pub fn sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
         Bnm1Pick::CyclicFft => fft_sqr_mod_bnm1_dyn(a, out),
         Bnm1Pick::CyclicNtt => ntt_sqr_mod_bnm1_dyn(a, out),
         Bnm1Pick::SqrFold => {
-            let mut guard = DynScratch::acquire();
-            let square = guard.get(2 * a.len());
+            let mut guard = DynScratch::acquire_for(2 * a.len());
+            let square = init_zero(guard.get_uninit(2 * a.len()));
             sqr_dyn(a, square);
             fold_mod_bnm1(square, out);
         }
@@ -4866,6 +5131,7 @@ pub fn ntt_sqr_entry_static_at<const N: usize>(buf: &[u64], out: &mut [u64], t: 
 
 // Cyclic fold of an unsigned 192-bit convolution mod (B^m - 1), canonical: coefficient k is
 // lo[k] + mid[k] B + hi[k] B^2 at position B^k with B^m = 1.
+#[cfg(feature = "std")]
 fn ntt_cyclic_fold(lo: &[u64], mid: &[u64], hi: &[u64], out: &mut [u64]) {
     let m = out.len();
     debug_assert!(m > 0 && lo.len() == m && mid.len() == m && hi.len() == m);
@@ -4893,6 +5159,7 @@ fn ntt_cyclic_fold(lo: &[u64], mid: &[u64], hi: &[u64], out: &mut [u64]) {
 
 /// Whether `m` is a valid cyclic convolution size for `bigbits_ntt::Convolution` (30-bit or
 /// 60-bit tier).
+#[cfg(feature = "std")]
 pub(crate) fn bnm1_ntt_can(m: usize) -> bool {
     m > 0
         && (Convolution::cyclic_len32(m).ok() == Some(m)
@@ -4925,8 +5192,15 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
         return;
     }
     let run = |conv: Convolution, out: &mut [u64]| -> bool {
-        let mut guard = DynScratch::acquire();
-        let [lo, mid, hi, scratch] = guard.get_splits([m, m, m, conv.sqr_scratch_len()]);
+        let work = conv.sqr_scratch_len();
+        let mut guard = DynScratch::acquire_for(3 * m + work);
+        let [lo, mid, hi, scratch] = guard.get_splits_uninit([m, m, m, work]);
+        let (lo, mid, hi, scratch) = (
+            init_zero(lo),
+            init_zero(mid),
+            init_zero(hi),
+            init_zero(scratch),
+        );
         if conv.sqr(a, lo, mid, hi, scratch).is_err() {
             return false;
         }
@@ -4958,8 +5232,8 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
         assert!(run(conv, out), "a CPU convolution has no device to fault");
         return;
     }
-    let mut guard = DynScratch::acquire();
-    let full = guard.get(2 * a.len());
+    let mut guard = DynScratch::acquire_for(2 * a.len());
+    let full = init_zero(guard.get_uninit(2 * a.len()));
     ntt_sqr_entry_dyn_at(a, full, t);
     fold_mod_bnm1(full, out);
 }
@@ -5048,7 +5322,7 @@ pub fn sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
         out_len <= N,
         "multiplication exceeds static capacity N: {N}"
     );
-    debug_assert!(
+    assert!(
         out_len <= out.len(),
         "out is not large enough for multiplication"
     );
@@ -5092,15 +5366,19 @@ fn hi_guard_split(x: &[u64], core: usize, guard: usize) -> (&[u64], &[u64]) {
 // are linear add_mul passes, so the core product keeps its unguarded size (one
 // limb past a transform size can cost up to 2x).
 fn hi_guarded_window(
-    full: &mut [u64],
+    full: &mut [MaybeUninit<u64>],
     (a_g, a_t): (&[u64], &[u64]),
     (b_g, b_t): (&[u64], &[u64]),
     out: &mut [u64],
     core: impl FnOnce(&mut [u64]),
 ) -> u64 {
+    assert!(
+        full.len() >= out.len() + 1,
+        "guarded window buffer too short for output"
+    );
     let low = a_g.len() + b_g.len();
+    let full = init_zero(full);
     core(&mut full[low..]);
-    full[..low].fill(0);
     for (j, &limb) in b_g.iter().enumerate() {
         let carry = add_mul(&mut full[a_g.len() + j..], a_t, limb);
         debug_assert_eq!(carry, 0);
@@ -5288,10 +5566,16 @@ pub fn hi_mul_guarded_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         hi_guard_split(b, out.len(), HI_MUL_GUARD_LIMBS),
     );
     let full_len = a_g.len() + a_t.len() + b_g.len() + b_t.len();
-    let mut scratch = DynScratch::acquire();
-    hi_guarded_window(scratch.get(full_len), (a_g, a_t), (b_g, b_t), out, |p| {
-        mul_dyn(a_t, b_t, p);
-    })
+    let mut scratch = DynScratch::acquire_for(full_len);
+    hi_guarded_window(
+        scratch.get_uninit(full_len),
+        (a_g, a_t),
+        (b_g, b_t),
+        out,
+        |p| {
+            mul_dyn(a_t, b_t, p);
+        },
+    )
 }
 
 pub fn hi_mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -5324,13 +5608,21 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
         hi_guard_split(b, out_len, guard),
     );
     let full_len = a_g.len() + a_t.len() + b_g.len() + b_t.len();
+    assert!(
+        full_len >= out_len + 1,
+        "guarded window buffer too short for output"
+    );
     if full_len <= N {
         let mut full = StaticScratch::<N>::new();
-        // SAFETY: the window writes full's top by the core product and zeroes the rest.
-        let full = unsafe { full.get(full_len) };
-        return hi_guarded_window(full, (a_g, a_t), (b_g, b_t), out, |p| {
-            mul_static::<N>(a_t, b_t, p);
-        });
+        return hi_guarded_window(
+            full.get_uninit(full_len),
+            (a_g, a_t),
+            (b_g, b_t),
+            out,
+            |p| {
+                mul_static::<N>(a_t, b_t, p);
+            },
+        );
     }
 
     // Too wide for one N-limb product: the same window from split sub-products.
@@ -5360,22 +5652,18 @@ pub fn hi_mul_guarded_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u6
     debug_assert!(low_len <= N);
     // The low product, and the cross products one after the other.
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: low is written just below; each cross product writes tmp to its length first.
-    let [low, tmp] = unsafe { scratch.rows() };
-    let low = &mut low[..low_len];
+    let [low_u, tmp_u] = scratch.rows_uninit();
+    let low = init_zero(&mut low_u[..low_len]);
 
     if !l0.is_empty() && !s0.is_empty() {
         let low_of = mul_static::<N>(l0, s0, low);
         debug_assert_eq!(low_of, 0);
-    } else {
-        // No low product: the cross terms' carries add into zero.
-        low.fill(0);
     }
 
     for (lo_p, hi_p, low_off) in [(l0, s1, s0.len()), (s0, l1, l0.len())] {
         if !lo_p.is_empty() {
             let tlen = lo_p.len() + hi_p.len() - 1;
-            let t = &mut tmp[..tlen];
+            let t = init_zero(&mut tmp_u[..tlen]);
             let t_of = mul_static::<N>(lo_p, hi_p, t);
             low_carry += add_buf(&mut low[low_off..], &t[..lo_p.len()]) as u64;
             of += add_buf(out, &t[lo_p.len()..]) as u64;
@@ -5525,8 +5813,9 @@ pub fn hi_sqr_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
 #[cfg(feature = "std")]
 pub fn hi_sqr_guarded_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     let (x_g, x_t) = hi_guard_split(buf, out.len(), HI_MUL_GUARD_LIMBS);
-    let mut scratch = DynScratch::acquire();
-    let full = scratch.get(2 * (x_g.len() + x_t.len()));
+    let full_len = 2 * (x_g.len() + x_t.len());
+    let mut scratch = DynScratch::acquire_for(full_len);
+    let full = scratch.get_uninit(full_len);
     hi_guarded_window(full, (x_g, x_t), (x_g, x_t), out, |p| {
         sqr_dyn(x_t, p);
     })
@@ -5557,13 +5846,21 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
     let out_len = out.len();
     let (x_g, x_t) = hi_guard_split(buf, out_len, hi_mul_static_guard::<N>(out_len));
     let full_len = 2 * (x_g.len() + x_t.len());
+    assert!(
+        full_len >= out_len + 1,
+        "guarded window buffer too short for output"
+    );
     if full_len <= N {
         let mut full = StaticScratch::<N>::new();
-        // SAFETY: the window writes full's top by the core square and zeroes the rest.
-        let full = unsafe { full.get(full_len) };
-        return hi_guarded_window(full, (x_g, x_t), (x_g, x_t), out, |p| {
-            sqr_static::<N>(x_t, p);
-        });
+        return hi_guarded_window(
+            full.get_uninit(full_len),
+            (x_g, x_t),
+            (x_g, x_t),
+            out,
+            |p| {
+                sqr_static::<N>(x_t, p);
+            },
+        );
     }
 
     // Too wide for one N-limb square: the same window from split sub-products.
@@ -5579,11 +5876,14 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
 
     out[..hi_ofs].fill(0);
     let mut of = sqr_static::<N>(x1, &mut out[hi_ofs..]);
+    if x0.is_empty() {
+        return of;
+    }
 
     // x0's square to d limbs (d is its length or one more), and the cross product.
     let mut scratch = StaticScratch::<N, 2>::new();
-    // SAFETY: the square and its top limb write low[..d], the product cross[..cross_len].
-    let [low, cross] = unsafe { scratch.rows() };
+    let [low_u, cross_u] = scratch.rows_uninit();
+    let low = init_zero(&mut low_u[..d]);
     let x0_sqr_len = 2 * x0.len() - 1;
     let x0_sqr_of = sqr_static::<N>(x0, &mut low[..x0_sqr_len]);
     let x0_high = if x0_sqr_len < d {
@@ -5594,8 +5894,9 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
     };
 
     let cross_len = x0.len() + x1.len() - 1;
-    let mut cross_of = mul_static::<N>(x0, x1, &mut cross[..cross_len]);
-    let shl_of = shl_buf(&mut cross[..cross_len], 1);
+    let cross = init_zero(&mut cross_u[..cross_len]);
+    let mut cross_of = mul_static::<N>(x0, x1, cross);
+    let shl_of = shl_buf(cross, 1);
     let cross_of_hi = cross_of >> 63;
     cross_of = (cross_of << 1) | shl_of;
 
@@ -5618,19 +5919,18 @@ pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u6
 // n: [0..n-1] x 2n-1: [0..2n-2] -> 3n-2: [0..3n-3] -> [n-1..2n-2]
 
 #[inline]
-fn debug_assert_mid_mul_operands(long: &[u64], short: &[u64]) {
-    debug_assert!(!short.is_empty(), "short must not be empty");
-    debug_assert_eq!(
-        long.len(),
-        short.len().saturating_mul(2).saturating_sub(1),
+fn assert_mid_mul_operands(long: &[u64], short: &[u64]) {
+    assert!(!short.is_empty(), "short must not be empty");
+    assert!(
+        short.len() <= (usize::MAX / 2) + 1 && long.len() == 2 * short.len() - 1,
         "long must be exactly 2*short-1 limbs for middle product"
     );
 }
 
 #[inline]
-fn debug_assert_mid_mul_shape(long: &[u64], short: &[u64], out: &[u64]) {
-    debug_assert_mid_mul_operands(long, short);
-    debug_assert_eq!(
+fn assert_mid_mul_shape(long: &[u64], short: &[u64], out: &[u64]) {
+    assert_mid_mul_operands(long, short);
+    assert_eq!(
         out.len(),
         short.len(),
         "size of out must be the same size as short"
@@ -5645,7 +5945,7 @@ fn mul_column_parts(a: &[u64], b: &[u64], n: usize) -> (u64, u64, u64) {
 }
 
 pub fn middle_correction(long: &[u64], short: &[u64]) -> (u64, u64) {
-    debug_assert_mid_mul_operands(long, short);
+    assert_mid_mul_operands(long, short);
     let n = short.len();
     if n < 2 {
         return (0, 0);
@@ -5658,7 +5958,7 @@ pub fn middle_correction(long: &[u64], short: &[u64]) -> (u64, u64) {
 // short[j]` into `out[..n]`, summing all carries out of `out[n - 1]` at weight B^n in `upper`.
 #[inline(always)]
 fn mid_mul_buf_rows<K: Rows>(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     let n = short.len();
     let (lo, hi) = middle_correction(long, short);
     let mut upper = unsafe { K::set_c(short[0], &long[n - 1..2 * n - 1], out, lo) } as u128;
@@ -5699,7 +5999,7 @@ fn mid_mul_buf_cols_long(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, 
 }
 
 pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     if short.len() >= 24 {
         return mid_mul_buf_cols_long(long, short, out);
     }
@@ -5707,7 +6007,7 @@ pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> 
 }
 
 pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     let n = short.len();
     #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
     try_simd_strip!(
@@ -5744,6 +6044,7 @@ fn fft_mid_tail(long: &[u64], short: &[u64], tmp: &[u64]) -> (u64, u64) {
 /// rerouting to [`ntt_mid_mul_dyn`] if unproven or past [`FFT_MID_16BIT_CUTOFF`].
 #[cfg(feature = "std")]
 pub fn fft_mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    assert_mid_mul_shape(long, short, out);
     let t = fft_tuning(4usize.saturating_mul(short.len()));
     fft_mid_mul_dyn_at(long, short, out, &t)
 }
@@ -5763,7 +6064,7 @@ pub fn fft_mid_mul_dyn_at(
     out: &mut [u64],
     t: &FftTuning,
 ) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     let s = short.len();
     let terms = fft_limb::SpectrumPlan::term_weight(2 * s - 1, s);
     let Ok(plan) = fft_limb::SpectrumPlan::new(2 * s, terms, t) else {
@@ -5771,11 +6072,12 @@ pub fn fft_mid_mul_dyn_at(
         return ntt_mid_mul_dyn(long, short, out);
     };
     let words = plan.spectrum_len();
-    let mut guard = DynScratch::acquire();
-    let [s0, s1, tmp] = guard.get_splits([words, words, s + 2]);
-    let mut x = plan.forward(long, s0);
-    let y = plan.forward(short, s1);
+    let mut guard = DynScratch::acquire_for(2 * words + s + 2);
+    let [s0, s1, tmp] = guard.get_splits_uninit([words, words, s + 2]);
+    let mut x = plan.forward(long, init_zero(s0));
+    let y = plan.forward(short, init_zero(s1));
     x.mul_assign(&y);
+    let tmp = init_zero(tmp);
     if plan.invert_carried(x, s - 1, tmp).is_err() {
         note_reroute();
         return ntt_mid_mul_dyn(long, short, out);
@@ -5828,7 +6130,7 @@ pub fn fft_mid_mul_static_at<const N: usize>(
     out: &mut [u64],
     t: &FftTuning,
 ) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     debug_assert!(short.len() <= N && out.len() <= N);
     match static_mid_fft_lens::<N>(short.len()) {
         Some(lens) => fft_mid_static::<N>(long, short, out, lens, t),
@@ -5849,14 +6151,14 @@ fn fft_mid_static<const N: usize>(
     let terms = fft_limb::SpectrumPlan::term_weight(len - 1, s);
     let ok = {
         let mut guard = FftMidScratch::<N>::new();
-        // SAFETY: `new_in` writes `tables`; `forward` writes spectra; `invert_carried` writes `tmp`.
-        let [tables, s0, s1, tmp] = unsafe { guard.get_splits([tables, words, words, s + 2]) };
-        let plan = fft_limb::SpectrumPlan::new_in(len, terms, tables, &fft_off_pool(t))
+        let [tables, s0, s1, tmp] = guard.get_splits_uninit([tables, words, words, s + 2]);
+        let plan = fft_limb::SpectrumPlan::new_in(len, terms, init_zero(tables), &fft_off_pool(t))
             .expect("static_mid_fft_lens found this plan");
         let w = plan.spectrum_len();
-        let mut x = plan.forward(long, &mut s0[..w]);
-        let y = plan.forward(short, &mut s1[..w]);
+        let mut x = plan.forward(long, init_zero(&mut s0[..w]));
+        let y = plan.forward(short, init_zero(&mut s1[..w]));
         x.mul_assign(&y);
+        let tmp = init_zero(tmp);
         if plan.invert_carried(x, s - 1, tmp).is_ok() {
             out.copy_from_slice(&tmp[..s]);
             Some(fft_mid_tail(long, short, tmp))
@@ -5926,14 +6228,16 @@ fn ntt_mid_gpu(long: &[u64], short: &[u64], out: &mut [u64], t: &Tuning) -> Opti
     let mut product = plan.forward(long, &mut sl);
     let b = plan.forward(short, &mut ss);
     product.mul_assign(&b);
-    let mut guard = DynScratch::acquire();
-    let [lo, mid, hi] = guard.get_splits([s + 2, s + 2, s + 2]);
+    let mut guard = DynScratch::acquire_for(3 * (s + 2));
+    let [lo, mid, hi] = guard.get_splits_uninit([s + 2, s + 2, s + 2]);
+    let (lo, mid, hi) = (init_zero(lo), init_zero(mid), init_zero(hi));
     plan.invert_band(product, s - 3, lo, mid, hi).ok()?;
     Some(ntt_mid_finish(long, short, [lo, mid, hi], out))
 }
 
 #[cfg(feature = "std")]
 pub fn ntt_mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    assert_mid_mul_shape(long, short, out);
     let t = ntt_tuning(mid_ntt_len(short.len()));
     ntt_mid_mul_dyn_impl(long, short, out, &t, false)
 }
@@ -5954,7 +6258,7 @@ fn ntt_mid_mul_dyn_impl(
     t: &Tuning,
     explicit: bool,
 ) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     let s = short.len();
     if s < 3 {
         return mid_mul_buf(long, short, out);
@@ -5972,8 +6276,14 @@ fn ntt_mid_mul_dyn_impl(
         return mid_mul_buf(long, short, out);
     };
     let words = plan.spectrum_len();
-    let mut guard = DynScratch::acquire();
-    let [spectra, lo, mid, hi] = guard.get_splits([2 * words, s + 2, s + 2, s + 2]);
+    let mut guard = DynScratch::acquire_for(2 * words + 3 * (s + 2));
+    let [spectra, lo, mid, hi] = guard.get_splits_uninit([2 * words, s + 2, s + 2, s + 2]);
+    let (spectra, lo, mid, hi) = (
+        init_zero(spectra),
+        init_zero(lo),
+        init_zero(mid),
+        init_zero(hi),
+    );
     plan.scope(3, |scoped| {
         ntt_mid_band(
             scoped,
@@ -6030,7 +6340,7 @@ pub fn ntt_mid_mul_static_at<const N: usize>(
     out: &mut [u64],
     t: &Tuning,
 ) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     debug_assert!(short.len() <= N);
     debug_assert!(out.len() <= N);
     match static_mid_ntt_lens::<N>(short.len()) {
@@ -6052,10 +6362,15 @@ fn ntt_mid_static<const N: usize>(
 ) -> (u64, u64) {
     let s = short.len();
     let mut guard = NttMidScratch::<N>::new();
-    // SAFETY: the plan builds its tables before a call reads them, a forward transform writes its
-    // spectrum whole, and the band is written before the sum reads it.
     let [tables, spectra, lo, mid, hi] =
-        unsafe { guard.get_splits([tables, 2 * words, s + 2, s + 2, s + 2]) };
+        guard.get_splits_uninit([tables, 2 * words, s + 2, s + 2, s + 2]);
+    let (tables, spectra, lo, mid, hi) = (
+        init_zero(tables),
+        init_zero(spectra),
+        init_zero(lo),
+        init_zero(mid),
+        init_zero(hi),
+    );
     let (len, bound) = (mid_ntt_len(s), Bound::Terms(s as u64));
     let plan = SpectrumPlan::cpu32_in(len, bound, tables, &ntt_off_pool(t))
         .expect("static_mid_ntt_lens found this plan");
@@ -6210,7 +6525,7 @@ pub fn dyn_mid_dispatch(s: usize) -> MidPick {
 
 #[cfg(feature = "std")]
 pub fn mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     match dyn_mid_dispatch(short.len()) {
         MidPick::School => mid_mul_buf(long, short, out),
         MidPick::Fft => fft_mid_mul_dyn(long, short, out),
@@ -6293,7 +6608,7 @@ pub fn static_mid_dispatch<const N: usize>(s: usize) -> MidPick {
 }
 
 pub fn mid_mul_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+    assert_mid_mul_shape(long, short, out);
     match static_mid_dispatch::<N>(short.len()) {
         MidPick::School => mid_mul_buf(long, short, out),
         MidPick::Fft => fft_mid_mul_static::<N>(long, short, out),
@@ -6303,6 +6618,8 @@ pub fn mid_mul_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u6
 
 // FAST EXPONENTIATION: binary exponentiation by O(log pow) squarings.
 
+/// Returns `(min, max)` limb counts for `buf^pow`. Callers needing a guaranteed fit must size
+/// their output buffer to `max`.
 pub fn powi_sz(buf: &[u64], pow: usize) -> (usize, usize) {
     if pow == 0 {
         return (1, 1);
@@ -6311,14 +6628,17 @@ pub fn powi_sz(buf: &[u64], pow: usize) -> (usize, usize) {
     if len == 0 {
         return (0, 0);
     }
-    let bit_length = (len - 1) * 64 + buf[len - 1].ilog2() as usize;
-    (
-        bit_length.saturating_mul(pow).div_ceil(64),
-        bit_length
-            .saturating_add(1)
-            .saturating_mul(pow)
-            .div_ceil(64),
-    )
+    let bit_length = ((len - 1) as u128) * 64 + buf[len - 1].ilog2() as u128;
+    let min_bits = bit_length.saturating_mul(pow as u128).saturating_add(1);
+    let min_limbs = usize::try_from(min_bits.div_ceil(64)).unwrap_or(usize::MAX);
+    // Exact power of two: `buf == 2^bit_length`, so `buf^pow == 2^(bit_length * pow)` has
+    // exact bit length `min_bits` and exact limb count `min_limbs`.
+    if buf[len - 1].is_power_of_two() && buf[..len - 1].iter().all(|&x| x == 0) {
+        return (min_limbs, min_limbs);
+    }
+    let max_bits = (bit_length + 1).saturating_mul(pow as u128);
+    let max_limbs = usize::try_from(max_bits.div_ceil(64)).unwrap_or(usize::MAX);
+    (min_limbs, max_limbs)
 }
 
 // Reverses pow's low k = ilog2(pow) bits under a sentinel 1 at bit k and squares/multiplies into `out`.
@@ -6326,7 +6646,7 @@ fn powi_core<'a>(
     buf: &[u64],
     pow: usize,
     out: &'a mut [u64],
-    tmp: &'a mut [u64],
+    tmp: &'a mut [MaybeUninit<u64>],
     sqr: impl Fn(&[u64], &mut [u64]) -> u64,
     mul: impl Fn(&[u64], &[u64], &mut [u64]) -> u64,
 ) {
@@ -6336,7 +6656,7 @@ fn powi_core<'a>(
     } else {
         ((pow - (1 << k)).reverse_bits() >> (usize::BITS as usize - k)) | (1 << k)
     };
-    tmp.fill(0);
+    let tmp = init_zero(tmp);
     // Each 0 rest-bit swaps src/dst; result lands in `out` when swap count is even.
     let (mut src, mut dst) = if (pow.ilog2() + pow.count_ones()) % 2 == 1 {
         (out, tmp)
@@ -6367,8 +6687,8 @@ pub fn powi_dyn_entry(buf: &[u64], pow: usize, out: &mut [u64]) {
     if buf.is_empty() {
         return;
     }
-    let mut scratch = DynScratch::acquire();
-    let tmp = scratch.get(out.len());
+    let mut scratch = DynScratch::acquire_for(out.len());
+    let tmp = scratch.get_uninit(out.len());
     powi_core(buf, pow, out, tmp, sqr_dyn, mul_dyn);
 }
 
@@ -6382,7 +6702,7 @@ pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64
     );
     out.fill(0);
     if pow == 0 {
-        debug_assert!(!out.is_empty(), "output is not large enough for x^0");
+        assert!(!out.is_empty(), "output is not large enough for x^0");
         out[0] = 1;
         return;
     }
@@ -6391,12 +6711,11 @@ pub fn powi_static_entry<const N: usize>(buf: &[u64], pow: usize, out: &mut [u64
         return;
     }
     let mut tmp = StaticScratch::<N>::new();
-    // SAFETY: `powi_core` zeroes `tmp` before reading it.
     powi_core(
         buf,
         pow,
         out,
-        unsafe { tmp.get(N) },
+        tmp.get_uninit(capacity),
         sqr_static::<N>,
         mul_static::<N>,
     );
@@ -7285,9 +7604,9 @@ fn batch_copy_lens<const I: usize, const O: usize>(
 }
 
 // The operands as transformed: shifted copies where `pre != 0`, raw slices otherwise.
-fn batch_operands<'a, const I: usize>(
+pub(crate) fn batch_operands<'a, const I: usize>(
     inputs: &[&'a [u64]; I],
-    copies: [&'a mut [u64]; I],
+    copies: [&'a mut [MaybeUninit<u64>]; I],
     pre: &[u8; I],
 ) -> [&'a [u64]; I] {
     let mut next = 0;
@@ -7298,13 +7617,18 @@ fn batch_operands<'a, const I: usize>(
             return inputs[i];
         }
         let len = inputs[i].len();
-        copy[..len].copy_from_slice(inputs[i]);
-        let carry = shl_buf(&mut copy[..len], pre[i]);
-        match copy.get_mut(len) {
-            Some(top) => *top = carry,
+        let (lo, hi) = copy.split_at_mut(len);
+        assert!(hi.len() <= 1, "batch_copy_lens returns len or len + 1");
+        let lo = init_copy(lo, inputs[i]);
+        let carry = shl_buf(lo, pre[i]);
+        match hi.first_mut() {
+            Some(top) => {
+                top.write(carry);
+            }
             None => debug_assert_eq!(carry, 0),
         }
-        &*copy
+        // SAFETY: `lo` was initialized by `init_copy` and `hi` (length 0 or 1) by `.write`.
+        unsafe { assume_init_ref(copy) }
     })
 }
 
@@ -7371,17 +7695,17 @@ macro_rules! batch_fuse_terms {
 }
 
 // Output k's terms fused via `bigbits_fft::limb::Spectrum::mul_add_terms`, inverted carried into `acc`.
-fn fft_batch_output_carried<const I: usize, const O: usize>(
+fn fft_batch_output_carried<'a, const I: usize, const O: usize>(
     plan: &fft_limb::SpectrumPlan,
     spectra: &[Option<fft_limb::Spectrum>; I],
     slot: &[usize; I],
     shape: &BatchShape<I, O>,
     live: &BatchLive<I, O>,
     k: usize,
-    sum: &mut [u64],
-    acc: &mut [u64],
-) -> Result<(), FftError> {
-    let mut fused = plan.zeroed(sum);
+    sum: &mut [MaybeUninit<u64>],
+    acc: &'a mut [MaybeUninit<u64>],
+) -> Result<&'a mut [u64], FftError> {
+    let mut fused = plan.zeroed(init_zero(sum));
     batch_fuse_terms!(
         fused,
         spectra,
@@ -7393,12 +7717,14 @@ fn fft_batch_output_carried<const I: usize, const O: usize>(
         fft_limb::Sign::Minus
     );
     let reach = acc.len().min(plan.len() + 1);
-    let carry = plan.invert_carried(fused, 0, &mut acc[..reach])?;
-    if reach < acc.len() {
-        acc[reach] = carry as u64;
-        acc[reach + 1..].fill(if carry < 0 { u64::MAX } else { 0 });
+    let (head, tail) = acc.split_at_mut(reach);
+    let carry = plan.invert_carried(fused, 0, init_zero(head))?;
+    if let Some((first, rest)) = tail.split_first_mut() {
+        first.write(carry as u64);
+        init_fill(rest, if carry < 0 { u64::MAX } else { 0 });
     }
-    Ok(())
+    // SAFETY: `head` was initialized by `init_zero` + `invert_carried`, and `tail` by `.write` + `init_fill`.
+    Ok(unsafe { assume_init_mut(acc) })
 }
 
 // Dynamic FFT batch with each distinct product on its own inverse transform (`BatchPick::Apart`).
@@ -7442,15 +7768,15 @@ fn fft_batch_apart<const I: usize, const O: usize>(
     let (prod_helpers, prod_plan) =
         fft_batch_stage_plan(plan, plan_span, max_w, t, products, par_stage);
 
-    let mut store = DynScratch::acquire();
-    let store = store.get(used * words);
+    let mut store = DynScratch::acquire_for(used * words);
+    let store = store.get_uninit(used * words);
     let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
     let forwards = spectra
         .iter_mut()
         .zip(store.chunks_exact_mut(words))
         .zip(batch_read(&slot));
     each_task(fwd_helpers, forwards, |((spec, buf), i), _| {
-        *spec = Some(fwd_plan.forward(inputs[i], buf));
+        *spec = Some(fwd_plan.forward(inputs[i], init_zero(buf)));
     });
     let spectra = &spectra;
 
@@ -7459,8 +7785,9 @@ fn fft_batch_apart<const I: usize, const O: usize>(
             .flat_map(|a| (a..I).map(move |b| (a, b)))
             .filter(|&(a, b)| index[a][b] != usize::MAX)
     };
-    let mut made = DynScratch::acquire();
-    let mut bufs = made.get_split_vec(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
+    let mut made = DynScratch::acquire_for(limbs);
+    let mut bufs =
+        made.get_split_vec_uninit(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
     debug_assert_eq!(bufs.iter().map(|buf| buf.len()).sum::<usize>(), limbs);
     let mut passed_pair = [[false; I]; I];
     let tasks = pairs()
@@ -7469,9 +7796,9 @@ fn fft_batch_apart<const I: usize, const O: usize>(
     each_task(prod_helpers, tasks, |(((a, b), buf), ok), guard| {
         let sa = spectra[slot[a]].as_ref().expect("input spectrum");
         let sb = spectra[slot[b]].as_ref().expect("input spectrum");
-        let mut prod = prod_plan.zeroed(guard.get(words));
+        let mut prod = prod_plan.zeroed(init_zero(guard.get_uninit(words)));
         prod.mul_add(sa, sb);
-        match prod_plan.invert_carried(prod, 0, buf) {
+        match prod_plan.invert_carried(prod, 0, init_zero(buf)) {
             Ok(carry) => {
                 debug_assert_eq!(carry, 0, "exact product overflowed la + lb limbs");
                 *ok = true;
@@ -7483,10 +7810,12 @@ fn fft_batch_apart<const I: usize, const O: usize>(
     let passed = |k: usize| live.of(k).iter().all(|&(a, b, _)| pair_ok(a, b));
     let whole: [bool; O] = core::array::from_fn(|k| !live.of(k).is_empty() && passed(k));
     let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
-    let mut sums = DynScratch::acquire();
+    let mut sums = DynScratch::acquire_for(most);
     let copy = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
         debug_assert_eq!(from, 0, "an output in full reads its products whole");
-        prod.copy_from_slice(&bufs[index[a][b]][..prod.len()]);
+        // SAFETY: `each_task` drained every pair in `tasks` and called `init_zero(buf)` on it.
+        let src = unsafe { assume_init_ref(&bufs[index[a][b]][..prod.len()]) };
+        prod.copy_from_slice(src);
     };
     let signs = batch_terms(
         inputs,
@@ -7494,7 +7823,7 @@ fn fft_batch_apart<const I: usize, const O: usize>(
         outputs,
         &whole,
         &[0; O],
-        sums.get(most),
+        sums.get_uninit(most),
         copy,
     );
     core::array::from_fn(|k| passed(k).then_some(signs[k]))
@@ -7517,8 +7846,9 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
         return core::array::from_fn(|k| shape.base[k].is_none().then_some(false));
     };
     let (slot, used) = batch_slots(live);
-    let mut copies = DynScratch::acquire();
-    let bufs = copies.get_splits(batch_copy_lens(inputs, &slot, shape));
+    let copy_lens = batch_copy_lens(inputs, &slot, shape);
+    let mut copies = DynScratch::acquire_for(copy_lens.iter().sum());
+    let bufs = copies.get_splits_uninit(copy_lens);
     let ys = batch_operands(inputs, bufs, &shape.pre);
     let limbs: [usize; I] = core::array::from_fn(|i| ys[i].len());
     let weight = fft_batch_weight(shape, live, &limbs);
@@ -7533,15 +7863,15 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
     let (out_helpers, out_plan) =
         fft_batch_stage_plan(plan, plan_span, weight, t, shape.outs(), par_stage);
 
-    let mut store = DynScratch::acquire();
-    let store = store.get(used * words);
+    let mut store = DynScratch::acquire_for(used * words);
+    let store = store.get_uninit(used * words);
     let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
     let forwards = spectra
         .iter_mut()
         .zip(store.chunks_exact_mut(words))
         .zip(batch_read(&slot));
     each_task(fwd_helpers, forwards, |((spec, buf), i), _| {
-        *spec = Some(fwd_plan.forward(ys[i], buf));
+        *spec = Some(fwd_plan.forward(ys[i], init_zero(buf)));
     });
     let spectra = &spectra;
 
@@ -7555,10 +7885,10 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
     each_task(out_helpers, tasks, |(k, base, out, done), guard| {
         let moves = (base, shape.down[k]);
         let acc_len = batch_acc_len(out, moves);
-        let [sum, acc] = guard.get_splits([words, acc_len]);
+        let [sum, acc] = guard.get_splits_uninit([words, acc_len]);
         *done = match fft_batch_output_carried(&out_plan, spectra, &slot, shape, live, k, sum, acc)
         {
-            Ok(()) => Some(batch_finish(acc, out, moves)),
+            Ok(acc) => Some(batch_finish(acc, out, moves)),
             Err(_) => None,
         };
     });
@@ -7620,12 +7950,13 @@ fn batch_terms<const I: usize, const O: usize>(
     outputs: &mut [&mut [u64]; O],
     which: &[bool; O],
     floor: &[usize; O],
-    prod: &mut [u64],
+    prod: &mut [MaybeUninit<u64>],
     product: impl Fn(usize, usize, usize, &mut [u64]),
 ) -> [bool; O] {
     // An output whose first product went in under a minus sign holds its sum negated (`flip`),
     // which spares that product a pass: its later terms go in with their signs turned.
     let (mut top, mut fresh, mut flip) = ([0i64; O], *which, [false; O]);
+    let mut prod_inited = 0usize;
     for a in 0..I {
         for b in a..I {
             if inputs[a].is_empty() || inputs[b].is_empty() {
@@ -7652,7 +7983,14 @@ fn batch_terms<const I: usize, const O: usize>(
                     product(a, b, from, &mut out[at..at + len]);
                     (fresh[k], flip[k]) = (false, neg);
                 }
-                None => product(a, b, from, &mut prod[..len]),
+                None => {
+                    if len > prod_inited {
+                        init_zero(&mut prod[prod_inited..len]);
+                        prod_inited = len;
+                    }
+                    // SAFETY: `prod[..len]` is initialized (`len <= prod_inited`).
+                    product(a, b, from, unsafe { assume_init_mut(&mut prod[..len]) });
+                }
             }
             for k in 0..O {
                 let Some((c, _)) = uses[k].filter(|_| direct.map(|d| d.0) != Some(k)) else {
@@ -7663,7 +8001,11 @@ fn batch_terms<const I: usize, const O: usize>(
                         let [made, out] = outputs.get_disjoint_mut([d, k]).expect("two outputs");
                         (&made[at..at + len], &mut **out)
                     }
-                    None => (&prod[..len], &mut *outputs[k]),
+                    None => (
+                        // SAFETY: `prod[..len]` is initialized (`len <= prod_inited`).
+                        unsafe { assume_init_ref(&prod[..len]) },
+                        &mut *outputs[k],
+                    ),
                 };
                 if core::mem::take(&mut fresh[k]) {
                     out[floor[k]..].fill(0);
@@ -7722,7 +8064,7 @@ fn batch_terms_dyn<const I: usize, const O: usize>(
     floor: &[usize; O],
 ) -> [bool; O] {
     let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
-    let mut guard = DynScratch::acquire();
+    let mut guard = DynScratch::acquire_for(most);
     let product = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
         let (x, y) = (inputs[a], inputs[b]);
         if from == 0 {
@@ -7744,7 +8086,7 @@ fn batch_terms_dyn<const I: usize, const O: usize>(
         outputs,
         which,
         floor,
-        guard.get(most),
+        guard.get_uninit(most),
         product,
     )
 }
@@ -7767,14 +8109,13 @@ fn batch_terms_static<const N: usize, const I: usize, const O: usize>(
         };
         debug_assert_eq!(top, 0, "a product longer than N limbs");
     };
-    // SAFETY: a product is written whole before batch_terms reads it.
     batch_terms(
         inputs,
         forms,
         outputs,
         which,
         &[0; O],
-        unsafe { prod.get(N) },
+        prod.get_uninit(N),
         product,
     )
 }
@@ -7813,9 +8154,9 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
     }
     let (win, cut_inputs, cut_live) = batch_cut(&inputs, &live.lens, forms, &cut);
     let cut_lens = cut_live.out_lens();
-    let mut guard = DynScratch::acquire();
     let sizes: [usize; O] = core::array::from_fn(|k| if cut[k] == 0 { 0 } else { cut_lens[k] });
-    let mut scratch = guard.get_splits(sizes);
+    let mut guard = DynScratch::acquire_for(sizes.iter().sum());
+    let mut scratch = guard.get_splits_uninit(sizes).map(init_zero);
     let done = {
         let mut bufs = scratch.each_mut().into_iter().zip(outputs.each_mut());
         let mut work: [&mut [u64]; O] = core::array::from_fn(|k| {
@@ -8168,7 +8509,7 @@ pub(crate) fn fft_batch_mul_at<const I: usize, const O: usize>(
 }
 
 /// [`fft_batch_apart`] alone with its redo, returning each output's route beside its sign.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", any(test, feature = "tune")))]
 pub(crate) fn fft_batch_apart_mul_at<const I: usize, const O: usize>(
     inputs: [&[u64]; I],
     forms: &[Form<I>; O],
@@ -8251,8 +8592,7 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
     {
         let (slot, _) = batch_slots(live);
         let mut copies = StaticScratch::<N, I>::new();
-        // SAFETY: `batch_operands` writes each copy whole before reading it.
-        let mut left = unsafe { copies.rows() }.into_iter();
+        let mut left = copies.rows_uninit().into_iter();
         let bufs =
             batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
         let ys = batch_operands(inputs, bufs, &shape.pre);
@@ -8261,18 +8601,16 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
         let weight = fft_batch_weight(shape, live, &limbs);
         if let Ok(table_len) = fft_limb::SpectrumPlan::table_len(plan_span, weight) {
             let (mut tables, mut sum) = (FftBatchTables::<N>::new(), FftBatchSpectrum::<N>::new());
-            // SAFETY: uninitialized limbs array of static scratch guards.
-            let mut stores: [FftBatchSpectrum<N>; I] =
-                unsafe { MaybeUninit::uninit().assume_init() };
+            let mut stores: [FftBatchSpectrum<N>; I] = [const { FftBatchSpectrum::<N>::new() }; I];
             // On 16-bit digits `down <= 45 < 64`, so `batch_acc_len <= N + 2`.
             let mut acc = StaticScratch::<N, 1, 2>::new();
-            let tables = unsafe { tables.get(table_len) };
+            let tables = init_zero(tables.get_uninit(table_len));
             let plan = fft_limb::SpectrumPlan::new_in(plan_span, weight, tables, t)
                 .expect("table_len succeeded");
             let words = plan.spectrum_len();
             let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
             for ((spec, store), i) in spectra.iter_mut().zip(&mut stores).zip(batch_read(&slot)) {
-                *spec = Some(plan.forward(ys[i], unsafe { store.get(words) }));
+                *spec = Some(plan.forward(ys[i], init_zero(store.get_uninit(words))));
             }
             for k in 0..O {
                 let Some(base) = shape.base[k] else {
@@ -8282,10 +8620,10 @@ fn fft_batch_static<const N: usize, const I: usize, const O: usize>(
                 tail.fill(0);
                 let moves = (base, shape.down[k]);
                 let acc_len = batch_acc_len(out, moves);
-                let sum = unsafe { sum.get(words) };
-                let acc = unsafe { acc.get(acc_len) };
+                let sum = sum.get_uninit(words);
+                let acc = acc.get_uninit(acc_len);
                 match fft_batch_output_carried(&plan, &spectra, &slot, shape, live, k, sum, acc) {
-                    Ok(()) => ran[k] = (batch_finish(acc, out, moves), BatchRoute::Fft),
+                    Ok(acc) => ran[k] = (batch_finish(acc, out, moves), BatchRoute::Fft),
                     Err(_) => redo[k] = true,
                 }
             }
@@ -8520,10 +8858,17 @@ fn ntt_batch_output<const I: usize, const O: usize>(
 }
 
 // Accumulates signed 192-bit coefficients (lo, mid, hi) into two's-complement `acc` mod B^acc.len().
-fn ntt_batch_accumulate(lo: &[u64], mid: &[u64], hi: &[u64], acc: &mut [u64]) {
+pub(crate) fn ntt_batch_accumulate<'a>(
+    lo: &[u64],
+    mid: &[u64],
+    hi: &[u64],
+    acc: &'a mut [MaybeUninit<u64>],
+) -> &'a mut [u64] {
     let (low, high) = acc.split_at_mut(lo.len());
-    low.copy_from_slice(lo);
-    high.fill(0);
+    init_copy(low, lo);
+    init_zero(high);
+    // SAFETY: `low` initialized via `init_copy`, `high` initialized via `init_zero`.
+    let acc = unsafe { assume_init_mut(acc) };
     for (from, limbs) in [(1, mid), (2, hi)] {
         if let Some(top) = acc.get_mut(from..) {
             let held = limbs.len().min(top.len());
@@ -8537,6 +8882,7 @@ fn ntt_batch_accumulate(lo: &[u64], mid: &[u64], hi: &[u64], acc: &mut [u64]) {
         let (d, b2) = d.overflowing_sub(borrow as u64);
         (*limb, borrow) = (d, b1 | b2);
     }
+    acc
 }
 
 #[cfg(feature = "gpu")]
@@ -8570,7 +8916,16 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
             .as_ref()
             .expect("a live term's input has a spectrum")
     };
-    let mut guard = DynScratch::acquire();
+    let max_need = (0..O)
+        .filter_map(|k| {
+            let base = shape.base[k]?;
+            let acc_len = batch_acc_len(outputs[k], (base, shape.down[k]));
+            let reach = span.min(acc_len);
+            Some(3 * reach + acc_len)
+        })
+        .max()
+        .unwrap_or(0);
+    let mut guard = DynScratch::acquire_for(max_need);
     let mut negs = [false; O];
     for k in 0..O {
         let Some(base) = shape.base[k] else {
@@ -8579,7 +8934,8 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
         let moves = (base, shape.down[k]);
         let acc_len = batch_acc_len(outputs[k], moves);
         let reach = span.min(acc_len);
-        let [lo, mid, hi, acc] = guard.get_splits([reach, reach, reach, acc_len]);
+        let [lo, mid, hi, acc] = guard.get_splits_uninit([reach, reach, reach, acc_len]);
+        let (lo, mid, hi) = (init_zero(lo), init_zero(mid), init_zero(hi));
         let mut fused = plan.zeroed(&mut dev_acc);
         let mut terms = Vec::with_capacity(live.of(k).len());
         for (a, b, neg, rest) in batch_fused(shape, live, k) {
@@ -8590,7 +8946,7 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
         if plan.invert(fused, lo, mid, hi).is_err() {
             return None;
         }
-        ntt_batch_accumulate(lo, mid, hi, acc);
+        let acc = ntt_batch_accumulate(lo, mid, hi, acc);
         negs[k] = batch_finish(acc, outputs[k], moves);
     }
     Some(negs)
@@ -8607,8 +8963,9 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
     explicit: bool,
 ) -> [bool; O] {
     let (slot, used) = batch_slots(live);
-    let mut copies = DynScratch::acquire();
-    let bufs = copies.get_splits(batch_copy_lens(inputs, &slot, shape));
+    let copy_lens = batch_copy_lens(inputs, &slot, shape);
+    let mut copies = DynScratch::acquire_for(copy_lens.iter().sum());
+    let bufs = copies.get_splits_uninit(copy_lens);
     let ys = batch_operands(inputs, bufs, &shape.pre);
 
     let span = shape.digits as usize;
@@ -8641,8 +8998,8 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
                 from.is_some_and(|from| work >= from)
             };
             let helpers = |tasks: usize| if pooled { tasks.saturating_sub(1) } else { 0 };
-            let mut store = DynScratch::acquire();
-            let store = store.get(used * words);
+            let mut store = DynScratch::acquire_for(used * words);
+            let store = store.get_uninit(used * words);
             let mut negs = [false; O];
             plan.scope(ops, |scoped| {
                 let mut spectra: [Option<Spectrum>; I] = core::array::from_fn(|_| None);
@@ -8651,7 +9008,7 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
                     .zip(store.chunks_exact_mut(words))
                     .zip(batch_read(&slot));
                 each_task(helpers(used), forwards, |((spectrum, words), i), _| {
-                    *spectrum = Some(scoped.forward(ys[i], words))
+                    *spectrum = Some(scoped.forward(ys[i], init_zero(words)))
                 });
                 let spectra = &spectra;
                 let tasks = outputs
@@ -8671,10 +9028,12 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
                         // A coefficient at or past acc's top adds nothing to it.
                         let reach = span.min(acc_len);
                         let [sum, lo, mid, hi, acc] =
-                            guard.get_splits([words, reach, reach, reach, acc_len]);
+                            guard.get_splits_uninit([words, reach, reach, reach, acc_len]);
+                        let (sum, lo, mid, hi) =
+                            (init_zero(sum), init_zero(lo), init_zero(mid), init_zero(hi));
                         let band = [&mut *lo, &mut *mid, &mut *hi];
                         ntt_batch_output(scoped, spectra, &slot, shape, live, k, sum, band);
-                        ntt_batch_accumulate(lo, mid, hi, acc);
+                        let acc = ntt_batch_accumulate(lo, mid, hi, acc);
                         *neg = batch_finish(acc, out, moves);
                     },
                 );
@@ -8772,8 +9131,7 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
     let (slot, _) = batch_slots(live);
     // A copy is within N: an input a term reads is no longer than the span, which is.
     let mut copies = StaticScratch::<N, I>::new();
-    // SAFETY: batch_operands writes a copy whole.
-    let mut left = unsafe { copies.rows() }.into_iter();
+    let mut left = copies.rows_uninit().into_iter();
     let bufs = batch_copy_lens(inputs, &slot, shape).map(|len| &mut left.next().unwrap()[..len]);
     let ys = batch_operands(inputs, bufs, &shape.pre);
 
@@ -8783,20 +9141,16 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
     let (table_len, words) = SpectrumPlan::lens32(span, bound).expect(found);
 
     let (mut tables, mut sum) = (NttBatchTables::<N>::new(), NttBatchSpectrum::<N>::new());
-    // SAFETY: a guard is uninitialised limbs, and so is an array of them.
-    let mut stores: [NttBatchSpectrum<N>; I] = unsafe { MaybeUninit::uninit().assume_init() };
+    let mut stores: [NttBatchSpectrum<N>; I] = [const { NttBatchSpectrum::<N>::new() }; I];
     // The working sum is up to four limbs longer than an output, which two rows hold from N = 4.
     let (mut band, mut acc) = (StaticScratch::<N, 3>::new(), StaticScratch::<N, 2>::new());
-    // SAFETY: the plan builds its tables before a call reads them; a forward transform writes its
-    // spectrum whole and an output's first term its sum; the coefficients are written by the
-    // plan's way back and the working sum by ntt_batch_accumulate.
-    let tables = unsafe { tables.get(table_len) };
+    let tables = init_zero(tables.get_uninit(table_len));
     let mut negs = [false; O];
     let plan = SpectrumPlan::cpu32_in(span, bound, tables, &ntt_off_pool(t)).expect(found);
     debug_assert_eq!(plan.spectrum_len(), words);
     let mut spectra: [Option<Spectrum>; I] = core::array::from_fn(|_| None);
     for ((spectrum, store), i) in spectra.iter_mut().zip(&mut stores).zip(batch_read(&slot)) {
-        *spectrum = Some(plan.forward(ys[i], unsafe { store.get(words) }));
+        *spectrum = Some(plan.forward(ys[i], init_zero(store.get_uninit(words))));
     }
     for k in 0..O {
         let Some(base) = shape.base[k] else {
@@ -8808,12 +9162,13 @@ fn ntt_batch_static<const N: usize, const I: usize, const O: usize>(
         let moves = (base, shape.down[k]);
         let acc_len = batch_acc_len(out, moves);
         let reach = span.min(acc_len);
-        let sum = unsafe { sum.get(words) };
-        let [lo, mid, hi] = unsafe { band.get_splits([reach; 3]) };
-        let acc = unsafe { acc.get(acc_len) };
+        let sum = init_zero(sum.get_uninit(words));
+        let [lo, mid, hi] = band.get_splits_uninit([reach; 3]);
+        let (lo, mid, hi) = (init_zero(lo), init_zero(mid), init_zero(hi));
+        let acc = acc.get_uninit(acc_len);
         let limbs = [&mut *lo, &mut *mid, &mut *hi];
         ntt_batch_output(&plan, &spectra, &slot, shape, live, k, sum, limbs);
-        ntt_batch_accumulate(lo, mid, hi, acc);
+        let acc = ntt_batch_accumulate(lo, mid, hi, acc);
         negs[k] = batch_finish(acc, out, moves);
     }
     negs
@@ -9117,7 +9472,7 @@ pub(crate) fn batch_mul_static_at<const N: usize, const I: usize, const O: usize
     Ok(done)
 }
 
-#[cfg(all(feature = "std", any(test, feature = "tune")))]
+#[cfg(feature = "tune")]
 #[derive(Debug, Clone)]
 pub(crate) struct BatchStaticFacts {
     pub x: Vec<f32>,
@@ -9126,7 +9481,7 @@ pub(crate) struct BatchStaticFacts {
     pub longest: usize,
 }
 
-#[cfg(all(feature = "std", any(test, feature = "tune")))]
+#[cfg(feature = "tune")]
 impl BatchStaticFacts {
     pub fn net_pick(&self, net: &[f32]) -> usize {
         let x: [f32; BATCH_STATIC_NET_IN] =
@@ -9140,7 +9495,7 @@ impl BatchStaticFacts {
     }
 }
 
-#[cfg(all(feature = "std", any(test, feature = "tune")))]
+#[cfg(feature = "tune")]
 pub(crate) fn batch_static_facts_at<const N: usize, const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     forms: &[Form<I>; O],
@@ -9178,6 +9533,7 @@ pub(crate) fn batch_static_facts_at<const N: usize, const I: usize, const O: usi
 /// Everything the dynamic batch dispatcher reads, once a call: the high products' window
 /// cutoffs (a guarded product's guard limbs are term by term's passes), its engines' calm pool
 /// ceilings, its floors and its 4-way network.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy)]
 pub struct BatchKnobs<'a> {
     /// `mul_floors.dyn_partial_mul` and `mul_floors.dyn_partial_sqr`: a window past it is a guarded product.
@@ -9238,6 +9594,7 @@ impl BatchCounts {
     }
 }
 
+#[cfg(feature = "std")]
 impl BatchKnobs<'static> {
     pub fn read() -> Self {
         BatchKnobs {
@@ -9253,9 +9610,9 @@ impl BatchKnobs<'static> {
     }
 }
 
+#[cfg(feature = "std")]
 impl BatchKnobs<'_> {
     // Term-by-term work counts: [whole-limb pass limbs, bit-shifted + guard limbs, products, active].
-    #[cfg(feature = "std")]
     pub(crate) fn terms_counts_of<const I: usize, const O: usize>(
         &self,
         forms: &[Form<I>; O],
@@ -9287,7 +9644,6 @@ impl BatchKnobs<'_> {
         passes
     }
 
-    #[cfg(feature = "std")]
     fn guards(&self, square: bool, (la, lb): (usize, usize), from: usize) -> f64 {
         if from == 0 {
             return 0.0;
@@ -9578,7 +9934,7 @@ fn batch_net_inputs<const I: usize, const O: usize>(
 }
 
 /// Dynamic batch component facts for tuner training and tests.
-#[cfg(any(test, feature = "tune"))]
+#[cfg(all(feature = "std", any(test, feature = "tune")))]
 #[derive(Debug, Clone)]
 pub(crate) struct BatchFacts {
     pub x: Vec<f32>,
@@ -9588,9 +9944,8 @@ pub(crate) struct BatchFacts {
     pub longest: usize,
 }
 
-#[cfg(any(test, feature = "tune"))]
+#[cfg(all(feature = "std", any(test, feature = "tune")))]
 impl BatchFacts {
-    #[cfg(feature = "std")]
     pub fn net_pick(&self, net: &[f32], threads: usize) -> usize {
         let mut x: [f32; BATCH_NET_IN] =
             self.x.as_slice().try_into().expect("the network's inputs");
@@ -9603,8 +9958,7 @@ impl BatchFacts {
     }
 }
 
-#[cfg(feature = "std")]
-#[cfg(any(test, feature = "tune"))]
+#[cfg(all(feature = "std", any(test, feature = "tune")))]
 pub(crate) fn batch_facts_at<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     forms: &[Form<I>; O],
