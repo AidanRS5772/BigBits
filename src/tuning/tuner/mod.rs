@@ -3,7 +3,7 @@
 //! tuning file with their evidence.
 
 pub mod check;
-mod check_items;
+pub(crate) mod check_items;
 pub mod council;
 pub mod design;
 pub mod dispatch;
@@ -27,7 +27,7 @@ pub(crate) const HOST: resolve::Target<'static> = resolve::Target {
 };
 
 const USAGE: &str = "usage: cargo tune <command>
-  tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset] [--threads N] [--no-gate] [--analyze] [--tables]
+  tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset] [--threads N] [--no-gate] [--tables]
       measure the sections' knobs (all registered sections when none are named), and their
       dispatchers' tables after them (mul.kara, div_small.dyn_small and div_small.dyn_rem_small,
       series.small: each index of a table timed, and a row ended where the dispatcher's decision
@@ -43,9 +43,7 @@ const USAGE: &str = "usage: cargo tune <command>
       presets/<arch>-<os>.toml, else presets/<arch>.toml; the first when neither exists). Each section ends with the end-to-end
       check as a gate: if its values make its workloads slower on average than the values
       before it, by more than 3% (quick), 2% (normal) or 1% (thorough), the section is dropped
-      and those values stay (--no-gate: keep it anyway). --analyze is for whoever writes an
-      equation, not for tuning a machine: each fit also prints which of its form's terms the
-      timings need (each constant against its standard error, and every form short of some terms)
+      and those values stay (--no-gate: keep it anyway)
   check [--file FILE] [SECTION ...] [--level L]
       the end-to-end check on its own: public calls timed under FILE's values (default: this
       machine's own file) and under the layers below it, the preset and the defaults
@@ -117,53 +115,388 @@ const USAGE: &str = "usage: cargo tune <command>
                        this machine's file) and which supplies each section; with --file, that
                        one file against this crate's schema";
 
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1).cloned())
+#[derive(Clone, Copy)]
+struct ArgSpec {
+    switches: &'static [&'static str],
+    values: &'static [&'static str],
+    allow_positionals: bool,
 }
 
-// The flags that take no value; every other `--flag` is followed by one.
-const SWITCHES: [&str; 6] = [
-    "--write-preset",
-    "--refit",
-    "--no-gate",
-    "--analyze",
-    "--tables",
-    "--net",
-];
-
-fn switch(args: &[String], name: &str) -> bool {
-    debug_assert!(
-        SWITCHES.contains(&name),
-        "`positional` must know {name} takes no value"
-    );
-    args.iter().any(|a| a == name)
+#[derive(Debug, Default)]
+struct ParsedArgs {
+    help: bool,
+    switches: Vec<String>,
+    values: Vec<(String, String)>,
+    positionals: Vec<String>,
 }
 
-fn level_flag(args: &[String]) -> Result<Level, String> {
-    match flag(args, "--level") {
-        Some(l) => Level::parse(&l).ok_or_else(|| format!("unknown level `{l}`")),
+impl ParsedArgs {
+    fn has(&self, name: &str) -> bool {
+        self.switches.iter().any(|s| s == name)
+    }
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_subcommand_args(args: &[String], spec: &ArgSpec) -> Result<ParsedArgs, String> {
+    let mut out = ParsedArgs::default();
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if after_dd {
+            if !spec.allow_positionals {
+                return Err(format!("unexpected argument `{a}`"));
+            }
+            out.positionals.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if a == "-h" || a == "--help" {
+            out.help = true;
+            return Ok(out);
+        }
+        if let Some(rest) = a.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let flag = format!("--{k}");
+                if spec.values.contains(&flag.as_str()) {
+                    if v.is_empty() {
+                        return Err(format!("missing value for `{flag}`"));
+                    }
+                    out.values.push((flag, v.to_string()));
+                    i += 1;
+                    continue;
+                }
+                if spec.switches.contains(&flag.as_str()) {
+                    return Err(format!("option `{flag}` does not take a value"));
+                }
+                return Err(format!("unknown option `{flag}`"));
+            }
+            if spec.switches.contains(&a) {
+                out.switches.push(a.to_string());
+                i += 1;
+                continue;
+            }
+            if spec.values.contains(&a) {
+                let Some(next) = args.get(i + 1) else {
+                    return Err(format!("missing value for `{a}`"));
+                };
+                if next == "-h" || next.starts_with("--") {
+                    return Err(format!("missing value for `{a}`"));
+                }
+                out.values.push((a.to_string(), next.clone()));
+                i += 2;
+                continue;
+            }
+            return Err(format!("unknown option `{a}`"));
+        }
+        if a.starts_with('-') && a != "-" {
+            return Err(format!("unknown option `{a}`"));
+        }
+        if !spec.allow_positionals {
+            return Err(format!("unexpected argument `{a}`"));
+        }
+        out.positionals.push(args[i].clone());
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_level(v: Option<&str>) -> Result<Level, String> {
+    match v {
+        Some(l) => Level::parse(l).ok_or_else(|| format!("unknown level `{l}`")),
         None => Ok(Level::Normal),
     }
 }
 
-fn positional(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i].starts_with("--") {
-            i += if SWITCHES.contains(&args[i].as_str()) {
-                1
-            } else {
-                2
-            };
-        } else {
-            out.push(args[i].clone());
-            i += 1;
+fn parse_share(v: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(v) = v else {
+        return Ok(None);
+    };
+    let share: f64 = v
+        .parse()
+        .ok()
+        .filter(|s: &f64| *s > 0.0 && *s < 1.0)
+        .ok_or_else(|| format!("bad --share `{v}` (a fraction of the call, as 0.05)"))?;
+    Ok(Some(share))
+}
+
+fn parse_threads(v: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(t) = v else {
+        return Ok(None);
+    };
+    let n: usize = t
+        .parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("bad --threads `{t}` (must be a positive integer)"))?;
+    Ok(Some(n))
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct TuneArgs {
+    pub level: Level,
+    pub named: Vec<String>,
+    pub out: Option<PathBuf>,
+    pub write_preset: bool,
+    pub threads: Option<usize>,
+    pub no_gate: bool,
+    pub tables_only: bool,
+    pub share: Option<f64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct NetArgs {
+    pub cmd: String,
+    pub level: Level,
+    pub analyze: bool,
+    pub collect: Option<PathBuf>,
+    pub timings: Option<PathBuf>,
+    pub set: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ParsedCommand {
+    Help,
+    Tune(TuneArgs),
+    List {
+        section: Option<String>,
+    },
+    Dispatch {
+        level: Level,
+        share: Option<f64>,
+    },
+    Net(NetArgs),
+    Division {
+        level: Level,
+        out: PathBuf,
+        refit: bool,
+    },
+    Check {
+        file: Option<String>,
+        named: Vec<String>,
+        level: Level,
+    },
+    Status {
+        file: Option<String>,
+    },
+}
+
+pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
+    let Some(cmd) = args.first() else {
+        return Err("no command".into());
+    };
+    let rest = &args[1..];
+    match cmd.as_str() {
+        "help" | "--help" | "-h" => Ok(ParsedCommand::Help),
+        "tune" => {
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &["--write-preset", "--no-gate", "--tables"],
+                    values: &["--level", "--out", "--threads", "--share"],
+                    allow_positionals: true,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            let write_preset = p.has("--write-preset");
+            let out = p.value("--out").map(PathBuf::from);
+            if write_preset && out.is_some() {
+                return Err("--write-preset and --out cannot be used together".into());
+            }
+            let level = parse_level(p.value("--level"))?;
+            let threads = parse_threads(p.value("--threads"))?;
+            let no_gate = p.has("--no-gate");
+            let tables_only = p.has("--tables");
+            let share = parse_share(p.value("--share"))?;
+            Ok(ParsedCommand::Tune(TuneArgs {
+                level,
+                named: p.positionals,
+                out,
+                write_preset,
+                threads,
+                no_gate,
+                tables_only,
+                share,
+            }))
         }
+        "list" => {
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &[],
+                    values: &[],
+                    allow_positionals: true,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            if p.positionals.len() > 1 {
+                return Err(format!("list takes at most one section, got `{}`", p.positionals[1]));
+            }
+            Ok(ParsedCommand::List {
+                section: p.positionals.into_iter().next(),
+            })
+        }
+        "derive" => Err(
+            "nothing is derived any more: the tables are measured (`cargo tune tune SECTION --tables` measures a section's alone)"
+                .into(),
+        ),
+        "dispatch" => {
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &[],
+                    values: &["--level", "--share"],
+                    allow_positionals: false,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            Ok(ParsedCommand::Dispatch {
+                level: parse_level(p.value("--level"))?,
+                share: parse_share(p.value("--share"))?,
+            })
+        }
+        "mul" | "mul-static" | "mid" | "mid-static" | "bnm1" | "batch-static" | "bz-top" | "ln"
+        | "batch" | "rect" | "series" => {
+            let values: &[&str] = if cmd == "series" {
+                &["--level", "--timings", "--collect", "--set"]
+            } else {
+                &["--level", "--timings", "--collect"]
+            };
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &["--net", "--analyze"],
+                    values,
+                    allow_positionals: false,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            if !p.has("--net") {
+                return Err(match cmd.as_str() {
+                    "series" => "series: only `series --net ...` (the series has no equations since 2026-12-01; the section is tuned by `tune series`)".into(),
+                    "batch" => "batch: only `batch --net ...` (the section is tuned by `tune batch`, its network by `tune batch_pick`)".into(),
+                    "rect" => "rect: only `rect --net ...` (its network is tuned by `tune rect_len`)".into(),
+                    _ => format!("{cmd}: pass `--net` (or run `tune <section>` to tune and merge into the tuning file)"),
+                });
+            }
+            let collect = p.value("--collect").map(PathBuf::from);
+            let timings = p.value("--timings").map(PathBuf::from);
+            if collect.is_some() && timings.is_some() {
+                return Err("--collect and --timings cannot be used together".into());
+            }
+            Ok(ParsedCommand::Net(NetArgs {
+                cmd: cmd.clone(),
+                level: parse_level(p.value("--level"))?,
+                analyze: p.has("--analyze"),
+                collect,
+                timings,
+                set: p.value("--set").map(String::from),
+            }))
+        }
+        "division" => {
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &["--net", "--analyze", "--refit"],
+                    values: &["--level", "--out", "--timings", "--collect"],
+                    allow_positionals: false,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            let level = parse_level(p.value("--level"))?;
+            if p.has("--net") {
+                if p.value("--out").is_some() {
+                    return Err("division --net does not accept `--out`".into());
+                }
+                if p.has("--refit") {
+                    return Err("division --net does not accept `--refit`".into());
+                }
+                let collect = p.value("--collect").map(PathBuf::from);
+                let timings = p.value("--timings").map(PathBuf::from);
+                if collect.is_some() && timings.is_some() {
+                    return Err("--collect and --timings cannot be used together".into());
+                }
+                Ok(ParsedCommand::Net(NetArgs {
+                    cmd: "division".into(),
+                    level,
+                    analyze: p.has("--analyze"),
+                    collect,
+                    timings,
+                    set: None,
+                }))
+            } else {
+                if p.has("--analyze") {
+                    return Err("division: `--analyze` requires `--net`".into());
+                }
+                if p.value("--timings").is_some() || p.value("--collect").is_some() {
+                    return Err("division: `--timings`/`--collect` require `--net`".into());
+                }
+                Ok(ParsedCommand::Division {
+                    level,
+                    out: PathBuf::from(p.value("--out").unwrap_or("target/tuning/division.tsv")),
+                    refit: p.has("--refit"),
+                })
+            }
+        }
+        "check" => {
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &[],
+                    values: &["--file", "--level"],
+                    allow_positionals: true,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            let file = p.value("--file").map(String::from);
+            let level = parse_level(p.value("--level"))?;
+            Ok(ParsedCommand::Check {
+                file,
+                named: p.positionals,
+                level,
+            })
+        }
+        "status" => {
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &[],
+                    values: &["--file"],
+                    allow_positionals: false,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            Ok(ParsedCommand::Status {
+                file: p.value("--file").map(String::from),
+            })
+        }
+        other => Err(format!("unknown command `{other}`")),
     }
-    out
 }
 
 fn in_harness() -> bool {
@@ -194,35 +527,26 @@ pub fn cli() {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let Some(cmd) = args.first() else {
-        return Err("no command".into());
-    };
-    let rest = &args[1..];
-    // --share X: the rule's number for this run, in place of 5%.
-    if let Some(v) = flag(rest, "--share") {
-        let share: f64 = v
-            .parse()
-            .ok()
-            .filter(|s: &f64| *s > 0.0 && *s < 1.0)
-            .ok_or_else(|| format!("bad --share `{v}` (a fraction of the call, as 0.05)"))?;
-        tables::set_share(share);
-    }
-    // A command that times something: its level, on the pool.
-    let ready = || -> Result<Level, String> {
-        let level = level_flag(rest)?;
-        setup_pool(None)?;
-        Ok(level)
-    };
-    match cmd.as_str() {
-        "tune" => tune(rest),
-        "list" => {
-            load_live_in_force()?;
-            list(positional(rest).first().map(String::as_str));
+    match parse_command(args)? {
+        ParsedCommand::Help => {
+            if in_harness() {
+                println!("{}", USAGE.replace("cargo tune", prog_name()));
+            } else {
+                println!("{USAGE}");
+            }
             Ok(())
         }
-        "derive" => Err("nothing is derived any more: the tables are measured (`cargo tune tune SECTION --tables` measures a section's alone)".into()),
-        "dispatch" => {
-            let level = ready()?;
+        ParsedCommand::Tune(t) => tune(t),
+        ParsedCommand::List { section } => {
+            load_live_in_force()?;
+            list(section.as_deref());
+            Ok(())
+        }
+        ParsedCommand::Dispatch { level, share } => {
+            if let Some(s) = share {
+                tables::set_share(s);
+            }
+            setup_pool(None)?;
             load_live_in_force()?;
             measure::settle_counts();
             let ok = dispatch::report(level);
@@ -233,130 +557,99 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 Err("a dispatcher's decision is past the rule's share of its call: measure its table again (`cargo tune tune SECTION --tables`)".into())
             }
         }
-        "mul" | "mul-static" | "mid" | "mid-static" | "bnm1" | "batch-static" | "bz-top" | "ln" => {
-            let level = ready()?;
-            if !switch(rest, "--net") {
-                return Err(format!("{cmd}: pass `--net` (or run `tune <section>` to tune and merge into the tuning file)"));
-            }
+        ParsedCommand::Net(n) => {
+            setup_pool(None)?;
             load_live_in_force()?;
+            if let Some(set) = n.set {
+                tuning::apply(&set).map_err(|e| e.to_string())?;
+            }
             measure::settle_counts();
-            let collect_file = flag(rest, "--collect").map(PathBuf::from);
-            let timings_file = flag(rest, "--timings").map(PathBuf::from);
-            let analyze = switch(rest, "--analyze");
-            match (cmd.as_str(), collect_file.as_deref()) {
-                ("mul", Some(p)) => sections::mul_net::collect(level, p)?,
-                ("mul", None) => { sections::mul_net::report(level, analyze, timings_file.as_deref())?; }
-                ("mul-static", Some(p)) => sections::mul_net::collect_static(level, p)?,
-                ("mul-static", None) => { sections::mul_net::report_static(level, analyze, timings_file.as_deref())?; }
-                ("mid", Some(p)) => sections::mid_net::collect(level, p)?,
-                ("mid", None) => { sections::mid_net::report(level, analyze, timings_file.as_deref())?; }
-                ("mid-static", Some(p)) => sections::mid_net::collect_static(level, p)?,
-                ("mid-static", None) => { sections::mid_net::report_static(level, analyze, timings_file.as_deref())?; }
-                ("bnm1", Some(p)) => sections::bnm1_net::collect(level, p)?,
-                ("bnm1", None) => { sections::bnm1_net::report(level, analyze, timings_file.as_deref())?; }
-                ("batch-static", Some(p)) => sections::batch_net::collect_static(level, p)?,
-                ("batch-static", None) => { sections::batch_net::report_static(level, analyze, timings_file.as_deref())?; }
-                ("bz-top", Some(p)) => sections::bz_top_net::collect(level, p)?,
-                ("bz-top", None) => { sections::bz_top_net::report(level, analyze, timings_file.as_deref())?; }
-                ("ln", Some(p)) => sections::ln_net::collect(level, p)?,
-                ("ln", None) => { sections::ln_net::report(level, analyze, timings_file.as_deref())?; }
+            match (n.cmd.as_str(), n.collect.as_deref()) {
+                ("mul", Some(p)) => sections::mul_net::collect(n.level, p)?,
+                ("mul", None) => {
+                    sections::mul_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("mul-static", Some(p)) => sections::mul_net::collect_static(n.level, p)?,
+                ("mul-static", None) => {
+                    sections::mul_net::report_static(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("mid", Some(p)) => sections::mid_net::collect(n.level, p)?,
+                ("mid", None) => {
+                    sections::mid_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("mid-static", Some(p)) => sections::mid_net::collect_static(n.level, p)?,
+                ("mid-static", None) => {
+                    sections::mid_net::report_static(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("bnm1", Some(p)) => sections::bnm1_net::collect(n.level, p)?,
+                ("bnm1", None) => {
+                    sections::bnm1_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("batch-static", Some(p)) => sections::batch_net::collect_static(n.level, p)?,
+                ("batch-static", None) => {
+                    sections::batch_net::report_static(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("bz-top", Some(p)) => sections::bz_top_net::collect(n.level, p)?,
+                ("bz-top", None) => {
+                    sections::bz_top_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("ln", Some(p)) => sections::ln_net::collect(n.level, p)?,
+                ("ln", None) => {
+                    sections::ln_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("division", Some(p)) => sections::div_net::collect(n.level, p)?,
+                ("division", None) => {
+                    sections::div_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("series", Some(p)) => sections::series_net::collect(n.level, p)?,
+                ("series", None) => {
+                    sections::series_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("batch", Some(p)) => sections::batch_net::collect(n.level, p)?,
+                ("batch", None) => {
+                    sections::batch_net::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
+                ("rect", Some(p)) => sections::rect_len::collect(n.level, p)?,
+                ("rect", None) => {
+                    sections::rect_len::report(n.level, n.analyze, n.timings.as_deref())?;
+                }
                 _ => unreachable!(),
             }
             fit_line();
             Ok(())
         }
-        "equations" => Err("`equations` has been removed: mul_dyn now dispatches via mul_pick.net (`cargo tune mul --net`)".into()),
-        "division" => {
-            let level = ready()?;
+        ParsedCommand::Division { level, out, refit } => {
+            setup_pool(None)?;
             load_live_in_force()?;
-            if switch(rest, "--net") {
-                measure::settle_counts();
-                match flag(rest, "--collect") {
-                    Some(file) => sections::div_net::collect(level, &PathBuf::from(file))?,
-                    None => sections::div_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
-                }
-                fit_line();
-                return Ok(());
-            }
-            let out = flag(rest, "--out").unwrap_or_else(|| "target/tuning/division.tsv".into());
             measure::settle_counts();
-            sections::div::division(level, std::path::Path::new(&out), switch(rest, "--refit")).map_err(|e| e.to_string())?;
+            sections::div::division(level, &out, refit).map_err(|e| e.to_string())?;
             fit_line();
             Ok(())
         }
-        "series" => {
-            let level = ready()?;
-            if !switch(rest, "--net") {
-                return Err("series: only `series --net ...` (the series has no equations since 2026-12-01; the section is tuned by `tune series`)".into());
-            }
-            load_live_in_force()?;
-            // --set 'path=value;...': knob values for this run.
-            if let Some(set) = flag(rest, "--set") {
-                tuning::apply(&set).map_err(|e| e.to_string())?;
-            }
-            measure::settle_counts();
-            match flag(rest, "--collect") {
-                Some(file) => sections::series_net::collect(level, &PathBuf::from(file))?,
-                None => sections::series_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
-            }
-            fit_line();
-            Ok(())
+        ParsedCommand::Check { file, named, level } => {
+            setup_pool(None)?;
+            check_file(file, &named, level)
         }
-        "batch" => {
-            let level = ready()?;
-            if !switch(rest, "--net") {
-                return Err("batch: only `batch --net ...` (the section is tuned by `tune batch`, its network by `tune batch_pick`)".into());
-            }
-            load_live_in_force()?;
-            measure::settle_counts();
-            match flag(rest, "--collect") {
-                Some(file) => sections::batch_net::collect(level, &PathBuf::from(file))?,
-                None => sections::batch_net::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
-            }
-            fit_line();
-            Ok(())
-        }
-        "rect" => {
-            let level = ready()?;
-            if !switch(rest, "--net") {
-                return Err("rect: only `rect --net ...` (its network is tuned by `tune rect_len`)".into());
-            }
-            load_live_in_force()?;
-            measure::settle_counts();
-            match flag(rest, "--collect") {
-                Some(file) => sections::rect_len::collect(level, &PathBuf::from(file))?,
-                None => sections::rect_len::report(level, switch(rest, "--analyze"), flag(rest, "--timings").map(PathBuf::from).as_deref()).map(|_| ())?,
-            }
-            fit_line();
-            Ok(())
-        }
-        "check" => check_file(flag(rest, "--file"), &positional(rest), ready()?),
-        "status" => match flag(rest, "--file") {
+        ParsedCommand::Status { file } => match file {
             Some(f) => status(&f),
             None => status_layers(),
         },
-        "help" | "--help" | "-h" => {
-            if in_harness() {
-                println!("{}", USAGE.replace("cargo tune", prog_name()));
-            } else {
-                println!("{USAGE}");
-            }
-            Ok(())
-        }
-        other => Err(format!("unknown command `{other}`")),
     }
 }
 
-fn tune(args: &[String]) -> Result<(), String> {
-    let level = level_flag(args)?;
-    let named = positional(args);
+fn tune(args: TuneArgs) -> Result<(), String> {
+    if let Some(s) = args.share {
+        tables::set_share(s);
+    }
+    let level = args.level;
+    let named = args.named;
     for n in &named {
         if !sections::sections().iter().any(|s| s.name == n) {
             return Err(format!("section `{n}` has nothing to measure yet"));
         }
     }
     let local = machine_file();
-    let out = if switch(args, "--write-preset") {
+    let out = if args.write_preset {
         if in_harness() {
             let cwd = std::env::current_dir()
                 .ok()
@@ -384,38 +677,61 @@ fn tune(args: &[String]) -> Result<(), String> {
                 .unwrap_or(&paths[0]),
         )
     } else {
-        match flag(args, "--out") {
-            Some(o) => PathBuf::from(o),
+        match args.out {
+            Some(o) => o,
             None => local
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("target/tuning/latest.toml")),
         }
     };
-    let threads: usize = match flag(args, "--threads") {
-        Some(t) => t.parse().map_err(|_| format!("bad --threads `{t}`"))?,
-        None => std::thread::available_parallelism().map_or(1, |c| c.get()),
-    };
+    let requested_threads = args
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |c| c.get()));
     // The file merged into is the top layer, over those a build has below it: sections not
     // measured now keep its values, and a section it lacks the preset's. (Set live from the file
     // alone, such a section ran at the schema's defaults under every fit and sweep.) A file of
-    // another machine's target isn't this machine's to merge into.
-    if out.exists() {
-        let name = out.to_string_lossy();
-        let f = read_file(&name)?;
-        resolve::layer_target_ok(&f, &HOST)
-            .map_err(|why| format!("{name}: {why}; delete it or name another file with --out"))?;
-        let mut layers = layers_below(&out)?;
-        layers.push((name.to_string(), f));
-        for w in set_live(&layers)? {
-            eprintln!("warning: {w}");
+    // another machine's target isn't this machine's to merge into. Only NotFound is treated as an
+    // absent file; permission or I/O errors propagate.
+    match std::fs::read_to_string(&out) {
+        Ok(text) => {
+            let name = out.display().to_string();
+            let f = file::parse(&text).map_err(|e| format!("{name}: {e}"))?;
+            resolve::layer_target_ok(&f, &HOST)
+                .map_err(|why| format!("{name}: {why}; delete it or name another file with --out"))?;
+            let mut layers = layers_below(&out)?;
+            layers.push((name, f));
+            for w in set_live(&layers)? {
+                eprintln!("warning: {w}");
+            }
         }
-    } else {
-        for w in set_live(&layers_below(&out)?)? {
-            eprintln!("warning: {w}");
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for w in set_live(&layers_below(&out)?)? {
+                eprintln!("warning: {w}");
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", out.display())),
+    }
+    let tables_only = args.tables_only;
+    // Fail fast for `--tables` before starting the pool or measuring earlier sections if any
+    // selected section has a mismatched `version` or stale sibling derived items under an old
+    // `derive` number.
+    if tables_only {
+        for tuner in sections::sections() {
+            if (!named.is_empty() && !named.iter().any(|n| n == tuner.name))
+                || tuner.tables.is_empty()
+            {
+                continue;
+            }
+            let section = tuning::schema()
+                .iter()
+                .find(|s| s.name == tuner.name)
+                .expect("the tuner's sections are declared");
+            let keys: Vec<&str> = tuner.tables.iter().map(|&(k, _)| k).collect();
+            out::check_set_in_section(&out, section, &keys).map_err(|e| e.to_string())?;
         }
     }
-    setup_pool(Some(threads))?;
-    fit::set_analyze(switch(args, "--analyze"));
+    setup_pool(Some(requested_threads))?;
+    let actual_threads = rayon::current_num_threads();
     measure::settle_counts();
     measure::fit_noise();
     sweep::stability_counts();
@@ -453,8 +769,7 @@ fn tune(args: &[String]) -> Result<(), String> {
         }
     };
     // The gate: each section's values against those before it, on its workloads and those built on it.
-    let gate = !switch(args, "--no-gate");
-    let tables_only = switch(args, "--tables");
+    let gate = !args.no_gate;
     let mut dropped: Vec<(String, String)> = Vec::new();
     let mut kept = 0;
     for tuner in sections::sections() {
@@ -466,6 +781,10 @@ fn tune(args: &[String]) -> Result<(), String> {
         if tables_only && tuner.tables.is_empty() {
             continue;
         }
+        let section = tuning::schema()
+            .iter()
+            .find(|s| s.name == name)
+            .expect("the tuner's sections are declared");
         eprintln!(
             "{} {name} ({})...",
             if tables_only {
@@ -475,43 +794,36 @@ fn tune(args: &[String]) -> Result<(), String> {
             },
             level.name()
         );
-        let (before, file_before) = (tuning::snapshot(), std::fs::read_to_string(&out).ok());
-        let section = tuning::schema()
-            .iter()
-            .find(|s| s.name == name)
-            .expect("the tuner's sections are declared");
+        let before = tuning::snapshot();
+        // Stage the entire section update in memory (swept knobs + tables + late knobs) and only
+        // write atomically to disk once the regression gate passes.
+        let mut staged: Vec<out::Tuned> = Vec::new();
         if !tables_only {
             let tuned = (tuner.tune)(level);
             set_tuned(name, &tuned)?;
             note(section, &tuned);
-            let values: Vec<Value> = tuning::PATHS
-                .iter()
-                .map(|p| tuning::get(p).unwrap())
-                .collect();
-            let fs = out::section(section, &tuned, level.name(), &values);
-            // Written as soon as it finishes: an interrupted tune keeps it.
-            out::merge_into(&out, fs, threads).map_err(|e| e.to_string())?;
+            staged.extend(tuned);
         }
         // The tables are measured once the section's other values are in force, and are in force for
-        // its second phase (mul's equations fitted again on the shapes its table leaves them, the
-        // series' network), for the gate and for the sections built on it.
+        // its second phase (the series' network, mul's late sweeps), for the gate and for the
+        // sections built on it.
         for &(key, table) in tuner.tables {
             let (table, evidence) = table(level);
-            let tuned = [out::Tuned {
+            let t = out::Tuned {
                 key,
                 value: Value::Table(table),
                 evidence,
-            }];
-            tuned[0].set_live(name)?;
-            eprintln!("  {name}.{key}: {}", tuned[0].evidence);
-            out::set_in_section(&out, section, &tuned).map_err(|e| e.to_string())?;
+            };
+            t.set_live(name)?;
+            eprintln!("  {name}.{key}: {}", t.evidence);
+            staged.push(t);
         }
         if let Some(late) = tuner.late.filter(|_| !tables_only) {
             eprintln!("tuning {name}, second phase ({})...", level.name());
             let tuned = late(level);
             set_tuned(name, &tuned)?;
             note(section, &tuned);
-            out::set_in_section(&out, section, &tuned).map_err(|e| e.to_string())?;
+            staged.extend(tuned);
         }
         let after = tuning::snapshot();
         if gate && after == before {
@@ -526,13 +838,8 @@ fn tune(args: &[String]) -> Result<(), String> {
             let v = check::verdict(&rounds, level.gate());
             check::report(name, &v);
             if v.dropped {
-                // The values and the file go back.
+                // Live knobs go back; the file on disk was never modified.
                 tuning::restore(&before);
-                match &file_before {
-                    Some(text) => std::fs::write(&out, text),
-                    None => std::fs::remove_file(&out),
-                }
-                .map_err(|e| format!("{}: {e}", out.display()))?;
                 let why = if v.differ.is_empty() {
                     format!("its workloads ran {:.1}% slower than under the values before it [{:.4}, {:.4}]", 100.0 * (v.all.ratio - 1.0), v.all.lo, v.all.hi)
                 } else {
@@ -545,6 +852,17 @@ fn tune(args: &[String]) -> Result<(), String> {
                 dropped.push((name.to_string(), why));
                 continue;
             }
+        }
+        if tables_only {
+            out::set_in_section(&out, section, &staged, actual_threads)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let values: Vec<Value> = tuning::PATHS
+                .iter()
+                .map(|p| tuning::get(p).unwrap())
+                .collect();
+            let fs = out::section(section, &staged, level.name(), &values);
+            out::merge_into(&out, fs, actual_threads).map_err(|e| e.to_string())?;
         }
         kept += 1;
     }
@@ -775,17 +1093,21 @@ fn layers_in_force() -> Result<Vec<(String, file::File)>, String> {
     }
     if let Some(path) = machine_file() {
         let name = path.display().to_string();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let f = parse(&name, &text)?;
-            match resolve::layer_target_ok(&f, &HOST) {
-                Ok(()) => {
-                    if let Err(why) = resolve::layer_features_ok(&f, &out::current_features()) {
-                        eprintln!("warning: {name}: {why}");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let f = parse(&name, &text)?;
+                match resolve::layer_target_ok(&f, &HOST) {
+                    Ok(()) => {
+                        if let Err(why) = resolve::layer_features_ok(&f, &out::current_features()) {
+                            eprintln!("warning: {name}: {why}");
+                        }
+                        files.push((name, f));
                     }
-                    files.push((name, f));
+                    Err(why) => eprintln!("{name}: {why}; builds ignore it"),
                 }
-                Err(why) => eprintln!("{name}: {why}; builds ignore it"),
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{name}: {e}")),
         }
     }
     Ok(files)
@@ -858,11 +1180,14 @@ fn status(path: &str) -> Result<(), String> {
 
 // Measurements run as a caller's code does: on the calling thread, parallel entries on rayon's
 // global pool, which gets `threads` workers (all CPUs when None) on performance cores, with
-// stacks for static entries' arrays. Only the first call configures it.
-fn setup_pool(threads: Option<usize>) -> Result<(), String> {
-    static DONE: std::sync::Once = std::sync::Once::new();
-    let mut result = Ok(());
-    DONE.call_once(|| {
+// stacks for static entries' arrays. Only the first call configures it; its result is persisted
+// so subsequent calls see any initialization error instead of silently returning `Ok(())`.
+pub(crate) fn setup_pool(threads: Option<usize>) -> Result<(), String> {
+    if threads == Some(0) {
+        return Err("bad --threads `0` (must be a positive integer)".into());
+    }
+    static RESULT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let res = RESULT.get_or_init(|| {
         #[cfg(target_os = "macos")]
         {
             // Keep macOS awake and out of App Nap for the lifetime of this tuner process (`-w <pid>`
@@ -889,13 +1214,14 @@ fn setup_pool(threads: Option<usize>) -> Result<(), String> {
         if let Some(t) = threads {
             b = b.num_threads(t);
         }
-        result = b.build_global().map_err(|e| e.to_string());
-        if result.is_ok() {
+        let r = b.build_global().map_err(|e| e.to_string());
+        if r.is_ok() {
             measure::warmup_cpu();
         }
+        r
     });
     measure::prefer_fast_cores();
-    result
+    res.clone()
 }
 
 // The fits' check of the machine: how far apart the two passes of every fit probe since the last call were.

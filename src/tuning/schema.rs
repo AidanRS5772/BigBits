@@ -640,7 +640,15 @@ pub const SCHEMA: &[Section] = &[
         // `bz_top_pick` and `div_pick`) so the small-division tables measure tuned networks.
         version: 12,
         derive: 1,
-        after: &["base", "mul", "mul_pick", "mul_floors", "mid_pick"],
+        after: &[
+            "base",
+            "mul",
+            "mul_pick",
+            "mul_static_pick",
+            "mul_floors",
+            "mid_pick",
+            "mid_static_pick",
+        ],
         doc: "Division and reciprocals: Knuth, Burnikel-Ziegler and Newton-Raphson. BZ's leaf, \
               static BZ top-block scale, reciprocal crossover, and the static BZ-vs-NR cost \
               models. Dynamic BZ's top block is bz_top_pick, dynamic dispatch is div_pick, and \
@@ -763,7 +771,7 @@ pub const SCHEMA: &[Section] = &[
         name: "sqrt",
         version: 2,
         derive: 1,
-        after: &["base", "mul", "div", "div_small"],
+        after: &["base", "mul", "bnm1_pick", "div", "div_small"],
         doc: "Square roots: the binomial root or Zimmermann's recursion per output mode, the \
               recursion's leaf, the wrapped remainder and the carried reciprocal.",
         knobs: &[
@@ -888,7 +896,7 @@ pub const SCHEMA: &[Section] = &[
         derive: 5,
         // The table and the network time the dynamic kernels on mul's products and the batch;
         // the static model's mul_work follows mul's dispatch, and the finalize divides.
-        after: &["base", "mul", "batch", "div", "div_small", "bin_split"],
+        after: &["base", "mul", "batch", "div", "div_small", "bin_split", "rect_len"],
         doc: "series_eval's dispatch among reverse Horner, rectangular splitting and binary \
               splitting. A dynamic node reads a measured table for the series short enough that \
               a decision is past the tuning system's share of the call (series.small), and past \

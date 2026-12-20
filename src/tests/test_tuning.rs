@@ -1532,6 +1532,10 @@ fn test_check_gate_verdicts() {
         "sqr_mod_bnm1_dyn 300",
         "div_dyn 120/60",
         "div_rem_static<2048> 200/100",
+        "sqrt_dyn 16",
+        "sqrt_static<4096> 16",
+        "sqrt_only_dyn 16",
+        "sqrt_only_static<4096> 16",
     ] {
         assert!(exact(name), "{name}");
     }
@@ -1540,8 +1544,8 @@ fn test_check_gate_verdicts() {
         "hi_sqr_dyn 30",
         "mid_mul_dyn 100",
         "rcp_dyn 100",
-        "sqrt_dyn 16",
-        "sqrt_only_dyn 16",
+        "sqrt_approx_dyn 16",
+        "sqrt_approx_static<4096> 16",
         "exp_dyn 8",
         "ln2_static<1100> 1030",
     ] {
@@ -1601,6 +1605,14 @@ fn test_check_gate_verdicts() {
         );
     }
     assert!(in_gate(s, "fft", "fft") && in_gate(s, "fft", "mul") && !in_gate(s, "mul", "fft"));
+    // BUG-TUNING-12: regression gate `after` coverage for static mul/mid picks, bnm1_pick, rect_len.
+    assert!(in_gate(s, "mul_static_pick", "div") && in_gate(s, "mid_static_pick", "div"));
+    assert!(in_gate(s, "bnm1_pick", "sqrt"));
+    assert!(
+        in_gate(s, "rect_len", "series")
+            && in_gate(s, "rect_len", "consts")
+            && in_gate(s, "rect_len", "trans")
+    );
 }
 
 #[test]
@@ -2533,14 +2545,612 @@ fn test_check_table() {
         "kara below its minimum"
     );
     assert!(check_table(ALGS, 2, &[1, 1, 0, 4, 1, 0, 4, 10, 1, 5, 2, 0]).is_ok());
+    let err_l = check_table(ALGS, 2, &[1, 1, 0, 4, 10, 1, 4, 9, 0]).unwrap_err();
     assert!(
-        check_table(ALGS, 2, &[4, 10, 1, 4, 9, 0]).is_err(),
-        "l must ascend within a row"
+        err_l.contains("ascend"),
+        "l must ascend within a row: {err_l}"
+    );
+    let err_s = check_table(ALGS, 2, &[1, 1, 0, 4, 10, 1, 3, 1, 0]).unwrap_err();
+    assert!(err_s.contains("ascend"), "s must not descend: {err_s}");
+
+    // BUG-TUNING-06: implicit first interval below t[0] must satisfy alg.min down to domain floor.
+    assert!(
+        check_table(ALGS, 1, &[4, 1]).is_err(),
+        "pick1 serves 1..4 with kara (min 4) when first entry is [4, 1]"
     );
     assert!(
-        check_table(ALGS, 2, &[4, 10, 1, 3, 1, 0]).is_err(),
-        "s must not descend"
+        check_table(ALGS, 2, &[4, 4, 1]).is_err(),
+        "Table2::pick serves s=1..4 with kara (min 4) when first entry is [4, 4, 1]"
     );
+    assert!(
+        check_table(ALGS, 2, &[4, 4, 1, 5, 5, 0]).is_err(),
+        "first entry kara is still served below s=4"
+    );
+    assert!(
+        check_table(ALGS, 1, &[4, 0, 9, 1]).is_ok(),
+        "school (min 1) is eligible below n=4 down to floor 1"
+    );
+    assert!(
+        check_table(ALGS, 2, &[4, 4, 0, 10, 10, 1]).is_ok(),
+        "school (min 1) is eligible below s=4 down to floor 1"
+    );
+    // Unsorted algs list: minimum across all algs is 0, not algs[0].min.
+    const UNSORTED: &[Alg] = &[
+        Alg {
+            name: "fast",
+            min: 4,
+        },
+        Alg {
+            name: "base",
+            min: 0,
+        },
+    ];
+    assert!(check_table(UNSORTED, 1, &[4, 0]).is_err());
+    assert!(check_table(UNSORTED, 1, &[4, 1, 10, 0]).is_ok());
+
+    // Actual schema tables: mul.kara and mul.sqr_small reject invalid first picks, while defaults
+    // and shipped presets pass.
+    assert!(tuning::parse_spec("mul.kara=[4, 4, 1]").is_err());
+    assert!(tuning::parse_spec("mul.sqr_small=[6, 1]").is_err());
+    assert!(tuning::parse_spec("mul.sqr_small=[5, 2]").is_err());
+    assert!(tuning::parse_spec("mul.sqr_small=[6, 3]").is_err());
+    assert!(tuning::parse_spec("mul.kara=[1, 1, 0, 4, 4, 1]").is_ok());
+    assert!(tuning::parse_spec("mul.sqr_small=[1, 0, 5, 2, 6, 1, 10, 3]").is_ok());
+
+    // BUG-TUNING-07: cap two-input row index to avoid unbounded allocation in row_index.
+    assert!(
+        check_table(ALGS, 2, &[1, 1, 0, resolve::MAX_TABLE_ROW, 1, 0]).is_ok(),
+        "MAX_TABLE_ROW itself is accepted"
+    );
+    assert!(
+        check_table(ALGS, 2, &[1, 1, 0, resolve::MAX_TABLE_ROW + 1, 1, 0]).is_err(),
+        "row above MAX_TABLE_ROW must be rejected"
+    );
+    assert!(
+        check_table(ALGS, 2, &[1, 1, 0, u32::MAX, u32::MAX, 0]).is_err(),
+        "u32::MAX row must be rejected"
+    );
+}
+
+// BUG-TUNING-07: linear O(last) row_index matches reference oracle across edge cases.
+#[test]
+fn test_row_index_linear_matches_oracle() {
+    fn oracle(t: &[u32]) -> Vec<u32> {
+        if t.is_empty() {
+            return Vec::new();
+        }
+        let last = t[t.len() - 3] as usize;
+        let mut rows = vec![u32::MAX; last + 1];
+        for i in 0..t.len() / 3 {
+            let s = t[3 * i] as usize;
+            if i == 0 || t[3 * (i - 1)] as usize != s {
+                for r in rows[s..].iter_mut() {
+                    *r = i as u32;
+                }
+            }
+        }
+        rows
+    }
+    for tbl in [
+        &[][..],
+        &[0, 0, 3][..],
+        &[3, 9, 0, 3, 81, 3][..],
+        &[1, 1, 0, 4, 4, 0, 4, 12, 1, 10, 10, 0, 10, 20, 1, 10, 50, 2][..],
+        &[5, 1, 0, 100, 2, 1, 100, 5, 0, 1000, 1, 1][..],
+    ] {
+        assert_eq!(resolve::row_index(tbl), oracle(tbl));
+    }
+}
+
+// BUG-TUNING-05: Follows overflow/underflow outside u64 (or destination valid range) returns an
+// explicit resolve error instead of silently clamping.
+#[test]
+fn test_resolver_follows_out_of_range_errors() {
+    static UNDERFLOW_SCHEMA: &[Section] = &[Section {
+        name: "s",
+        version: 1,
+        derive: 1,
+        after: &[],
+        doc: "",
+        knobs: &[
+            Knob::u64("src", "", 10),
+            Knob::u64("fol", "", 0).follows("s.src", -5),
+            Knob::u64("chain", "", 0).follows("s.fol", 1),
+        ],
+    }];
+    resolve::check_schema(UNDERFLOW_SCHEMA).unwrap();
+    let target = Target {
+        arch: "aarch64",
+        os: "macos",
+    };
+    let ok = resolve::resolve(UNDERFLOW_SCHEMA, &[], &target).unwrap();
+    assert_eq!(ok.values[1], Value::Int(5));
+    assert_eq!(ok.values[2], Value::Int(6));
+
+    // Underflow: src = 2, fol = 2 - 5 = -3 -> explicit error (not clamped to 0!).
+    let under_f = file::parse("[s]\nversion = 1\nderive = 1\nsrc = 2\n").unwrap();
+    let errs = resolve::resolve(
+        UNDERFLOW_SCHEMA,
+        &[Layer {
+            name: "under",
+            file: &under_f,
+        }],
+        &target,
+    )
+    .unwrap_err();
+    assert_eq!(errs.len(), 1, "should report one clean error: {errs:?}");
+    assert!(errs[0].contains("s.fol") && errs[0].contains("-3"), "{errs:?}");
+
+    // Overflow above u64::MAX: src = u64::MAX, fol = src + 1 -> explicit error (not clamped!).
+    static OVERFLOW_SCHEMA: &[Section] = &[Section {
+        name: "s",
+        version: 1,
+        derive: 1,
+        after: &[],
+        doc: "",
+        knobs: &[
+            Knob::u64("src", "", 10),
+            Knob::u64("fol", "", 0).follows("s.src", 1),
+        ],
+    }];
+    let over_f = file::parse(&format!(
+        "[s]\nversion = 1\nderive = 1\nsrc = {}\n",
+        u64::MAX
+    ))
+    .unwrap();
+    let errs = resolve::resolve(
+        OVERFLOW_SCHEMA,
+        &[Layer {
+            name: "over",
+            file: &over_f,
+        }],
+        &target,
+    )
+    .unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("s.fol"), "{errs:?}");
+
+    // Destination valid range check: src = 100, plus = 1, dest range 1..=100 -> error.
+    static RANGE_SCHEMA: &[Section] = &[Section {
+        name: "s",
+        version: 1,
+        derive: 1,
+        after: &[],
+        doc: "",
+        knobs: &[
+            Knob::u64("src", "", 10),
+            Knob::u64("fol", "", 0).int_range(1, 100).follows("s.src", 1),
+        ],
+    }];
+    let range_f = file::parse("[s]\nversion = 1\nderive = 1\nsrc = 100\n").unwrap();
+    assert!(resolve::resolve(
+        RANGE_SCHEMA,
+        &[Layer {
+            name: "range",
+            file: &range_f,
+        }],
+        &target,
+    )
+    .is_err());
+}
+
+// BUG-TUNING-08: Snapshot compares by slice contents (not pointer addresses) so equal reinstalls
+// compare equal, and reset() matches the initial snapshot.
+#[cfg(feature = "tune")]
+#[test]
+fn test_snapshot_compares_by_value_and_prepare_handle() {
+    let before = tuning::snapshot();
+    // Reinstall identical table and network values (each leaks a fresh allocation at a new address).
+    let kara = tuning::get("mul.kara").unwrap();
+    let sqr = tuning::get("mul.sqr_small").unwrap();
+    let net = tuning::get("mul_pick.net").unwrap();
+    tuning::install(tuning::prepare("mul.kara", &kara).unwrap());
+    tuning::install(tuning::prepare("mul.sqr_small", &sqr).unwrap());
+    tuning::install(tuning::prepare("mul_pick.net", &net).unwrap());
+    let after = tuning::snapshot();
+    assert_eq!(
+        before, after,
+        "reinstalling equal table/network slices must compare equal"
+    );
+
+    // `reset()` must also produce a snapshot equal to the resolved state.
+    tuning::reset();
+    let after_reset = tuning::snapshot();
+    assert_eq!(before, after_reset);
+
+    // `prepare` rejects invalid values and unknown paths.
+    assert!(tuning::prepare("no.such", &Value::Int(1)).is_err());
+    assert!(tuning::prepare("mul.kara", &Value::Table(vec![4, 4, 1])).is_err());
+}
+
+// BUG-TUNING-03 + Missed Assessment #5 + BUG-TUNING-14: strict CLI parser, `--out=PATH`,
+// subcommand `--help`/`-h`, removal of `equations` and `tune --analyze`, preservation of `--analyze`
+// on all `--net` subcommands, and `--threads 0` rejection.
+#[cfg(feature = "tune")]
+#[test]
+fn test_tuner_cli_strict_parser_and_threads_zero() {
+    use crate::tuning::tuner::measure::Level;
+    use crate::tuning::tuner::{parse_command, setup_pool, ParsedCommand};
+
+    let parse = |args: &[&str]| {
+        let v: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        parse_command(&v)
+    };
+
+    // Subcommand help never falls through to tuning.
+    assert_eq!(parse(&["tune", "--help"]).unwrap(), ParsedCommand::Help);
+    assert_eq!(parse(&["tune", "-h"]).unwrap(), ParsedCommand::Help);
+    assert_eq!(parse(&["tune", "mul", "--help"]).unwrap(), ParsedCommand::Help);
+    assert_eq!(parse(&["status", "--help"]).unwrap(), ParsedCommand::Help);
+    assert_eq!(parse(&["list", "-h"]).unwrap(), ParsedCommand::Help);
+    assert_eq!(parse(&["mul", "--help"]).unwrap(), ParsedCommand::Help);
+
+    // `--out=PATH` and `--out PATH` work identically, alongside other `--flag=VAL` forms.
+    let eq = parse(&[
+        "tune",
+        "--out=custom.toml",
+        "--level=quick",
+        "--threads=4",
+        "--share=0.02",
+        "--no-gate",
+        "--tables",
+        "mul",
+    ])
+    .unwrap();
+    let sp = parse(&[
+        "tune",
+        "--out",
+        "custom.toml",
+        "--level",
+        "quick",
+        "--threads",
+        "4",
+        "--share",
+        "0.02",
+        "--no-gate",
+        "--tables",
+        "mul",
+    ])
+    .unwrap();
+    assert_eq!(eq, sp);
+    let ParsedCommand::Tune(t) = eq else {
+        panic!("expected Tune")
+    };
+    assert_eq!(t.out.as_deref(), Some(std::path::Path::new("custom.toml")));
+    assert_eq!(t.level, Level::Quick);
+    assert_eq!(t.threads, Some(4));
+    assert_eq!(t.share, Some(0.02));
+    assert!(t.no_gate && t.tables_only);
+    assert_eq!(t.named, vec!["mul"]);
+
+    // Dead `equations` subcommand and dead `tune --analyze` no-op are rejected.
+    assert!(parse(&["equations"]).is_err(), "`equations` must be rejected");
+    assert!(
+        parse(&["tune", "--analyze"]).is_err(),
+        "`tune --analyze` must be rejected"
+    );
+
+    // `--analyze` MUST remain accepted on ALL `--net` subcommands.
+    for cmd in [
+        "mul",
+        "mul-static",
+        "mid",
+        "mid-static",
+        "bnm1",
+        "batch-static",
+        "bz-top",
+        "ln",
+        "division",
+        "series",
+        "batch",
+        "rect",
+    ] {
+        let parsed = parse(&[cmd, "--net", "--analyze", "--level=quick"]).unwrap();
+        let ParsedCommand::Net(n) = parsed else {
+            panic!("{cmd} --net expected Net")
+        };
+        assert!(n.analyze, "{cmd} --net must keep --analyze");
+        assert_eq!(n.level, Level::Quick);
+    }
+
+    // Unknown options, missing values, switch with value, conflicting flags, and `--threads 0`.
+    for bad in [
+        &["tune", "--bogus"][..],
+        &["tune", "-x"][..],
+        &["tune", "--out"][..],
+        &["tune", "--out="][..],
+        &["tune", "--out", "--no-gate"][..],
+        &["tune", "--no-gate=true"][..],
+        &["tune", "--write-preset", "--out=a.toml"][..],
+        &["tune", "--threads", "0"][..],
+        &["tune", "--threads=0"][..],
+        &["status", "--unknown"][..],
+        &["status", "--file"][..],
+        &["status", "extra_pos"][..],
+        &["list", "a", "b"][..],
+        &["division", "--analyze"][..],
+        &["division", "--net", "--out=x.tsv"][..],
+        &["mul", "--net", "--collect=a", "--timings=b"][..],
+    ] {
+        assert!(parse(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    // BUG-TUNING-14: `setup_pool(Some(0))` rejects 0 cleanly, and `OnceLock` persists init
+    // results across repeated calls (instead of returning `Ok(())` on the second call after error).
+    assert!(setup_pool(Some(0)).is_err());
+    let _ = rayon::current_num_threads();
+    let r1 = setup_pool(None);
+    let r2 = setup_pool(None);
+    assert!(r1.is_err(), "expected already-initialized error: {r1:?}");
+    assert_eq!(r1, r2, "OnceLock must persist setup_pool's result");
+}
+
+// BUG-TUNING-09 & BUG-TUNING-10: `out::set_in_section` populates `[meta]` on new files, rejects
+// version mismatches and stale sibling `derive` items, `out::open` propagates non-NotFound errors,
+// and atomic writes leave no stray temp files.
+#[cfg(feature = "tune")]
+#[test]
+fn test_out_set_in_section_and_open_error_handling() {
+    use crate::tuning::tuner::out::{check_set_in_section, merge_into, section, set_in_section, Tuned};
+
+    let dir = std::env::temp_dir().join(format!("bigbits-out-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mul = tuning::schema().iter().find(|s| s.name == "mul").unwrap();
+    let series = tuning::schema().iter().find(|s| s.name == "series").unwrap();
+    let target = Target {
+        arch: std::env::consts::ARCH,
+        os: std::env::consts::OS,
+    };
+
+    // (a) New output file via `set_in_section` populates `[meta]` and resolves cleanly.
+    let new_path = dir.join("new.toml");
+    let kara_tuned = [Tuned {
+        key: "kara",
+        value: Value::Table(vec![1, 1, 0, 4, 4, 1]),
+        evidence: "test table".into(),
+    }];
+    set_in_section(&new_path, mul, &kara_tuned, 4).unwrap();
+    let f = file::parse(&std::fs::read_to_string(&new_path).unwrap()).unwrap();
+    assert_eq!(f.sections[0].name, "meta");
+    assert_eq!(f.section("meta").unwrap().value("format"), Some(&Raw::Int(1)));
+    assert_eq!(f.section("meta").unwrap().value("threads"), Some(&Raw::Int(4)));
+    let r = resolve::resolve(
+        tuning::schema(),
+        &[Layer {
+            name: "new",
+            file: &f,
+        }],
+        &target,
+    )
+    .unwrap();
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(
+        r.values[tuning::index("mul.kara").unwrap()],
+        Value::Table(vec![1, 1, 0, 4, 4, 1])
+    );
+
+    // (b) Existing section with mismatched `version` is rejected and file is untouched.
+    let ver_path = dir.join("bad_ver.toml");
+    let bad_ver_text = format!(
+        "[meta]\nformat = 1\n\n[mul]\nversion = {}\nderive = {}\n",
+        mul.version - 1,
+        mul.derive
+    );
+    std::fs::write(&ver_path, &bad_ver_text).unwrap();
+    assert!(check_set_in_section(&ver_path, mul, &["kara"]).is_err());
+    assert!(set_in_section(&ver_path, mul, &kara_tuned, 4).is_err());
+    assert_eq!(std::fs::read_to_string(&ver_path).unwrap(), bad_ver_text);
+
+    // (c) Existing `[series]` with stale `derive` and sibling `pick_net`: updating only `small`
+    // must NOT bump `derive` over the stale `pick_net`.
+    let series_path = dir.join("stale_series.toml");
+    let stale_series = format!(
+        "[meta]\nformat = 1\n\n[series]\nversion = {}\nderive = {}\nsmall = [0, 0, 3]\npick_net = [0.0]\n",
+        series.version,
+        series.derive - 1
+    );
+    std::fs::write(&series_path, &stale_series).unwrap();
+    let small_tuned = [Tuned {
+        key: "small",
+        value: Value::Table(vec![0, 0, 3]),
+        evidence: "test".into(),
+    }];
+    assert!(check_set_in_section(&series_path, series, &["small"]).is_err());
+    assert!(set_in_section(&series_path, series, &small_tuned, 4).is_err());
+    assert_eq!(std::fs::read_to_string(&series_path).unwrap(), stale_series);
+
+    // Existing `[mul]` with stale `derive` and BOTH `kara` & `sqr_small`: updating only `kara`
+    // fails, while updating BOTH together succeeds and bumps `derive`.
+    let mul_path = dir.join("stale_mul.toml");
+    let stale_mul = format!(
+        "[meta]\nformat = 1\n\n[mul]\nversion = {}\nderive = {}\nkara = [1, 1, 0]\nsqr_small = [1, 0]\n",
+        mul.version,
+        mul.derive - 1
+    );
+    std::fs::write(&mul_path, &stale_mul).unwrap();
+    assert!(set_in_section(&mul_path, mul, &kara_tuned, 4).is_err());
+    let both_mul = [
+        kara_tuned[0].clone(),
+        Tuned {
+            key: "sqr_small",
+            value: Value::Table(vec![1, 0, 72, 3]),
+            evidence: "test".into(),
+        },
+    ];
+    set_in_section(&mul_path, mul, &both_mul, 4).unwrap();
+    let updated_mul = file::parse(&std::fs::read_to_string(&mul_path).unwrap()).unwrap();
+    assert_eq!(
+        updated_mul.section("mul").unwrap().value("derive"),
+        Some(&Raw::Int(mul.derive as i128))
+    );
+
+    // Existing `[series]` with MATCHING `derive`: updating `small` preserves `pick_net`.
+    let ok_series = format!(
+        "[meta]\nformat = 1\n\n[series]\nversion = {}\nderive = {}\nsmall = [0, 0, 3]\npick_net = [0.0]\n",
+        series.version,
+        series.derive
+    );
+    std::fs::write(&series_path, &ok_series).unwrap();
+    set_in_section(&series_path, series, &small_tuned, 4).unwrap();
+    let parsed_ok = file::parse(&std::fs::read_to_string(&series_path).unwrap()).unwrap();
+    assert!(parsed_ok.section("series").unwrap().get("pick_net").is_some());
+
+    // (d) Non-NotFound I/O error (directory path) propagates cleanly instead of masking as absent,
+    // including through `tuner::run`.
+    let vals: Vec<Value> = PATHS.iter().map(|p| tuning::get(p).unwrap()).collect();
+    assert!(check_set_in_section(&dir, mul, &["kara"]).is_err());
+    assert!(set_in_section(&dir, mul, &kara_tuned, 4).is_err());
+    assert!(merge_into(&dir, section(mul, &[], "quick", &vals), 4).is_err());
+    let run_dir_err = crate::tuning::tuner::run(&[
+        "tune".into(),
+        "exp".into(),
+        "--out".into(),
+        dir.display().to_string(),
+    ])
+    .unwrap_err();
+    assert!(
+        run_dir_err.contains(&dir.display().to_string()),
+        "expected directory I/O error from tuner::run, got: {run_dir_err}"
+    );
+
+    // Multi-section `--tables` fails fast BEFORE mutating earlier sections when a later section
+    // has a stale sibling derived item.
+    let multi_path = dir.join("multi_stale.toml");
+    let multi_text = format!(
+        "[meta]\nformat = 1\ntarget = \"{}-{}\"\n\n[mul]\nversion = {}\nderive = {}\n\n[series]\nversion = {}\nderive = {}\nsmall = [0, 0, 3]\npick_net = [0.0]\n",
+        target.arch,
+        target.os,
+        mul.version,
+        mul.derive,
+        series.version,
+        series.derive - 1
+    );
+    std::fs::write(&multi_path, &multi_text).unwrap();
+    let multi_err = crate::tuning::tuner::run(&[
+        "tune".into(),
+        "--tables".into(),
+        "mul".into(),
+        "series".into(),
+        "--out".into(),
+        multi_path.display().to_string(),
+    ])
+    .unwrap_err();
+    assert!(
+        multi_err.contains("stale derived") && multi_err.contains("pick_net"),
+        "expected fail-fast stale-sibling error, got: {multi_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&multi_path).unwrap(),
+        multi_text,
+        "fail-fast `--tables` must not modify the file on disk"
+    );
+
+    // BUG-TUNING-14: passing 0 threads to merge_into records actual rayon pool width (>= 1), never 0.
+    let zero_thr_path = dir.join("zero_thr.toml");
+    merge_into(&zero_thr_path, section(mul, &[], "quick", &vals), 0).unwrap();
+    let zf = file::parse(&std::fs::read_to_string(&zero_thr_path).unwrap()).unwrap();
+    assert_eq!(
+        zf.section("meta").unwrap().value("threads"),
+        Some(&Raw::Int(rayon::current_num_threads() as i128))
+    );
+
+    // (e) Atomic writes leave no stray `.tmp.` files behind.
+    let leftover: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftover.is_empty(), "stray temp files: {leftover:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// BUG-TUNING-13: `council::Saved::load` counts/warns on malformed lines and propagates I/O errors;
+// `sanitize_partial_last_line` truncates unterminated trailing partial lines on resume; and
+// `council::report` returns an explicit error on empty datasets before hitting `Mlp::train_hidden`.
+#[cfg(feature = "tune")]
+#[test]
+fn test_council_replay_and_resume_hardening() {
+    use crate::tuning::tuner::council::{sanitize_partial_last_line, Saved};
+    use crate::tuning::tuner::measure::Level;
+
+    let dir = std::env::temp_dir().join(format!("bigbits-council-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // k = 2 ways -> w = 2 + 3*2 = 8 fields per Run -> 2 + 16 = 18 tab-separated fields per row.
+    let valid_row = "shape_a\t0.1\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0";
+    let path = dir.join("saved.tsv");
+    std::fs::write(
+        &path,
+        format!(
+            "# test timings, a pool of 4\n\
+             {valid_row}\n\
+             bad_short\t0.1\t0\n\
+             bad_nan\tNaN\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\n\
+             bad_neg_secs\t-0.5\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\n\
+             bad_nan_entry\t0.1\t0\tNaN\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\n\
+             bad_all_nan_ns\t0.1\t0\t10.0\tNaN\tNaN\tNaN\tNaN\tNaN\tNaN\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\n\
+             bad_neg_ns\t0.1\t0\t10.0\t-1.0\t20.0\t10.0\t20.0\t10.0\t20.0\t0\t10.0\t10.0\t20.0\t10.0\t20.0\t10.0\t20.0\n\
+             {valid_row}\textra_col\n"
+        ),
+    )
+    .unwrap();
+    let loaded = Saved::load(&path, "test", 2).unwrap().unwrap();
+    assert_eq!(loaded.threads, 4);
+    assert_eq!(loaded.runs.len(), 1);
+    assert!(loaded.runs.contains_key("shape_a"));
+    assert_eq!(loaded.skipped, 7);
+
+    // Non-NotFound error (directory) returns Err, not Ok(None).
+    assert!(Saved::load(&dir, "test", 2).is_err());
+
+    // Header with 0 threads is rejected.
+    let zero_hdr = dir.join("zero.tsv");
+    std::fs::write(&zero_hdr, "# test timings, a pool of 0\n").unwrap();
+    assert!(Saved::load(&zero_hdr, "test", 2).is_err());
+
+    // Resume truncation: unterminated partial last line is truncated cleanly to the last newline.
+    let resume_path = dir.join("resume.tsv");
+    std::fs::write(
+        &resume_path,
+        format!("# test timings, a pool of 4\n{valid_row}\npartial_row\t0.05\t1.0"),
+    )
+    .unwrap();
+    let dropped = sanitize_partial_last_line(&resume_path).unwrap();
+    assert!(dropped > 0);
+    let after = std::fs::read_to_string(&resume_path).unwrap();
+    assert!(after.ends_with('\n') && !after.contains("partial_row"), "{after:?}");
+    // Subsequent call is a no-op.
+    assert_eq!(sanitize_partial_last_line(&resume_path).unwrap(), 0);
+    let reloaded = Saved::load(&resume_path, "test", 2).unwrap().unwrap();
+    assert_eq!(reloaded.runs.len(), 1);
+    assert_eq!(reloaded.skipped, 0);
+
+    // Header-only file without trailing newline gets terminated rather than erased.
+    let hdr_only = dir.join("hdr_only.tsv");
+    std::fs::write(&hdr_only, "# test timings, a pool of 4").unwrap();
+    assert_eq!(sanitize_partial_last_line(&hdr_only).unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(&hdr_only).unwrap(),
+        "# test timings, a pool of 4\n"
+    );
+
+    // Empty dataset passed to `report` returns explicit Err instead of panicking in Mlp::train_hidden.
+    let empty_bz = dir.join("empty_bz_top.tsv");
+    std::fs::write(&empty_bz, "# bz_top pick network timings, a pool of 4\n").unwrap();
+    let err = crate::tuning::tuner::sections::bz_top_net::report(
+        Level::Quick,
+        false,
+        Some(&empty_bz),
+    )
+    .err()
+    .expect("empty dataset must return Err instead of panicking");
+    assert!(err.contains("no candidates"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3471,6 +4081,42 @@ pub(super) mod random {
             list.len(),
             SECTION_CHECKS.len()
         );
+
+        // BUG-TUNING-12: verify exact sqrt / sqrt_only check_items agree across Binomial vs
+        // Zimmermann (proving sqrt_only hashes only promised root outputs, not input workspace).
+        let set_sqrt_cutoffs = |v: u64| {
+            for p in [
+                "sqrt.leaf",
+                "sqrt.dyn_rem",
+                "sqrt.dyn_only",
+                "sqrt.static_rem",
+                "sqrt.static_only",
+            ] {
+                tuning::set(p, Value::Int(v)).unwrap();
+            }
+        };
+        set_sqrt_cutoffs(3);
+        let zimm = tuning::snapshot();
+        set_sqrt_cutoffs(10_000);
+        let binom = tuning::snapshot();
+        let rounds = crate::tuning::tuner::check::compare(
+            &zimm,
+            &binom,
+            crate::tuning::tuner::measure::Level::Quick,
+            &|it| {
+                it.section == "sqrt"
+                    && (it.name.ends_with(" 32") || it.name.ends_with(" 200"))
+                    && crate::tuning::tuner::check::exact(&it.name)
+            },
+        );
+        assert_eq!(rounds.len(), 8, "expected 4 exact sqrt modes x 2 sizes");
+        let v = crate::tuning::tuner::check::verdict(&rounds, 1.0);
+        assert!(
+            v.differ.is_empty(),
+            "exact sqrt/sqrt_only hashes differed between Zimmermann and Binomial: {:?}",
+            v.differ
+        );
+        tuning::reset();
     }
 
     // Starts `random_knobs_child` in its own process, so no other test runs while knobs change.

@@ -4,11 +4,8 @@
 //! constant's standard error and the design's condition number), judged on shapes it never saw
 //! (`fit_split`). A constant is a time, so it can't be negative: a term that solves negative
 //! isn't needed, is left out at 0, and the rest are solved again (`solve_nonneg`).
-//! Which terms a form needs is the equation's author's question, not a tune's: `analysis`
-//! (`cargo tune tune --analyze`) answers it from a fit's timings.
 
 use nalgebra::{DMatrix, DVector};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A fitted equation's constants and how well it fits.
 #[derive(Clone, Debug)]
@@ -260,33 +257,6 @@ pub fn fit_split(x: &[Vec<f64>], t: &[f64], fixed: &[f64], held: &[bool]) -> Fit
         ));
     }
     fit
-}
-
-// Whether fits print their form's analysis (`--analyze`).
-static ANALYZE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_analyze(on: bool) {
-    ANALYZE.store(on, Ordering::Relaxed);
-}
-
-/// One equation's fit as every section takes it: `fit_split`, the form `name` analysed first
-/// when the tune asked for it (`keys` name the constants), the timings' `noise` in the record.
-pub fn fit_named(
-    name: &str,
-    keys: &[&str],
-    x: &[Vec<f64>],
-    t: &[f64],
-    fixed: &[f64],
-    held: &[bool],
-    noise: Option<f64>,
-) -> Fit {
-    if ANALYZE.load(Ordering::Relaxed) {
-        eprint!("{}", analysis(name, keys, x, t, fixed, held));
-    }
-    Fit {
-        noise,
-        ..fit_split(x, t, fixed, held)
-    }
 }
 
 /// The developer's analysis of a form, from one fit's inputs: which of its terms the timings

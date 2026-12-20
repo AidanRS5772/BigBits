@@ -131,7 +131,12 @@ fn in_range(v: f64, r: Range) -> bool {
     }
 }
 
-/// Checks a table's structure: change points ascend and every pick is eligible at its sizes.
+/// Maximum allowed first-coordinate (`s`) in a two-input table, bounding `row_index` allocation.
+pub const MAX_TABLE_ROW: u32 = 1 << 16;
+
+/// Checks a table's structure: change points ascend, every pick is eligible across every
+/// reachable size it serves (including the implicit prefix below the first entry), and two-input
+/// row indices stay within `MAX_TABLE_ROW`.
 /// A one-input table is `[size, alg, …]`; a two-input one is `[s, l, alg, …]` with `s`
 /// non-decreasing and `l` ascending within each row. An algorithm's `min` is in the table's
 /// measure: the size for one input, the shorter input `s` for two.
@@ -146,16 +151,28 @@ pub fn check_table(algs: &[Alg], inputs: u8, t: &[u32]) -> Result<(), String> {
             "a {inputs}-input table needs a non-empty multiple of {w} numbers"
         ));
     }
+    let floor = algs.iter().map(|a| a.min).min().unwrap_or(0);
     let mut prev: Option<(u32, u32)> = None;
-    for c in t.chunks(w) {
+    for (idx, c) in t.chunks(w).enumerate() {
         let (s, l, a) = if w == 2 {
             (c[0], c[0], c[1])
         } else {
             (c[0], c[1], c[2])
         };
+        if inputs == 2 && s > MAX_TABLE_ROW {
+            return Err(format!(
+                "table row {s} exceeds maximum allowed row {MAX_TABLE_ROW}"
+            ));
+        }
         let alg = algs
             .get(a as usize)
             .ok_or_else(|| format!("pick {a} is not one of the {} algorithms", algs.len()))?;
+        if idx == 0 && alg.min > floor {
+            return Err(format!(
+                "{} is the first pick (served down to {floor}), below its minimum {}",
+                alg.name, alg.min
+            ));
+        }
         if s < alg.min {
             return Err(format!(
                 "{} is picked at {s}, below its minimum {}",
@@ -676,10 +693,11 @@ pub fn resolve(
     }
 
     // Follows defaults, in chain order: repeat until nothing changes (check_schema rules out cycles).
+    let mut follows_failed = vec![false; flat.len()];
     loop {
         let mut changed = false;
         for i in 0..flat.len() {
-            if origin[i] != Origin::Default {
+            if origin[i] != Origin::Default || follows_failed[i] {
                 continue;
             }
             let DefaultValue::Follows { from, plus } = flat[i].knob.default else {
@@ -689,6 +707,11 @@ pub fn resolve(
                 .iter()
                 .position(|f| f.path == from)
                 .expect("checked by check_schema");
+            if follows_failed[j] {
+                follows_failed[i] = true;
+                changed = true;
+                continue;
+            }
             if origin[j] == Origin::Default
                 && matches!(flat[j].knob.default, DefaultValue::Follows { .. })
             {
@@ -696,7 +719,20 @@ pub fn resolve(
             }
             values[i] = match (&values[j], is_int(flat[i].knob.ty)) {
                 (Value::Int(v), true) => {
-                    Value::Int((*v as i128 + plus as i128).clamp(0, u64::MAX as i128) as u64)
+                    let sum = *v as i128 + plus as i128;
+                    match u64::try_from(sum) {
+                        Ok(x) => Value::Int(x),
+                        Err(_) => {
+                            errs.push(format!(
+                                "`{}` follows `{from}` + {plus}, which evaluates to {sum} (outside 0..={})",
+                                flat[i].path,
+                                u64::MAX
+                            ));
+                            follows_failed[i] = true;
+                            changed = true;
+                            continue;
+                        }
+                    }
                 }
                 (Value::Float(v), false) => Value::Float(v + plus as f64),
                 (v, _) => {
@@ -704,6 +740,8 @@ pub fn resolve(
                         "`{}` follows `{from}`, whose value {v:?} has another type",
                         flat[i].path
                     ));
+                    follows_failed[i] = true;
+                    changed = true;
                     continue;
                 }
             };
@@ -718,7 +756,7 @@ pub fn resolve(
     for (i, f) in flat.iter().enumerate() {
         // Layer values were checked as they were read; defaults by check_schema, but a Follows
         // value is only known now.
-        if matches!(origin[i], Origin::Layer(_)) {
+        if matches!(origin[i], Origin::Layer(_)) || follows_failed[i] {
             continue;
         }
         if let Err(msg) = check_value(f.knob, &values[i]) {
@@ -769,19 +807,22 @@ pub fn canonical(pairs: &[(&str, String)]) -> String {
     out
 }
 
-/// The row index of a two-input table (see `Table2`).
+/// The row index of a two-input table (see `Table2`), built in a single `O(last)` pass.
 pub fn row_index(t: &[u32]) -> Vec<u32> {
+    if t.is_empty() {
+        return Vec::new();
+    }
+    debug_assert!(t.len() % 3 == 0);
     let last = t[t.len() - 3] as usize;
-    let mut rows = vec![u32::MAX; last + 1];
-    let mut i = 0;
-    while i < t.len() / 3 {
+    let mut rows = Vec::with_capacity(last + 1);
+    let mut cur = u32::MAX;
+    for i in 0..t.len() / 3 {
         let s = t[3 * i] as usize;
-        if i == 0 || t[3 * (i - 1)] as usize != s {
-            for r in rows[s..].iter_mut() {
-                *r = i as u32;
-            }
+        if s >= rows.len() {
+            rows.resize(s, cur);
+            cur = i as u32;
+            rows.push(cur);
         }
-        i += 1;
     }
     rows
 }

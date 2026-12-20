@@ -3,9 +3,10 @@
 
 use crate::tuning::file::{self, File, FileSection, Raw};
 use crate::tuning::resolve::{self, Value};
-use crate::tuning::schema_types::Section;
+use crate::tuning::schema_types::{Kind, Section};
 use crate::tuning::tuner::fit::Fit;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A tuned value and the evidence for it.
 #[derive(Clone, Debug)]
@@ -55,7 +56,7 @@ pub fn push_fit(out: &mut Vec<Tuned>, keys: &[&'static str], fit: &Fit, evidence
     }
 }
 
-// The tuning file at `path` and its text (an empty file and no text when there is none yet).
+// The tuning file at `path` and its text (an empty file and no text only when NotFound).
 fn open(path: &Path) -> std::io::Result<(File, Option<String>)> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -63,21 +64,112 @@ fn open(path: &Path) -> std::io::Result<(File, Option<String>)> {
                 .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
             Ok((f, Some(text)))
         }
-        Err(_) => Ok((File::default(), None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((File::default(), None)),
+        Err(e) => Err(e),
     }
 }
 
-// Writes `f` to `path`, unless that is the text `read` from it: build.rs watches these files,
-// and a write that changes nothing would rebuild the crate.
+// Atomically writes `f` to `path` via a sibling temp file + rename, unless that is the text
+// `read` from it: build.rs watches these files, and a write that changes nothing would rebuild
+// the crate.
 fn save(path: &Path, f: &File, read: Option<String>) -> std::io::Result<()> {
     let text = file::write(f);
     if read.as_deref() == Some(text.as_str()) {
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, text)
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tuning.toml");
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, &text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn ensure_meta(f: &mut File, threads: usize) {
+    if f.header.is_empty() {
+        f.header = vec![
+            "BigBits tuning file. Written by `cargo tune`. Edit with care: values outside a knob's".into(),
+            "valid range fail the build, and a section whose version differs from the crate's is ignored.".into(),
+        ];
+    }
+    let recorded_threads = if threads == 0 {
+        rayon::current_num_threads()
+    } else {
+        threads
+    };
+    let meta = f.section_mut("meta");
+    meta.set("format", Raw::Int(1), None);
+    meta.set("crate", Raw::Str(env!("CARGO_PKG_VERSION").into()), None);
+    meta.set("target", Raw::Str(super::HOST.name()), None);
+    meta.set("features", Raw::Str(current_features()), None);
+    meta.set(
+        "threads",
+        Raw::Int(recorded_threads as i128),
+        Some("the most threads checks went up to".into()),
+    );
+    // Keep [meta] first.
+    f.sections.sort_by_key(|s| s.name != "meta");
+}
+
+fn validate_set_in_section(
+    path: &Path,
+    f: &File,
+    section: &'static Section,
+    keys: &[&str],
+) -> std::io::Result<()> {
+    let Some(fs) = f.section(section.name) else {
+        return Ok(());
+    };
+    match fs.value("version") {
+        Some(Raw::Int(v)) if *v == section.version as i128 => {}
+        other => {
+            let had = other.map_or("none".to_string(), file::raw_text);
+            return Err(std::io::Error::other(format!(
+                "{}: [{}] has version {had}, expected {}; run `tune {}` instead of `--tables`",
+                path.display(),
+                section.name,
+                section.version,
+                section.name
+            )));
+        }
+    }
+    let derive_ok = matches!(fs.value("derive"), Some(Raw::Int(d)) if *d == section.derive as i128);
+    if !derive_ok {
+        let stale_siblings: Vec<&str> = section
+            .knobs
+            .iter()
+            .filter(|k| matches!(k.kind, Kind::Table | Kind::Net))
+            .filter(|k| fs.get(k.name).is_some() && !keys.contains(&k.name))
+            .map(|k| k.name)
+            .collect();
+        if !stale_siblings.is_empty() {
+            let had = fs
+                .value("derive")
+                .map_or("none".to_string(), file::raw_text);
+            return Err(std::io::Error::other(format!(
+                "{}: [{}] has derive {had}, expected {}, and contains stale derived item(s) not being updated ({}); run `tune {}` instead of `--tables`",
+                path.display(),
+                section.name,
+                section.derive,
+                stale_siblings.join(", "),
+                section.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn set_tuned(fs: &mut FileSection, tuned: &[Tuned]) {
@@ -129,44 +221,47 @@ pub fn current_features() -> String {
 /// whole, and records the machine in [meta].
 pub fn merge_into(path: &Path, section: FileSection, threads: usize) -> std::io::Result<()> {
     let (mut f, read) = open(path)?;
-    if f.header.is_empty() {
-        f.header = vec![
-            "BigBits tuning file. Written by `cargo tune`. Edit with care: values outside a knob's".into(),
-            "valid range fail the build, and a section whose version differs from the crate's is ignored.".into(),
-        ];
-    }
-    let meta = f.section_mut("meta");
-    meta.set("format", Raw::Int(1), None);
-    meta.set("crate", Raw::Str(env!("CARGO_PKG_VERSION").into()), None);
-    meta.set("target", Raw::Str(super::HOST.name()), None);
-    meta.set("features", Raw::Str(current_features()), None);
-    meta.set(
-        "threads",
-        Raw::Int(threads as i128),
-        Some("the most threads checks went up to".into()),
-    );
     f.merge(&File {
         sections: vec![section],
         ..File::default()
     });
-    // Keep [meta] first.
-    f.sections.sort_by_key(|s| s.name != "meta");
+    ensure_meta(&mut f, threads);
     save(path, &f, read)
 }
 
-/// Sets more values in a section of the file at `path` (a table, a second phase), recording the
-/// section's `derive` number, its tables' layout.
+/// Validates that `set_in_section` can safely update `keys` in `section` of `path` without
+/// writing into a mismatched-version section or validating stale sibling derived items.
+pub fn check_set_in_section(
+    path: &Path,
+    section: &'static Section,
+    keys: &[&str],
+) -> std::io::Result<()> {
+    let (f, _) = open(path)?;
+    validate_set_in_section(path, &f, section, keys)
+}
+
+/// Sets more values in a section of the file at `path` (a table update via `--tables`),
+/// populating `[meta]` on new files, refusing version mismatches, and refusing to bump `derive`
+/// while stale sibling `Table`/`Net` items remain in the section.
 pub fn set_in_section(
     path: &Path,
     section: &'static Section,
     tuned: &[Tuned],
+    threads: usize,
 ) -> std::io::Result<()> {
     let (mut f, read) = open(path)?;
+    let keys: Vec<&str> = tuned.iter().map(|t| t.key).collect();
+    validate_set_in_section(path, &f, section, &keys)?;
+    let created = f.section(section.name).is_none();
     let fs = f.section_mut(section.name);
-    if fs.get("version").is_none() {
+    if created {
         fs.set("version", Raw::Int(section.version as i128), None);
+        fs.set("derive", Raw::Int(section.derive as i128), None);
+        fs.set("tuned", Raw::Str(today()), None);
+    } else {
+        fs.set("derive", Raw::Int(section.derive as i128), None);
     }
-    fs.set("derive", Raw::Int(section.derive as i128), None);
     set_tuned(fs, tuned);
+    ensure_meta(&mut f, threads);
     save(path, &f, read)
 }

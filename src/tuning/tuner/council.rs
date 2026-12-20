@@ -170,12 +170,27 @@ impl Run {
             .iter()
             .map(|v| v.parse().ok())
             .collect::<Option<_>>()?;
+        let entry = t[0];
+        if !entry.is_finite() || entry < 0.0 {
+            return None;
+        }
         let ways = |i: usize| t[i..i + k].to_vec();
+        let ns = ways(1);
+        let pass0 = ways(1 + k);
+        let pass1 = ways(1 + 2 * k);
+        let valid_timing = |v: f64| v.is_nan() || (v.is_finite() && v > 0.0);
+        if !ns.iter().copied().all(valid_timing)
+            || !ns.iter().any(|v| v.is_finite())
+            || !pass0.iter().copied().all(valid_timing)
+            || !pass1.iter().copied().all(valid_timing)
+        {
+            return None;
+        }
         Some(Run {
             live: f[0].parse().ok().filter(|&l: &usize| l < k)?,
-            entry: t[0],
-            ns: ways(1),
-            pass: [ways(1 + k), ways(1 + 2 * k)],
+            entry,
+            ns,
+            pass: [pass0, pass1],
         })
     }
 
@@ -191,16 +206,19 @@ impl Run {
 /// Timings kept in a file, which `collect` writes and a replay reads: a shape's two runs and the
 /// seconds its timing took, by its name. They are one build's on one pool: a change to what the
 /// stack's ways run on wants them collected again.
-struct Saved {
-    threads: usize,
-    runs: HashMap<String, ([Run; 2], f64)>,
+pub(crate) struct Saved {
+    pub(crate) threads: usize,
+    pub(crate) runs: HashMap<String, ([Run; 2], f64)>,
+    pub(crate) skipped: usize,
 }
 
 impl Saved {
     // The file's timings for a stack of `k` ways, or none where there is no file yet.
-    fn load(path: &Path, tag: &str, k: usize) -> Result<Option<Saved>, String> {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Ok(None);
+    pub(crate) fn load(path: &Path, tag: &str, k: usize) -> Result<Option<Saved>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let bad = |what: &str| format!("{}: {what}", path.display());
         let mut lines = text.lines();
@@ -208,25 +226,88 @@ impl Saved {
         let threads = lines
             .next()
             .and_then(|l| l.strip_prefix(head.as_str()))
-            .and_then(|n| n.parse().ok())
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n > 0)
             .ok_or_else(|| bad("not a file of this network's `--collect`"))?;
         let mut runs = HashMap::new();
+        let mut skipped = 0usize;
         let w = 2 + 3 * k;
+        let expected_cols = 2 + 2 * w;
         for l in lines {
+            if l.is_empty() {
+                continue;
+            }
             let f: Vec<&str> = l.split('\t').collect();
-            // A line cut short by a stop is the last one: left out, and timed again.
-            let row = (|| {
-                Some((
-                    f.get(1)?.parse::<f64>().ok()?,
-                    Run::of(f.get(2..2 + w)?, k)?,
-                    Run::of(f.get(2 + w..2 + 2 * w)?, k)?,
-                ))
-            })();
+            // A line cut short by a stop or corrupted is skipped and counted.
+            let row = if f.len() == expected_cols && !f[0].is_empty() {
+                (|| {
+                    let secs = f
+                        .get(1)?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|s| s.is_finite() && *s >= 0.0)?;
+                    Some((
+                        secs,
+                        Run::of(f.get(2..2 + w)?, k)?,
+                        Run::of(f.get(2 + w..2 + 2 * w)?, k)?,
+                    ))
+                })()
+            } else {
+                None
+            };
             if let Some((secs, a, b)) = row {
                 runs.insert(f[0].to_string(), ([a, b], secs));
+            } else {
+                skipped += 1;
             }
         }
-        Ok(Some(Saved { threads, runs }))
+        if skipped > 0 {
+            eprintln!(
+                "warning: {}: skipped {skipped} malformed timing line(s)",
+                path.display()
+            );
+        }
+        Ok(Some(Saved {
+            threads,
+            runs,
+            skipped,
+        }))
+    }
+}
+
+/// Checks an existing `--collect` file on resume: if its last line is not newline-terminated,
+/// truncates that unterminated trailing partial line (or terminates a header-only line) so
+/// subsequent appends cannot glue onto a partial row. Returns the number of truncated bytes.
+pub(crate) fn sanitize_partial_last_line(path: &Path) -> Result<usize, String> {
+    use std::io::Write;
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(0);
+    }
+    if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+        let new_len = last_nl + 1;
+        let dropped = bytes.len() - new_len;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.set_len(new_len as u64)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "warning: {}: truncated unterminated partial last line ({dropped} bytes) before resuming",
+            path.display()
+        );
+        Ok(dropped)
+    } else {
+        // Only the validated header line is present, without a trailing newline: terminate it.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.write_all(b"\n")
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(0)
     }
 }
 
@@ -692,6 +773,15 @@ pub fn report<S: Stack>(
             pick.len()
         );
     }
+    if inside.is_empty() {
+        return Err(match timings {
+            Some(path) => format!(
+                "{}: no candidates in this level's range match the saved timings (empty or mismatched dataset)",
+                path.display()
+            ),
+            None => format!("{}: no candidates in this level's range to train on", S::WHAT),
+        });
+    }
     let mut rng = Rng::new(1);
     let mut clock = Clock::new(stack);
     clock.saved = saved;
@@ -743,11 +833,18 @@ pub fn report<S: Stack>(
             });
         }
         let t = Instant::now();
-        let members = net::council_hidden(
-            &Rows::of::<S>(&cands, shots.iter().filter(|s| !s.held), threads).samples(),
-            0,
-            S::HIDDEN,
-        );
+        let train_samples =
+            Rows::of::<S>(&cands, shots.iter().filter(|s| !s.held), threads).samples();
+        if train_samples.is_empty() {
+            return Err(match timings {
+                Some(path) => format!(
+                    "{}: no valid training samples loaded (0 rows after filtering)",
+                    path.display()
+                ),
+                None => format!("{}: no valid training samples timed", S::WHAT),
+            });
+        }
+        let members = net::council_hidden(&train_samples, 0, S::HIDDEN);
         trained += t.elapsed().as_secs_f64();
         let held: Vec<usize> = shots.iter().filter(|s| s.held).map(|s| s.cand).collect();
         let held_split = share(
@@ -1022,13 +1119,17 @@ pub fn collect<S: Stack>(stack: &S, level: Level, path: &Path) -> Result<(), Str
     use std::io::Write;
     let (reach, _) = S::reach(level);
     let threads = rayon::current_num_threads();
-    let have = Saved::load(path, S::TAG, S::WAYS.len())?;
+    let mut have = Saved::load(path, S::TAG, S::WAYS.len())?;
     if let Some(h) = have.as_ref().filter(|h| h.threads != threads) {
         return Err(format!(
             "{}: its timings are a pool of {}'s, and this is one of {threads}",
             path.display(),
             h.threads
         ));
+    }
+    if have.is_some() && sanitize_partial_last_line(path)? > 0 {
+        // Reload after truncating an unterminated trailing line so `have` matches disk exactly.
+        have = Saved::load(path, S::TAG, S::WAYS.len())?;
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)

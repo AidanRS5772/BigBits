@@ -29,7 +29,7 @@ Commands:
   check [--file FILE] ...  Run the end-to-end check against the layers below
   list [SECTION]           List knobs, kinds, and resolved values
   dispatch | division | mul | mul-static | mid | mid-static | bnm1 |
-  batch | batch-static | bz-top | series | rect ...
+  batch | batch-static | bz-top | ln | series | rect ...
                            Forwarded directly to `big_bits::tuning::cli()`
   help                     Show this help (`cargo bigbits tuner-help` shows all tuner flags)
 
@@ -118,11 +118,17 @@ fn parse_args(args: &[String]) -> Result<(DriverOpts, Vec<String>), String> {
             "-h" | "--help" if pass.is_empty() => opts.show_help = true,
             "--target" => {
                 let v = args.get(i + 1).ok_or("--target requires a target triple")?;
+                if v.is_empty() {
+                    return Err("--target requires a target triple".into());
+                }
                 opts.target = Some(v.clone());
                 i += 1;
             }
             "--manifest-path" => {
                 let v = args.get(i + 1).ok_or("--manifest-path requires a path")?;
+                if v.is_empty() {
+                    return Err("--manifest-path requires a path".into());
+                }
                 opts.manifest_path = Some(PathBuf::from(v));
                 i += 1;
             }
@@ -138,9 +144,19 @@ fn parse_args(args: &[String]) -> Result<(DriverOpts, Vec<String>), String> {
                 }
                 i += 1;
             }
-            _ if a.starts_with("--target=") => opts.target = Some(a["--target=".len()..].to_string()),
+            _ if a.starts_with("--target=") => {
+                let v = &a["--target=".len()..];
+                if v.is_empty() {
+                    return Err("--target requires a target triple".into());
+                }
+                opts.target = Some(v.to_string());
+            }
             _ if a.starts_with("--manifest-path=") => {
-                opts.manifest_path = Some(PathBuf::from(&a["--manifest-path=".len()..]));
+                let v = &a["--manifest-path=".len()..];
+                if v.is_empty() {
+                    return Err("--manifest-path requires a path".into());
+                }
+                opts.manifest_path = Some(PathBuf::from(v));
             }
             _ if a.starts_with("--fft-verify=") => {
                 opts.fft_verify_override = Some(parse_verify_tier(&a["--fft-verify=".len()..])?);
@@ -252,11 +268,18 @@ fn cmd_init(opts: &DriverOpts, args: &[String]) -> Result<(), String> {
             }
             "--file" => {
                 let v = args.get(i + 1).ok_or("init: --file requires a path")?;
+                if v.is_empty() || v == "-h" || v.starts_with("--") {
+                    return Err("init: --file requires a path".into());
+                }
                 file_arg = Some(v.clone());
                 i += 2;
             }
             a if a.starts_with("--file=") => {
-                file_arg = Some(a["--file=".len()..].to_string());
+                let v = &a["--file=".len()..];
+                if v.is_empty() {
+                    return Err("init: --file requires a path".into());
+                }
+                file_arg = Some(v.to_string());
                 i += 1;
             }
             other => return Err(format!("init: unknown argument `{other}` (expected `--file FILE`)")),
@@ -278,7 +301,11 @@ fn cmd_init(opts: &DriverOpts, args: &[String]) -> Result<(), String> {
 
     let desired = file_arg.as_deref().unwrap_or(DEFAULT_TUNING_FILE);
     let explicit = file_arg.is_some();
-    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    let existing = match fs::read_to_string(&config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("failed to read {}: {e}", config_path.display())),
+    };
 
     match upsert_env_config(&existing, desired, explicit) {
         UpsertOutcome::AlreadySet(current) => {
@@ -342,14 +369,21 @@ fn env_entry_line(file: &str) -> String {
 fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcome {
     let entry_line = env_entry_line(file);
     let lines: Vec<&str> = text.lines().collect();
-    let mut cur_section = String::new();
+    let mut scanner = TomlScanner::default();
+    let mut cur_section: Option<Vec<String>> = Some(Vec::new()); // Some(vec![]) = root, None = [[array]]
     let mut env_section_range: Option<(usize, usize)> = None; // (header_line, end_exclusive)
     let mut existing_key: Option<(usize, String)> = None;
     let mut env_subtable_range: Option<(usize, usize)> = None;
 
     for (idx, line) in lines.iter().enumerate() {
-        let trimmed = strip_toml_comment(line).trim();
-        if let Some(hdr) = parse_table_header(trimmed) {
+        let Some(scanned) = scanner.scan_line(line) else {
+            continue;
+        };
+        if !scanned.at_top {
+            continue;
+        }
+        let trimmed = scanned.code.trim();
+        if let Some(hdr) = parse_header(trimmed) {
             if let Some((start, end)) = env_section_range {
                 if end == lines.len() && start < idx {
                     env_section_range = Some((start, idx));
@@ -360,19 +394,31 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
                     env_subtable_range = Some((start, idx));
                 }
             }
-            cur_section = hdr.to_string();
-            if hdr == "env" {
-                env_section_range = Some((idx, lines.len()));
-            } else if hdr == "env.BIGBITS_TUNING" {
-                env_subtable_range = Some((idx, lines.len()));
+            match hdr {
+                Header::Table(segs) => {
+                    if segs.len() == 1 && segs[0] == "env" {
+                        env_section_range = Some((idx, lines.len()));
+                    } else if segs.len() == 2 && segs[0] == "env" && segs[1] == "BIGBITS_TUNING" {
+                        env_subtable_range = Some((idx, lines.len()));
+                    }
+                    cur_section = Some(segs);
+                }
+                Header::ArrayTable(_) => {
+                    cur_section = None;
+                }
             }
             continue;
         }
         if let Some((key, val)) = split_kv(trimmed) {
-            let is_match = (cur_section == "env" && key == "BIGBITS_TUNING")
-                || (cur_section.is_empty() && key == "env.BIGBITS_TUNING");
-            if is_match {
-                existing_key = Some((idx, val.to_string()));
+            if let Some(k_segs) = parse_toml_key_path(key) {
+                let is_match = match cur_section.as_deref() {
+                    Some([s]) if s == "env" => k_segs.len() == 1 && k_segs[0] == "BIGBITS_TUNING",
+                    Some([]) => k_segs.len() == 2 && k_segs[0] == "env" && k_segs[1] == "BIGBITS_TUNING",
+                    _ => false,
+                };
+                if is_match {
+                    existing_key = Some((idx, val.to_string()));
+                }
             }
         }
     }
@@ -382,7 +428,7 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
             return UpsertOutcome::AlreadySet(raw_val);
         }
         let mut out_lines: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-        out_lines[idx] = if cur_section_at(&lines, idx).is_empty() {
+        out_lines[idx] = if cur_section_at(&lines, idx).as_deref() == Some(&[][..]) {
             format!("env.{entry_line}")
         } else {
             entry_line
@@ -393,6 +439,20 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
     if let Some((start, end)) = env_subtable_range {
         if !force_update {
             return UpsertOutcome::AlreadySet("[env.BIGBITS_TUNING]".to_string());
+        }
+        if env_section_range.is_some() {
+            // Another `[env]` header already exists; rewrite `[env.BIGBITS_TUNING]` in place to
+            // avoid emitting a duplicate `[env]` table header.
+            let esc = toml_escape(file);
+            let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+            out_lines.extend(lines[..start].iter().map(|s| (*s).to_string()));
+            out_lines.push("[env.BIGBITS_TUNING]".to_string());
+            out_lines.push(format!("value = \"{esc}\""));
+            if !Path::new(file).is_absolute() {
+                out_lines.push("relative = true".to_string());
+            }
+            out_lines.extend(lines[end..].iter().map(|s| (*s).to_string()));
+            return UpsertOutcome::Updated(join_lines(&out_lines));
         }
         let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
         out_lines.extend(lines[..start].iter().map(|s| (*s).to_string()));
@@ -430,11 +490,18 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
     UpsertOutcome::Updated(out)
 }
 
-fn cur_section_at(lines: &[&str], target_idx: usize) -> String {
-    let mut cur = String::new();
+fn cur_section_at(lines: &[&str], target_idx: usize) -> Option<Vec<String>> {
+    let mut cur: Option<Vec<String>> = Some(Vec::new());
+    let mut scanner = TomlScanner::default();
     for line in &lines[..target_idx] {
-        if let Some(hdr) = parse_table_header(strip_toml_comment(line).trim()) {
-            cur = hdr.to_string();
+        if let Some(scanned) = scanner.scan_line(line) {
+            if scanned.at_top {
+                match parse_header(scanned.code.trim()) {
+                    Some(Header::Table(segs)) => cur = Some(segs),
+                    Some(Header::ArrayTable(_)) => cur = None,
+                    None => {}
+                }
+            }
         }
     }
     cur
@@ -446,51 +513,336 @@ fn join_lines(lines: &[String]) -> String {
     out
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut esc = false;
-    for (i, c) in line.char_indices() {
-        if in_double {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
-        } else if c == '"' {
-            in_double = true;
-        } else if c == '\'' {
-            in_single = true;
-        } else if c == '#' {
-            return &line[..i];
-        }
-    }
-    line
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MultilineState {
+    #[default]
+    None,
+    Basic,   // inside """..."""
+    Literal, // inside '''...'''
 }
 
-fn parse_table_header(trimmed: &str) -> Option<&str> {
-    if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
-        return None;
-    }
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        let inner = trimmed[1..trimmed.len() - 1].trim();
-        if !inner.is_empty() {
-            return Some(inner);
+#[derive(Debug, Default)]
+struct TomlScanner {
+    multiline: MultilineState,
+    bracket_depth: usize,
+}
+
+struct ScannedLine<'a> {
+    code: &'a str,
+    comment: &'a str,
+    at_top: bool,
+}
+
+impl TomlScanner {
+    /// Scans one TOML line while tracking multiline strings (`"""..."""`, `'''...'''`) and
+    /// bracket nesting across lines. Returns `None` if the line started inside a multiline string
+    /// (so it cannot begin a header or key/value pair).
+    fn scan_line<'a>(&mut self, line: &'a str) -> Option<ScannedLine<'a>> {
+        let started_in_multiline = self.multiline != MultilineState::None;
+        let started_depth = self.bracket_depth;
+        let b = line.as_bytes();
+        let mut i = 0;
+        let mut code_end = b.len();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut esc = false;
+
+        while i < b.len() {
+            match self.multiline {
+                MultilineState::Basic => {
+                    if esc {
+                        esc = false;
+                        i += 1;
+                    } else if b[i] == b'\\' {
+                        esc = true;
+                        i += 1;
+                    } else if b[i] == b'"' {
+                        let mut q = 0;
+                        while i + q < b.len() && b[i + q] == b'"' {
+                            q += 1;
+                        }
+                        if q >= 3 {
+                            self.multiline = MultilineState::None;
+                            i += q.min(5);
+                        } else {
+                            i += q;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                MultilineState::Literal => {
+                    if b[i] == b'\'' {
+                        let mut q = 0;
+                        while i + q < b.len() && b[i + q] == b'\'' {
+                            q += 1;
+                        }
+                        if q >= 3 {
+                            self.multiline = MultilineState::None;
+                            i += q.min(5);
+                        } else {
+                            i += q;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                MultilineState::None => {
+                    if in_double {
+                        if esc {
+                            esc = false;
+                        } else if b[i] == b'\\' {
+                            esc = true;
+                        } else if b[i] == b'"' {
+                            in_double = false;
+                        }
+                        i += 1;
+                    } else if in_single {
+                        if b[i] == b'\'' {
+                            in_single = false;
+                        }
+                        i += 1;
+                    } else if b[i] == b'#' {
+                        code_end = i;
+                        break;
+                    } else if b[i..].starts_with(b"\"\"\"") {
+                        self.multiline = MultilineState::Basic;
+                        i += 3;
+                    } else if b[i..].starts_with(b"'''") {
+                        self.multiline = MultilineState::Literal;
+                        i += 3;
+                    } else if b[i] == b'"' {
+                        in_double = true;
+                        i += 1;
+                    } else if b[i] == b'\'' {
+                        in_single = true;
+                        i += 1;
+                    } else if matches!(b[i], b'[' | b'{') {
+                        self.bracket_depth += 1;
+                        i += 1;
+                    } else if matches!(b[i], b']' | b'}') {
+                        self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        if started_in_multiline {
+            None
+        } else {
+            Some(ScannedLine {
+                code: &line[..code_end],
+                comment: &line[code_end..],
+                at_top: started_depth == 0,
+            })
         }
     }
-    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Header {
+    Table(Vec<String>),
+    ArrayTable(Vec<String>),
+}
+
+fn unescape_basic_string(inner: &str, multiline: bool) -> Option<String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if !multiline && (c == '"' || c == '\n' || c == '\r') {
+            return None;
+        }
+        if c == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Parses a TOML bare, quoted, or dotted key path (such as `profile."release"`,
+/// `patch.'https://example.com/a.git'.foo`, or `"foo:0.1.0".path`) into its unescaped segments.
+fn parse_toml_key_path(s: &str) -> Option<Vec<String>> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t') {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if i >= b.len() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    loop {
+        skip_ws(&mut i);
+        if i >= b.len() {
+            return None;
+        }
+        let seg = if b[i] == b'"' {
+            i += 1;
+            let start = i;
+            let mut esc = false;
+            let mut closed = false;
+            while i < b.len() {
+                if esc {
+                    esc = false;
+                    i += 1;
+                } else if b[i] == b'\\' {
+                    esc = true;
+                    i += 1;
+                } else if b[i] == b'"' {
+                    closed = true;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            let inner = &s[start..i];
+            i += 1;
+            unescape_basic_string(inner, false)?
+        } else if b[i] == b'\'' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i] != b'\'' {
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            let inner = s[start..i].to_string();
+            i += 1;
+            inner
+        } else {
+            let start = i;
+            while i < b.len()
+                && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-')
+            {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            s[start..i].to_string()
+        };
+        segs.push(seg);
+        skip_ws(&mut i);
+        if i == b.len() {
+            return Some(segs);
+        }
+        if b[i] != b'.' {
+            return None;
+        }
+        i += 1;
+    }
+}
+
+fn parse_header(trimmed: &str) -> Option<Header> {
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
+        let inner = trimmed[2..trimmed.len() - 2].trim();
+        parse_toml_key_path(inner).map(Header::ArrayTable)
+    } else if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        parse_toml_key_path(inner).map(Header::Table)
+    } else {
+        None
+    }
+}
+
+fn parse_toml_sections(toml_text: &str) -> Vec<(Vec<String>, Vec<&str>)> {
+    let mut sections: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
+    let mut cur_name: Option<Vec<String>> = Some(Vec::new()); // empty vec = root table before first header
+    let mut cur_lines: Vec<&str> = Vec::new();
+    let mut scanner = TomlScanner::default();
+
+    for line in toml_text.lines() {
+        let hdr = scanner
+            .scan_line(line)
+            .filter(|s| s.at_top)
+            .and_then(|s| parse_header(s.code.trim()));
+        match hdr {
+            Some(Header::Table(segs)) => {
+                if let Some(prev) = cur_name.take() {
+                    if !prev.is_empty() || !cur_lines.is_empty() {
+                        sections.push((prev, std::mem::take(&mut cur_lines)));
+                    }
+                }
+                cur_name = Some(segs);
+                cur_lines.push(line);
+            }
+            Some(Header::ArrayTable(_)) => {
+                // `[[array-of-tables]]` terminates any preceding `[table]` section and is never
+                // copied as a `[profile.*]` / `[patch.*]` / `[replace]` section.
+                if let Some(prev) = cur_name.take() {
+                    if !prev.is_empty() || !cur_lines.is_empty() {
+                        sections.push((prev, std::mem::take(&mut cur_lines)));
+                    }
+                }
+                cur_lines.clear();
+            }
+            None => {
+                if cur_name.is_some() {
+                    cur_lines.push(line);
+                }
+            }
+        }
+    }
+    if let Some(prev) = cur_name {
+        if !prev.is_empty() || !cur_lines.is_empty() {
+            sections.push((prev, cur_lines));
+        }
+    }
+    sections
 }
 
 fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
-    let (k, v) = trimmed.split_once('=')?;
-    let k = k.trim();
-    let v = v.trim();
+    let b = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut esc = false;
+    let mut eq_pos = None;
+    for (i, &c) in b.iter().enumerate() {
+        if in_double {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if c == b'\'' {
+                in_single = false;
+            }
+        } else if c == b'"' {
+            in_double = true;
+        } else if c == b'\'' {
+            in_single = true;
+        } else if c == b'=' {
+            eq_pos = Some(i);
+            break;
+        }
+    }
+    let pos = eq_pos?;
+    let k = trimmed[..pos].trim();
+    let v = trimmed[pos + 1..].trim();
     if k.is_empty() || k.starts_with('[') {
         return None;
     }
@@ -499,27 +851,32 @@ fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
 
 fn parse_toml_string(val: &str) -> Option<String> {
     let v = val.trim();
-    if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
-        let mut out = String::new();
-        let mut chars = v[1..v.len() - 1].chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next()? {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return Some(out);
+    if let Some(inner) = v
+        .strip_prefix("\"\"\"")
+        .and_then(|s| s.strip_suffix("\"\"\""))
+    {
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        return unescape_basic_string(inner, true);
     }
-    if v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2 {
-        return Some(v[1..v.len() - 1].to_string());
+    if let Some(inner) = v.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")) {
+        let inner = inner
+            .strip_prefix("\r\n")
+            .or_else(|| inner.strip_prefix('\n'))
+            .unwrap_or(inner);
+        return Some(inner.to_string());
+    }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        return unescape_basic_string(&v[1..v.len() - 1], false);
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        let inner = &v[1..v.len() - 1];
+        if inner.contains('\'') {
+            return None;
+        }
+        return Some(inner.to_string());
     }
     None
 }
@@ -534,43 +891,67 @@ struct CargoConfigInfo {
 
 fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInfo {
     let mut info = CargoConfigInfo::default();
-    let mut cur_section = String::new();
+    let mut scanner = TomlScanner::default();
+    let mut cur_section: Option<Vec<String>> = Some(Vec::new());
     let mut subtable_val: Option<String> = None;
     let mut subtable_rel = false;
+    let is_env_sub = |sec: &Option<Vec<String>>| {
+        matches!(sec.as_deref(), Some([a, b]) if a == "env" && b == "BIGBITS_TUNING")
+    };
 
     for line in text.lines() {
-        let trimmed = strip_toml_comment(line).trim();
+        let Some(scanned) = scanner.scan_line(line) else {
+            continue;
+        };
+        if !scanned.at_top {
+            continue;
+        }
+        let trimmed = scanned.code.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(hdr) = parse_table_header(trimmed) {
-            if cur_section == "env.BIGBITS_TUNING" {
+        if let Some(hdr) = parse_header(trimmed) {
+            if is_env_sub(&cur_section) {
                 if let Some(v) = subtable_val.take() {
                     info.bigbits_tuning = Some(resolve_config_path(&v, subtable_rel, config_base_dir));
                 }
                 subtable_rel = false;
             }
-            cur_section = hdr.to_string();
+            cur_section = match hdr {
+                Header::Table(segs) => Some(segs),
+                Header::ArrayTable(_) => None,
+            };
             continue;
         }
         let Some((key, val)) = split_kv(trimmed) else { continue };
-        if (cur_section == "build" && key == "target") || (cur_section.is_empty() && key == "build.target") {
+        let Some(k_segs) = parse_toml_key_path(key) else { continue };
+        let is_build_target = match cur_section.as_deref() {
+            Some([s]) if s == "build" => k_segs.len() == 1 && k_segs[0] == "target",
+            Some([]) => k_segs.len() == 2 && k_segs[0] == "build" && k_segs[1] == "target",
+            _ => false,
+        };
+        let is_env_tuning = match cur_section.as_deref() {
+            Some([s]) if s == "env" => k_segs.len() == 1 && k_segs[0] == "BIGBITS_TUNING",
+            Some([]) => k_segs.len() == 2 && k_segs[0] == "env" && k_segs[1] == "BIGBITS_TUNING",
+            _ => false,
+        };
+        if is_build_target {
             if let Some(s) = parse_toml_string(val) {
                 info.build_target = Some(s);
             }
-        } else if (cur_section == "env" && key == "BIGBITS_TUNING")
-            || (cur_section.is_empty() && key == "env.BIGBITS_TUNING")
-        {
+        } else if is_env_tuning {
             if let Some(s) = parse_toml_string(val) {
                 info.bigbits_tuning = Some(PathBuf::from(s));
             } else if val.starts_with('{') && val.ends_with('}') {
                 let (mut v, mut rel) = (None, false);
                 for part in split_inline_table(&val[1..val.len() - 1]) {
                     if let Some((ik, iv)) = split_kv(part.trim()) {
-                        if ik == "value" {
-                            v = parse_toml_string(iv);
-                        } else if ik == "relative" {
-                            rel = iv.trim() == "true";
+                        if let Some(ik_segs) = parse_toml_key_path(ik) {
+                            if ik_segs.len() == 1 && ik_segs[0] == "value" {
+                                v = parse_toml_string(iv);
+                            } else if ik_segs.len() == 1 && ik_segs[0] == "relative" {
+                                rel = iv.trim() == "true";
+                            }
                         }
                     }
                 }
@@ -578,15 +959,15 @@ fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInf
                     info.bigbits_tuning = Some(resolve_config_path(&s, rel, config_base_dir));
                 }
             }
-        } else if cur_section == "env.BIGBITS_TUNING" {
-            if key == "value" {
+        } else if is_env_sub(&cur_section) {
+            if k_segs.len() == 1 && k_segs[0] == "value" {
                 subtable_val = parse_toml_string(val);
-            } else if key == "relative" {
+            } else if k_segs.len() == 1 && k_segs[0] == "relative" {
                 subtable_rel = val.trim() == "true";
             }
         }
     }
-    if cur_section == "env.BIGBITS_TUNING" {
+    if is_env_sub(&cur_section) {
         if let Some(v) = subtable_val {
             info.bigbits_tuning = Some(resolve_config_path(&v, subtable_rel, config_base_dir));
         }
@@ -600,6 +981,7 @@ fn split_inline_table(inner: &str) -> Vec<&str> {
     let mut in_single = false;
     let mut in_double = false;
     let mut esc = false;
+    let mut depth: usize = 0;
     for (i, c) in inner.char_indices() {
         if in_double {
             if esc {
@@ -617,7 +999,11 @@ fn split_inline_table(inner: &str) -> Vec<&str> {
             in_double = true;
         } else if c == '\'' {
             in_single = true;
-        } else if c == ',' {
+        } else if matches!(c, '[' | '{') {
+            depth += 1;
+        } else if matches!(c, ']' | '}') {
+            depth = depth.saturating_sub(1);
+        } else if c == ',' && depth == 0 {
             parts.push(&inner[start..i]);
             start = i + 1;
         }
@@ -656,47 +1042,74 @@ fn discover_cargo_config(start_dir: &Path) -> CargoConfigInfo {
     merged
 }
 
-// --- Release profile extraction from project Cargo.toml ---
+// --- Release profile and `[patch]`/`[replace]` extraction from project Cargo.toml ---
 
-/// Extracts `[profile.release]`, any `[profile.release.*]` subsections, and any custom base
-/// profile named via `inherits = "..."` from a workspace's `Cargo.toml`.
-fn extract_release_profiles(cargo_toml: &str) -> String {
-    // Parse top-level `[section]` blocks verbatim.
-    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_lines: Vec<&str> = Vec::new();
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExtractedProfiles {
+    root: String,
+    sections: String,
+}
 
-    for line in cargo_toml.lines() {
-        let trimmed = strip_toml_comment(line).trim();
-        if let Some(hdr) = parse_table_header(trimmed) {
-            if let Some(name) = cur_name.take() {
-                sections.push((name, std::mem::take(&mut cur_lines)));
-            }
-            cur_name = Some(hdr.to_string());
-            cur_lines.push(line);
-        } else if cur_name.is_some() {
-            cur_lines.push(line);
-        }
-    }
-    if let Some(name) = cur_name {
-        sections.push((name, cur_lines));
-    }
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExtractedPatches {
+    root: String,
+    sections: String,
+    sources: Vec<String>,
+}
+
+/// Extracts `[profile.release]`, any `[profile.release.*]` subsections, top-level dotted
+/// `profile.release.*` keys, and any custom base profile named via `inherits = "..."`.
+fn extract_release_profiles_parts(cargo_toml: &str) -> ExtractedProfiles {
+    let sections = parse_toml_sections(cargo_toml);
 
     let mut wanted: Vec<String> = vec!["release".to_string()];
     let mut idx = 0;
     while idx < wanted.len() {
         let prof = wanted[idx].clone();
-        let target_hdr = format!("profile.{prof}");
         for (hdr, lines) in &sections {
-            if hdr == &target_hdr {
+            if hdr.is_empty() {
+                let mut scanner = TomlScanner::default();
+                for line in lines {
+                    if let Some(scanned) = scanner.scan_line(line) {
+                        if scanned.at_top {
+                            if let Some((k, v)) = split_kv(scanned.code.trim()) {
+                                if let Some(k_segs) = parse_toml_key_path(k) {
+                                    if k_segs.len() == 3
+                                        && k_segs[0] == "profile"
+                                        && k_segs[1] == prof
+                                        && k_segs[2] == "inherits"
+                                    {
+                                        if let Some(parent) = parse_toml_string(v) {
+                                            if !matches!(
+                                                parent.as_str(),
+                                                "dev" | "release" | "test" | "bench"
+                                            ) && !wanted.contains(&parent)
+                                            {
+                                                wanted.push(parent);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if hdr.len() == 2 && hdr[0] == "profile" && hdr[1] == prof {
+                let mut scanner = TomlScanner::default();
                 for line in lines.iter().skip(1) {
-                    if let Some((k, v)) = split_kv(strip_toml_comment(line).trim()) {
-                        if k == "inherits" {
-                            if let Some(parent) = parse_toml_string(v) {
-                                if !matches!(parent.as_str(), "dev" | "release" | "test" | "bench")
-                                    && !wanted.contains(&parent)
-                                {
-                                    wanted.push(parent);
+                    if let Some(scanned) = scanner.scan_line(line) {
+                        if scanned.at_top {
+                            if let Some((k, v)) = split_kv(scanned.code.trim()) {
+                                if parse_toml_key_path(k).as_deref() == Some(&["inherits".to_string()][..]) {
+                                    if let Some(parent) = parse_toml_string(v) {
+                                        if !matches!(
+                                            parent.as_str(),
+                                            "dev" | "release" | "test" | "bench"
+                                        ) && !wanted.contains(&parent)
+                                        {
+                                            wanted.push(parent);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -707,13 +1120,39 @@ fn extract_release_profiles(cargo_toml: &str) -> String {
         idx += 1;
     }
 
+    let mut root = String::new();
     let mut out = String::new();
     for (hdr, lines) in &sections {
-        let keep = wanted.iter().any(|p| {
-            let exact = format!("profile.{p}");
-            let prefix = format!("profile.{p}.");
-            hdr == &exact || hdr.starts_with(&prefix)
-        });
+        if hdr.is_empty() {
+            let mut scanner = TomlScanner::default();
+            let mut keeping = false;
+            for line in lines {
+                match scanner.scan_line(line) {
+                    Some(scanned) if scanned.at_top => {
+                        let matched = split_kv(scanned.code.trim())
+                            .and_then(|(k, _)| parse_toml_key_path(k))
+                            .is_some_and(|k_segs| {
+                                k_segs.len() >= 2
+                                    && k_segs[0] == "profile"
+                                    && wanted.contains(&k_segs[1])
+                            });
+                        keeping = matched;
+                        if keeping {
+                            root.push_str(line);
+                            root.push('\n');
+                        }
+                    }
+                    _ => {
+                        if keeping {
+                            root.push_str(line);
+                            root.push('\n');
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let keep = hdr.len() >= 2 && hdr[0] == "profile" && wanted.contains(&hdr[1]);
         if keep {
             if !out.is_empty() {
                 out.push('\n');
@@ -724,7 +1163,206 @@ fn extract_release_profiles(cargo_toml: &str) -> String {
             }
         }
     }
-    out.trim_end().to_string()
+    ExtractedProfiles {
+        root: root.trim_end().to_string(),
+        sections: out.trim_end().to_string(),
+    }
+}
+
+#[cfg(test)]
+fn extract_release_profiles(cargo_toml: &str) -> String {
+    let p = extract_release_profiles_parts(cargo_toml);
+    match (p.root.is_empty(), p.sections.is_empty()) {
+        (true, _) => p.sections,
+        (_, true) => p.root,
+        (false, false) => format!("{}\n\n{}", p.root, p.sections),
+    }
+}
+
+fn normalize_patch_source(src: &str) -> String {
+    let trimmed = src.trim().trim_end_matches('/');
+    let stripped = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    stripped.trim_end_matches('/').to_string()
+}
+
+fn is_path_key(key: &str) -> bool {
+    parse_toml_key_path(key)
+        .and_then(|segs| segs.last().cloned())
+        .is_some_and(|last| last == "path")
+}
+
+fn rebase_patch_line(line: &str, scanned: &ScannedLine<'_>, workspace_root: &Path) -> String {
+    if !scanned.at_top {
+        return line.to_string();
+    }
+    let trimmed = scanned.code.trim();
+    let Some((key, val)) = split_kv(trimmed) else {
+        return line.to_string();
+    };
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let trailing_comment = if scanned.comment.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", scanned.comment)
+    };
+
+    if is_path_key(key) {
+        if let Some(p) = parse_toml_string(val) {
+            if !Path::new(&p).is_absolute() {
+                let abs = workspace_root.join(&p);
+                return format!(
+                    "{indent}{key} = \"{}\"{trailing_comment}",
+                    toml_escape(&abs.display().to_string())
+                );
+            }
+        }
+        return line.to_string();
+    }
+
+    if val.starts_with('{') && val.ends_with('}') {
+        let mut changed = false;
+        let mut new_parts = Vec::new();
+        for part in split_inline_table(&val[1..val.len() - 1]) {
+            let p_trim = part.trim();
+            if let Some((ik, iv)) = split_kv(p_trim) {
+                if is_path_key(ik) {
+                    if let Some(p) = parse_toml_string(iv) {
+                        if !Path::new(&p).is_absolute() {
+                            let abs = workspace_root.join(&p);
+                            new_parts.push(format!(
+                                "{ik} = \"{}\"",
+                                toml_escape(&abs.display().to_string())
+                            ));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !p_trim.is_empty() {
+                new_parts.push(p_trim.to_string());
+            }
+        }
+        if changed {
+            return format!(
+                "{indent}{key} = {{ {} }}{trailing_comment}",
+                new_parts.join(", ")
+            );
+        }
+    }
+    line.to_string()
+}
+
+/// Extracts workspace `[patch]` / `[patch.*]` and `[replace]` sections (as well as any top-level
+/// dotted `patch.*` / `replace.*` entries), rebasing relative `path` entries against
+/// `workspace_root` so they remain valid inside `target/bigbits-tune/Cargo.toml`.
+/// Also returns the normalized `[patch.<source>]` source names already present so `local_patches`
+/// won't emit duplicate table headers.
+fn extract_patch_and_replace_parts(cargo_toml: &str, workspace_root: &Path) -> ExtractedPatches {
+    let sections = parse_toml_sections(cargo_toml);
+    let mut root = String::new();
+    let mut out = String::new();
+    let mut patch_sources = Vec::new();
+    let mut push_source = |src: &str| {
+        let norm = normalize_patch_source(src);
+        if !patch_sources.contains(&norm) {
+            patch_sources.push(norm);
+        }
+    };
+
+    for (hdr, lines) in &sections {
+        if hdr.is_empty() {
+            let mut scanner = TomlScanner::default();
+            let mut keeping = false;
+            for line in lines {
+                match scanner.scan_line(line) {
+                    Some(ref scanned) if scanned.at_top => {
+                        let k_segs = split_kv(scanned.code.trim())
+                            .and_then(|(k, _)| parse_toml_key_path(k));
+                        let matched = k_segs
+                            .as_ref()
+                            .and_then(|s| s.first())
+                            .is_some_and(|s| s == "patch" || s == "replace");
+                        keeping = matched;
+                        if keeping {
+                            if let Some(segs) = &k_segs {
+                                if segs[0] == "patch" {
+                                    if let Some(src) = segs.get(1) {
+                                        push_source(src);
+                                    }
+                                }
+                            }
+                            root.push_str(&rebase_patch_line(line, scanned, workspace_root));
+                            root.push('\n');
+                        }
+                    }
+                    _ => {
+                        if keeping {
+                            root.push_str(line);
+                            root.push('\n');
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let keep = hdr
+            .first()
+            .is_some_and(|s| s == "patch" || s == "replace");
+        if !keep {
+            continue;
+        }
+        if hdr[0] == "patch" {
+            if let Some(src) = hdr.get(1) {
+                push_source(src);
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut scanner = TomlScanner::default();
+        for (i, l) in lines.iter().enumerate() {
+            let scanned = scanner.scan_line(l);
+            if i == 0 {
+                out.push_str(l);
+            } else if let Some(ref s) = scanned {
+                if hdr.len() == 1 && hdr[0] == "patch" && s.at_top {
+                    if let Some(k_segs) =
+                        split_kv(s.code.trim()).and_then(|(k, _)| parse_toml_key_path(k))
+                    {
+                        if let Some(src) = k_segs.first() {
+                            push_source(src);
+                        }
+                    }
+                }
+                out.push_str(&rebase_patch_line(l, s, workspace_root));
+            } else {
+                out.push_str(l);
+            }
+            out.push('\n');
+        }
+    }
+    ExtractedPatches {
+        root: root.trim_end().to_string(),
+        sections: out.trim_end().to_string(),
+        sources: patch_sources,
+    }
+}
+
+#[cfg(test)]
+fn extract_patch_and_replace_sections(
+    cargo_toml: &str,
+    workspace_root: &Path,
+) -> (String, Vec<String>) {
+    let p = extract_patch_and_replace_parts(cargo_toml, workspace_root);
+    let combined = match (p.root.is_empty(), p.sections.is_empty()) {
+        (true, _) => p.sections,
+        (_, true) => p.root,
+        (false, false) => format!("{}\n\n{}", p.root, p.sections),
+    };
+    (combined, p.sources)
 }
 
 // --- Harness discovery, feature forwarding, and execution ---
@@ -865,7 +1503,64 @@ fn is_timing_command(cmd: &str) -> bool {
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name || a.starts_with(&format!("{name}=")))
+    let prefix = format!("{name}=");
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == name || a.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_out_arg(args: &[String]) -> Option<PathBuf> {
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--out" {
+            if let Some(v) = args.get(i + 1) {
+                if !v.is_empty() && !v.starts_with("--") && v != "-h" {
+                    found = Some(PathBuf::from(v));
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            if !v.is_empty() {
+                found = Some(PathBuf::from(v));
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn locked_failure_hint(opts: &DriverOpts) -> Option<String> {
+    let flag = match (opts.frozen, opts.locked) {
+        (true, true) => "`--frozen` and `--locked`",
+        (true, false) => "`--frozen`",
+        (false, true) => "`--locked`",
+        (false, false) => return None,
+    };
+    let alt = if opts.frozen {
+        "`--offline` (without `--frozen`)"
+    } else {
+        "re-running without `--locked`"
+    };
+    Some(format!(
+        "note: the tuning harness failed with {flag}. Building the temporary `bigbits-tune` \
+         harness crate enables `big_bits/tune` (which adds optional dependencies such as \
+         `nalgebra`) and introduces a temporary harness root package, so the project's \
+         `Cargo.lock` usually cannot satisfy {flag} verbatim.\n\
+         note: try {alt} so Cargo can resolve the harness lockfile under `target/bigbits-tune/` \
+         without modifying your project's `Cargo.lock`."
+    ))
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -908,7 +1603,8 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
 
     let features = resolve_harness_features(&info.project_features, opts);
     let ws_cargo_toml = fs::read_to_string(info.workspace_root.join("Cargo.toml")).unwrap_or_default();
-    let release_profiles = extract_release_profiles(&ws_cargo_toml);
+    let release_profiles = extract_release_profiles_parts(&ws_cargo_toml);
+    let patches = extract_patch_and_replace_parts(&ws_cargo_toml, &info.workspace_root);
 
     let harness_dir = info.target_directory.join("bigbits-tune");
     let harness_manifest = harness_dir.join("Cargo.toml");
@@ -922,8 +1618,22 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
         .join(", ");
     let mut manifest = format!(
         "# Generated by `cargo bigbits` for big_bits v{}.\n\
-         # Safe to delete (`cargo clean` removes it).\n\
-         [package]\n\
+         # Safe to delete (`cargo clean` removes it).\n",
+        info.big_bits_version,
+    );
+    if !patches.root.is_empty() {
+        manifest.push_str(&patches.root);
+        manifest.push('\n');
+    }
+    if !release_profiles.root.is_empty() {
+        manifest.push_str(&release_profiles.root);
+        manifest.push('\n');
+    }
+    if !patches.root.is_empty() || !release_profiles.root.is_empty() {
+        manifest.push('\n');
+    }
+    manifest.push_str(&format!(
+        "[package]\n\
          name = \"bigbits-tune\"\n\
          version = \"0.0.0\"\n\
          edition = \"2021\"\n\
@@ -931,19 +1641,27 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
          [workspace]\n\n\
          [dependencies]\n\
          big_bits = {{ path = \"{}\", default-features = false, features = [{feats_toml}] }}\n",
-        info.big_bits_version,
         toml_escape(&info.big_bits_dir.display().to_string()),
-    );
+    ));
+    if !patches.sections.is_empty() {
+        manifest.push('\n');
+        manifest.push_str(&patches.sections);
+        manifest.push('\n');
+    }
     for (git_url, dep_name, local_dir) in &info.local_patches {
+        let norm_url = normalize_patch_source(git_url);
+        if patches.sources.contains(&norm_url) {
+            continue;
+        }
         manifest.push_str(&format!(
             "\n[patch.\"{}\"]\n{dep_name} = {{ path = \"{}\" }}\n",
             toml_escape(git_url),
             toml_escape(&local_dir.display().to_string()),
         ));
     }
-    if !release_profiles.is_empty() {
+    if !release_profiles.sections.is_empty() {
         manifest.push('\n');
-        manifest.push_str(&release_profiles);
+        manifest.push_str(&release_profiles.sections);
         manifest.push('\n');
     }
 
@@ -975,11 +1693,17 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
     let mut forwarded = pass.to_vec();
     let default_out = info.workspace_root.join(DEFAULT_TUNING_FILE);
     let mut auto_out: Option<PathBuf> = None;
-    let watched_out = if cmd_name == "tune" && !has_flag(&forwarded, "--write-preset") {
-        if let Some(pos) = forwarded.iter().position(|a| a == "--out") {
-            forwarded.get(pos + 1).map(PathBuf::from)
-        } else if let Some(a) = forwarded.iter().find(|a| a.starts_with("--out=")) {
-            Some(PathBuf::from(&a["--out=".len()..]))
+    let is_help = has_flag(&forwarded, "--help") || has_flag(&forwarded, "-h");
+    let watched_out = if cmd_name == "tune" && !is_help && !has_flag(&forwarded, "--write-preset") {
+        if let Some(explicit) = extract_out_arg(&forwarded) {
+            Some(if explicit.is_absolute() {
+                explicit
+            } else {
+                info.workspace_root.join(explicit)
+            })
+        } else if has_flag(&forwarded, "--out") {
+            // Malformed `--out` (missing/empty value): let the tuner report the error cleanly.
+            None
         } else if let Some(ref p) = configured_tuning {
             Some(p.clone())
         } else {
@@ -1071,6 +1795,11 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
         }
         Ok(ExitCode::SUCCESS)
     } else {
+        if status.code() != Some(2) {
+            if let Some(hint) = locked_failure_hint(opts) {
+                eprintln!("{hint}");
+            }
+        }
         Ok(ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
     }
 }
@@ -1437,5 +2166,281 @@ big_bits = \"0.1\"
         assert_eq!(opts.gpu_override, Some(true));
         assert_eq!(opts.fft_verify_override, Some(Some(120)));
         assert_eq!(pass, vec!["tune", "fft", "--level", "quick"]);
+
+        // Empty `=` values are rejected cleanly.
+        assert!(parse_args(&["--target=".into()]).is_err());
+        assert!(parse_args(&["--manifest-path=".into()]).is_err());
+        assert!(parse_args(&["--fft-verify=".into()]).is_err());
+    }
+
+    #[test]
+    fn test_extract_release_profiles_stops_at_array_of_tables() {
+        let toml = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+
+[profile.release]
+lto = \"thin\"
+opt-level = 3
+
+[[bench]]
+name = \"my_bench\"
+harness = false
+
+[[bin]]
+name = \"my_bin\"
+path = \"src/main.rs\"
+
+[profile.release.package.big_bits]
+codegen-units = 1
+
+[[test]]
+name = \"integration\"
+";
+        let got = extract_release_profiles(toml);
+        assert!(got.contains("[profile.release]"), "{got}");
+        assert!(got.contains("lto = \"thin\""), "{got}");
+        assert!(got.contains("[profile.release.package.big_bits]"), "{got}");
+        assert!(got.contains("codegen-units = 1"), "{got}");
+        assert!(!got.contains("[[bench]]"), "[[bench]] leaked: {got}");
+        assert!(!got.contains("my_bench"), "bench body leaked: {got}");
+        assert!(!got.contains("[[bin]]"), "[[bin]] leaked: {got}");
+        assert!(!got.contains("my_bin"), "bin body leaked: {got}");
+        assert!(!got.contains("[[test]]"), "[[test]] leaked: {got}");
+        assert!(!got.contains("integration"), "test body leaked: {got}");
+    }
+
+    #[test]
+    fn test_extract_release_profiles_ignores_multiline_strings() {
+        let toml = "\
+[package]
+name = \"app\"
+description = \"\"\"
+Fake header inside multiline basic string:
+[profile.release]
+opt-level = 0
+inherits = \"fake-parent\"
+escaped \\\"\"\" still inside
+\"\"\"
+notes = '''
+[profile.release]
+lto = false
+[[bench]]
+'''
+
+[profile.real-base]
+opt-level = 3
+
+[profile.release]
+inherits = \"real-base\"
+lto = \"fat\"
+";
+        let got = extract_release_profiles(toml);
+        assert!(got.contains("[profile.real-base]"), "{got}");
+        assert!(got.contains("lto = \"fat\""), "{got}");
+        assert!(!got.contains("opt-level = 0"), "multiline basic leaked: {got}");
+        assert!(!got.contains("lto = false"), "multiline literal leaked: {got}");
+        assert!(!got.contains("fake-parent"), "{got}");
+    }
+
+    #[test]
+    fn test_config_scanner_handles_multiline_and_array_tables() {
+        let base = Path::new("/work/app");
+        let text = "\
+[build]
+description = \"\"\"
+[env]
+BIGBITS_TUNING = \"fake.toml\"
+\"\"\"
+target = \"x86_64-unknown-linux-gnu\"
+
+[env]
+FOO = \"1\"
+
+[[custom_array]]
+BIGBITS_TUNING = \"ignored.toml\"
+";
+        let cfg = parse_cargo_config_toml(text, base);
+        assert_eq!(cfg.build_target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(cfg.bigbits_tuning, None);
+
+        let UpsertOutcome::Updated(updated) = upsert_env_config(text, "bigbits-tuning.toml", false) else {
+            panic!("expected Updated");
+        };
+        let env_pos = updated.find("\n[env]\n").unwrap();
+        let bb_pos = updated.find("BIGBITS_TUNING = { value = \"bigbits-tuning.toml\"").unwrap();
+        let arr_pos = updated.find("[[custom_array]]").unwrap();
+        assert!(env_pos < bb_pos && bb_pos < arr_pos, "{updated}");
+    }
+
+    #[test]
+    fn test_extract_patch_and_replace_sections_rebases_relative_paths() {
+        let ws = Path::new("/work/proj");
+        let toml = "\
+[package]
+name = \"app\"
+description = \"\"\"
+[patch.crates-io]
+fake = { path = \"../fake\" }
+\"\"\"
+
+[patch.crates-io]
+rayon = { path = \"../local-rayon\", version = \"1.10\" } # local fork
+abs_dep = { path = \"/opt/abs-dep\" }
+git_dep = { git = \"https://example.com/repo.git\", branch = \"main\" }
+
+[patch.\"https://github.com/AidanRS5772/bigbits-fft\"]
+bigbits-fft = { path = 'vendor/bigbits-fft' }
+
+[patch.crates-io.sub_crate]
+path = \"sub/crate\"
+
+[replace]
+\"foo:0.1.0\" = { path = \"../foo-patched\" }
+
+[[bench]]
+name = \"bench_after_replace\"
+";
+        let (got, sources) = extract_patch_and_replace_sections(toml, ws);
+        assert!(!got.contains("fake"), "multiline string leaked: {got}");
+        assert!(!got.contains("bench_after_replace"), "[[bench]] leaked: {got}");
+        assert!(
+            got.contains("rayon = { path = \"/work/proj/../local-rayon\", version = \"1.10\" } # local fork"),
+            "{got}"
+        );
+        assert!(got.contains("abs_dep = { path = \"/opt/abs-dep\" }"), "{got}");
+        assert!(got.contains("git_dep = { git = \"https://example.com/repo.git\", branch = \"main\" }"), "{got}");
+        assert!(
+            got.contains("bigbits-fft = { path = \"/work/proj/vendor/bigbits-fft\" }"),
+            "{got}"
+        );
+        assert!(got.contains("path = \"/work/proj/sub/crate\""), "{got}");
+        assert!(
+            got.contains("\"foo:0.1.0\" = { path = \"/work/proj/../foo-patched\" }"),
+            "{got}"
+        );
+        assert!(sources.contains(&"crates-io".to_string()), "{sources:?}");
+        assert!(
+            sources.contains(&"https://github.com/AidanRS5772/bigbits-fft".to_string()),
+            "{sources:?}"
+        );
+    }
+
+    #[test]
+    fn test_extract_out_arg_and_locked_hint() {
+        let a1: Vec<String> = ["tune", "--out=a.toml"].into_iter().map(String::from).collect();
+        assert_eq!(extract_out_arg(&a1), Some(PathBuf::from("a.toml")));
+        let a2: Vec<String> = ["tune", "--out", "a.toml", "--out=b.toml"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(extract_out_arg(&a2), Some(PathBuf::from("b.toml")));
+        let a3: Vec<String> = ["tune", "--", "--out=ignored.toml"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(extract_out_arg(&a3), None);
+        let a4: Vec<String> = ["tune", "--out="].into_iter().map(String::from).collect();
+        assert_eq!(extract_out_arg(&a4), None);
+
+        assert!(locked_failure_hint(&DriverOpts::default()).is_none());
+        let h_locked = locked_failure_hint(&DriverOpts { locked: true, ..Default::default() }).unwrap();
+        assert!(h_locked.contains("--locked") && h_locked.contains("nalgebra") && h_locked.contains("big_bits/tune"), "{h_locked}");
+        let h_frozen = locked_failure_hint(&DriverOpts { frozen: true, ..Default::default() }).unwrap();
+        assert!(h_frozen.contains("--frozen") && h_frozen.contains("--offline") && h_frozen.contains("Cargo.lock"), "{h_frozen}");
+    }
+
+    #[test]
+    fn test_toml_adversarial_quoted_headers_dotted_keys_and_git_url_dedup() {
+        // parse_toml_string handles single-line multiline strings cleanly and rejects bare triple quotes.
+        assert_eq!(parse_toml_string("\"\"\"../foo\"\"\"").as_deref(), Some("../foo"));
+        assert_eq!(parse_toml_string("'''../bar'''").as_deref(), Some("../bar"));
+        assert_eq!(parse_toml_string("\"\"\""), None);
+        assert_eq!(parse_toml_string("'''"), None);
+
+        // Quoted/spaced headers, top-level dotted profile/patch keys, dotted `path` keys, `=` in quoted key,
+        // and `.git`/trailing-slash normalization for local_patches deduplication.
+        let ws = Path::new("/work/ws");
+        let toml = "\
+profile.release.lto = \"fat\"
+profile.release.inherits = \"my-base\"
+patch.crates-io.root_dep.path = \"../root-dep\"
+
+[package]
+name = \"app\"
+
+[profile . \"my-base\"]
+opt-level = 3
+
+[profile.'release'.package.\"big_bits\"]
+codegen-units = 1
+
+[[bin]]
+name = \"app\"
+
+[patch . 'https://github.com/AidanRS5772/bigbits-fft.git/']
+bigbits-fft.path = \"vendor/fft\"
+\"foo=bar\" = { \"path\" = \"\"\"vendor/eq\"\"\" }
+
+[patch]
+\"https://github.com/AidanRS5772/bigbits-ntt.git\".bigbits-ntt.path = 'vendor/ntt'
+
+[replace]
+\"baz:0.1.0\".path = \"../baz\"
+";
+        let profs = extract_release_profiles_parts(toml);
+        assert!(profs.root.contains("profile.release.lto = \"fat\""), "{profs:?}");
+        assert!(profs.root.contains("profile.release.inherits = \"my-base\""), "{profs:?}");
+        assert!(profs.sections.contains("[profile . \"my-base\"]"), "{profs:?}");
+        assert!(profs.sections.contains("[profile.'release'.package.\"big_bits\"]"), "{profs:?}");
+        assert!(!profs.sections.contains("[[bin]]"), "{profs:?}");
+
+        let patches = extract_patch_and_replace_parts(toml, ws);
+        assert!(
+            patches.root.contains("patch.crates-io.root_dep.path = \"/work/ws/../root-dep\""),
+            "{patches:?}"
+        );
+        assert!(
+            patches.sections.contains("bigbits-fft.path = \"/work/ws/vendor/fft\""),
+            "{patches:?}"
+        );
+        assert!(
+            patches.sections.contains("\"foo=bar\" = { \"path\" = \"/work/ws/vendor/eq\" }"),
+            "{patches:?}"
+        );
+        assert!(
+            patches.sections.contains("\"https://github.com/AidanRS5772/bigbits-ntt.git\".bigbits-ntt.path = \"/work/ws/vendor/ntt\""),
+            "{patches:?}"
+        );
+        assert!(
+            patches.sections.contains("\"baz:0.1.0\".path = \"/work/ws/../baz\""),
+            "{patches:?}"
+        );
+        assert!(
+            patches.sources.contains(&normalize_patch_source("https://github.com/AidanRS5772/bigbits-fft")),
+            "{:?}",
+            patches.sources
+        );
+        assert!(
+            patches.sources.contains(&normalize_patch_source("https://github.com/AidanRS5772/bigbits-ntt")),
+            "{:?}",
+            patches.sources
+        );
+
+        // Quoted/spaced `[env . "BIGBITS_TUNING"]` and no duplicate `[env]` header when updating
+        // `[env.BIGBITS_TUNING]` alongside an existing `[env]` section.
+        let cfg_text = "[env]\nFOO = \"1\"\n\n[env . \"BIGBITS_TUNING\"]\nvalue = \"old.toml\"\nrelative = true\n";
+        let cfg = parse_cargo_config_toml(cfg_text, ws);
+        assert_eq!(cfg.bigbits_tuning, Some(PathBuf::from("/work/ws/old.toml")));
+        let UpsertOutcome::Updated(updated) = upsert_env_config(cfg_text, "new.toml", true) else {
+            panic!("expected Updated");
+        };
+        assert_eq!(updated.matches("\n[env]\n").count() + usize::from(updated.starts_with("[env]\n")), 1, "{updated}");
+        assert!(updated.contains("value = \"new.toml\""), "{updated}");
+
+        // Empty `--target ""` and `--manifest-path ""` are rejected just like `--target=`.
+        assert!(parse_args(&["--target".into(), "".into()]).is_err());
+        assert!(parse_args(&["--manifest-path".into(), "".into()]).is_err());
     }
 }
