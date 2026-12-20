@@ -5,14 +5,13 @@
 //!
 //! `cargo tune series --net` runs it and reports; `tune` writes its network, the section's last step.
 
-use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
+use crate::tuning::dims;
+use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained};
 use crate::tuning::tuner::design::{scatter, scatter3, UNSEEN};
-use crate::tuning::tuner::measure::{less_harness, on_one_thread, time_fit, Level, Probe};
+use crate::tuning::tuner::measure::{less_harness, on_one_thread, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sections::series::{along, framed, ALGS};
-use crate::tuning::tuner::sweep::keep;
 use crate::tuning::tuner::synth::{x_of, Big, Den, Fact, Geo, Odd, Synth};
-use crate::tuning::Value;
 use crate::utils::series::{
     series_eval_dyn_at, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series, SeriesAlg,
     SeriesNode, Shape,
@@ -23,11 +22,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-const F: usize = Shape::INPUTS.len();
 // The ways: Horner, rect and binary splitting.
 const K: usize = 3;
 // The thread count's place among the inputs.
-const THREADS: usize = F - 1;
+const THREADS: usize = dims::series::PICK_NET_IN - 1;
 // The thorough range, which the candidates span at every level: frames to this many limbs, and
 // a probe's work (limbs times terms) to this much.
 const TOP: (f64, u64) = (4096.0, 1 << 21);
@@ -190,7 +188,7 @@ impl<S: BBPSeries, const PB: u32> BBPSeries for Num<S, PB> {
 
 /// A shape of the family: its set and its place in the set's sequence.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) struct Id {
+pub(crate) struct Id {
     set: usize,
     at: usize,
 }
@@ -440,126 +438,78 @@ pub(super) fn candidates(from: usize, per: usize, reach: (f64, u64)) -> Vec<Cand
     c.list
 }
 
-// A shape's probes: each algorithm of `want` forced, then with `entry` the entry's own work.
-struct Build<'p> {
-    want: [bool; K],
-    entry: bool,
-    probes: &'p mut Vec<Probe<'static>>,
+// Per-shape built series state: constructed once per shape via `walk`, sharing `Rc<C>` across
+// `live`, screening, both `time_fit` passes, and optional `entry` probe.
+trait ShapeState {
+    fn live(&self) -> usize;
+    fn way(&self, k: usize) -> Probe<'static>;
+    fn entry(&self) -> Probe<'static>;
 }
 
-impl Visit for Build<'_> {
-    fn series<C: Series + 'static>(&mut self, _: Id, _: String, ctx: C, w: usize) {
-        let (_, len, _) = framed(&ctx, w).expect("a candidate has a frame");
-        let ctx = Rc::new(ctx);
-        for (i, alg) in ALGS.into_iter().enumerate() {
-            if self.want[i] {
-                let (ctx, mut out) = (ctx.clone(), vec![0u64; len]);
-                self.probes.push(Probe::new("forced", move || {
-                    black_box(series_eval_dyn_at(&*ctx, &mut out, alg));
-                }));
-            }
-        }
-        if self.entry {
-            self.probes.push(Probe::new("entry", move || {
-                let (node, zeros) = (ctx.dyn_ctx(), ctx.zeros());
-                let (a, b) = ctx.range(64 * (len + zeros) as u64);
-                black_box(<C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros));
-            }));
-        }
+struct Built<C: Series + 'static> {
+    ctx: Rc<C>,
+    len: usize,
+    live: usize,
+}
+
+impl<C: Series + 'static> ShapeState for Built<C> {
+    fn live(&self) -> usize {
+        self.live
+    }
+
+    fn way(&self, k: usize) -> Probe<'static> {
+        let alg = ALGS[k];
+        let (ctx, mut out) = (self.ctx.clone(), vec![0u64; self.len]);
+        Probe::new("forced", move || {
+            black_box(series_eval_dyn_at(&*ctx, &mut out, alg));
+        })
+    }
+
+    fn entry(&self) -> Probe<'static> {
+        let (ctx, len) = (self.ctx.clone(), self.len);
+        Probe::new("entry", move || {
+            let (node, zeros) = (ctx.dyn_ctx(), ctx.zeros());
+            let (a, b) = ctx.range(64 * (len + zeros) as u64);
+            black_box(<C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros));
+        })
     }
 }
 
-// The live dispatch's pick for a shape, on the thread that asks.
-struct Live(usize);
+struct BuildState(Option<Box<dyn ShapeState>>);
 
-impl Visit for Live {
+impl Visit for BuildState {
     fn series<C: Series + 'static>(&mut self, _: Id, _: String, ctx: C, w: usize) {
         let (zeros, len, (a, b)) = framed(&ctx, w).expect("a candidate has a frame");
         let alg: SeriesAlg = <C::Dyn as SeriesNode>::dispatch(&ctx.dyn_ctx(), a, b, len, zeros);
-        self.0 = ALGS
+        let live = ALGS
             .iter()
             .position(|&x| x == alg)
             .expect("one of the three");
+        self.0 = Some(Box::new(Built {
+            ctx: Rc::new(ctx),
+            len,
+            live,
+        }));
     }
 }
 
 /// Times shapes where it is called: each algorithm that can sum a shape runs once (twice where
 /// it reads hopeless), and those within `HOPELESS` of the fastest go through `time_fit`.
 fn time_here(level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::with_capacity(shapes.len());
-    let mut keep: Vec<[bool; K]> = Vec::with_capacity(shapes.len());
-    for (id, can) in shapes {
-        let (id, can): (Id, [bool; K]) = (*id, can[..].try_into().expect("three ways"));
-        let mut probes = Vec::new();
-        walk(
-            0,
-            0,
-            Some(id),
-            &mut Build {
-                want: can,
-                entry: false,
-                probes: &mut probes,
-            },
-        );
-        let of: Vec<usize> = (0..K).filter(|&i| can[i]).collect();
-        let mut ns = [f64::NAN; K];
-        for (p, &i) in probes.iter_mut().zip(&of) {
-            ns[i] = once(p);
-        }
-        let least = |ns: &[f64; K]| {
-            ns.iter()
-                .cloned()
-                .filter(|t| t.is_finite())
-                .fold(f64::INFINITY, f64::min)
-        };
-        // What reads hopeless is read again and the lesser kept: one slow reading of the fastest
-        // algorithm would otherwise be its time, charged to every pick of it.
-        let first = least(&ns);
-        for (p, &i) in probes.iter_mut().zip(&of) {
-            if ns[i] > HOPELESS * first {
-                ns[i] = ns[i].min(once(p));
-            }
-        }
-        let best = least(&ns);
-        keep.push([0, 1, 2].map(|i| ns[i] <= HOPELESS * best));
-        let mut live = Live(0);
-        walk(0, 0, Some(id), &mut live);
-        runs.push(Run {
-            ns: ns.to_vec(),
-            pass: [ns.to_vec(), ns.to_vec()],
-            entry: 0.0,
-            live: live.0,
-        });
-    }
-    let timed = time_fit(level, |_| {
-        let mut probes = Vec::new();
-        for ((id, _), &want) in shapes.iter().zip(&keep) {
-            walk(
-                0,
-                0,
-                Some(*id),
-                &mut Build {
-                    want,
-                    entry,
-                    probes: &mut probes,
-                },
-            );
-        }
-        probes
-    });
-    let mut at = 0;
-    for (run, want) in runs.iter_mut().zip(&keep) {
-        for i in (0..K).filter(|&i| want[i]) {
-            (run.ns[i], run.pass[0][i], run.pass[1][i]) =
-                (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
-            at += 1;
-        }
-        if entry {
-            run.entry = timed.ns[at];
-            at += 1;
-        }
-    }
-    runs
+    council::time_ways(
+        level,
+        K,
+        shapes,
+        |id, _| {
+            let mut b = BuildState(None);
+            walk(0, 0, Some(id), &mut b);
+            b.0.expect("one shape")
+        },
+        |_, _, _| None,
+        |_, state| state.live(),
+        |_, state, _| entry.then(|| state.entry()),
+        |_, state, k, _| state.way(k),
+    )
 }
 
 // The reference probe: a fixed series, Horner forced, on the dedicated fast-core single-thread
@@ -581,7 +531,7 @@ pub(super) fn reference() -> f64 {
 }
 
 /// The series' side of a pick network's tune.
-struct SeriesStack;
+pub(crate) struct SeriesStack;
 
 impl Stack for SeriesStack {
     type Id = Id;
@@ -592,7 +542,8 @@ impl Stack for SeriesStack {
     const SIZE: (&'static str, &'static str) = ("frames", "frame");
     const SPAN: (f64, f64) = (4.0, TOP.0);
     const SHAPES: &'static str = "synthetic series";
-    const OUTPUTS: usize = crate::tuning::schema::SERIES_NET.2 as usize;
+    const HIDDEN: usize = dims::series::PICK_NET_HIDDEN;
+    const OUTPUTS: usize = dims::series::PICK_NET_OUT;
     const THREADS: Option<usize> = Some(THREADS);
 
     fn inputs() -> &'static [&'static str] {
@@ -639,20 +590,7 @@ impl Stack for SeriesStack {
 /// The section's last step, once `series.small` is in force: the network trained at `level`'s
 /// range (rect at the lengths `rect_len.net` gives, which is tuned before it).
 pub fn tune(level: Level) -> Vec<Tuned> {
-    let mut out = Vec::new();
-    match report(level, false, None) {
-        Ok(t) => keep(
-            "series",
-            &mut out,
-            Tuned {
-                key: "pick_net",
-                value: Value::Net(t.weights),
-                evidence: t.evidence,
-            },
-        ),
-        Err(e) => eprintln!("the series' pick network: {e}"),
-    }
-    out
+    council::tune_net(&SeriesStack, level, "series", "pick_net")
 }
 
 /// The series' pick network trained at `level`'s range and reported: `tune`, and `cargo tune

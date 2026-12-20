@@ -5,13 +5,12 @@
 //! `tuner/council.rs`'s; this is division's side of it (`DivStack`). The default network is the
 //! equations' copy, taught before NR's equation was purged (docs/nn_dispatch.md, "Division").
 
-use super::div::{copy_probe, numerator, placed_divisor};
-use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
+use super::div::{copy_probe, div_buffers};
+use crate::tuning::dims;
+use crate::tuning::tuner::council::{self, Cand, Run, Stack, Trained};
 use crate::tuning::tuner::design::{scatter, UNSEEN};
-use crate::tuning::tuner::measure::{less_harness, pad, time_fit, Level, Probe};
+use crate::tuning::tuner::measure::{less_harness, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::keep;
-use crate::tuning::Value;
 use crate::utils::div::{
     div_net_inputs, div_net_pool, div_prepared_dyn, div_rem_prepared_dyn, division_preflight,
     dyn_div_has_choice, dyn_div_live, dyn_div_ways, DivAlg, DivKnobs, DIV_NET_GROUPS,
@@ -62,12 +61,7 @@ fn points(start: usize, n: usize) -> Vec<Shape> {
 // the numerator is restored before each call, which `copy_probe` times alone. The order of
 // allocation is the division section's (Knuth's loads can alias its stores: docs/div.md).
 fn way((q, d, rem): Shape, alg: DivAlg, pass: usize) -> Probe<'static> {
-    let dv = placed_divisor(d, pass);
-    let (n0, mut n, mut quo) = (
-        numerator(q, d, pass),
-        numerator(q, d, pass),
-        pad(q - 1, 7, pass),
-    );
+    let (dv, n0, mut n, mut quo) = div_buffers(q, d, pass);
     Probe::new("div", move || {
         if rem {
             n.copy_from_slice(&n0);
@@ -90,7 +84,7 @@ fn way_index(alg: DivAlg) -> usize {
 }
 
 /// Division's side of a pick network's tune.
-struct DivStack;
+pub(crate) struct DivStack;
 
 impl Stack for DivStack {
     type Id = Shape;
@@ -104,8 +98,9 @@ impl Stack for DivStack {
     );
     const SPAN: (f64, f64) = (4.0, TOP);
     const SHAPES: &'static str = "divisions";
-    const OUTPUTS: usize = crate::tuning::schema::DIV_NET.2 as usize;
-    const THREADS: Option<usize> = Some(DIV_NET_INPUTS.len() - 1);
+    const HIDDEN: usize = dims::div_pick::NET_HIDDEN;
+    const OUTPUTS: usize = dims::div_pick::NET_OUT;
+    const THREADS: Option<usize> = Some(dims::div_pick::NET_IN - 1);
 
     fn inputs() -> &'static [&'static str] {
         &DIV_NET_INPUTS
@@ -158,69 +153,16 @@ impl Stack for DivStack {
     // the fastest through `time_fit`, a remainder's numerator copy beside them (`entry`, taken
     // off by `own`). `live` is the live dispatch's pick.
     fn time_here(&self, level: Level, shapes: &[(Shape, Vec<bool>)], entry: bool) -> Vec<Run> {
-        let (mut runs, mut keep) = (
-            Vec::with_capacity(shapes.len()),
-            Vec::with_capacity(shapes.len()),
-        );
-        for (at, can) in shapes {
-            let at = *at;
-            let mut ns = [f64::NAN; K];
-            let mut probes: Vec<(usize, Probe)> = (0..K)
-                .filter(|&k| can[k])
-                .map(|k| (k, way(at, DIV_WAYS[k], 0)))
-                .collect();
-            for (k, p) in probes.iter_mut() {
-                ns[*k] = once(p);
-            }
-            let least = |ns: &[f64; K]| {
-                ns.iter()
-                    .copied()
-                    .filter(|t| t.is_finite())
-                    .fold(f64::INFINITY, f64::min)
-            };
-            let first = least(&ns);
-            for (k, p) in probes.iter_mut() {
-                if ns[*k] > HOPELESS * first {
-                    ns[*k] = ns[*k].min(once(p));
-                }
-            }
-            let best = least(&ns);
-            keep.push([0, 1, 2].map(|k| ns[k] <= HOPELESS * best));
-            runs.push(Run {
-                ns: ns.to_vec(),
-                pass: [ns.to_vec(), ns.to_vec()],
-                entry: 0.0,
-                live: way_index(dyn_div_live(at.0, at.1, at.2)),
-            });
-        }
-        let copies = |at: &Shape| entry && at.2;
-        let timed = time_fit(level, |pass| {
-            let mut probes = Vec::new();
-            for (&(at, _), want) in shapes.iter().zip(&keep) {
-                if copies(&at) {
-                    probes.push(copy_probe(at.0, at.1, pass));
-                }
-                probes.extend(
-                    (0..K)
-                        .filter(|&k| want[k])
-                        .map(|k| way(at, DIV_WAYS[k], pass)),
-                );
-            }
-            probes
-        });
-        let mut i = 0;
-        for ((run, want), (at, _)) in runs.iter_mut().zip(&keep).zip(shapes) {
-            if copies(at) {
-                run.entry = timed.ns[i];
-                i += 1;
-            }
-            for k in (0..K).filter(|&k| want[k]) {
-                (run.ns[k], run.pass[0][k], run.pass[1][k]) =
-                    (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
-                i += 1;
-            }
-        }
-        runs
+        council::time_ways(
+            level,
+            K,
+            shapes,
+            |_, _| (),
+            |_, _, _| None,
+            |(q, d, rem), _| way_index(dyn_div_live(q, d, rem)),
+            |(q, d, rem), _, pass| (entry && rem).then(|| copy_probe(q, d, pass)),
+            |at, _, k, pass| way(at, DIV_WAYS[k], pass),
+        )
     }
 
     // The batch section's product, not a division: a probe is built anew each reading, and a
@@ -248,20 +190,7 @@ impl Stack for DivStack {
 /// The section's tune: the network trained at `level`'s range (div's tables, sweeps and BZ's
 /// equations in force, which `div` has tuned before it).
 pub fn tune(level: Level) -> Vec<Tuned> {
-    let mut out = Vec::new();
-    match report(level, false, None) {
-        Ok(t) => keep(
-            "div_pick",
-            &mut out,
-            Tuned {
-                key: "net",
-                value: Value::Net(t.weights),
-                evidence: t.evidence,
-            },
-        ),
-        Err(e) => eprintln!("division's pick network: {e}"),
-    }
-    out
+    council::tune_net(&DivStack, level, "div_pick", "net")
 }
 
 /// Division's pick network trained at `level`'s range and reported: `cargo tune division --net`.

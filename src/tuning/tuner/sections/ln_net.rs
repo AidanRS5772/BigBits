@@ -2,12 +2,11 @@
 //! series (`ln_dyn_at`) and the theta-AGM logarithm (`ln_agm_dyn_at::<T>`) over output precision,
 //! distance from a power of two (`lead`), cancellation (`X in [1/2, 2)`), and thread count.
 
-use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained, HOPELESS};
+use crate::tuning::dims;
+use crate::tuning::tuner::council::{self, Cand, Run, Stack, Trained};
 use crate::tuning::tuner::design::{scatter, UNSEEN};
-use crate::tuning::tuner::measure::{pad, time_fit, Level, PadBuf, Probe};
+use crate::tuning::tuner::measure::{pad, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::keep;
-use crate::tuning::Value;
 use crate::utils::consts::{ln2_dyn, pi_dyn};
 use crate::utils::net::plog2;
 use crate::utils::trans::{
@@ -142,7 +141,7 @@ fn way(
     })
 }
 
-struct LnStack;
+pub(crate) struct LnStack;
 
 impl Stack for LnStack {
     type Id = Shape;
@@ -153,9 +152,9 @@ impl Stack for LnStack {
     const SIZE: (&'static str, &'static str) = ("output precisions", "output limbs o");
     const SPAN: (f64, f64) = (1.0, TOP);
     const SHAPES: &'static str = "logarithms";
-    const HIDDEN: usize = crate::tuning::schema::LN_NET.1 as usize;
-    const OUTPUTS: usize = crate::tuning::schema::LN_NET.2 as usize;
-    const THREADS: Option<usize> = Some(LN_NET_INPUTS.len() - 1);
+    const HIDDEN: usize = dims::ln_pick::NET_HIDDEN;
+    const OUTPUTS: usize = dims::ln_pick::NET_OUT;
+    const THREADS: Option<usize> = Some(dims::ln_pick::NET_IN - 1);
 
     fn inputs() -> &'static [&'static str] {
         &LN_NET_INPUTS
@@ -207,53 +206,18 @@ impl Stack for LnStack {
         warm_constants();
         let kn = LnPickKnobs::read();
         let threads = rayon::current_num_threads();
-        let (mut runs, mut keep_w) = (
-            Vec::with_capacity(shapes.len()),
-            Vec::with_capacity(shapes.len()),
-        );
-        for &(at @ (o, lead, cancels), _) in shapes {
-            let mut ns = [f64::NAN; K];
-            let mut probes: Vec<(usize, Probe)> =
-                (0..K).map(|k| (k, way(at, k, &kn, threads, 0))).collect();
-            for (k, p) in probes.iter_mut() {
-                ns[*k] = once(p);
-            }
-            let first = ns[0].min(ns[1]);
-            for (k, p) in probes.iter_mut() {
-                if ns[*k] > HOPELESS * first {
-                    ns[*k] = ns[*k].min(once(p));
-                }
-            }
-            let best = ns[0].min(ns[1]);
-            keep_w.push([0, 1].map(|k| ns[k] <= HOPELESS * best));
-            let live = way_index(dyn_ln_pick_at(o, Some(lead), cancels, &kn, || threads));
-            runs.push(Run {
-                ns: ns.to_vec(),
-                pass: [ns.to_vec(), ns.to_vec()],
-                entry: 0.0,
-                live,
-            });
-        }
-        let timed = time_fit(level, |pass| {
-            let mut probes = Vec::new();
-            for (&(at, _), want) in shapes.iter().zip(&keep_w) {
-                probes.extend(
-                    (0..K)
-                        .filter(|&k| want[k])
-                        .map(|k| way(at, k, &kn, threads, pass)),
-                );
-            }
-            probes
-        });
-        let mut i = 0;
-        for (run, want) in runs.iter_mut().zip(&keep_w) {
-            for k in (0..K).filter(|&k| want[k]) {
-                (run.ns[k], run.pass[0][k], run.pass[1][k]) =
-                    (timed.ns[i], timed.passes[0][i], timed.passes[1][i]);
-                i += 1;
-            }
-        }
-        runs
+        council::time_ways(
+            level,
+            K,
+            shapes,
+            |_, _| (),
+            |_, _, _| None,
+            |(o, lead, cancels), _| {
+                way_index(dyn_ln_pick_at(o, Some(lead), cancels, &kn, || threads))
+            },
+            |_, _, _| None,
+            |at, _, k, pass| way(at, k, &kn, threads, pass),
+        )
     }
 
     fn reference(&self) -> f64 {
@@ -281,20 +245,7 @@ impl Stack for LnStack {
 }
 
 pub fn tune(level: Level) -> Vec<Tuned> {
-    let mut out = Vec::new();
-    match report(level, false, None) {
-        Ok(t) => keep(
-            "ln_pick",
-            &mut out,
-            Tuned {
-                key: "net",
-                value: Value::Net(t.weights),
-                evidence: t.evidence,
-            },
-        ),
-        Err(e) => eprintln!("ln_pick network: {e}"),
-    }
-    out
+    council::tune_net(&LnStack, level, "ln_pick", "net")
 }
 
 pub fn report(level: Level, analyze: bool, timings: Option<&Path>) -> Result<Trained, String> {

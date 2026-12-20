@@ -5,13 +5,18 @@
 //! else. A stack (`Stack`) gives its candidates, its timing and its reference probe; the loop, the
 //! verdict, the inputs' analysis and the collection a tune replays (`collect`) are here.
 
-use crate::tuning::tuner::fit::REJECTED;
-use crate::tuning::tuner::measure::{dump, on_one_thread, rest, Level, Probe, WARM};
+use crate::tuning::tuner::measure::{dump, on_one_thread, rest, time_fit, Level, Probe, WARM};
 use crate::tuning::tuner::net::{self, Mlp, Rng, Samples};
+use crate::tuning::tuner::out::Tuned;
+use crate::tuning::tuner::sweep::keep;
+use crate::tuning::Value;
 use crate::utils::net::plog2;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
+
+/// Marker placed in a rejected network's (or fit's) evidence string, counted by the tuner.
+pub const REJECTED: &str = "REJECTED";
 
 // The first batch timed, and the least a later one adds.
 const FIRST: usize = 240;
@@ -131,6 +136,218 @@ pub fn once(p: &mut Probe) -> f64 {
     t.elapsed().as_nanos() as f64 / reps as f64
 }
 
+/// Runs `time_fit` across the kept ways (and optional entry probe) of each shape, writing
+/// two-pass timings into `runs`. Shared by `time_ways` and custom screeners such as `rect_len`.
+pub fn time_kept<'s, 'p, Id: Copy, State>(
+    level: Level,
+    shapes: &[(Id, Vec<bool>)],
+    states: &'s [State],
+    kept: &[Vec<usize>],
+    runs: &mut [Run],
+    mut build_shape: impl FnMut(Id, &'s State, &[usize], usize, &mut Vec<Probe<'p>>) -> bool,
+) {
+    assert_eq!(
+        shapes.len(),
+        states.len(),
+        "time_kept: shapes/states length mismatch"
+    );
+    assert_eq!(
+        shapes.len(),
+        kept.len(),
+        "time_kept: shapes/kept length mismatch"
+    );
+    assert_eq!(
+        shapes.len(),
+        runs.len(),
+        "time_kept: shapes/runs length mismatch"
+    );
+    let mut pass0_entry: Option<Vec<bool>> = None;
+    let mut has_entry = Vec::with_capacity(shapes.len());
+    let timed = time_fit(level, |pass| {
+        has_entry.clear();
+        let mut probes = Vec::new();
+        for (((id, _), state), ways) in shapes.iter().zip(states).zip(kept) {
+            let before = probes.len();
+            let e = build_shape(*id, state, ways, pass, &mut probes);
+            assert_eq!(
+                probes.len() - before,
+                ways.len() + usize::from(e),
+                "time_kept: build_shape pushed unexpected number of probes"
+            );
+            has_entry.push(e);
+        }
+        if let Some(ref prev) = pass0_entry {
+            assert_eq!(
+                prev, &has_entry,
+                "time_kept: build_shape entry flags differed between passes"
+            );
+        } else {
+            pass0_entry = Some(has_entry.clone());
+        }
+        probes
+    });
+    let mut at = 0;
+    for ((run, ways), e) in runs.iter_mut().zip(kept).zip(has_entry) {
+        for &w in ways {
+            (run.ns[w], run.pass[0][w], run.pass[1][w]) =
+                (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
+            at += 1;
+        }
+        if e {
+            run.entry = timed.ns[at];
+            at += 1;
+        }
+    }
+    assert_eq!(
+        at,
+        timed.ns.len(),
+        "time_kept: unpacked probe count mismatch"
+    );
+}
+
+/// Shared two-stage timing driver for `Stack::time_here` using precomputed per-shape `states`
+/// (allowing probes to borrow from `states` without cloning):
+/// 1. Screens each eligible way once (twice if it reads past `HOPELESS * first`), or charges
+///    `hopeless_floor` without running a probe when provided.
+/// 2. Times all ways within `HOPELESS * best` (plus optional `entry_probe`) via `time_fit`.
+#[allow(clippy::too_many_arguments)]
+pub fn time_ways_with<'s, 'p, Id: Copy, State>(
+    level: Level,
+    k: usize,
+    shapes: &[(Id, Vec<bool>)],
+    states: &'s [State],
+    mut hopeless_floor: impl FnMut(Id, &'s State, usize) -> Option<f64>,
+    mut live: impl FnMut(Id, &'s State) -> usize,
+    mut entry_probe: impl FnMut(Id, &'s State, usize) -> Option<Probe<'p>>,
+    mut way_probe: impl FnMut(Id, &'s State, usize, usize) -> Probe<'p>,
+) -> Vec<Run> {
+    assert_eq!(
+        shapes.len(),
+        states.len(),
+        "time_ways_with: shapes/states length mismatch"
+    );
+    let mut runs = Vec::with_capacity(shapes.len());
+    let mut kept = Vec::with_capacity(shapes.len());
+    for ((id, can), state) in shapes.iter().zip(states) {
+        assert_eq!(
+            can.len(),
+            k,
+            "time_ways_with: candidate eligibility mask length must equal k"
+        );
+        let id = *id;
+        let mut ns = vec![f64::NAN; k];
+        let mut probes: Vec<(usize, Probe<'p>)> = Vec::new();
+        for w in 0..k {
+            if !can[w] {
+                continue;
+            }
+            if let Some(floor) = hopeless_floor(id, state, w) {
+                ns[w] = floor;
+                continue;
+            }
+            probes.push((w, way_probe(id, state, w, 0)));
+        }
+        for (w, p) in probes.iter_mut() {
+            ns[*w] = once(p);
+        }
+        // What reads hopeless is read again and the lesser kept: one slow reading of the fastest
+        // way would otherwise be its time, charged to every pick of it.
+        let first = net::best_time(&ns);
+        for (w, p) in probes.iter_mut() {
+            if ns[*w] > HOPELESS * first {
+                ns[*w] = ns[*w].min(once(p));
+            }
+        }
+        let best = net::best_time(&ns);
+        kept.push(
+            (0..k)
+                .filter(|&w| can[w] && ns[w] <= HOPELESS * best)
+                .collect::<Vec<_>>(),
+        );
+        runs.push(Run {
+            pass: [ns.clone(), ns.clone()],
+            ns,
+            entry: 0.0,
+            live: live(id, state),
+        });
+    }
+    time_kept(
+        level,
+        shapes,
+        states,
+        &kept,
+        &mut runs,
+        |id, state, ways, pass, out| {
+            for &w in ways {
+                out.push(way_probe(id, state, w, pass));
+            }
+            if let Some(ep) = entry_probe(id, state, pass) {
+                out.push(ep);
+                true
+            } else {
+                false
+            }
+        },
+    );
+    runs
+}
+
+/// Shared two-stage timing driver with a per-shape `setup` hook (for `'static` probes).
+#[allow(clippy::too_many_arguments)]
+pub fn time_ways<Id: Copy, State>(
+    level: Level,
+    k: usize,
+    shapes: &[(Id, Vec<bool>)],
+    mut setup: impl FnMut(Id, &[bool]) -> State,
+    hopeless_floor: impl FnMut(Id, &State, usize) -> Option<f64>,
+    live: impl FnMut(Id, &State) -> usize,
+    entry_probe: impl FnMut(Id, &State, usize) -> Option<Probe<'static>>,
+    way_probe: impl FnMut(Id, &State, usize, usize) -> Probe<'static>,
+) -> Vec<Run> {
+    let states: Vec<State> = shapes.iter().map(|(id, can)| setup(*id, can)).collect();
+    time_ways_with(
+        level,
+        k,
+        shapes,
+        &states,
+        hopeless_floor,
+        live,
+        entry_probe,
+        way_probe,
+    )
+}
+
+/// Shared `adjust_inputs` helper for stacks with a `gpu_can` input: sets the thread input and
+/// zeroes `gpu_can` off-pool or whenever `threads` differs from `ntt.threads`.
+pub fn adjust_gpu_inputs<S: Stack>(c: &Cand<S::Id>, x: &mut [f32], threads: usize) {
+    if let Some(at) = S::THREADS {
+        x[at] = S::threads_input(c, threads);
+    }
+    if let Some(g) = S::inputs().iter().position(|&n| n == "gpu_can") {
+        if !c.pool || threads != crate::utils::NttKnobs::read().threads {
+            x[g] = 0.0;
+        }
+    }
+}
+
+/// Trains a stack's pick network at `level` and installs it live as `section.key`.
+pub fn tune_net<S: Stack>(stack: &S, level: Level, section: &str, key: &'static str) -> Vec<Tuned> {
+    let mut out = Vec::new();
+    match report(stack, level, false, None) {
+        Ok(t) => keep(
+            section,
+            &mut out,
+            Tuned {
+                key,
+                value: Value::Net(t.weights),
+                evidence: t.evidence,
+            },
+        ),
+        Err(e) => eprintln!("{}: {e}", S::WHAT),
+    }
+    out
+}
+
 /// One shape timed on the calling thread's pool, a number a way of the stack's `WAYS`.
 #[derive(Clone)]
 pub struct Run {
@@ -155,7 +372,7 @@ impl Run {
 
     // A run as a file's fields (its live pick, its entry, then each way's ns, its first pass's
     // and its second's: 2 + 3 k), and back.
-    fn fields(&self) -> String {
+    pub(crate) fn fields(&self) -> String {
         let v: Vec<String> = [&self.ns, &self.pass[0], &self.pass[1]]
             .into_iter()
             .flatten()
@@ -164,7 +381,7 @@ impl Run {
         format!("{}\t{}\t{}", self.live, self.entry, v.join("\t"))
     }
 
-    fn of(f: &[&str], k: usize) -> Option<Run> {
+    pub(crate) fn of(f: &[&str], k: usize) -> Option<Run> {
         let t: Vec<f64> = f
             .get(1..2 + 3 * k)?
             .iter()
@@ -590,6 +807,20 @@ impl Rows {
     fn lost(&self, picks: &[usize]) -> (f64, f64, f64) {
         net::lost_by(picks, &self.ns, self.k)
     }
+
+    fn vote_lost(&self, members: &[Mlp]) -> (f64, f64, f64) {
+        self.lost(&self.picks(&net::vote(members, &self.x, &self.can)))
+    }
+
+    fn mlp_lost(&self, m: &Mlp) -> (f64, f64, f64) {
+        self.lost(&self.picks(&m.logits(&self.x)))
+    }
+}
+
+fn draw_without_replacement(pool: &mut Vec<usize>, n: usize, rng: &mut Rng) -> Vec<usize> {
+    (0..n.min(pool.len()))
+        .map(|_| pool.swap_remove(rng.below(pool.len())))
+        .collect()
 }
 
 // The thread counts a shape's rows are for: the pool's and one thread's, or one row where the
@@ -694,10 +925,7 @@ fn show<S: Stack>(what: &str, rows: &Rows, members: &[Mlp], copy: &Mlp) {
         100.0 * rows.floor()
     );
     line(S::LIVE, &rows.live, rows);
-    let each: Vec<f64> = members
-        .iter()
-        .map(|m| rows.lost(&rows.picks(&m.logits(&rows.x))).0)
-        .collect();
+    let each: Vec<f64> = members.iter().map(|m| rows.mlp_lost(m).0).collect();
     let mean = each.iter().sum::<f64>() / each.len() as f64;
     let sd = (each.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / each.len() as f64).sqrt();
     println!(
@@ -715,7 +943,7 @@ fn show<S: Stack>(what: &str, rows: &Rows, members: &[Mlp], copy: &Mlp) {
 }
 
 /// A tune's network: the copy's weights, flat as its knob holds them, and its evidence (marked
-/// `fit::REJECTED` where the copy misses `net::ACCEPT`).
+/// `REJECTED` where the copy misses `net::ACCEPT`).
 pub struct Trained {
     pub weights: Vec<f32>,
     pub evidence: String,
@@ -791,9 +1019,7 @@ pub fn report<S: Stack>(
         Level::Normal => 320,
         Level::Thorough => 1280,
     };
-    let chosen: Vec<usize> = (0..want.min(pick.len()))
-        .map(|_| pick.swap_remove(rng.below(pick.len())))
-        .collect();
+    let chosen = draw_without_replacement(&mut pick, want, &mut rng);
     let fresh_shots: Vec<Shot> = clock
         .time(level, &unseen, &chosen, threads, None)
         .into_iter()
@@ -815,12 +1041,7 @@ pub fn report<S: Stack>(
     let mut shots: Vec<Shot> = Vec::new();
     let mut trained = 0.0;
     // The first batch: at random among those in range.
-    let mut next: Vec<usize> = {
-        let mut pool = inside.clone();
-        (0..FIRST.min(pool.len()))
-            .map(|_| pool.swap_remove(rng.below(pool.len())))
-            .collect()
-    };
+    let mut next = draw_without_replacement(&mut inside.clone(), FIRST, &mut rng);
     let mut round = 0;
     let (members, held_split, stopped) = loop {
         round += 1;
@@ -860,15 +1081,14 @@ pub fn report<S: Stack>(
             .collect();
         let s = splits::<S>(&members, &cands, &left, threads);
         let rows = Rows::of::<S>(&cands, shots.iter().filter(|s| s.held), threads);
-        let lost = |r: &Rows| 100.0 * r.lost(&r.picks(&net::vote(&members, &r.x, &r.can))).0;
         let open = share(s.iter().map(|s| s.0));
         println!(
             "  round {round}: {} shapes timed in {:.0} s; the council splits on {open:.1}% of the {} untimed in range; its vote loses {:.2}% on the unseen and {:.2}% on the {} held out",
             shots.len(),
             clock.spent,
             left.len(),
-            lost(&fresh),
-            lost(&rows),
+            100.0 * fresh.vote_lost(&members).0,
+            100.0 * rows.vote_lost(&members).0,
             held.len()
         );
         let stop = if left.is_empty() {
@@ -897,9 +1117,8 @@ pub fn report<S: Stack>(
         let mut chosen: Vec<usize> = chosen.into_iter().map(|i| left[i]).collect();
         chosen.sort_unstable();
         // Timed in an order that is not the sequence's: a budget that ends a round early leaves no set out.
-        next = (0..chosen.len())
-            .map(|_| chosen.swap_remove(rng.below(chosen.len())))
-            .collect();
+        let len = chosen.len();
+        next = draw_without_replacement(&mut chosen, len, &mut rng);
     };
     let fitted = Rows::of::<S>(&cands, shots.iter().filter(|s| !s.held), threads);
     let held = Rows::of::<S>(&cands, shots.iter().filter(|s| s.held), threads);
@@ -950,7 +1169,7 @@ pub fn report<S: Stack>(
     let verdict = if fresh.len() == 0 {
         "not judged: no unseen shapes".to_string()
     } else {
-        let l = fresh.lost(&fresh.picks(&copy.logits(&fresh.x)));
+        let l = fresh.mlp_lost(&copy);
         let ok = l.0 <= S::ACCEPT_MEAN && l.2 <= net::ACCEPT;
         let bar = if (S::ACCEPT_MEAN - net::ACCEPT).abs() < 1e-12 {
             format!("{}%", 100.0 * net::ACCEPT)
@@ -991,13 +1210,12 @@ pub fn report<S: Stack>(
         let t = Instant::now();
         let peeled = net::council_hidden(&near.samples(), 0, S::HIDDEN);
         trained += t.elapsed().as_secs_f64();
-        let of = |m: &[Mlp]| far.lost(&far.picks(&net::vote(m, &far.x, &far.can))).0;
         println!(
             "  peel: on the {} held-out rows past {} limbs, a council that timed nothing there loses {:.2}%, this one {:.2}%",
             far.len(),
             top / 2.0,
-            100.0 * of(&peeled),
-            100.0 * of(&members)
+            100.0 * far.vote_lost(&peeled).0,
+            100.0 * far.vote_lost(&members).0
         );
     }
     // Reach: where the timings settle the pick, by the size's octave, over the thorough range.
@@ -1159,9 +1377,8 @@ pub fn collect<S: Stack>(stack: &S, level: Level, path: &Path) -> Result<(), Str
             .filter(|&c| list[c].inside && !have.contains(&list[c].name))
             .collect();
         let total = todo.len();
-        let mut queue: std::collections::VecDeque<usize> = (0..total)
-            .map(|_| todo.swap_remove(rng.below(todo.len())))
-            .collect();
+        let mut queue: std::collections::VecDeque<usize> =
+            draw_without_replacement(&mut todo, total, &mut rng).into();
         let mut tries: HashMap<usize, u32> = HashMap::new();
         let (mut done, mut said) = (0usize, Instant::now());
         while !queue.is_empty() {

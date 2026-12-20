@@ -17,8 +17,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 import nnlib
-from explore import arch_name, load
-from nnlib import fit, oracle_picks, split, time_lost
+from nnlib import arch_name, fit, load_dataset as load, oracle_picks, save_plot, split, time_lost
 
 COLORS = ["#4477aa", "#ee6677", "#228833"]
 
@@ -59,11 +58,7 @@ def decision_map(which, tag="p", hidden=(16, 16)):
     axs[0].set_ylabel(yl)
     axs[0].legend(markerscale=3, fontsize=8, loc="upper left")
     fig.suptitle(f"{ds.name}: {len(te)} held-out shapes (the dots' colour: the fastest algorithm)", fontsize=11)
-    fig.tight_layout()
-    nnlib.OUT.mkdir(exist_ok=True)
-    path = nnlib.OUT / f"map_{which}_{tag}.png"
-    fig.savefig(path, dpi=110)
-    print(path)
+    save_plot(fig, f"map_{which}_{tag}.png")
 
 
 def curves(which, tag="p"):
@@ -82,10 +77,7 @@ def curves(which, tag="p"):
         ax.grid(alpha=0.3, which="both")
     axs[0].legend(title="network", fontsize=8)
     fig.suptitle(f"{stem}: held-out time lost against the shapes a tune measures (from scratch)")
-    fig.tight_layout()
-    path = nnlib.OUT / f"curves_{stem}.png"
-    fig.savefig(path, dpi=110)
-    print(path)
+    save_plot(fig, f"curves_{stem}.png")
 
 
 if __name__ == "__main__":

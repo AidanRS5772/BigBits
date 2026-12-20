@@ -26,8 +26,8 @@ from pathlib import Path
 
 import numpy as np
 
-from explore import pool_map
-from nnlib import MLP, Objective, train
+import nnlib
+from nnlib import fit_arrays, pool_map, read_tsv, read_tsvs
 
 LADDER = [1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024]
 R = len(LADDER)
@@ -44,16 +44,7 @@ NET_NS = 55.0
 
 class Data:
     def __init__(self, paths):
-        cols, rows = None, []
-        for mode, p in enumerate(paths):
-            with open(p) as f:
-                head = f.readline().rstrip("\n").split("\t")
-                assert cols is None or head == cols, "files of one layout"
-                cols = head
-                rows += [[mode] + line.rstrip("\n").split("\t") for line in f if line.strip()]
-        cols = ["mode"] + cols
-        at = {c: i for i, c in enumerate(cols)}
-        num = lambda c: np.array([float(r[at[c]]) for r in rows])
+        rows, at, num = read_tsvs(paths)
         self.n = len(rows)
         self.mode = num("mode").astype(int)
         self.name = np.array([r[at["name"]] for r in rows])
@@ -83,13 +74,10 @@ class Data:
 
 
 def summary(lost, got, best):
-    return {
-        "mean": float(np.mean(lost)),
-        "weighted": float(got.sum() / best.sum() - 1.0),
-        "p95": float(np.quantile(lost, 0.95)),
-        "worst": float(np.max(lost)),
-        "over5": float(np.mean(lost > 0.05)),
-    }
+    s = nnlib.summary(lost)
+    s["weighted"] = float(got.sum() / best.sum() - 1.0)
+    s["over5"] = float(np.mean(np.asarray(lost) > 0.05))
+    return s
 
 
 def line(label, s, extra=""):
@@ -105,15 +93,7 @@ def of(d, idx, picks=None, eq=False):
 
 
 def fit_net(d, idx, hidden, seed, steps=3000):
-    t = d.a[idx]
-    obj = Objective("soft", t, tau=0.05)
-    best = None
-    for r in range(2):
-        model = MLP(d.X.shape[1], hidden, R, np.random.default_rng(1000 * seed + r))
-        loss = train(model, d.X[idx], obj, steps=steps, seed=1000 * seed + r)
-        if best is None or loss < best[0]:
-            best = (loss, model)
-    return best[1]
+    return fit_arrays(d.X[idx], d.a[idx], hidden, "soft", seed=seed, restarts=2, steps=steps)[0]
 
 
 def net_picks(model, d, idx):
@@ -179,7 +159,7 @@ def report(paths):
         print(line("  the equations' length to the nearest rung", of(d, idx, d.eq_rung[idx])))
         print(line(f"a swept scale, k sqrt(terms), k = {k_best:.2f}", of(d, idx, sqrt_rule(d, idx, k_best))))
         for h, ps in by.items():
-            name = "linear" if not h else "-".join(map(str, h))
+            name = nnlib.arch_name(h)
             stats = [of(d, idx, p[idx]) for p in ps]
             past = sum(d.charge(p[idx], idx)[1] for p in ps) / len(ps)
             mean = {k: float(np.mean([s[k] for s in stats])) for k in stats[0]}
@@ -248,15 +228,10 @@ def council(pool, one, out):
     it); a rung the range doesn't allow, NaN."""
     rows = {}
     for mode, path in enumerate([pool, one]):
-        with open(path) as f:
-            head = f.readline().rstrip("\n").split("\t")
-            # The first of a name: `threads` is the pool's size, then (last) the input.
-            at = {}
-            for i, c in enumerate(head):
-                at.setdefault(c, i)
-            for line in f:
-                r = line.rstrip("\n").split("\t")
-                rows.setdefault(r[at["name"]], [None, None])[mode] = (r, at)
+        # The first of a name: `threads` is the pool's size, then (last) the input.
+        _, file_rows, at, _ = read_tsv(path, skip_empty=False, first_col=True)
+        for r in file_rows:
+            rows.setdefault(r[at["name"]], [None, None])[mode] = (r, at)
     fmt = lambda v: "NaN" if not np.isfinite(v) else repr(float(v))
     threads = None
     lines = []

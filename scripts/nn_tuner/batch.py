@@ -36,20 +36,11 @@ EACH_INPUT = [f"in{i}" for i in range(6)]
 EACH_TERM = [f"t{j}_{w}" for j in range(8) for w in ("long", "ratio", "shift")]
 
 
-def load(path):
-    with open(path) as f:
-        names = f.readline().rstrip("\n").split("\t")
-        rows = [line.rstrip("\n").split("\t") for line in f if line.strip()]
-    col = {n: i for i, n in enumerate(names)}
-    num = lambda n: np.array([float(r[col[n]]) for r in rows])
-    return rows, col, num
-
-
 def main():
     args = sys.argv[1:]
     path = Path(args[0]) if args and not args[0].startswith("--") else Path(__file__).parents[2] / "target/tuning/batch_net_timed.tsv"
     seeds = int(args[args.index("--seeds") + 1]) if "--seeds" in args else 3
-    rows, col, num = load(path)
+    _, rows, col, num = nnlib.read_tsv(path)
     held, mode = num("held").astype(int), num("mode").astype(int)
     sets = np.array([int(r[col["name"]].split(":")[0]) for r in rows])
     t = np.stack([num(w) for w in WAYS], 1)

@@ -5,7 +5,7 @@ use crate::tuning::resolve::Value;
 use crate::tuning::schema::BASE_NEVER;
 use crate::tuning::tuner::measure::{pad, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{cutoff_sweep, int, keep, with_knob};
+use crate::tuning::tuner::sweep::{binary_probe, cutoff_sweep, int, keep, unary_probe, with_knob};
 use crate::utils::mul::{hi_mul_buf, mid_mul_buf, mul_buf, sqr_buf};
 use std::hint::black_box;
 
@@ -46,32 +46,30 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         Value::Int(4),
     );
     let mul_probe = |n: usize, sa: u64, sb: u64, p: usize| {
-        let (a, b) = (pad(n, n as u64 * sa + 1, p), pad(n, n as u64 * sb + 2, p));
-        let mut dst = vec![0u64; 2 * n - 1];
-        Probe::new("mul_buf", move || {
-            black_box(mul_buf(black_box(&a), black_box(&b), black_box(&mut dst)));
-        })
+        binary_probe(
+            "mul_buf",
+            mul_buf,
+            pad(n, n as u64 * sa + 1, p),
+            pad(n, n as u64 * sb + 2, p),
+            pad(2 * n - 1, 7, p),
+        )
     };
     let sqr_probe = |n: usize, s: u64, p: usize| {
-        let a = pad(n, n as u64 * s + 1, p);
-        let mut dst = vec![0u64; 2 * n - 1];
-        Probe::new("sqr_buf", move || {
-            black_box(sqr_buf(black_box(&a), black_box(&mut dst)));
-        })
+        unary_probe(
+            "sqr_buf",
+            sqr_buf,
+            pad(n, n as u64 * s + 1, p),
+            pad(2 * n - 1, 11, p),
+        )
     };
     let mid_probe = |n: usize, sa: u64, sb: u64, p: usize| {
-        let (long, short) = (
+        binary_probe(
+            "mid_mul_buf",
+            mid_mul_buf,
             pad(2 * n - 1, n as u64 * sa + 1, p),
             pad(n, n as u64 * sb + 2, p),
-        );
-        let mut dst = vec![0u64; n];
-        Probe::new("mid_mul_buf", move || {
-            black_box(mid_mul_buf(
-                black_box(&long),
-                black_box(&short),
-                black_box(&mut dst),
-            ));
-        })
+            pad(n, 13, p),
+        )
     };
 
     let keep_above = |out: &mut Vec<Tuned>, mut t: Tuned, top: usize| {
@@ -257,15 +255,13 @@ pub fn tune(level: Level) -> Vec<Tuned> {
             mid_probe(n, 47, 53, p)
         });
         sweep_simd(&mut out, "base.simd_hi_min", &|n, p| {
-            let (a, b) = (pad(n, n as u64 * 59 + 1, p), pad(n, n as u64 * 61 + 2, p));
-            let mut dst = vec![0u64; n];
-            Probe::new("hi_mul_buf", move || {
-                black_box(hi_mul_buf(
-                    black_box(&a),
-                    black_box(&b),
-                    black_box(&mut dst),
-                ));
-            })
+            binary_probe(
+                "hi_mul_buf",
+                hi_mul_buf,
+                pad(n, n as u64 * 59 + 1, p),
+                pad(n, n as u64 * 61 + 2, p),
+                pad(n, 17, p),
+            )
         });
     }
 

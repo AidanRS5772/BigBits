@@ -7,12 +7,11 @@ use std::hint::black_box;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::tuning::resolve::Value;
 use crate::tuning::tuner::council::once;
 use crate::tuning::tuner::design::{scatter, scatter3};
 use crate::tuning::tuner::measure::{on_one_thread, pad, rest, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{floor_sweep_whole, keep, key_of, lost, measure_twice, pairs};
+use crate::tuning::tuner::sweep::{floor_sweep_by, floor_sweep_whole, keep};
 use crate::utils::mul::*;
 use crate::utils::series::{bbp_forms, hyper_forms, rect_forms};
 use crate::utils::trans::{AGM_FIRST, PAIR};
@@ -483,41 +482,22 @@ pub fn tune(level: Level) -> Vec<Tuned> {
             })
             .collect();
         let longest: Vec<usize> = plan.iter().map(|p| p.0).collect();
-        let (runs, least) = measure_twice(level, &|pass| {
-            plan.iter()
-                .flat_map(|(_, s)| [s.entry_probe(terms_kn, pass), s.entry_probe(net_kn, pass)])
-                .collect()
-        });
-        let under = |t: &[f64]| match pairs(t)
-            .iter()
-            .position(|&(lower, upper)| lower > (1.0 + level.eps()) * upper)
-        {
-            Some(0) => longest[0].saturating_sub(1),
-            Some(first) => longest[first - 1],
-            None => longest[longest.len() - 1],
-        };
-        let value = under(&least);
-        let lp = pairs(&least);
-        let (mean, worst) = lost(&lp, |i| longest[i] <= value);
-        let evidence = format!(
-            "floor sweep {}-{}, {} sizes: the largest size up to which terms is never more than {:.1}% slower than tuned batch_pick.net, on the least of two measurements ({} and {} on each alone); measured time lost mean {:.2}%, worst {:.1}%",
-            longest[0],
-            longest[longest.len() - 1],
-            longest.len(),
-            100.0 * level.eps(),
-            under(&runs[0]),
-            under(&runs[1]),
-            100.0 * mean,
-            100.0 * worst
-        );
         keep(
             "batch",
             &mut out,
-            Tuned {
-                key: key_of(path),
-                value: Value::Int(value as u64),
-                evidence,
-            },
+            floor_sweep_by(
+                level,
+                path,
+                &longest,
+                "terms",
+                "tuned batch_pick.net",
+                &|i, pass| {
+                    [
+                        plan[i].1.entry_probe(terms_kn, pass),
+                        plan[i].1.entry_probe(net_kn, pass),
+                    ]
+                },
+            ),
         );
     };
     sweep_floor("batch.terms_to", &FLOOR_SETS, 2 * n / 7, 320.0);
@@ -538,36 +518,25 @@ pub fn tune(level: Level) -> Vec<Tuned> {
             Form::zero().with::<1, 1>(Coef::ONE),
         ];
         let skn = BatchStaticKnobs::read();
-        let (a0, b0) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
-        let mut outs0: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
-        let terms_kn = BatchStaticKnobs {
-            terms_to: usize::MAX,
-            ..skn
+        let make_probe = |tag: &str, terms_to: usize| {
+            let (a, b) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
+            let mut outs: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
+            let kn = BatchStaticKnobs { terms_to, ..skn };
+            Probe::new(format!("{tag} {l}"), move || {
+                let [x, y, z] = &mut outs;
+                black_box(batch_mul_static_at::<N, 2, 3>(
+                    black_box([&a, &b]),
+                    &forms,
+                    [x, y, z],
+                    &kn,
+                ))
+                .unwrap();
+            })
         };
-        let p_terms = Probe::new(format!("static_terms {l}"), move || {
-            let [x, y, z] = &mut outs0;
-            black_box(batch_mul_static_at::<N, 2, 3>(
-                black_box([&a0, &b0]),
-                &forms,
-                [x, y, z],
-                &terms_kn,
-            ))
-            .unwrap();
-        });
-        let (a1, b1) = (pad(l, l as u64 * 13, pass), pad(l, l as u64 * 11, pass));
-        let mut outs1: [PadBuf; 3] = std::array::from_fn(|k| pad(2 * l, 7 + k as u64, pass));
-        let net_kn = BatchStaticKnobs { terms_to: 0, ..skn };
-        let p_net = Probe::new(format!("static_net {l}"), move || {
-            let [x, y, z] = &mut outs1;
-            black_box(batch_mul_static_at::<N, 2, 3>(
-                black_box([&a1, &b1]),
-                &forms,
-                [x, y, z],
-                &net_kn,
-            ))
-            .unwrap();
-        });
-        [p_terms, p_net]
+        [
+            make_probe("static_terms", usize::MAX),
+            make_probe("static_net", 0),
+        ]
     });
     out.push(static_floor);
 
