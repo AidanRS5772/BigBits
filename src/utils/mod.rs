@@ -31,6 +31,21 @@ impl core::fmt::Display for CapacityError {
 
 impl core::error::Error for CapacityError {}
 
+#[inline(always)]
+unsafe fn row_mul_c<const ADD: bool>(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
+    debug_assert!(out.len() >= l.len());
+    let (lp, op) = (l.as_ptr(), out.as_mut_ptr());
+    for i in 0..l.len() {
+        let mut t = (*lp.add(i) as u128) * (s as u128) + (c as u128);
+        if ADD {
+            t += *op.add(i) as u128;
+        }
+        *op.add(i) = t as u64;
+        c = (t >> 64) as u64;
+    }
+    c
+}
+
 // Row kernels on out[..l.len()]: add/set (+= / = s*l + c), set2 (= l*(p1*B + p0)), sub (-= s*l),
 // set_c_in_place / set2_in_place (in-place variants), add4 (four fused rows), diag (square
 // diagonal pass). Impls live in utils.rs.
@@ -48,25 +63,13 @@ pub(crate) trait Rows {
     }
 
     #[inline(always)]
-    unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
-        let (lp, op) = (l.as_ptr(), out.as_mut_ptr());
-        for i in 0..l.len() {
-            let t = (*lp.add(i) as u128) * (s as u128) + (*op.add(i) as u128) + (c as u128);
-            *op.add(i) = t as u64;
-            c = (t >> 64) as u64;
-        }
-        c
+    unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], c: u64) -> u64 {
+        row_mul_c::<true>(s, l, out, c)
     }
 
     #[inline(always)]
-    unsafe fn set_c(s: u64, l: &[u64], out: &mut [u64], mut c: u64) -> u64 {
-        let (lp, op) = (l.as_ptr(), out.as_mut_ptr());
-        for i in 0..l.len() {
-            let t = (*lp.add(i) as u128) * (s as u128) + (c as u128);
-            *op.add(i) = t as u64;
-            c = (t >> 64) as u64;
-        }
-        c
+    unsafe fn set_c(s: u64, l: &[u64], out: &mut [u64], c: u64) -> u64 {
+        row_mul_c::<false>(s, l, out, c)
     }
 
     #[inline(always)]
@@ -154,200 +157,195 @@ compile_error!(
      RUSTFLAGS=\"-C target-feature=+sse2\""
 );
 
-// Bitmask of x86-64 ISA extensions detected via CPUID + XGETBV(0) in `core` alone (no `std`, so
-// static / `#![no_std]` entries share the exact same runtime dispatch).
 #[cfg(any(target_arch = "x86_64", test))]
 #[allow(dead_code)]
-pub(crate) const X86_FEAT_ADX_BMI2: u32 = 1 << 0;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_AVX2: u32 = 1 << 1;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_FMA: u32 = 1 << 2;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_F16C: u32 = 1 << 3;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_AVX512F: u32 = 1 << 4;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_AVX512VL: u32 = 1 << 5;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_AVX512IFMA: u32 = 1 << 6;
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const X86_FEAT_AVX_IFMA: u32 = 1 << 7;
+mod x86_caps {
+    // Bitmask of x86-64 ISA extensions detected via CPUID + XGETBV(0) in `core` alone (no `std`, so
+    // static / `#![no_std]` entries share the exact same runtime dispatch).
+    pub(crate) const X86_FEAT_ADX_BMI2: u32 = 1 << 0;
+    pub(crate) const X86_FEAT_AVX2: u32 = 1 << 1;
+    pub(crate) const X86_FEAT_FMA: u32 = 1 << 2;
+    pub(crate) const X86_FEAT_F16C: u32 = 1 << 3;
+    pub(crate) const X86_FEAT_AVX512F: u32 = 1 << 4;
+    pub(crate) const X86_FEAT_AVX512VL: u32 = 1 << 5;
+    pub(crate) const X86_FEAT_AVX512IFMA: u32 = 1 << 6;
+    pub(crate) const X86_FEAT_AVX_IFMA: u32 = 1 << 7;
 
-// Pure CPUID + XCR0 feature decoder (compiled on x86-64 and tests so every gate is tested on all hosts).
-// `xcr0` is XGETBV(0) when XSAVE+OSXSAVE are set in `leaf1_ecx`, else 0.
-#[cfg(any(target_arch = "x86_64", test))]
-#[allow(dead_code)]
-pub(crate) const fn decode_x86_features(
-    max_leaf: u32,
-    leaf1_ecx: u32,
-    xcr0: u64,
-    leaf7_0_ebx: u32,
-    leaf7_1_eax: u32,
-) -> u32 {
-    const XSAVE_OSXSAVE_AVX: u32 = (1 << 26) | (1 << 27) | (1 << 28);
-    const ADX_BMI2: u32 = (1 << 8) | (1 << 19);
-    const XCR0_YMM: u64 = 0x6;
-    const XCR0_ZMM: u64 = 0xe6;
+    // Pure CPUID + XCR0 feature decoder (compiled on x86-64 and tests so every gate is tested on all hosts).
+    // `xcr0` is XGETBV(0) when XSAVE+OSXSAVE are set in `leaf1_ecx`, else 0.
+    pub(crate) const fn decode_x86_features(
+        max_leaf: u32,
+        leaf1_ecx: u32,
+        xcr0: u64,
+        leaf7_0_ebx: u32,
+        leaf7_1_eax: u32,
+    ) -> u32 {
+        const XSAVE_OSXSAVE_AVX: u32 = (1 << 26) | (1 << 27) | (1 << 28);
+        const ADX_BMI2: u32 = (1 << 8) | (1 << 19);
+        const XCR0_YMM: u64 = 0x6;
+        const XCR0_ZMM: u64 = 0xe6;
 
-    let has7 = max_leaf >= 7;
-    let mut bits = if has7 && (leaf7_0_ebx & ADX_BMI2) == ADX_BMI2 {
-        X86_FEAT_ADX_BMI2
-    } else {
-        0
-    };
-    if (leaf1_ecx & XSAVE_OSXSAVE_AVX) == XSAVE_OSXSAVE_AVX && (xcr0 & XCR0_YMM) == XCR0_YMM {
-        if has7 && (leaf7_0_ebx & (1 << 5)) != 0 {
-            bits |= X86_FEAT_AVX2;
-        }
-        if (leaf1_ecx & (1 << 12)) != 0 {
-            bits |= X86_FEAT_FMA;
-        }
-        if (leaf1_ecx & (1 << 29)) != 0 {
-            bits |= X86_FEAT_F16C;
-        }
-        if has7 && (leaf7_1_eax & (1 << 23)) != 0 {
-            bits |= X86_FEAT_AVX_IFMA;
-        }
-        if has7 && (xcr0 & XCR0_ZMM) == XCR0_ZMM && (leaf7_0_ebx & (1 << 16)) != 0 {
-            bits |= X86_FEAT_AVX512F;
-            if (leaf7_0_ebx & (1 << 31)) != 0 {
-                bits |= X86_FEAT_AVX512VL;
+        let has7 = max_leaf >= 7;
+        let mut bits = if has7 && (leaf7_0_ebx & ADX_BMI2) == ADX_BMI2 {
+            X86_FEAT_ADX_BMI2
+        } else {
+            0
+        };
+        if (leaf1_ecx & XSAVE_OSXSAVE_AVX) == XSAVE_OSXSAVE_AVX && (xcr0 & XCR0_YMM) == XCR0_YMM {
+            if has7 && (leaf7_0_ebx & (1 << 5)) != 0 {
+                bits |= X86_FEAT_AVX2;
             }
-            if (leaf7_0_ebx & (1 << 21)) != 0 {
-                bits |= X86_FEAT_AVX512IFMA;
+            if (leaf1_ecx & (1 << 12)) != 0 {
+                bits |= X86_FEAT_FMA;
+            }
+            if (leaf1_ecx & (1 << 29)) != 0 {
+                bits |= X86_FEAT_F16C;
+            }
+            if has7 && (leaf7_1_eax & (1 << 23)) != 0 {
+                bits |= X86_FEAT_AVX_IFMA;
+            }
+            if has7 && (xcr0 & XCR0_ZMM) == XCR0_ZMM && (leaf7_0_ebx & (1 << 16)) != 0 {
+                bits |= X86_FEAT_AVX512F;
+                if (leaf7_0_ebx & (1 << 31)) != 0 {
+                    bits |= X86_FEAT_AVX512VL;
+                }
+                if (leaf7_0_ebx & (1 << 21)) != 0 {
+                    bits |= X86_FEAT_AVX512IFMA;
+                }
             }
         }
+        bits
     }
-    bits
 }
 
-// Queries CPUID and XGETBV(0) directly; returns 0 under SGX (CPUID faults inside enclaves) or Miri.
+#[cfg(any(target_arch = "x86_64", test))]
+#[allow(unused_imports)]
+pub(crate) use x86_caps::*;
+
 #[cfg(target_arch = "x86_64")]
-#[allow(dead_code, unused_unsafe)]
-pub(crate) fn x86_features_on_cpu() -> u32 {
-    #[cfg(miri)]
-    {
-        0
-    }
-    #[cfg(not(miri))]
-    {
-        use core::arch::x86_64::{__cpuid, __cpuid_count};
-        if cfg!(target_env = "sgx") {
-            return 0;
+mod x86_probe {
+    // Queries CPUID and XGETBV(0) directly; returns 0 under SGX (CPUID faults inside enclaves) or Miri.
+    #[allow(dead_code, unused_unsafe)]
+    pub(crate) fn x86_features_on_cpu() -> u32 {
+        #[cfg(miri)]
+        {
+            0
         }
-        // SAFETY: every x86-64 CPU has CPUID, and XGETBV is guarded by XSAVE + OSXSAVE.
-        unsafe {
-            let max_leaf = __cpuid(0).eax;
-            if max_leaf < 1 {
+        #[cfg(not(miri))]
+        {
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            if cfg!(target_env = "sgx") {
                 return 0;
             }
-            let leaf1_ecx = __cpuid(1).ecx;
-            const XSAVE_OSXSAVE: u32 = (1 << 26) | (1 << 27);
-            let xcr0 = if (leaf1_ecx & XSAVE_OSXSAVE) == XSAVE_OSXSAVE {
-                let (lo, hi): (u32, u32);
-                core::arch::asm!(
-                    "xgetbv",
-                    in("ecx") 0u32,
-                    out("eax") lo,
-                    out("edx") hi,
-                    options(nomem, nostack, preserves_flags),
-                );
-                ((hi as u64) << 32) | (lo as u64)
+            // SAFETY: every x86-64 CPU has CPUID, and XGETBV is guarded by XSAVE + OSXSAVE.
+            unsafe {
+                let max_leaf = __cpuid(0).eax;
+                if max_leaf < 1 {
+                    return 0;
+                }
+                let leaf1_ecx = __cpuid(1).ecx;
+                const XSAVE_OSXSAVE: u32 = (1 << 26) | (1 << 27);
+                let xcr0 = if (leaf1_ecx & XSAVE_OSXSAVE) == XSAVE_OSXSAVE {
+                    let (lo, hi): (u32, u32);
+                    core::arch::asm!(
+                        "xgetbv",
+                        in("ecx") 0u32,
+                        out("eax") lo,
+                        out("edx") hi,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                    ((hi as u64) << 32) | (lo as u64)
+                } else {
+                    0
+                };
+                let (l7_0_ebx, l7_1_eax) = if max_leaf >= 7 {
+                    let l7_0 = __cpuid_count(7, 0);
+                    (
+                        l7_0.ebx,
+                        if l7_0.eax >= 1 {
+                            __cpuid_count(7, 1).eax
+                        } else {
+                            0
+                        },
+                    )
+                } else {
+                    (0, 0)
+                };
+                super::x86_caps::decode_x86_features(max_leaf, leaf1_ecx, xcr0, l7_0_ebx, l7_1_eax)
+            }
+        }
+    }
+
+    // Cached x86-64 feature mask: asked of the CPU once, then a single relaxed atomic load.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn cpu_features() -> u32 {
+        #[cfg(miri)]
+        {
+            0
+        }
+        #[cfg(not(miri))]
+        {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            const INIT: u32 = 1 << 31;
+            static CACHED: AtomicU32 = AtomicU32::new(0);
+            #[cold]
+            #[inline(never)]
+            fn ask() -> u32 {
+                let bits = x86_features_on_cpu();
+                CACHED.store(bits | INIT, Ordering::Relaxed);
+                bits
+            }
+            let v = CACHED.load(Ordering::Relaxed);
+            if v != 0 {
+                v & !INIT
             } else {
-                0
-            };
-            let (l7_0_ebx, l7_1_eax) = if max_leaf >= 7 {
-                let l7_0 = __cpuid_count(7, 0);
-                (
-                    l7_0.ebx,
-                    if l7_0.eax >= 1 {
-                        __cpuid_count(7, 1).eax
-                    } else {
-                        0
-                    },
-                )
-            } else {
-                (0, 0)
-            };
-            decode_x86_features(max_leaf, leaf1_ecx, xcr0, l7_0_ebx, l7_1_eax)
+                ask()
+            }
         }
     }
-}
 
-// Cached x86-64 feature mask: asked of the CPU once, then a single relaxed atomic load.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
-#[inline(always)]
-pub(crate) fn cpu_features() -> u32 {
-    #[cfg(miri)]
-    {
-        0
+    macro_rules! x86_has {
+        ($name:ident, $cfg:meta, $mask:expr) => {
+            #[cfg_attr(miri, allow(dead_code))]
+            #[inline(always)]
+            pub(crate) fn $name() -> bool {
+                #[cfg(miri)]
+                {
+                    false
+                }
+                #[cfg(all(not(miri), $cfg))]
+                {
+                    true
+                }
+                #[cfg(all(not(miri), not($cfg)))]
+                {
+                    (cpu_features() & ($mask)) == ($mask)
+                }
+            }
+        };
     }
-    #[cfg(not(miri))]
-    {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        const INIT: u32 = 1 << 31;
-        static CACHED: AtomicU32 = AtomicU32::new(0);
-        #[cold]
-        #[inline(never)]
-        fn ask() -> u32 {
-            let bits = x86_features_on_cpu();
-            CACHED.store(bits | INIT, Ordering::Relaxed);
-            bits
-        }
-        let v = CACHED.load(Ordering::Relaxed);
-        if v != 0 {
-            v & !INIT
-        } else {
-            ask()
-        }
-    }
+
+    x86_has!(
+        adx_available,
+        all(target_feature = "bmi2", target_feature = "adx"),
+        super::x86_caps::X86_FEAT_ADX_BMI2
+    );
+    x86_has!(
+        avx2_available,
+        target_feature = "avx2",
+        super::x86_caps::X86_FEAT_AVX2
+    );
+    x86_has!(
+        avx2_fma_available,
+        all(target_feature = "avx2", target_feature = "fma"),
+        super::x86_caps::X86_FEAT_AVX2 | super::x86_caps::X86_FEAT_FMA
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
-macro_rules! x86_has {
-    ($name:ident, $cfg:meta, $mask:expr) => {
-        #[cfg_attr(miri, allow(dead_code))]
-        #[inline(always)]
-        pub(crate) fn $name() -> bool {
-            #[cfg(miri)]
-            {
-                false
-            }
-            #[cfg(all(not(miri), $cfg))]
-            {
-                true
-            }
-            #[cfg(all(not(miri), not($cfg)))]
-            {
-                (cpu_features() & ($mask)) == ($mask)
-            }
-        }
-    };
-}
-
-#[cfg(target_arch = "x86_64")]
-x86_has!(
-    adx_available,
-    all(target_feature = "bmi2", target_feature = "adx"),
-    X86_FEAT_ADX_BMI2
-);
-#[cfg(target_arch = "x86_64")]
-x86_has!(avx2_available, target_feature = "avx2", X86_FEAT_AVX2);
-#[cfg(target_arch = "x86_64")]
-x86_has!(
-    avx2_fma_available,
-    all(target_feature = "avx2", target_feature = "fma"),
-    X86_FEAT_AVX2 | X86_FEAT_FMA
-);
+#[cfg_attr(miri, allow(unused_imports))]
+pub(crate) use x86_probe::*;
 
 // Dispatches `name` to `body::<Adx>` (bmi2,adx) when available (and `cond` holds), else `body::<Base>`.
 // Non-inlined entries keep `base` out-of-line on x86-64 so dispatch tail-calls without saving Base's regs.
@@ -608,16 +606,19 @@ const fn opt_ntt(v: u64) -> Option<usize> {
 pub const NTT_ONE: bigbits_ntt::Tuning = bigbits_ntt::Tuning::preset(1);
 
 #[cfg(feature = "std")]
-const NTT_POOL_LEAST: usize = match bigbits_ntt::Tuning::min_preset_pool_from() {
-    Some(v) => v,
-    None => usize::MAX,
-};
+#[inline(always)]
+const fn unwrap_or_max(v: Option<usize>) -> usize {
+    match v {
+        Some(x) => x,
+        None => usize::MAX,
+    }
+}
 
 #[cfg(feature = "std")]
-const NTT_POOL_LEAST64: usize = match bigbits_ntt::Tuning::min_preset_pool_from64() {
-    Some(v) => v,
-    None => usize::MAX,
-};
+const NTT_POOL_LEAST: usize = unwrap_or_max(bigbits_ntt::Tuning::min_preset_pool_from());
+
+#[cfg(feature = "std")]
+const NTT_POOL_LEAST64: usize = unwrap_or_max(bigbits_ntt::Tuning::min_preset_pool_from64());
 
 /// Section `ntt` knobs, read once per call.
 #[doc(hidden)]
@@ -698,32 +699,50 @@ impl NttKnobs {
     /// and 60-bit `3/2 * points < from64` once `wide` enables the 60-bit tier).
     #[cfg(feature = "std")]
     pub fn calm(&self) -> usize {
-        let tuned = if self.threads > 1 {
-            opt_ntt(self.pool_from as u64).unwrap_or(usize::MAX)
-        } else {
-            usize::MAX
-        };
-        let from = NTT_POOL_LEAST.min(tuned);
-        let (slope, extra) = (
+        #[inline(always)]
+        const fn tier_calm(
+            preset_least: usize,
+            tuned_raw: u64,
+            threads: usize,
+            slope: usize,
+            extra: usize,
+            num: usize,
+            den: usize,
+        ) -> usize {
+            let tuned = if threads > 1 {
+                unwrap_or_max(opt_ntt(tuned_raw))
+            } else {
+                usize::MAX
+            };
+            let from = if preset_least < tuned {
+                preset_least
+            } else {
+                tuned
+            };
+            let max_points = (from / den) * num + ((from % den) * num) / den;
+            max_points.saturating_sub(extra + 1) / slope
+        }
+
+        let calm32 = tier_calm(
+            NTT_POOL_LEAST,
+            self.pool_from as u64,
+            self.threads,
             bigbits_ntt::SpectrumPlan::TABLE_SLOPE32 / 2,
             bigbits_ntt::SpectrumPlan::TABLE_EXTRA32,
+            8,
+            27,
         );
-        let max_points = ((from as u128).saturating_mul(8) / 27) as usize;
-        let calm32 = max_points.saturating_sub(extra + 1) / slope;
         if self.threads != 0 {
             if let Some(w) = opt_ntt(self.wide) {
-                let tuned64 = if self.threads > 1 {
-                    opt_ntt(self.pool_from64).unwrap_or(usize::MAX)
-                } else {
-                    usize::MAX
-                };
-                let from64 = NTT_POOL_LEAST64.min(tuned64);
-                let (slope64, extra64) = (
+                let calm64 = tier_calm(
+                    NTT_POOL_LEAST64,
+                    self.pool_from64,
+                    self.threads,
                     bigbits_ntt::SpectrumPlan::TABLE_SLOPE64 / 2,
                     bigbits_ntt::SpectrumPlan::TABLE_EXTRA64,
+                    2,
+                    3,
                 );
-                let max_points64 = ((from64 as u128).saturating_mul(2) / 3) as usize;
-                let calm64 = max_points64.saturating_sub(extra64 + 1) / slope64;
                 return calm32.min(calm64.max(w.saturating_sub(1)));
             }
         }
@@ -731,31 +750,23 @@ impl NttKnobs {
     }
 
     #[cfg(feature = "std")]
-    pub fn gpu_product_from(&self) -> Option<usize> {
+    #[inline(always)]
+    fn gpu_from(&self, raw: u64) -> Option<usize> {
         if GPU_ENABLED && self.threads != 0 {
-            opt_ntt(self.device_from)
+            opt_ntt(raw)
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "std")]
+    pub fn gpu_product_from(&self) -> Option<usize> {
+        self.gpu_from(self.device_from)
     }
 
     #[cfg(feature = "std")]
     pub fn gpu_spec_from(&self) -> Option<usize> {
-        if GPU_ENABLED && self.threads != 0 {
-            opt_ntt(self.device_spec_from)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(feature = "std")]
-    pub fn product_uses_gpu(&self, coefs: usize, width: usize) -> bool {
-        width == self.threads && self.gpu_product_from().is_some_and(|from| coefs >= from)
-    }
-
-    #[cfg(feature = "std")]
-    pub fn spec_uses_gpu(&self, coefs: usize, width: usize) -> bool {
-        width == self.threads && self.gpu_spec_from().is_some_and(|from| coefs >= from)
+        self.gpu_from(self.device_spec_from)
     }
 }
 
