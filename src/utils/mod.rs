@@ -456,9 +456,13 @@ pub const THETA_STATIC_SLOTS: usize = 8;
 static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "std")]
+const FLAG_MEMBER: u8 = 1 << 0;
+#[cfg(feature = "std")]
+const FLAG_SECTION: u8 = 1 << 1;
+
+#[cfg(feature = "std")]
 thread_local! {
-    static MEMBER: Cell<bool> = const { Cell::new(false) };
-    static SECTION: Cell<bool> = const { Cell::new(false) };
+    static THREAD_FLAGS: Cell<u8> = const { Cell::new(0) };
 }
 
 /// [`set_threads`] came after the pool had started.
@@ -493,7 +497,7 @@ pub fn set_threads(threads: usize) -> Result<(), ThreadsError> {
         .build_global()
     {
         Ok(()) => {
-            MEMBER.set(true);
+            THREAD_FLAGS.with(|f| f.set(f.get() | FLAG_MEMBER));
             let actual = if threads == 1 {
                 1
             } else {
@@ -518,33 +522,48 @@ pub(crate) fn pool_width() -> usize {
     rayon::current_num_threads()
 }
 
-// Runs `f` marked as a parallel-section branch.
+// Runs `f` marked as a parallel-section branch. Fast-paths nested calls when `FLAG_SECTION` is
+// already set, avoiding TLS writes and a drop guard.
 #[cfg(feature = "std")]
+#[inline]
 pub(crate) fn section<R>(f: impl FnOnce() -> R) -> R {
-    struct Leave(bool);
+    let already = THREAD_FLAGS.with(|c| {
+        let v = c.get();
+        if (v & FLAG_SECTION) != 0 {
+            true
+        } else {
+            c.set(v | FLAG_SECTION);
+            false
+        }
+    });
+    if already {
+        return f();
+    }
+    struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
-            SECTION.set(self.0);
+            THREAD_FLAGS.with(|c| c.set(c.get() & !FLAG_SECTION));
         }
     }
-    let _leave = Leave(SECTION.replace(true));
+    let _leave = Leave;
     f()
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", test))]
 pub(crate) fn nested(section: bool, member: bool, on_pool: bool) -> bool {
     section || (!member && on_pool)
 }
 
 /// True if running inside a parallel section or on a rayon worker not owned by [`set_threads`].
 #[cfg(feature = "std")]
+#[inline]
 #[doc(hidden)]
 pub fn in_section() -> bool {
-    nested(
-        SECTION.get(),
-        MEMBER.get(),
-        rayon::current_thread_index().is_some(),
-    )
+    let flags = THREAD_FLAGS.get();
+    if flags != 0 {
+        return (flags & FLAG_SECTION) != 0;
+    }
+    rayon::current_thread_index().is_some()
 }
 
 #[cfg(feature = "std")]

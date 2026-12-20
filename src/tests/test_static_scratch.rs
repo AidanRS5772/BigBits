@@ -2509,6 +2509,69 @@ mod sound_scratch_and_net {
         check_nan_relu::<40, 40>();
     }
 
+    #[test]
+    fn test_section_flags_nested_and_unwind_safety() {
+        use crate::utils::{in_section, section};
+
+        std::thread::spawn(|| {
+            assert!(!in_section());
+            // Nested sections take fast path and preserve outer section on inner unwind.
+            section(|| {
+                assert!(in_section());
+                let res = std::panic::catch_unwind(|| {
+                    section(|| {
+                        assert!(in_section());
+                        panic!("inner section unwind");
+                    });
+                });
+                assert!(res.is_err());
+                assert!(
+                    in_section(),
+                    "outer section flag must remain set after inner section panic"
+                );
+            });
+            assert!(
+                !in_section(),
+                "outer section flag must clear on normal exit"
+            );
+
+            // Unwind out of outermost section must clear `FLAG_SECTION`.
+            let res = std::panic::catch_unwind(|| {
+                section(|| {
+                    assert!(in_section());
+                    panic!("outer section unwind");
+                });
+            });
+            assert!(res.is_err());
+            assert!(
+                !in_section(),
+                "outer section flag must clear on panic unwind"
+            );
+
+            // On a non-member rayon worker thread, `in_section()` is true both outside and
+            // inside `section()`, and remains true after inner section exit/unwind.
+            #[cfg(not(miri))]
+            {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    assert!(in_section());
+                    section(|| assert!(in_section()));
+                    assert!(in_section());
+                    let r = std::panic::catch_unwind(|| {
+                        section(|| panic!("worker section unwind"));
+                    });
+                    assert!(r.is_err());
+                    assert!(in_section());
+                });
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     #[cfg(all(target_arch = "x86_64", miri))]
     #[test]
     fn test_x86_features_disabled_under_miri() {
