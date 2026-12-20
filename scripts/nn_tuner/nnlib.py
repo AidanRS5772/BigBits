@@ -11,7 +11,9 @@ Rust: no framework.
 
 from __future__ import annotations
 
+import json
 import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +27,102 @@ OUT = HERE / "out"
 BATCH_NS = 250e3
 ROUNDS = 3
 SLOW_NS = 1e8
+DEFAULT_JOBS = 4
+LOSS_KINDS = {
+    "ce (hard label)": ("ce", {}),
+    "soft tau=0.02": ("soft", {"tau": 0.02}),
+    "soft tau=0.05": ("soft", {"tau": 0.05}),
+    "soft tau=0.15": ("soft", {"tau": 0.15}),
+    "soft tau=0.5": ("soft", {"tau": 0.5}),
+    "expected regret": ("regret", {}),
+    "regression of ln t": ("reg", {}),
+}
+
+
+def read_tsv(path, *, skip_empty=True, first_col=False):
+    """Read a headered TSV; returns `(header, rows, col_index, num)`."""
+    with open(path) as f:
+        header = f.readline().rstrip("\n").split("\t")
+        rows = [line.rstrip("\n").split("\t") for line in f if not skip_empty or line.strip()]
+    col = {}
+    for i, name in enumerate(header):
+        if not first_col or name not in col:
+            col[name] = i
+    return header, rows, col, lambda name: np.array([float(r[col[name]]) for r in rows], dtype=np.float64)
+
+
+def read_tsvs(paths):
+    """Read identically-headed TSVs, prepending a `mode` column per file."""
+    cols, rows = None, []
+    for mode, path in enumerate(paths):
+        head, file_rows, _, _ = read_tsv(path)
+        assert cols is None or head == cols, "files of one layout"
+        cols = head
+        rows.extend([mode] + r for r in file_rows)
+    col = {c: i for i, c in enumerate(["mode"] + (cols or []))}
+    return rows, col, lambda c: np.array([float(r[col[c]]) for r in rows], dtype=np.float64)
+
+
+def standardize(X_tr, *others, eps=1e-6):
+    """Standardize `X_tr` (zero mean, std >= `eps`) and apply the same scaling to `others`."""
+    X_tr = np.asarray(X_tr, dtype=np.float64)
+    mu, sd = X_tr.mean(0), np.maximum(X_tr.std(0), eps)
+    scaled = tuple((np.asarray(X, dtype=np.float64) - mu) / sd for X in (X_tr, *others))
+    return scaled[0] if not others else scaled
+
+
+def arch_name(hidden):
+    return "linear" if not hidden else "-".join(map(str, hidden))
+
+
+def pool_map(fn, jobs, workers=DEFAULT_JOBS):
+    if workers <= 1 or not jobs:
+        return [fn(*j) for j in jobs]
+    with ProcessPoolExecutor(workers) as ex:
+        return list(ex.map(fn, *zip(*jobs)))
+
+
+def run_grid(fn, grid, workers=DEFAULT_JOBS):
+    """Run `{label: [job_args...]}` via `pool_map` and regroup results by label."""
+    res = pool_map(fn, [j for jobs in grid.values() for j in jobs], workers=workers)
+    out, at = {}, 0
+    for label, jobs in grid.items():
+        out[label], at = res[at : at + len(jobs)], at + len(jobs)
+    return out
+
+
+def save_json(name, obj):
+    OUT.mkdir(exist_ok=True)
+    (OUT / f"{name}.json").write_text(json.dumps(obj, indent=1))
+
+
+def save_plot(fig, filename, dpi=110):
+    """Tight-layout and save a matplotlib figure into `OUT/filename`."""
+    fig.tight_layout()
+    OUT.mkdir(exist_ok=True)
+    path = OUT / filename
+    fig.savefig(path, dpi=dpi)
+    print(path)
+    return path
+
+
+def mean_metric(rows, key):
+    return float(np.mean([r[key] for r in rows]))
+
+
+def fmt_rows(label, rows):
+    return (
+        f"  {label:<22} mean {100 * mean_metric(rows, 'mean'):5.2f}%  p95 {100 * mean_metric(rows, 'p95'):5.1f}%  p99 {100 * mean_metric(rows, 'p99'):5.1f}%  "
+        f"worst {100 * mean_metric(rows, 'worst'):6.1f}%  >2%: {100 * mean_metric(rows, 'over2'):4.1f}%  weighted {100 * mean_metric(rows, 'weighted'):5.2f}%  (train {100 * mean_metric(rows, 'train'):.2f}%)"
+    )
+
+
+def runner_up_line(t, suffix=""):
+    """How often the runner-up is within 2%, 5%, and 10% of the fastest algorithm."""
+    ordered = np.sort(np.where(np.isfinite(t), t, np.inf), 1)
+    gap = ordered[:, 1] / ordered[:, 0] - 1.0
+    p2, p5, p10 = (100.0 * np.mean(gap < g) for g in (0.02, 0.05, 0.10))
+    return f"  runner-up within 2% of the best: {p2:.1f}%{suffix}; within 5%: {p5:.1f}%; within 10%: {p10:.1f}%"
 
 
 def plog2(x):
@@ -155,6 +253,10 @@ def load_div(tag="p"):
     return load_collected(DATA / f"div_{tag}.tsv", 3, ["knuth", "bz", "nr"], div_features, f"div/{tag}")
 
 
+def load_dataset(which, tag="p"):
+    return load_mul(tag) if which == "mul" else load_div(tag)
+
+
 SERIES_ALGS = ["horner", "rect", "bin_split"]
 SERIES_DIALS = ["family", "terms", "len", "zeros", "k", "shift", "x_bits", "x_limbs", "q_bits", "r_bits", "lq", "lr", "p_limbs"]
 # A forced algorithm the tuner did not time because it was hopeless (50 times the best, or 0.1 s)
@@ -172,9 +274,7 @@ def series_features(inputs):
 
 
 def _series_file(path):
-    with open(path) as f:
-        names = f.readline().rstrip("\n").split("\t")
-        rows = [line.rstrip("\n").split("\t") for line in f]
+    names, rows, _, _ = read_tsv(path, skip_empty=False)
     table = np.array([[float(v) for v in r[1:]] for r in rows])
     return [r[0] for r in rows], {n: table[:, j] for j, n in enumerate(names[1:])}
 
@@ -420,21 +520,27 @@ def train(model, X, obj, steps=3000, lr=1e-2, lr_end=2e-4, wd=1e-5, batch=4096, 
     return float(np.mean(tail))
 
 
+def fit_arrays(X, train_t, hidden, kind="soft", seed=0, restarts=2, init=None, **kw):
+    """A network of `hidden` trained on feature matrix `X` and first-rep times `train_t`."""
+    tau, cap = kw.pop("tau", 0.05), kw.pop("cap", 1.0)
+    obj = Objective(kind, train_t, tau=tau, cap=cap)
+    best = None
+    train_kw = {k: v for k, v in kw.items() if k != "act"}
+    for r in range(1 if init is not None else restarts):
+        rng = np.random.default_rng(1000 * seed + r)
+        model = init.copy() if init is not None else MLP(X.shape[1], hidden, train_t.shape[1], rng, act=kw.get("act", "relu"))
+        loss = train(model, X, obj, seed=1000 * seed + r, fit_scaler=init is None, **train_kw)
+        if best is None or loss < best[0]:
+            best = (loss, model)
+    return best[1], obj
+
+
 def fit(ds, hidden, kind="soft", seed=0, restarts=2, init=None, **kw):
     """A network of `hidden` trained on `ds`'s first-rep times; the restart with the least loss.
 
     `init`: a model to start from (fine-tuning), its scaler kept.
     """
-    tau, cap = kw.pop("tau", 0.05), kw.pop("cap", 1.0)
-    obj = Objective(kind, ds.train_t, tau=tau, cap=cap)
-    best = None
-    for r in range(1 if init is not None else restarts):
-        rng = np.random.default_rng(1000 * seed + r)
-        model = init.copy() if init is not None else MLP(ds.X.shape[1], hidden, ds.train_t.shape[1], rng, act=kw.get("act", "relu"))
-        loss = train(model, ds.X, obj, seed=1000 * seed + r, fit_scaler=init is None, **{k: v for k, v in kw.items() if k != "act"})
-        if best is None or loss < best[0]:
-            best = (loss, model)
-    return best[1], obj
+    return fit_arrays(ds.X, ds.train_t, hidden, kind=kind, seed=seed, restarts=restarts, init=init, **kw)
 
 
 def evaluate(model, obj, ds):
@@ -447,3 +553,70 @@ def split(ds, test_every=4):
     """(train pool, test set): every `test_every`-th shape of the sequence is held out."""
     i = np.arange(len(ds))
     return ds.subset(i % test_every != test_every - 1), ds.subset(i % test_every == test_every - 1)
+
+
+def eval_sklearn(tr, te, models=None, *, forest=False):
+    """Train standard (or supplied) sklearn classifiers on `tr`'s fastest labels and report losses."""
+    if models is None:
+        from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+        from sklearn.neighbors import KNeighborsClassifier
+        from sklearn.tree import DecisionTreeClassifier
+
+        models = {
+            "nearest measured shape": KNeighborsClassifier(1),
+            "5 nearest shapes": KNeighborsClassifier(5),
+            "tree, 16 leaves": DecisionTreeClassifier(max_leaf_nodes=16, random_state=0),
+            "tree, 64 leaves": DecisionTreeClassifier(max_leaf_nodes=64, random_state=0),
+            "tree, unbounded": DecisionTreeClassifier(random_state=0),
+        }
+        if forest:
+            models["random forest"] = RandomForestClassifier(200, random_state=0)
+        models["boosted trees"] = HistGradientBoostingClassifier(random_state=0)
+    y, (X_tr, X_te), k = oracle_picks(tr.train_t), standardize(tr.X, te.X), tr.train_t.shape[1]
+    print("  other learners, trained on the fastest algorithm's label:")
+    for name, m in models.items():
+        m.fit(X_tr, y)
+        proba = np.zeros((len(te), k))
+        proba[:, m.classes_] = m.predict_proba(X_te)
+        picks = np.argmax(np.where(te.mask, proba, -1.0), 1)
+        print(f"    {name:<24} {fmt(summary(time_lost(picks, te.test_t), te.test_t, picks))}")
+
+
+def active_loop(pool, te, hidden, seed, start, step, total):
+    """Active selection: start from `start` random points, add `step` at a time until `total`."""
+    rng = np.random.default_rng(seed)
+    have, rows = list(rng.choice(len(pool), start, replace=False)), {}
+    while True:
+        tr = pool.subset(np.array(have))
+        model, obj = fit(tr, hidden, "soft", seed=seed)
+        s, _ = evaluate(model, obj, te)
+        s.update(n=len(have), cost=float(tr.cost.sum()), train=0.0)
+        rows[len(have)] = s
+        if len(have) >= total:
+            return rows
+        rest = np.setdiff1d(np.arange(len(pool)), have)
+        p = np.sort(masked_softmax(model.forward(pool.X[rest]), pool.mask[rest]), 1)
+        take = min(step, total - len(have))
+        by_margin = rest[np.argsort(p[:, -1] - p[:, -2])[: take - take // 2]]
+        have += list(by_margin) + list(rng.choice(np.setdiff1d(rest, by_margin), take // 2, replace=False))
+
+
+def extrapolate_cut(ds, col, cut, hidden, seed):
+    """Trained under `cut` in input `col`, tested at and past it: (as it is, inputs held at cut)."""
+    inside = ds.inputs[:, col] < cut
+    tr, te = ds.subset(inside), ds.subset(~inside)
+    model, obj = fit(tr, hidden, "soft", seed=seed)
+    raw = obj.picks(model.forward(te.X), te.mask)
+    held = obj.picks(model.forward(np.clip(te.X, tr.X.min(0), tr.X.max(0))), te.mask)
+    return [summary(time_lost(p, te.test_t), te.test_t, p) for p in (raw, held)], len(tr), len(te)
+
+
+def report_extrapolate(ds, col, col_name, cuts, hidden, label, unit="shapes", seeds=3):
+    """Evaluate and print extrapolation loss across `cuts` for `ds`."""
+    for cut in cuts:
+        res = [extrapolate_cut(ds, col, cut, hidden, seed) for seed in range(seeds)]
+        _, n_tr, n_te = res[0]
+        mean = lambda i, k: float(np.mean([r[0][i][k] for r in res]))
+        print(f"{label}: trained on {col_name} < {cut} ({n_tr} {unit}), tested on {col_name} >= {cut} ({n_te} {unit}), network {arch_name(hidden)}, mean of {seeds} seeds")
+        for i, mode in enumerate(("as it is", "inputs held at the trained range")):
+            print(f"    {mode:<34} mean {100 * mean(i, 'mean'):6.2f}%  p99 {100 * mean(i, 'p99'):6.1f}%  worst {100 * mean(i, 'worst'):7.1f}%  >2%: {100 * mean(i, 'over2'):4.1f}%")

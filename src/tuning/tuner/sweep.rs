@@ -9,10 +9,36 @@
 //! the level's eps (`keep_or_take`): where a knob hardly matters, its best value follows noise.
 
 use crate::tuning::resolve::Value;
-use crate::tuning::tuner::measure::{time_fixed, time_min, Level, Probe};
+use crate::tuning::tuner::measure::{time_fixed, time_min, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::{install, prepare};
+use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Builds a probe calling `f(&a, &b, &mut o)` with `black_box` barriers.
+pub fn binary_probe<R: 'static>(
+    name: impl Into<String>,
+    f: fn(&[u64], &[u64], &mut [u64]) -> R,
+    a: PadBuf,
+    b: PadBuf,
+    mut o: PadBuf,
+) -> Probe<'static> {
+    Probe::new(name, move || {
+        black_box(f(black_box(&a), black_box(&b), black_box(&mut o)));
+    })
+}
+
+/// Builds a probe calling `f(&a, &mut o)` with `black_box` barriers.
+pub fn unary_probe<R: 'static>(
+    name: impl Into<String>,
+    f: fn(&[u64], &mut [u64]) -> R,
+    a: PadBuf,
+    mut o: PadBuf,
+) -> Probe<'static> {
+    Probe::new(name, move || {
+        black_box(f(black_box(&a), black_box(&mut o)));
+    })
+}
 
 /// A knob's name within its section, from its path.
 pub fn key_of(path: &'static str) -> &'static str {
@@ -443,20 +469,18 @@ pub fn param_sweep_highest(
     })
 }
 
-/// A floor between two whole-algorithm code paths over ascending `sizes`: the largest size up to
-/// which the lower side is never slower than the upper by more than the tie band, on the least
-/// of two measurements (one alone drops the floor to wherever a single sample ran long: 46 and
-/// 70 limbs for `batch.terms_to` where the least read 90 four times). `cutoff_sweep_whole` takes
-/// the cut that loses least over the sizes and may lose at one of them to gain at others; under
-/// a floor nothing is lost. For a knob whose lower side is taken with no decision made.
-pub fn floor_sweep_whole(
+/// Like `floor_sweep_whole`, but passes each size's index `i` (so callers with per-index shapes
+/// such as `batch` can build probes directly) and formats custom `lower`/`upper` labels.
+pub fn floor_sweep_by(
     level: Level,
     path: &'static str,
     sizes: &[usize],
+    lower_label: &str,
+    upper_label: &str,
     probes: &dyn Fn(usize, usize) -> [Probe<'static>; 2],
 ) -> Tuned {
     let (runs, least) = measure_twice(level, &|pass| {
-        sizes.iter().flat_map(|&n| probes(n, pass)).collect()
+        (0..sizes.len()).flat_map(|i| probes(i, pass)).collect()
     });
     // The size before the first at which the lower side is slower by more than the band.
     let under = |t: &[f64]| match pairs(t)
@@ -470,7 +494,7 @@ pub fn floor_sweep_whole(
     let value = under(&least);
     let (mean, worst) = lost(&pairs(&least), |i| sizes[i] <= value);
     let evidence = format!(
-        "floor sweep {}-{}, {} sizes: the largest size up to which the lower side is never more than {:.1}% slower, on the least of two measurements ({} and {} on each alone); measured time lost mean {:.2}%, worst {:.1}%",
+        "floor sweep {}-{}, {} sizes: the largest size up to which {lower_label} is never more than {:.1}% slower than {upper_label}, on the least of two measurements ({} and {} on each alone); measured time lost mean {:.2}%, worst {:.1}%",
         sizes[0], sizes[sizes.len() - 1], sizes.len(), 100.0 * level.eps(), under(&runs[0]), under(&runs[1]), 100.0 * mean, 100.0 * worst
     );
     Tuned {
@@ -478,6 +502,28 @@ pub fn floor_sweep_whole(
         value: Value::Int(value as u64),
         evidence,
     }
+}
+
+/// A floor between two whole-algorithm code paths over ascending `sizes`: the largest size up to
+/// which the lower side is never slower than the upper by more than the tie band, on the least
+/// of two measurements (one alone drops the floor to wherever a single sample ran long: 46 and
+/// 70 limbs for `batch.terms_to` where the least read 90 four times). `cutoff_sweep_whole` takes
+/// the cut that loses least over the sizes and may lose at one of them to gain at others; under
+/// a floor nothing is lost. For a knob whose lower side is taken with no decision made.
+pub fn floor_sweep_whole(
+    level: Level,
+    path: &'static str,
+    sizes: &[usize],
+    probes: &dyn Fn(usize, usize) -> [Probe<'static>; 2],
+) -> Tuned {
+    floor_sweep_by(
+        level,
+        path,
+        sizes,
+        "the lower side",
+        "the upper",
+        &|i, pass| probes(sizes[i], pass),
+    )
 }
 
 /// Maps a `roof_sweep_whole` or `cutoff_sweep_whole` outcome past `top` to `never` (disabling the

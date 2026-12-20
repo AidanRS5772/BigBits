@@ -7,7 +7,6 @@ pub(crate) mod check_items;
 pub mod council;
 pub mod design;
 pub mod dispatch;
-pub mod fit;
 pub mod measure;
 pub mod net;
 pub mod out;
@@ -18,7 +17,13 @@ pub mod tables;
 
 use crate::tuning::{self, file, resolve, schema_types::Kind, Value};
 use measure::Level;
+use std::fmt::Write as _;
 use std::path::PathBuf;
+
+/// Relative RMS pass-noise warning threshold (5%) for two-pass `time_fit` measurements.
+const ACCEPT_RMS: f64 = 0.05;
+/// Legacy marker counted in evidence summaries alongside `council::REJECTED`.
+const NOISY: &str = "NOISY";
 
 /// The machine the tuner runs on: tuning files are resolved for it and record it.
 pub(crate) const HOST: resolve::Target<'static> = resolve::Target {
@@ -26,94 +31,54 @@ pub(crate) const HOST: resolve::Target<'static> = resolve::Target {
     os: std::env::consts::OS,
 };
 
-const USAGE: &str = "usage: cargo tune <command>
-  tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset] [--threads N] [--no-gate] [--tables]
-      measure the sections' knobs (all registered sections when none are named), and their
-      dispatchers' tables after them (mul.kara, div_small.dyn_small and div_small.dyn_rem_small,
-      series.small: each index of a table timed, and a row ended where the dispatcher's decision
-      past it, its network, is within 5% of the call), and merge them into FILE. The pick
-      networks (mul_pick, mul_static_pick, mid_pick, mid_static_pick, bnm1_pick, batch_pick,
-      batch_static_pick, bz_top_pick, series_pick, div_pick, ln_pick) are trained by their own sections
-      after the leaf sections they depend on. --tables measures only the
-      tables of the sections named (after a change to a table's layout). --share X on tune,
-      or dispatch puts another number in the rule's place for the run (0.02 for 2%):
-      what the tables would be under it. The default is this machine's own file, the one BIGBITS_TUNING names
-      (presets/local.toml in a checkout), which the next build layers over the target's preset;
-      --write-preset writes the target's preset itself (the file a build resolves:
-      presets/<arch>-<os>.toml, else presets/<arch>.toml; the first when neither exists). Each section ends with the end-to-end
-      check as a gate: if its values make its workloads slower on average than the values
-      before it, by more than 3% (quick), 2% (normal) or 1% (thorough), the section is dropped
-      and those values stay (--no-gate: keep it anyway)
-  check [--file FILE] [SECTION ...] [--level L]
-      the end-to-end check on its own: public calls timed under FILE's values (default: this
-      machine's own file) and under the layers below it, the preset and the defaults
-  dispatch [--level L]
-      the rule every dispatcher is held to, checked: for mul_dyn, div_dyn, div_rem_dyn and the
-      series' entry, on indices where each decides past its table under the values in force, what
-      that decision costs against the call (at most 5%: an index past it belongs in a table)
-  mul --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       dynamic product/square pick network (mul_pick.net, 5-way: School/Kara/Toom3/FFT/NTT)
-  mul-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       static (`no_std`) product/square pick network (mul_static_pick.net, 5-way)
-  mid --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       dynamic middle-product pick network (mid_pick.net, 3-way: School/FFT/NTT)
-  mid-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       static (`no_std`) middle-product pick network (mid_static_pick.net, 3-way)
-  bnm1 --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       dynamic cyclic-square mod B^m - 1 pick network (bnm1_pick.net, 3-way)
-  batch-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       static (`no_std`) batch pick network (batch_static_pick.net, 3-way)
-  bz-top --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       dynamic BZ top-block pick network (bz_top_pick.net, 2-way: Knuth/Padded)
-  ln --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
-                       dynamic ln_dyn pick network (ln_pick.net, 2-way: Series/AGM)
-  division [--level L] [--out FILE]
-                       Knuth, BZ and NR forced over quotient and divisor widths, for div_dyn and
-                       div_rem_dyn: timings to FILE, and measured time lost by div_pick.net,
-                       the entries themselves, and bz_top_pick.net against the static cutoff rule
-  division --net [--level L] [--analyze] [--timings FILE]
-                       division's pick network (div_pick.net) for div_dyn and div_rem_dyn past
-                       their tables: a council trained on forced divisions timed over the level's
-                       range (quotients and divisors to 4,096, 8,192 or 16,384 limbs), grown where
-                       it splits, and one network copying its vote; the time its picks lose against
-                       the live dispatch's on held-out and unseen divisions. --analyze, --timings:
-                       as for the series
-  division --net --collect FILE [--level L]
-                       time every division of the level's range into FILE for --timings to read
-  series --net [--level L] [--analyze] [--timings FILE] [--set 'PATH=VALUE;...']
-                       the series' pick network (series.pick_net): a council of networks
-                       trained on synthetic series timed over the level's range (frames to 1,024,
-                       2,048 or 4,096 limbs), the timed set grown where the council splits, and one
-                       network trained to copy its vote; the time its picks lose against the live
-                       dispatch's on held-out and unseen series, and where the council still
-                       splits. --analyze: also what each group of inputs is worth.
-                       --timings: nothing is timed, the shapes' times are read from FILE
-  series --net --collect FILE [--level L]
-                       time every shape of the level's range into FILE for --timings to read: the
-                       one step that wants the machine to itself. Stopped, it resumes where it was
-  rect --net [--level L] [--analyze] [--timings FILE]
-                       rect's block length network (rect_len.net): a council trained on the series
-                       family's shapes rect can sum, rect timed at each rung of a ladder of lengths
-                       about sqrt 2 apart near its best (frames to 1,024, 2,048 or 4,096 limbs),
-                       grown where its members pick further apart than neighbouring rungs, and one
-                       network copying its vote; the time its lengths lose against the live
-                       network's on held-out and unseen series. --analyze, --timings: as for the
-                       series
-  rect --net --collect FILE [--level L]
-                       time every shape of the level's range into FILE for --timings to read
-  batch --net [--level L] [--analyze] [--timings FILE]
-                       the batch's pick network (batch_pick.net) for a component past batch's floors:
-                       a council trained on the batch section's form sets timed over the level's
-                       range (longest inputs to 8,192, 16,384 or 32,768 limbs), grown where it
-                       splits, and one network copying its vote; the time its picks lose against
-                       the live network's on held-out and unseen batches. --analyze, --timings: as
-                       for the series
-  batch --net --collect FILE [--level L]
-                       time every batch of the level's range into FILE for --timings to read
-  list [SECTION]       every knob: kind, valid range, live value
-  status [--file FILE] the layers a build of this checkout resolves (the target's preset, then
-                       this machine's file) and which supplies each section; with --file, that
-                       one file against this crate's schema";
+pub(crate) fn usage(prog: &str) -> String {
+    let net_sections = sections::NETS
+        .iter()
+        .map(|n| n.section)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = format!(
+        "usage: {prog} <command> [args...]\n\
+  tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset] [--threads N] [--no-gate] [--tables] [--share X]\n\
+      measure the sections' knobs (all registered sections when none are named), and their\n\
+      dispatchers' tables after them (mul.kara, mul.sqr_small, div_small.dyn_small,\n\
+      div_small.dyn_rem_small, series.small: each index timed until the decision past the\n\
+      table is within 5% of the call), and merge them into FILE. The {} pick networks\n\
+      ({net_sections}) are trained in dependency order. --tables measures only the tables\n\
+      of the named sections; --share X overrides the 5% table rule for the run. Default\n\
+      FILE is BIGBITS_TUNING (presets/local.toml in a checkout); --write-preset writes the\n\
+      target's preset file. Each section ends with the end-to-end gate (drops on\n\
+      regression > 3%/2%/1% for quick/normal/thorough; --no-gate keeps it anyway).\n\
+  check [--file FILE] [SECTION ...] [--level L]\n\
+      the end-to-end check on its own: public calls timed under FILE's values (default:\n\
+      BIGBITS_TUNING) against the layers below it (the preset and the defaults).\n\
+  dispatch [--level L] [--share X]\n\
+      check the table rule for mul_dyn, sqr_dyn, div_dyn, div_rem_dyn and series_eval_dyn\n\
+      on indices where each decides past its table (at most 5%, or --share X, of the call).\n\
+  division [--level L] [--out FILE]\n\
+      Knuth, BZ and NR forced over quotient and divisor widths for div_dyn and div_rem_dyn:\n\
+      timings to FILE, and measured time lost by div_pick.net, the entries, and bz_top_pick.net.\n\
+  list [SECTION]\n\
+      list every knob: path, kind, and active value.\n\
+  status [--file FILE]\n\
+      show the resolved layers (preset + BIGBITS_TUNING) and which layer supplies each\n\
+      section; with --file, check that file against this crate's schema.\n\
+  help | -h | --help\n\
+      show this help.\n\n\
+Network subcommands (common flags: [--level L] [--analyze] [--timings FILE] [--collect FILE]):\n",
+        sections::NETS.len(),
+    );
+    for net in sections::NETS {
+        let extra = if net.allow_set {
+            " [--set 'PATH=VALUE;...']"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "  {} --net{extra}", net.cmd);
+        let _ = writeln!(out, "      {}", net.help);
+    }
+    out.trim_end().to_string()
+}
 
 #[derive(Clone, Copy)]
 struct ArgSpec {
@@ -280,7 +245,6 @@ pub(crate) enum ParsedCommand {
     Division {
         level: Level,
         out: PathBuf,
-        refit: bool,
     },
     Check {
         file: Option<String>,
@@ -290,6 +254,22 @@ pub(crate) enum ParsedCommand {
     Status {
         file: Option<String>,
     },
+}
+
+fn parse_net_args(cmd: &str, p: &ParsedArgs) -> Result<ParsedCommand, String> {
+    let collect = p.value("--collect").map(PathBuf::from);
+    let timings = p.value("--timings").map(PathBuf::from);
+    if collect.is_some() && timings.is_some() {
+        return Err("--collect and --timings cannot be used together".into());
+    }
+    Ok(ParsedCommand::Net(NetArgs {
+        cmd: cmd.into(),
+        level: parse_level(p.value("--level"))?,
+        analyze: p.has("--analyze"),
+        collect,
+        timings,
+        set: p.value("--set").map(String::from),
+    }))
 }
 
 pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
@@ -351,10 +331,10 @@ pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
                 section: p.positionals.into_iter().next(),
             })
         }
-        "derive" => Err(
-            "nothing is derived any more: the tables are measured (`cargo tune tune SECTION --tables` measures a section's alone)"
-                .into(),
-        ),
+        "derive" => Err(format!(
+            "nothing is derived any more: the tables are measured (`{} tune SECTION --tables` measures a section's alone)",
+            prog_name()
+        )),
         "dispatch" => {
             let p = parse_subcommand_args(
                 rest,
@@ -372,51 +352,11 @@ pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
                 share: parse_share(p.value("--share"))?,
             })
         }
-        "mul" | "mul-static" | "mid" | "mid-static" | "bnm1" | "batch-static" | "bz-top" | "ln"
-        | "batch" | "rect" | "series" => {
-            let values: &[&str] = if cmd == "series" {
-                &["--level", "--timings", "--collect", "--set"]
-            } else {
-                &["--level", "--timings", "--collect"]
-            };
-            let p = parse_subcommand_args(
-                rest,
-                &ArgSpec {
-                    switches: &["--net", "--analyze"],
-                    values,
-                    allow_positionals: false,
-                },
-            )?;
-            if p.help {
-                return Ok(ParsedCommand::Help);
-            }
-            if !p.has("--net") {
-                return Err(match cmd.as_str() {
-                    "series" => "series: only `series --net ...` (the series has no equations since 2026-12-01; the section is tuned by `tune series`)".into(),
-                    "batch" => "batch: only `batch --net ...` (the section is tuned by `tune batch`, its network by `tune batch_pick`)".into(),
-                    "rect" => "rect: only `rect --net ...` (its network is tuned by `tune rect_len`)".into(),
-                    _ => format!("{cmd}: pass `--net` (or run `tune <section>` to tune and merge into the tuning file)"),
-                });
-            }
-            let collect = p.value("--collect").map(PathBuf::from);
-            let timings = p.value("--timings").map(PathBuf::from);
-            if collect.is_some() && timings.is_some() {
-                return Err("--collect and --timings cannot be used together".into());
-            }
-            Ok(ParsedCommand::Net(NetArgs {
-                cmd: cmd.clone(),
-                level: parse_level(p.value("--level"))?,
-                analyze: p.has("--analyze"),
-                collect,
-                timings,
-                set: p.value("--set").map(String::from),
-            }))
-        }
         "division" => {
             let p = parse_subcommand_args(
                 rest,
                 &ArgSpec {
-                    switches: &["--net", "--analyze", "--refit"],
+                    switches: &["--net", "--analyze"],
                     values: &["--level", "--out", "--timings", "--collect"],
                     allow_positionals: false,
                 },
@@ -424,27 +364,11 @@ pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
             if p.help {
                 return Ok(ParsedCommand::Help);
             }
-            let level = parse_level(p.value("--level"))?;
             if p.has("--net") {
                 if p.value("--out").is_some() {
                     return Err("division --net does not accept `--out`".into());
                 }
-                if p.has("--refit") {
-                    return Err("division --net does not accept `--refit`".into());
-                }
-                let collect = p.value("--collect").map(PathBuf::from);
-                let timings = p.value("--timings").map(PathBuf::from);
-                if collect.is_some() && timings.is_some() {
-                    return Err("--collect and --timings cannot be used together".into());
-                }
-                Ok(ParsedCommand::Net(NetArgs {
-                    cmd: "division".into(),
-                    level,
-                    analyze: p.has("--analyze"),
-                    collect,
-                    timings,
-                    set: None,
-                }))
+                parse_net_args("division", &p)
             } else {
                 if p.has("--analyze") {
                     return Err("division: `--analyze` requires `--net`".into());
@@ -453,9 +377,8 @@ pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
                     return Err("division: `--timings`/`--collect` require `--net`".into());
                 }
                 Ok(ParsedCommand::Division {
-                    level,
+                    level: parse_level(p.value("--level"))?,
                     out: PathBuf::from(p.value("--out").unwrap_or("target/tuning/division.tsv")),
-                    refit: p.has("--refit"),
                 })
             }
         }
@@ -495,7 +418,37 @@ pub(crate) fn parse_command(args: &[String]) -> Result<ParsedCommand, String> {
                 file: p.value("--file").map(String::from),
             })
         }
-        other => Err(format!("unknown command `{other}`")),
+        other => {
+            let Some(net) = sections::net_tuner(other) else {
+                return Err(format!("unknown command `{other}`"));
+            };
+            let values: &[&str] = if net.allow_set {
+                &["--level", "--timings", "--collect", "--set"]
+            } else {
+                &["--level", "--timings", "--collect"]
+            };
+            let p = parse_subcommand_args(
+                rest,
+                &ArgSpec {
+                    switches: &["--net", "--analyze"],
+                    values,
+                    allow_positionals: false,
+                },
+            )?;
+            if p.help {
+                return Ok(ParsedCommand::Help);
+            }
+            if !p.has("--net") {
+                return Err(match net.missing_net_hint {
+                    Some(hint) => hint.into(),
+                    None => format!(
+                        "{other}: pass `--net` (or run `tune {}` to tune and merge into the tuning file)",
+                        net.section
+                    ),
+                });
+            }
+            parse_net_args(other, &p)
+        }
     }
 }
 
@@ -516,12 +469,7 @@ pub fn cli() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = run(&args) {
         let prog = prog_name();
-        let usage = if in_harness() {
-            USAGE.replace("cargo tune", prog)
-        } else {
-            USAGE.to_string()
-        };
-        eprintln!("{prog}: {e}\n\n{usage}");
+        eprintln!("{prog}: {e}\n\n{}", usage(prog));
         std::process::exit(2);
     }
 }
@@ -529,11 +477,7 @@ pub fn cli() {
 pub fn run(args: &[String]) -> Result<(), String> {
     match parse_command(args)? {
         ParsedCommand::Help => {
-            if in_harness() {
-                println!("{}", USAGE.replace("cargo tune", prog_name()));
-            } else {
-                println!("{USAGE}");
-            }
+            println!("{}", usage(prog_name()));
             Ok(())
         }
         ParsedCommand::Tune(t) => tune(t),
@@ -554,75 +498,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if ok {
                 Ok(())
             } else {
-                Err("a dispatcher's decision is past the rule's share of its call: measure its table again (`cargo tune tune SECTION --tables`)".into())
+                Err(format!(
+                    "a dispatcher's decision is past the rule's share of its call: measure its table again (`{} tune SECTION --tables`)",
+                    prog_name()
+                ))
             }
         }
         ParsedCommand::Net(n) => {
+            let net = sections::net_tuner(&n.cmd)
+                .ok_or_else(|| format!("unknown network command `{}`", n.cmd))?;
             setup_pool(None)?;
             load_live_in_force()?;
             if let Some(set) = n.set {
                 tuning::apply(&set).map_err(|e| e.to_string())?;
             }
             measure::settle_counts();
-            match (n.cmd.as_str(), n.collect.as_deref()) {
-                ("mul", Some(p)) => sections::mul_net::collect(n.level, p)?,
-                ("mul", None) => {
-                    sections::mul_net::report(n.level, n.analyze, n.timings.as_deref())?;
+            match n.collect.as_deref() {
+                Some(p) => (net.collect)(n.level, p)?,
+                None => {
+                    (net.report)(n.level, n.analyze, n.timings.as_deref())?;
                 }
-                ("mul-static", Some(p)) => sections::mul_net::collect_static(n.level, p)?,
-                ("mul-static", None) => {
-                    sections::mul_net::report_static(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("mid", Some(p)) => sections::mid_net::collect(n.level, p)?,
-                ("mid", None) => {
-                    sections::mid_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("mid-static", Some(p)) => sections::mid_net::collect_static(n.level, p)?,
-                ("mid-static", None) => {
-                    sections::mid_net::report_static(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("bnm1", Some(p)) => sections::bnm1_net::collect(n.level, p)?,
-                ("bnm1", None) => {
-                    sections::bnm1_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("batch-static", Some(p)) => sections::batch_net::collect_static(n.level, p)?,
-                ("batch-static", None) => {
-                    sections::batch_net::report_static(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("bz-top", Some(p)) => sections::bz_top_net::collect(n.level, p)?,
-                ("bz-top", None) => {
-                    sections::bz_top_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("ln", Some(p)) => sections::ln_net::collect(n.level, p)?,
-                ("ln", None) => {
-                    sections::ln_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("division", Some(p)) => sections::div_net::collect(n.level, p)?,
-                ("division", None) => {
-                    sections::div_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("series", Some(p)) => sections::series_net::collect(n.level, p)?,
-                ("series", None) => {
-                    sections::series_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("batch", Some(p)) => sections::batch_net::collect(n.level, p)?,
-                ("batch", None) => {
-                    sections::batch_net::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                ("rect", Some(p)) => sections::rect_len::collect(n.level, p)?,
-                ("rect", None) => {
-                    sections::rect_len::report(n.level, n.analyze, n.timings.as_deref())?;
-                }
-                _ => unreachable!(),
             }
             fit_line();
             Ok(())
         }
-        ParsedCommand::Division { level, out, refit } => {
+        ParsedCommand::Division { level, out } => {
             setup_pool(None)?;
             load_live_in_force()?;
             measure::settle_counts();
-            sections::div::division(level, &out, refit).map_err(|e| e.to_string())?;
+            sections::div::division(level, &out).map_err(|e| e.to_string())?;
             fit_line();
             Ok(())
         }
@@ -644,7 +548,7 @@ fn tune(args: TuneArgs) -> Result<(), String> {
     let level = args.level;
     let named = args.named;
     for n in &named {
-        if !sections::sections().iter().any(|s| s.name == n) {
+        if sections::section_tuner(n).is_none() {
             return Err(format!("section `{n}` has nothing to measure yet"));
         }
     }
@@ -696,8 +600,9 @@ fn tune(args: TuneArgs) -> Result<(), String> {
         Ok(text) => {
             let name = out.display().to_string();
             let f = file::parse(&text).map_err(|e| format!("{name}: {e}"))?;
-            resolve::layer_target_ok(&f, &HOST)
-                .map_err(|why| format!("{name}: {why}; delete it or name another file with --out"))?;
+            resolve::layer_target_ok(&f, &HOST).map_err(|why| {
+                format!("{name}: {why}; delete it or name another file with --out")
+            })?;
             let mut layers = layers_below(&out)?;
             layers.push((name, f));
             for w in set_live(&layers)? {
@@ -751,15 +656,15 @@ fn tune(args: TuneArgs) -> Result<(), String> {
                 .find(|k| k.name == t.key)
                 .is_some_and(|k| matches!(k.kind, Kind::Net));
             if is_net {
-                if t.evidence.contains(fit::REJECTED)
+                if t.evidence.contains(council::REJECTED)
                     && !rejected_nets.iter().any(|r| r.ends_with(&t.evidence))
                 {
                     rejected_nets.push(line);
                 }
             } else {
                 for (mark, list) in [
-                    (fit::REJECTED, &mut rejected_fits),
-                    (fit::NOISY, &mut noisy_fits),
+                    (council::REJECTED, &mut rejected_fits),
+                    (NOISY, &mut noisy_fits),
                 ] {
                     if t.evidence.contains(mark) && !list.iter().any(|r| r.ends_with(&t.evidence)) {
                         list.push(line.clone());
@@ -900,7 +805,7 @@ fn tune(args: TuneArgs) -> Result<(), String> {
     eprintln!(
         "fits: {} rejected (relative rms above {:.0}%: report each with a proposed form and wait); {} noisy but accepted (above it after one revision of the model: marked problems)",
         rejected_fits.len(),
-        100.0 * fit::ACCEPT_RMS,
+        100.0 * ACCEPT_RMS,
         noisy_fits.len()
     );
     for r in rejected_fits.iter().chain(&noisy_fits) {
@@ -1231,7 +1136,7 @@ fn fit_line() {
         eprintln!(
             "fit probes: {probes} measured twice, the passes differ {:.1}% rms{}",
             100.0 * noise,
-            if noise > fit::ACCEPT_RMS {
+            if noise > ACCEPT_RMS {
                 " -- more than the 5% a fit is judged at: the machine was busy or changing speed, so don't trust these fits"
             } else {
                 ""

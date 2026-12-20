@@ -4,7 +4,6 @@
 use crate::tuning::file::{self, File, FileSection, Raw};
 use crate::tuning::resolve::{self, Value};
 use crate::tuning::schema_types::{Kind, Section};
-use crate::tuning::tuner::fit::Fit;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,19 +40,6 @@ fn today() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
     format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// Records a fit's knobs: its constants under `keys`, with `evidence` and any term left out for
-/// solving negative (written as 0).
-pub fn push_fit(out: &mut Vec<Tuned>, keys: &[&'static str], fit: &Fit, evidence: String) {
-    let evidence = evidence + &fit.dropped_text(keys);
-    for (key, v) in keys.iter().zip(&fit.beta) {
-        out.push(Tuned {
-            key,
-            value: Value::Float(*v),
-            evidence: evidence.clone(),
-        });
-    }
 }
 
 // The tuning file at `path` and its text (an empty file and no text only when NotFound).

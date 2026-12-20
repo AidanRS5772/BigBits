@@ -7,12 +7,12 @@
 
 use super::series::framed;
 use super::series_net::{range, reference, walk, Id, Visit, PER_UNIT};
+use crate::tuning::dims;
 use crate::tuning::tuner::council::{self, once, Cand, Run, Stack, Trained};
 use crate::tuning::tuner::design::UNSEEN;
-use crate::tuning::tuner::measure::{time_fit, Level, Probe};
+use crate::tuning::tuner::measure::{Level, Probe};
+use crate::tuning::tuner::net::best_time;
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::keep;
-use crate::tuning::Value;
 use crate::utils::series::{rect_rung_len, rect_rungs, Series, SeriesNode, Shape, RECT_LADDER};
 use std::collections::HashSet;
 use std::hint::black_box;
@@ -20,7 +20,6 @@ use std::path::Path;
 use std::rc::Rc;
 
 const R: usize = RECT_LADDER.len();
-const F: usize = Shape::RECT_INPUTS.len();
 // The thorough range's frames (the series' network's).
 const TOP: f64 = 4096.0;
 // A frame of this many limbs may run its products on the pool: the shape is timed on one thread
@@ -153,7 +152,7 @@ fn walk_rungs(id: Id, terms: u64, start: usize, n: usize) -> [f64; R] {
 }
 
 /// Rect's side of a pick network's tune.
-struct RectStack;
+pub(crate) struct RectStack;
 
 impl Stack for RectStack {
     type Id = Id;
@@ -171,11 +170,12 @@ impl Stack for RectStack {
     const SIZE: (&'static str, &'static str) = ("frames", "frame");
     const SPAN: (f64, f64) = (4.0, TOP);
     const SHAPES: &'static str = "synthetic series rect can sum";
-    const OUTPUTS: usize = crate::tuning::schema::RECT_LEN_NET.2 as usize;
+    const HIDDEN: usize = dims::rect_len::NET_HIDDEN;
+    const OUTPUTS: usize = dims::rect_len::NET_OUT;
     // Per 2026-12-01 ruling (docs/nn_dispatch.md): shape-only 20-rung classifier keeps time-weighted
     // loss under 1.0% while unseen mean plateaus around 1.1%-1.4% due to per-rung fill steps.
     const ACCEPT_MEAN: f64 = 0.015;
-    const THREADS: Option<usize> = Some(F - 1);
+    const THREADS: Option<usize> = Some(dims::rect_len::NET_IN - 1);
 
     fn inputs() -> &'static [&'static str] {
         &Shape::RECT_INPUTS
@@ -214,29 +214,20 @@ impl Stack for RectStack {
     }
 
     // Each shape's rungs near its best read once (`walk_rungs`, from the live network's rung),
-    // and those within `BAND` of the fastest through `time_fit`. Nothing is the entry's: a rung's
-    // time is rect forced there.
+    // and those within `BAND` of the fastest through `council::time_kept`. Nothing is the entry's:
+    // a rung's time is rect forced there.
     fn time_here(&self, level: Level, shapes: &[(Id, Vec<bool>)], _: bool) -> Vec<Run> {
-        let (mut runs, mut bands) = (
-            Vec::with_capacity(shapes.len()),
-            Vec::with_capacity(shapes.len()),
-        );
+        let mut runs = Vec::with_capacity(shapes.len());
+        let mut terms = Vec::with_capacity(shapes.len());
+        let mut kept = Vec::with_capacity(shapes.len());
         for (id, can) in shapes {
             let mut look = Look(0, 0);
             walk(0, 0, Some(*id), &mut look);
             let n = can.iter().filter(|&&c| c).count();
             let ns = walk_rungs(*id, look.0, look.1.min(n - 1), n);
-            let best = ns
-                .iter()
-                .copied()
-                .filter(|t| t.is_finite())
-                .fold(f64::INFINITY, f64::min);
-            bands.push((
-                look.0,
-                (0..n)
-                    .filter(|&i| ns[i] <= BAND * best)
-                    .collect::<Vec<usize>>(),
-            ));
+            let best = best_time(&ns);
+            terms.push(look.0);
+            kept.push((0..n).filter(|&i| ns[i] <= BAND * best).collect::<Vec<_>>());
             let mut run = Run::new(R);
             run.live = look.1;
             for i in 0..n {
@@ -244,22 +235,18 @@ impl Stack for RectStack {
             }
             runs.push(run);
         }
-        let timed = time_fit(level, |_| {
-            let mut all = Vec::new();
-            for ((id, _), (terms, band)) in shapes.iter().zip(&bands) {
-                let ms: Vec<usize> = band.iter().map(|&i| rect_rung_len(i, *terms)).collect();
-                all.extend(probes(*id, &ms));
-            }
-            all
-        });
-        let mut at = 0;
-        for (run, (_, band)) in runs.iter_mut().zip(&bands) {
-            for &i in band {
-                (run.ns[i], run.pass[0][i], run.pass[1][i]) =
-                    (timed.ns[at], timed.passes[0][at], timed.passes[1][at]);
-                at += 1;
-            }
-        }
+        council::time_kept(
+            level,
+            shapes,
+            &terms,
+            &kept,
+            &mut runs,
+            |id, &terms, ways, _, out| {
+                let ms: Vec<usize> = ways.iter().map(|&i| rect_rung_len(i, terms)).collect();
+                out.extend(probes(id, &ms));
+                false
+            },
+        );
         runs
     }
 
@@ -276,20 +263,7 @@ impl Stack for RectStack {
 /// The section's tune: the network trained at `level`'s range (the batch's floors, engines and
 /// network in force, which rect's powers run on).
 pub fn tune(level: Level) -> Vec<Tuned> {
-    let mut out = Vec::new();
-    match report(level, false, None) {
-        Ok(t) => keep(
-            "rect_len",
-            &mut out,
-            Tuned {
-                key: "net",
-                value: Value::Net(t.weights),
-                evidence: t.evidence,
-            },
-        ),
-        Err(e) => eprintln!("rect's block length network: {e}"),
-    }
-    out
+    council::tune_net(&RectStack, level, "rect_len", "net")
 }
 
 /// Rect's block length network trained at `level`'s range and reported: `cargo tune rect --net`.

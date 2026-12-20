@@ -86,11 +86,7 @@ impl Samples {
     /// q ~ exp(-ln(t / t_best) / TAU) over those that can.
     pub fn push_times(&mut self, x: &[f32], ns: &[f64]) {
         debug_assert!(x.len() == self.f && ns.len() == self.k);
-        let best = ns
-            .iter()
-            .cloned()
-            .filter(|t| t.is_finite())
-            .fold(f64::INFINITY, f64::min);
+        let best = best_time(ns);
         let q: Vec<f64> = ns
             .iter()
             .map(|&t| {
@@ -186,6 +182,56 @@ impl Adam {
     }
 }
 
+/// The least finite timing in `ns` (or `f64::INFINITY` if none is finite).
+pub(crate) fn best_time(ns: &[f64]) -> f64 {
+    ns.iter()
+        .copied()
+        .filter(|t| t.is_finite())
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn masked_top_sum(z: &[f32], can: &[bool]) -> (f32, f32) {
+    let top = z
+        .iter()
+        .zip(can)
+        .filter(|(_, &c)| c)
+        .map(|(&v, _)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let total: f32 = z
+        .iter()
+        .zip(can)
+        .filter(|(_, &c)| c)
+        .map(|(&v, _)| (v - top).exp())
+        .sum();
+    (top, total)
+}
+
+fn init_weights(rows: usize, cols: usize, rng: &mut Rng) -> DMatrix<f32> {
+    let scale = (2.0 / rows as f32).sqrt();
+    let mut w = DMatrix::from_fn(rows, cols, |_, _| 0.0);
+    for r in 0..rows {
+        for c in 0..cols {
+            w[(r, c)] = rng.normal() * scale;
+        }
+    }
+    w
+}
+
+fn forward_pass(
+    xs: &DMatrix<f32>,
+    w1: &DMatrix<f32>,
+    b1: &[f32],
+    w2: &DMatrix<f32>,
+    b2: &[f32],
+) -> (DMatrix<f32>, DMatrix<f32>) {
+    let mut hid = xs * w1;
+    add_rows(&mut hid, b1);
+    hid.apply(|v| *v = v.max(0.0));
+    let mut z = &hid * w2;
+    add_rows(&mut z, b2);
+    (hid, z)
+}
+
 fn add_rows(m: &mut DMatrix<f32>, b: &[f32]) {
     for (c, &v) in b.iter().enumerate() {
         m.column_mut(c).add_scalar_mut(v);
@@ -226,21 +272,11 @@ impl Mlp {
         let q = DMatrix::from_row_slice(n, k, &s.q);
         let can = DMatrix::from_iterator(k, n, s.can.iter().map(|&c| c as u8 as f32)).transpose();
         // Weights normal at sqrt(2 / inputs), row by row; biases zero.
-        let mut w1 = DMatrix::from_fn(f, h, |_, _| 0.0);
-        for r in 0..f {
-            for c in 0..h {
-                w1[(r, c)] = rng.normal() * (2.0 / f as f32).sqrt();
-            }
-        }
+        let mut w1 = init_weights(f, h, &mut rng);
         for &r in &flat {
             w1.row_mut(r).fill(0.0);
         }
-        let mut w2 = DMatrix::from_fn(h, k, |_, _| 0.0);
-        for r in 0..h {
-            for c in 0..k {
-                w2[(r, c)] = rng.normal() * (2.0 / h as f32).sqrt();
-            }
-        }
+        let mut w2 = init_weights(h, k, &mut rng);
         let (mut b1, mut b2) = (vec![0.0f32; h], vec![0.0f32; k]);
         let mut adam = [
             Adam::new(f * h),
@@ -267,11 +303,7 @@ impl Mlp {
                 (&xb, &qb, &cb)
             };
             let nb = xr.nrows() as f32;
-            let mut hid = xr * &w1;
-            add_rows(&mut hid, &b1);
-            hid.apply(|v| *v = v.max(0.0));
-            let mut z = &hid * &w2;
-            add_rows(&mut z, &b2);
+            let (hid, mut z) = forward_pass(xr, &w1, &b1, &w2, &b2);
             softmax(&mut z, cr);
             if step > STEPS - 20 {
                 let loss: f32 = z
@@ -325,11 +357,7 @@ impl Mlp {
             let (m, d) = (self.mu[c], self.sd[c]);
             xs.column_mut(c).apply(|v| *v = (*v - m) / d);
         }
-        let mut hid = xs * &self.w1;
-        add_rows(&mut hid, &self.b1);
-        hid.apply(|v| *v = v.max(0.0));
-        let mut z = hid * &self.w2;
-        add_rows(&mut z, &self.b2);
+        let (_, z) = forward_pass(&xs, &self.w1, &self.b1, &self.w2, &self.b2);
         z.transpose().as_slice().to_vec()
     }
 
@@ -394,13 +422,10 @@ pub fn vote(members: &[Mlp], x: &[f32], can: &[bool]) -> Vec<f32> {
     for m in members {
         let z = m.logits(x);
         for ((z, can), out) in z.chunks(k).zip(can.chunks(k)).zip(sum.chunks_mut(k)) {
-            let top = (0..k)
-                .filter(|&c| can[c])
-                .map(|c| z[c])
-                .fold(f32::NEG_INFINITY, f32::max);
-            let total: f32 = (0..k).filter(|&c| can[c]).map(|c| (z[c] - top).exp()).sum();
+            let (top, total) = masked_top_sum(z, can);
+            let log_total = total.ln();
             for c in (0..k).filter(|&c| can[c]) {
-                out[c] += (z[c] - top) - total.ln();
+                out[c] += (z[c] - top) - log_total;
             }
         }
     }
@@ -480,25 +505,26 @@ pub fn copy_hidden(members: &[Mlp], x: &[f32], can: &[bool], seed: u64, h: usize
     let mut s = Samples::new(f, k);
     for ((x, v), can) in x.chunks(f).zip(v.chunks(k)).zip(can.chunks(k)) {
         // The vote's probabilities: its log probabilities' softmax.
-        let top = (0..k)
-            .filter(|&c| can[c])
-            .map(|c| v[c])
-            .fold(f32::NEG_INFINITY, f32::max);
+        let (top, total) = masked_top_sum(v, can);
         let q: Vec<f32> = (0..k)
-            .map(|c| if can[c] { (v[c] - top).exp() } else { 0.0 })
+            .map(|c| {
+                if can[c] {
+                    (v[c] - top).exp() / total
+                } else {
+                    0.0
+                }
+            })
             .collect();
-        let total: f32 = q.iter().sum();
-        s.push_label(x, &q.iter().map(|p| p / total).collect::<Vec<_>>(), can);
+        s.push_label(x, &q, can);
     }
-    let candidates: Vec<(usize, Mlp, f64)> = (0..COUNCIL)
+    council_hidden(&s, seed, h)
         .into_par_iter()
-        .map(|i| {
-            let m = Mlp::train_hidden(&s, seed + i as u64, h);
+        .enumerate()
+        .map(|(i, m)| {
             let kl = kl_loss(&m, &s);
             (i, m, kl)
         })
-        .collect();
-    candidates
+        .collect::<Vec<_>>()
         .into_iter()
         .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)))
         .expect("COUNCIL >= 1")
@@ -507,11 +533,7 @@ pub fn copy_hidden(members: &[Mlp], x: &[f32], can: &[bool], seed: u64, h: usize
 
 /// The time lost by a pick: its ns over the fastest's, less one. A pick that can't run: infinite.
 pub fn lost(pick: usize, ns: &[f64]) -> f64 {
-    let best = ns
-        .iter()
-        .cloned()
-        .filter(|t| t.is_finite())
-        .fold(f64::INFINITY, f64::min);
+    let best = best_time(ns);
     if ns[pick].is_finite() {
         ns[pick] / best - 1.0
     } else {
@@ -526,15 +548,7 @@ pub fn lost_by(picks: &[usize], ns: &[f64], k: usize) -> (f64, f64, f64) {
     }
     let rows: Vec<&[f64]> = ns.chunks(k).collect();
     let each: Vec<f64> = picks.iter().zip(&rows).map(|(&p, t)| lost(p, t)).collect();
-    let best: f64 = rows
-        .iter()
-        .map(|t| {
-            t.iter()
-                .cloned()
-                .filter(|t| t.is_finite())
-                .fold(f64::INFINITY, f64::min)
-        })
-        .sum();
+    let best: f64 = rows.iter().map(|t| best_time(t)).sum();
     let got: f64 = picks.iter().zip(&rows).map(|(&p, t)| t[p]).sum();
     (
         each.iter().sum::<f64>() / each.len() as f64,

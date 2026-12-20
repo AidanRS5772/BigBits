@@ -3,10 +3,10 @@
 //! `bnm1_floor`). Past these floors and `mul.kara`, dispatch is by neural networks (`mul_pick`,
 //! `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`).
 
-use crate::tuning::tuner::measure::{pad, time_min, Level, PadBuf, Probe};
+use crate::tuning::tuner::measure::{pad, time_min, Level, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::{
-    cutoff_sweep, floor_sweep_whole, geo_to, keep, pairs, sweep_cutoff,
+    binary_probe, cutoff_sweep, floor_sweep_whole, geo_to, keep, pairs, sweep_cutoff, unary_probe,
 };
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::tuning::Value;
@@ -238,7 +238,7 @@ impl Spec for SqrSmallSpec {
             karatsuba_sqr_entry_dyn,
             toom_3_sqr_entry_dyn,
         ] {
-            probes.push(unary(
+            probes.push(unary_probe(
                 "sqr",
                 f,
                 pad(n, n as u64 * 61, pass),
@@ -379,7 +379,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
 
 fn product(f: Mul) -> impl Fn((usize, usize), usize) -> Probe<'static> {
     move |(l, s), pass| {
-        binary(
+        binary_probe(
             "product",
             f,
             pad(l, l as u64 * 53, pass),
@@ -389,22 +389,28 @@ fn product(f: Mul) -> impl Fn((usize, usize), usize) -> Probe<'static> {
     }
 }
 
-fn binary<R: 'static>(
-    name: impl Into<String>,
-    f: fn(&[u64], &[u64], &mut [u64]) -> R,
-    a: PadBuf,
-    b: PadBuf,
-    mut o: PadBuf,
-) -> Probe<'static> {
-    Probe::new(name, move || {
-        black_box(f(black_box(&a), black_box(&b), &mut o));
-    })
+fn hi_mul_probe(f: Mul, wide: usize, w: usize, pass: usize) -> Probe<'static> {
+    binary_probe(
+        "hi_mul",
+        f,
+        pad(wide * w, w as u64 * 3, pass),
+        pad(w, w as u64 * 5, pass),
+        pad(w, 7, pass),
+    )
 }
 
-fn unary(name: &str, f: Sqr, a: PadBuf, mut o: PadBuf) -> Probe<'static> {
-    Probe::new(name, move || {
-        black_box(f(black_box(&a), &mut o));
-    })
+fn hi_sqr_probe(f: Sqr, w: usize, pass: usize) -> Probe<'static> {
+    unary_probe("hi_sqr", f, pad(w, w as u64 * 11, pass), pad(w, 13, pass))
+}
+
+fn mid_probe(f: Mid, n: usize, pass: usize) -> Probe<'static> {
+    binary_probe(
+        "mid",
+        f,
+        pad(2 * n - 1, n as u64 * 17, pass),
+        pad(n, n as u64 * 19, pass),
+        pad(n, 23, pass),
+    )
 }
 
 /// Second phase, once `mul.kara`, `mul.sqr_small`, `mul.karatsuba_sqr`, and `mul.toom3_sqr_leaf`
@@ -425,20 +431,13 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         1,
         &|n, pass| {
             let leaf = (n.div_ceil(3) + 2).max(TOOM_3_MIN_LEAF).min(n);
-            let (a, b, mut o) = (
-                pad(n, n as u64 * 53, pass),
-                pad(n, n as u64 * 59, pass),
-                pad(2 * n - 1, 19, pass),
-            );
             let (a2, b2, mut o2) = (
                 pad(n, n as u64 * 53, pass),
                 pad(n, n as u64 * 59, pass),
                 pad(2 * n - 1, 19, pass),
             );
             [
-                Probe::new("kara", move || {
-                    black_box(karatsuba_entry_dyn(black_box(&a), black_box(&b), &mut o));
-                }),
+                product(karatsuba_entry_dyn)((n, n), pass),
                 Probe::new("toom3_level", move || {
                     black_box(toom_3_entry_dyn_at(
                         black_box(&a2),
@@ -451,34 +450,7 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         },
     ));
 
-    // High-product row vs col and guarded cutoffs.
-    let hi_mul = |f: Mul, wide: usize| {
-        move |w: usize, pass: usize| {
-            binary(
-                "hi_mul",
-                f,
-                pad(wide * w, w as u64 * 3, pass),
-                pad(w, w as u64 * 5, pass),
-                pad(w, 7, pass),
-            )
-        }
-    };
-    let hi_sqr = |f: Sqr| {
-        move |w: usize, pass: usize| {
-            unary("hi_sqr", f, pad(w, w as u64 * 11, pass), pad(w, 13, pass))
-        }
-    };
-    let mid = |f: Mid| {
-        move |n: usize, pass: usize| {
-            binary(
-                "mid",
-                f,
-                pad(2 * n - 1, n as u64 * 17, pass),
-                pad(n, n as u64 * 19, pass),
-                pad(n, 23, pass),
-            )
-        }
-    };
+    // High-product row vs col cutoffs.
     let every: Vec<usize> = (6..=200).collect();
     out.push(cutoff_sweep(
         level,
@@ -488,8 +460,8 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         0,
         &|w, p| {
             [
-                hi_mul(hi_mul_buf_cols, 1)(w, p),
-                hi_mul(hi_mul_buf_by_rows, 1)(w, p),
+                hi_mul_probe(hi_mul_buf_cols, 1, w, p),
+                hi_mul_probe(hi_mul_buf_by_rows, 1, w, p),
             ]
         },
     ));
@@ -501,8 +473,8 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         0,
         &|w, p| {
             [
-                hi_sqr(hi_sqr_buf_cols)(w, p),
-                hi_sqr(hi_sqr_buf_by_rows)(w, p),
+                hi_sqr_probe(hi_sqr_buf_cols, w, p),
+                hi_sqr_probe(hi_sqr_buf_by_rows, w, p),
             ]
         },
     ));
@@ -512,13 +484,23 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         level,
         "mul.mid_floor",
         &grid(24.0, 400),
-        &|n, p| [mid(mid_mul_buf)(n, p), mid(fft_mid_mul_dyn)(n, p)],
+        &|n, p| {
+            [
+                mid_probe(mid_mul_buf, n, p),
+                mid_probe(fft_mid_mul_dyn, n, p),
+            ]
+        },
     ));
     out.push(floor_sweep_whole(
         level,
         "mul.mid_static_floor",
         &grid(24.0, 400),
-        &|n, p| [mid(mid_mul_buf)(n, p), mid(fft_mid_mul_static::<N>)(n, p)],
+        &|n, p| {
+            [
+                mid_probe(mid_mul_buf, n, p),
+                mid_probe(fft_mid_mul_static::<N>, n, p),
+            ]
+        },
     ));
 
     out
@@ -530,22 +512,6 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     const N: usize = 4096;
     let grid = |lo: f64, hi: usize| geo_to(lo, 8.0, hi);
-    let hi_mul = |f: Mul, wide: usize| {
-        move |w: usize, pass: usize| {
-            binary(
-                "hi_mul",
-                f,
-                pad(wide * w, w as u64 * 3, pass),
-                pad(w, w as u64 * 5, pass),
-                pad(w, 7, pass),
-            )
-        }
-    };
-    let hi_sqr = |f: Sqr| {
-        move |w: usize, pass: usize| {
-            unary("hi_sqr", f, pad(w, w as u64 * 11, pass), pad(w, 13, pass))
-        }
-    };
     let (g, gs) = (grid(96.0, 1500), grid(96.0, 1300));
     out.push(cutoff_sweep(
         level,
@@ -555,8 +521,8 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         0,
         &|w, p| {
             [
-                hi_mul(hi_mul_buf, 2)(w, p),
-                hi_mul(hi_mul_guarded_dyn, 2)(w, p),
+                hi_mul_probe(hi_mul_buf, 2, w, p),
+                hi_mul_probe(hi_mul_guarded_dyn, 2, w, p),
             ]
         },
     ));
@@ -568,8 +534,8 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         0,
         &|w, p| {
             [
-                hi_mul(hi_mul_buf, 2)(w, p),
-                hi_mul(hi_mul_guarded_static::<N>, 2)(w, p),
+                hi_mul_probe(hi_mul_buf, 2, w, p),
+                hi_mul_probe(hi_mul_guarded_static::<N>, 2, w, p),
             ]
         },
     ));
@@ -579,7 +545,12 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         &g,
         Some(1500),
         0,
-        &|w, p| [hi_sqr(hi_sqr_buf)(w, p), hi_sqr(hi_sqr_guarded_dyn)(w, p)],
+        &|w, p| {
+            [
+                hi_sqr_probe(hi_sqr_buf, w, p),
+                hi_sqr_probe(hi_sqr_guarded_dyn, w, p),
+            ]
+        },
     ));
     out.push(cutoff_sweep(
         level,
@@ -589,8 +560,8 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         0,
         &|w, p| {
             [
-                hi_sqr(hi_sqr_buf)(w, p),
-                hi_sqr(hi_sqr_guarded_static::<N>)(w, p),
+                hi_sqr_probe(hi_sqr_buf, w, p),
+                hi_sqr_probe(hi_sqr_guarded_static::<N>, w, p),
             ]
         },
     ));

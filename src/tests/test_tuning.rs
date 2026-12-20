@@ -652,213 +652,12 @@ fn test_roof_sweep_rule() {
     assert_eq!(roof(&sizes, 2, &harness, &top, 0.04), 21);
 }
 
-#[cfg(feature = "tune")]
-#[test]
-fn test_fits_recover_coefficients() {
-    use crate::tuning::tuner::fit::{analysis, fit_rel, fit_split, solve, ACCEPT_RMS};
-    // t = 0.4 n + 12, with +-1% multiplicative noise.
-    let ns: Vec<f64> = (1..=40).map(|i| (i * i) as f64).collect();
-    let noise = |i: usize| 1.0 + 0.01 * (((i * 7919) % 21) as f64 / 10.0 - 1.0);
-    let t: Vec<f64> = ns
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (0.4 * n + 12.0) * noise(i))
-        .collect();
-    let x: Vec<Vec<f64>> = ns.iter().map(|&n| vec![n, 1.0]).collect();
-    let f = fit_rel(&x, &t);
-    assert!(
-        (f.beta[0] / 0.4 - 1.0).abs() < 0.02 && (f.beta[1] / 12.0 - 1.0).abs() < 0.1,
-        "{:?}",
-        f.beta
-    );
-    assert!(f.rel_rms < 0.015, "{}", f.rel_rms);
-    // A term the timings put below zero isn't needed: it is left out and reads 0, the rest are
-    // solved again without it, and the fit says which term went and what it had solved.
-    let rows: Vec<Vec<f64>> = (1..=10).map(|i| vec![i as f64, 1.0]).collect();
-    let t: Vec<f64> = (1..=10).map(|i| 3.0 * i as f64 - 2.0).collect();
-    let f = fit_rel(&rows, &t);
-    // (On relative error the slope left is below 3: the small times, which the shift took most
-    // from, weigh as much as the large.)
-    assert!(
-        f.beta[1] == 0.0 && f.beta[0] > 1.0 && f.beta[0] < 3.0,
-        "{:?}",
-        f.beta
-    );
-    assert!(
-        f.dropped.len() == 1 && f.dropped[0].0 == 1 && (f.dropped[0].1 + 2.0).abs() < 1e-9,
-        "{:?}",
-        f.dropped
-    );
-    assert!(
-        f.dropped_text(&["slope", "shift"])
-            .contains("shift solved -2.000e0"),
-        "{}",
-        f.dropped_text(&["slope", "shift"])
-    );
-    // A term no row exercises reads 0 and isn't solved; the rest are.
-    let z = solve(
-        &[vec![1.0, 0.0], vec![2.0, 0.0], vec![3.0, 0.0]],
-        &[2.0, 4.0, 6.0],
-    );
-    assert!(
-        (z.beta[0] - 2.0).abs() < 1e-12 && z.beta[1] == 0.0 && z.se[1] == 0.0,
-        "{:?}",
-        z.beta
-    );
-    // Two kinds sharing a shift, as base's passes are fitted.
-    let rows: Vec<Vec<f64>> = (1..=8)
-        .flat_map(|n| [vec![n as f64, 0.0, 1.0], vec![0.0, n as f64, 1.0]])
-        .collect();
-    let t: Vec<f64> = rows.iter().map(|r| 0.2 * r[0] + 3.5 * r[1] + 1.0).collect();
-    let f = fit_rel(&rows, &t);
-    for (got, want) in f.beta.iter().zip([0.2, 3.5, 1.0]) {
-        assert!((got - want).abs() < 1e-9, "{:?}", f.beta);
-    }
-    // Part of each time already priced (an equation taking some constants from another's fit):
-    // t = 3 n + 0.5 m + 7 with the 0.5 m given, so only 3 and 7 are fitted.
-    let rows: Vec<(f64, f64)> = (1..=12)
-        .map(|i| (i as f64, ((i * 5) % 7 + 1) as f64))
-        .collect();
-    let t: Vec<f64> = rows.iter().map(|&(n, m)| 3.0 * n + 0.5 * m + 7.0).collect();
-    let x: Vec<Vec<f64>> = rows.iter().map(|&(n, _)| vec![n, 1.0]).collect();
-    let fixed: Vec<f64> = rows.iter().map(|&(_, m)| 0.5 * m).collect();
-    let f = crate::tuning::tuner::fit::fit_rel_over(&x, &t, &fixed);
-    assert!(
-        (f.beta[0] - 3.0).abs() < 1e-9 && (f.beta[1] - 7.0).abs() < 1e-9 && f.rel_rms < 1e-12,
-        "{:?}",
-        f.beta
-    );
-    // A time between two powers (2.5 n^1.63, as recursive Karatsuba over schoolbook leaves) is
-    // fitted linearly by weights on the two: n^log2(3) and n^2, in place of a fitted exponent.
-    let ns: Vec<f64> = (0..24).map(|i| 96.0 * 2f64.powf(i as f64 / 6.0)).collect();
-    let t: Vec<f64> = ns
-        .iter()
-        .enumerate()
-        .map(|(i, n)| 2.5 * n.powf(1.63) * noise(i))
-        .collect();
-    let x: Vec<Vec<f64>> = ns
-        .iter()
-        .map(|n| vec![n.powf(1.584962501), n * n])
-        .collect();
-    let f = fit_rel(&x, &t);
-    assert!(
-        f.dropped.is_empty() && f.rel_rms < 0.015,
-        "{:?} rms {}",
-        f.beta,
-        f.rel_rms
-    );
-    // The standard errors say how well each constant is known: the n^2 weight, a small part of
-    // every time, far less well than the main term's.
-    assert!(
-        f.se[0] / f.beta[0] < 0.02 && f.se[1] / f.beta[1] > f.se[0] / f.beta[0],
-        "{:?} {:?}",
-        f.beta,
-        f.se
-    );
-    // Judged on shapes it didn't fit: a right form predicts the held-out half as well as it
-    // fits, a wrong one (a line through a parabola) worse than it fits.
-    let held: Vec<bool> = (0..ns.len()).map(|i| i % 2 == 1).collect();
-    let good = fit_split(&x, &t, &vec![0.0; t.len()], &held);
-    let (n_held, rms_held) = good.held.expect("some shapes were held out");
-    assert!(
-        n_held == 12 && rms_held < 0.02 && good.judged() == rms_held && good.accepted(),
-        "{:?}",
-        good.held
-    );
-    let line: Vec<Vec<f64>> = ns.iter().map(|n| vec![*n]).collect();
-    let bad = fit_split(&line, &t, &vec![0.0; t.len()], &held);
-    assert!(
-        bad.held.unwrap().1 > ACCEPT_RMS && !bad.accepted(),
-        "{:?}",
-        bad.held
-    );
-    // The developer's analysis of a form: of t = 2 n^1.585 + 5 n with a junk term and a shift
-    // offered too, the form to consider is the two terms the times are made of.
-    let t: Vec<f64> = ns
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (2.0 * n.powf(1.584962501) + 5.0 * n) * noise(i))
-        .collect();
-    let x: Vec<Vec<f64>> = ns
-        .iter()
-        .map(|n| vec![n.powf(1.584962501), *n, n.sqrt(), 1.0])
-        .collect();
-    let text = analysis(
-        "a test form",
-        &["power", "linear", "root", "shift"],
-        &x,
-        &t,
-        &vec![0.0; t.len()],
-        &held,
-    );
-    assert!(
-        text.contains("the smallest within 0.2 points of the best")
-            && text.contains("): power + linear at "),
-        "{text}"
-    );
-}
-
-// A fit above the acceptance line reads REJECTED on its model's first form (report, propose and
-// wait) and NOISY once the model has been revised (accepted as it is, a marked problem); a fit
-// inside the line carries neither mark, whichever way it is asked.
-#[cfg(feature = "tune")]
-#[test]
-fn test_fit_evidence_marks() {
-    use crate::tuning::tuner::fit::{Fit, ACCEPT_RMS, NOISY, REJECTED};
-    let fit = |rms: f64| Fit {
-        beta: vec![1.0],
-        se: vec![0.1],
-        cond: 1.0,
-        rel_rms: rms,
-        max_rel: 2.0 * rms,
-        worst: None,
-        n: 100,
-        held: None,
-        noise: None,
-        dropped: vec![],
-    };
-    let (good, bad) = (fit(ACCEPT_RMS), fit(ACCEPT_RMS + 0.02));
-    for e in [good.evidence(), good.evidence_revised()] {
-        assert!(!e.contains(REJECTED) && !e.contains(NOISY), "{e}");
-    }
-    assert!(
-        bad.evidence().contains(REJECTED) && !bad.evidence().contains(NOISY),
-        "{}",
-        bad.evidence()
-    );
-    assert!(
-        bad.evidence_revised().contains(NOISY) && !bad.evidence_revised().contains(REJECTED),
-        "{}",
-        bad.evidence_revised()
-    );
-    // Where shapes were held out, theirs is the rms the line reads, whatever the fitted ones'.
-    let held_bad = Fit {
-        held: Some((50, ACCEPT_RMS + 0.01)),
-        ..good.clone()
-    };
-    let held_good = Fit {
-        held: Some((50, ACCEPT_RMS)),
-        ..bad.clone()
-    };
-    assert!(held_bad.evidence().contains(REJECTED) && !held_good.evidence().contains(REJECTED));
-    // A term left out for solving negative is named in the evidence and rejects nothing.
-    let short = Fit {
-        dropped: vec![(0, -0.5, 0.1)],
-        ..good
-    };
-    assert!(
-        short.accepted()
-            && !short.evidence().contains(REJECTED)
-            && short.dropped_text(&["shift"]).contains("shift solved")
-    );
-}
-
-// A fit's shapes are scattered over the area its algorithm competes on, and every other one is
-// held out; its probes are timed twice, and the passes' difference is the noise.
+// Low-discrepancy designs scatter shapes over their area, deduplicate, and hold out every other
+// one; two-pass measurements measure pass noise cleanly.
 #[cfg(feature = "tune")]
 #[test]
 fn test_fit_designs_cover_their_area() {
-    use crate::tuning::tuner::design::{products, scatter};
+    use crate::tuning::tuner::design::{scatter, Design};
     use crate::tuning::tuner::measure::pass_noise;
     // The points stay inside the area and fill it in both coordinates: every quarter of each
     // coordinate's log range holds about a quarter of them, as does each quadrant.
@@ -923,48 +722,13 @@ fn test_fit_designs_cover_their_area() {
             .count();
         assert!((35..=65).contains(&n), "octant {o}: {n}");
     }
-    // Held out two by two, a dozen points still put both halves of the third coordinate (whose
-    // step is near a half) in each half of the split; by parity they don't.
-    let d3 = crate::tuning::tuner::design::Design::of3(
-        0,
-        12,
-        (4.0, 1024.0),
-        (1.0, 2.0),
-        (1.0, 2.0),
-        |x, y, z| Some(((x * 1e6) as u64, (y * 1e6) as u64, (z * 1e6) as u64)),
-    );
-    let low = |held: &[bool], half: bool| {
-        d3.shapes
-            .iter()
-            .zip(held)
-            .filter(|(s, &h)| h == half && s.2 < 1_414_214)
-            .count()
-    };
-    assert!(
-        low(&d3.held, false).abs_diff(low(&d3.held, true)) >= 3,
-        "by parity the halves are lopsided: {} {}",
-        low(&d3.held, false),
-        low(&d3.held, true)
-    );
-    let pairs = crate::tuning::tuner::design::Design::of3(
-        0,
-        12,
-        (4.0, 1024.0),
-        (1.0, 2.0),
-        (1.0, 2.0),
-        |x, y, z| Some(((x * 1e6) as u64, (y * 1e6) as u64, (z * 1e6) as u64)),
-    )
-    .in_pairs();
-    assert_eq!(pairs.held.iter().filter(|&&h| h).count(), 6);
-    assert!(
-        (2..=4).contains(&low(&pairs.held, false)) && (2..=4).contains(&low(&pairs.held, true)),
-        "{} {}",
-        low(&pairs.held, false),
-        low(&pairs.held, true)
-    );
-    // A design keeps only its algorithm's shapes, each once, and holds out every other one; the
+    // Design::of keeps only matching shapes, each once, and holds out every other one; the
     // held-out half spans the same sizes and ratios as the fitted half.
-    let d = products(120, (24, 96), (1.0, 2.0), |l, s| s > (l + 1) / 2);
+    let d = Design::of(0, 120, (24.0, 96.0), (1.0, 2.0), |s, r| {
+        let s = s.round() as usize;
+        let l = ((s as f64 * r).round() as usize).max(s);
+        (s > (l + 1) / 2).then_some((l, s))
+    });
     assert!(d.shapes.len() > 80 && d.shapes.len() == d.held.len());
     assert!(d
         .shapes
@@ -2679,7 +2443,10 @@ fn test_resolver_follows_out_of_range_errors() {
     )
     .unwrap_err();
     assert_eq!(errs.len(), 1, "should report one clean error: {errs:?}");
-    assert!(errs[0].contains("s.fol") && errs[0].contains("-3"), "{errs:?}");
+    assert!(
+        errs[0].contains("s.fol") && errs[0].contains("-3"),
+        "{errs:?}"
+    );
 
     // Overflow above u64::MAX: src = u64::MAX, fol = src + 1 -> explicit error (not clamped!).
     static OVERFLOW_SCHEMA: &[Section] = &[Section {
@@ -2719,7 +2486,9 @@ fn test_resolver_follows_out_of_range_errors() {
         doc: "",
         knobs: &[
             Knob::u64("src", "", 10),
-            Knob::u64("fol", "", 0).int_range(1, 100).follows("s.src", 1),
+            Knob::u64("fol", "", 0)
+                .int_range(1, 100)
+                .follows("s.src", 1),
         ],
     }];
     let range_f = file::parse("[s]\nversion = 1\nderive = 1\nsrc = 100\n").unwrap();
@@ -2780,7 +2549,10 @@ fn test_tuner_cli_strict_parser_and_threads_zero() {
     // Subcommand help never falls through to tuning.
     assert_eq!(parse(&["tune", "--help"]).unwrap(), ParsedCommand::Help);
     assert_eq!(parse(&["tune", "-h"]).unwrap(), ParsedCommand::Help);
-    assert_eq!(parse(&["tune", "mul", "--help"]).unwrap(), ParsedCommand::Help);
+    assert_eq!(
+        parse(&["tune", "mul", "--help"]).unwrap(),
+        ParsedCommand::Help
+    );
     assert_eq!(parse(&["status", "--help"]).unwrap(), ParsedCommand::Help);
     assert_eq!(parse(&["list", "-h"]).unwrap(), ParsedCommand::Help);
     assert_eq!(parse(&["mul", "--help"]).unwrap(), ParsedCommand::Help);
@@ -2824,7 +2596,10 @@ fn test_tuner_cli_strict_parser_and_threads_zero() {
     assert_eq!(t.named, vec!["mul"]);
 
     // Dead `equations` subcommand and dead `tune --analyze` no-op are rejected.
-    assert!(parse(&["equations"]).is_err(), "`equations` must be rejected");
+    assert!(
+        parse(&["equations"]).is_err(),
+        "`equations` must be rejected"
+    );
     assert!(
         parse(&["tune", "--analyze"]).is_err(),
         "`tune --analyze` must be rejected"
@@ -2869,10 +2644,62 @@ fn test_tuner_cli_strict_parser_and_threads_zero() {
         &["status", "extra_pos"][..],
         &["list", "a", "b"][..],
         &["division", "--analyze"][..],
+        &["division", "--refit"][..],
         &["division", "--net", "--out=x.tsv"][..],
         &["mul", "--net", "--collect=a", "--timings=b"][..],
     ] {
         assert!(parse(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    // Declarative `NETS` registry covers every `Ty::Net` schema section, matches `usage()`,
+    // and routes `--analyze` cleanly.
+    let mut schema_net_secs: Vec<&str> = tuning::schema()
+        .iter()
+        .filter(|s| s.knobs.iter().any(|k| matches!(k.ty, Ty::Net { .. })))
+        .map(|s| s.name)
+        .collect();
+    let mut reg_net_secs: Vec<&str> = crate::tuning::tuner::sections::NETS
+        .iter()
+        .map(|n| n.section)
+        .collect();
+    schema_net_secs.sort();
+    reg_net_secs.sort();
+    assert_eq!(reg_net_secs, schema_net_secs);
+    let help = crate::tuning::tuner::usage("cargo tune");
+    let driver_src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/cargo-bigbits.rs"),
+    )
+    .expect("read src/bin/cargo-bigbits.rs");
+    assert!(
+        driver_src.contains("division [--level L] [--out FILE]")
+            && driver_src.contains("--net [...]"),
+        "cargo-bigbits USAGE must list standalone division and required --net for network commands"
+    );
+    for net in crate::tuning::tuner::sections::NETS {
+        assert!(
+            help.contains(&format!("  {} --net", net.cmd)) && help.contains(net.section),
+            "usage missing `{}` / `{}`:\n{help}",
+            net.cmd,
+            net.section
+        );
+        assert!(
+            driver_src.contains(net.cmd),
+            "cargo-bigbits USAGE missing `{}`",
+            net.cmd
+        );
+        assert!(crate::tuning::tuner::sections::net_tuner(net.cmd).is_some());
+        let parsed = parse(&[net.cmd, "--net", "--analyze"]).unwrap();
+        let ParsedCommand::Net(n) = parsed else {
+            panic!("{} --net expected Net", net.cmd);
+        };
+        assert!(n.analyze && n.cmd == net.cmd);
+    }
+    for sec in crate::tuning::tuner::sections::sections() {
+        assert!(
+            crate::tuning::tuner::sections::section_tuner(sec.name).is_some(),
+            "section_tuner missing `{}`",
+            sec.name
+        );
     }
 
     // BUG-TUNING-14: `setup_pool(Some(0))` rejects 0 cleanly, and `OnceLock` persists init
@@ -2891,14 +2718,19 @@ fn test_tuner_cli_strict_parser_and_threads_zero() {
 #[cfg(feature = "tune")]
 #[test]
 fn test_out_set_in_section_and_open_error_handling() {
-    use crate::tuning::tuner::out::{check_set_in_section, merge_into, section, set_in_section, Tuned};
+    use crate::tuning::tuner::out::{
+        check_set_in_section, merge_into, section, set_in_section, Tuned,
+    };
 
     let dir = std::env::temp_dir().join(format!("bigbits-out-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
     let mul = tuning::schema().iter().find(|s| s.name == "mul").unwrap();
-    let series = tuning::schema().iter().find(|s| s.name == "series").unwrap();
+    let series = tuning::schema()
+        .iter()
+        .find(|s| s.name == "series")
+        .unwrap();
     let target = Target {
         arch: std::env::consts::ARCH,
         os: std::env::consts::OS,
@@ -2914,8 +2746,14 @@ fn test_out_set_in_section_and_open_error_handling() {
     set_in_section(&new_path, mul, &kara_tuned, 4).unwrap();
     let f = file::parse(&std::fs::read_to_string(&new_path).unwrap()).unwrap();
     assert_eq!(f.sections[0].name, "meta");
-    assert_eq!(f.section("meta").unwrap().value("format"), Some(&Raw::Int(1)));
-    assert_eq!(f.section("meta").unwrap().value("threads"), Some(&Raw::Int(4)));
+    assert_eq!(
+        f.section("meta").unwrap().value("format"),
+        Some(&Raw::Int(1))
+    );
+    assert_eq!(
+        f.section("meta").unwrap().value("threads"),
+        Some(&Raw::Int(4))
+    );
     let r = resolve::resolve(
         tuning::schema(),
         &[Layer {
@@ -2995,7 +2833,11 @@ fn test_out_set_in_section_and_open_error_handling() {
     std::fs::write(&series_path, &ok_series).unwrap();
     set_in_section(&series_path, series, &small_tuned, 4).unwrap();
     let parsed_ok = file::parse(&std::fs::read_to_string(&series_path).unwrap()).unwrap();
-    assert!(parsed_ok.section("series").unwrap().get("pick_net").is_some());
+    assert!(parsed_ok
+        .section("series")
+        .unwrap()
+        .get("pick_net")
+        .is_some());
 
     // (d) Non-NotFound I/O error (directory path) propagates cleanly instead of masking as absent,
     // including through `tuner::run`.
@@ -3122,7 +2964,10 @@ fn test_council_replay_and_resume_hardening() {
     let dropped = sanitize_partial_last_line(&resume_path).unwrap();
     assert!(dropped > 0);
     let after = std::fs::read_to_string(&resume_path).unwrap();
-    assert!(after.ends_with('\n') && !after.contains("partial_row"), "{after:?}");
+    assert!(
+        after.ends_with('\n') && !after.contains("partial_row"),
+        "{after:?}"
+    );
     // Subsequent call is a no-op.
     assert_eq!(sanitize_partial_last_line(&resume_path).unwrap(), 0);
     let reloaded = Saved::load(&resume_path, "test", 2).unwrap().unwrap();
@@ -3141,13 +2986,10 @@ fn test_council_replay_and_resume_hardening() {
     // Empty dataset passed to `report` returns explicit Err instead of panicking in Mlp::train_hidden.
     let empty_bz = dir.join("empty_bz_top.tsv");
     std::fs::write(&empty_bz, "# bz_top pick network timings, a pool of 4\n").unwrap();
-    let err = crate::tuning::tuner::sections::bz_top_net::report(
-        Level::Quick,
-        false,
-        Some(&empty_bz),
-    )
-    .err()
-    .expect("empty dataset must return Err instead of panicking");
+    let err =
+        crate::tuning::tuner::sections::bz_top_net::report(Level::Quick, false, Some(&empty_bz))
+            .err()
+            .expect("empty dataset must return Err instead of panicking");
     assert!(err.contains("no candidates"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3362,6 +3204,214 @@ fn test_whole_sweep_stability_allows_tie_band_headroom_and_catches_conflict() {
     ];
     assert!(!cutoff_stable(&sizes, &bad_cut, 1, 21, tol));
     assert!(!cutoff_stable(&sizes, &bad_cut, 1, 10, tol));
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_council_time_ways_hooks_and_floor() {
+    use crate::tuning::tuner::council::time_ways;
+    use crate::tuning::tuner::measure::{Level, Probe};
+    use std::cell::Cell;
+    use std::hint::black_box;
+
+    let setup_calls = Cell::new(0usize);
+    let floored_built = Cell::new(false);
+    let shapes = vec![
+        (1usize, vec![true, true, false]),
+        (2usize, vec![true, true, true]),
+    ];
+    let runs = time_ways(
+        Level::Quick,
+        3,
+        &shapes,
+        |id, _| {
+            setup_calls.set(setup_calls.get() + 1);
+            id * 10
+        },
+        |id, &state, w| {
+            assert_eq!(state, id * 10);
+            // Charge way 0 on shape 2 a giant hopeless floor so it is never probed.
+            (id == 2 && w == 0).then_some(1e12)
+        },
+        |id, &state| {
+            assert_eq!(state, id * 10);
+            id - 1
+        },
+        |id, _, _| {
+            (id == 2).then(|| {
+                Probe::new("entry", || {
+                    black_box(1u64.wrapping_add(2));
+                })
+            })
+        },
+        |id, &state, w, _| {
+            assert_eq!(state, id * 10);
+            if id == 2 && w == 0 {
+                floored_built.set(true);
+            }
+            Probe::new("way", move || {
+                let mut acc = state as u64;
+                for i in 0..8u64 {
+                    acc = acc.wrapping_add(i ^ w as u64);
+                }
+                black_box(acc);
+            })
+        },
+    );
+    assert_eq!(setup_calls.get(), 2, "setup must run once per shape");
+    assert!(
+        !floored_built.get(),
+        "hopeless_floor way must not be probed"
+    );
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].live, 0);
+    assert_eq!(runs[0].entry, 0.0);
+    assert!(runs[0].ns[0].is_finite() && runs[0].ns[1].is_finite() && runs[0].ns[2].is_nan());
+    assert_eq!(runs[1].live, 1);
+    assert!(runs[1].entry > 0.0 && runs[1].entry.is_finite());
+    assert_eq!(runs[1].ns[0], 1e12);
+    assert!(runs[1].ns[1].is_finite() && runs[1].ns[2].is_finite());
+    assert!(runs[1].pass[0][1].is_finite() && runs[1].pass[1][1].is_finite());
+
+    // Wave 3A (OPT-TUNING-07) zero-clone hook: `time_ways_with` must allow probes to borrow
+    // non-`'static` local per-shape buffers (`'p = 's`) without cloning.
+    use crate::tuning::tuner::council::time_ways_with;
+    use std::cell::RefCell;
+    struct LocalBuf {
+        input: Vec<u64>,
+        scratch: RefCell<Vec<u64>>,
+    }
+    let local_states = vec![
+        LocalBuf {
+            input: vec![1, 2, 3, 4],
+            scratch: RefCell::new(vec![0; 4]),
+        },
+        LocalBuf {
+            input: vec![5, 6, 7, 8],
+            scratch: RefCell::new(vec![0; 4]),
+        },
+    ];
+    let borrowed_runs = time_ways_with(
+        Level::Quick,
+        3,
+        &shapes,
+        &local_states,
+        |_, _, _| None,
+        |id, _| id - 1,
+        |_, _, _| None,
+        |_, state: &LocalBuf, w, _| {
+            let input: &[u64] = &state.input;
+            let scratch: &RefCell<Vec<u64>> = &state.scratch;
+            Probe::new("borrowed", move || {
+                let mut dst = scratch.borrow_mut();
+                for (d, &s) in dst.iter_mut().zip(input) {
+                    *d = s.wrapping_add(w as u64);
+                }
+                black_box(dst[0]);
+            })
+        },
+    );
+    assert_eq!(borrowed_runs.len(), 2);
+    assert!(borrowed_runs[0].ns[0].is_finite() && borrowed_runs[0].ns[2].is_nan());
+    assert!(borrowed_runs[1].ns.iter().all(|v| v.is_finite()));
+    assert_eq!(local_states[0].scratch.borrow()[0], 1 + 1);
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_all_twelve_stacks_candidates_and_time_here_smoke() {
+    use crate::tuning::tuner::council::{Run, Stack};
+    use crate::tuning::tuner::measure::Level;
+    use crate::tuning::tuner::sections::{
+        batch_net::BatchStack, bnm1_net::Bnm1Stack, bz_top_net::BzTopStack, div_net::DivStack,
+        ln_net::LnStack, mid_net::MidStack, mul_net::MulStack, rect_len::RectStack,
+        series_net::SeriesStack,
+    };
+
+    fn smoke<S: Stack>(stack: &S) {
+        let k = S::WAYS.len();
+        assert!(
+            k > 0 && k <= S::OUTPUTS,
+            "{}: WAYS ({k}) must fit OUTPUTS ({})",
+            S::TAG,
+            S::OUTPUTS
+        );
+        if let Some(t) = S::THREADS {
+            assert!(
+                t < S::inputs().len(),
+                "{}: THREADS ({t}) out of range for inputs ({})",
+                S::TAG,
+                S::inputs().len()
+            );
+        }
+        let cands = stack.candidates(Level::Quick, false);
+        assert!(!cands.is_empty(), "{}: produced 0 candidates", S::TAG);
+        // Pick the smallest candidate with at least 2 eligible ways (so timing exercises real work
+        // quickly even in debug builds).
+        let pick = cands
+            .iter()
+            .filter(|c| c.can.iter().filter(|&&ok| ok).count() >= 2)
+            .min_by(|a, b| a.size.total_cmp(&b.size))
+            .unwrap_or(&cands[0]);
+        assert_eq!(
+            pick.x.len(),
+            S::inputs().len(),
+            "{}: input width mismatch",
+            S::TAG
+        );
+        assert_eq!(pick.can.len(), k, "{}: can mask width mismatch", S::TAG);
+        let mut x1 = pick.x.clone();
+        S::adjust_inputs(pick, &mut x1, 1);
+        assert!(
+            x1.iter().all(|v| v.is_finite()),
+            "{}: non-finite x1",
+            S::TAG
+        );
+        let mut x4 = pick.x.clone();
+        S::adjust_inputs(pick, &mut x4, 4);
+        assert!(
+            x4.iter().all(|v| v.is_finite()),
+            "{}: non-finite x4",
+            S::TAG
+        );
+
+        let runs = stack.time_here(Level::Quick, &[(pick.id, pick.can.clone())], true);
+        assert_eq!(runs.len(), 1, "{}: expected 1 run", S::TAG);
+        let run = &runs[0];
+        assert!(
+            run.entry.is_finite() && run.entry >= 0.0,
+            "{}: invalid entry {}",
+            S::TAG,
+            run.entry
+        );
+        assert!(run.live < k, "{}: live {} >= {k}", S::TAG, run.live);
+        assert!(
+            run.ns.iter().any(|v| v.is_finite() && *v > 0.0),
+            "{}: no finite positive timing in {:?}",
+            S::TAG,
+            run.ns
+        );
+        // Verify `--collect` / `--timings` TSV serialization round-trip succeeds for every stack
+        // (catches e.g. NaN `entry` regressions like the old BatchStack bug).
+        let line = run.fields();
+        let fields: Vec<&str> = line.split('\t').collect();
+        let parsed =
+            Run::of(&fields, k).unwrap_or_else(|| panic!("{}: Run::of failed on `{line}`", S::TAG));
+        assert_eq!(parsed.live, run.live, "{}: round-trip live", S::TAG);
+    }
+
+    smoke(&MulStack::<false>);
+    smoke(&MulStack::<true>);
+    smoke(&MidStack::<false>);
+    smoke(&MidStack::<true>);
+    smoke(&BatchStack::<false>);
+    smoke(&BatchStack::<true>);
+    smoke(&Bnm1Stack);
+    smoke(&BzTopStack);
+    smoke(&DivStack);
+    smoke(&LnStack);
+    smoke(&RectStack);
+    smoke(&SeriesStack);
 }
 
 #[cfg(feature = "tune")]

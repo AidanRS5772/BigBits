@@ -20,8 +20,11 @@ import sys
 import numpy as np
 
 import nnlib
-from explore import _line, _mean, arch_name, pool_map, save
-from nnlib import evaluate, fit, fmt, load_series, oracle_picks, summary, time_lost
+from nnlib import (
+    LOSS_KINDS, active_loop, arch_name, eval_sklearn, evaluate, fit, fmt, fmt_rows,
+    load_series, mean_metric, oracle_picks, pool_map, report_extrapolate, run_grid,
+    runner_up_line, save_json, summary, time_lost,
+)
 
 TEST, POOL = (0,), (1, 2, 3, 4)
 ARCHS = [[], [8], [16], [32], [64], [16, 16], [32, 32], [64, 64]]
@@ -34,9 +37,7 @@ NN_NS = {"linear": 30.0, "8": 33.0, "16": 35.4, "32": 50.9, "64": 80.0, "16-16":
 def baseline():
     te = load_series(TEST)
     print(f"{te.name}: {len(te)} workloads; the fastest: " + ", ".join(f"{a} {100 * np.mean(oracle_picks(te.test_t) == i):.0f}%" for i, a in enumerate(te.algs)))
-    t = np.sort(np.where(np.isfinite(te.test_t), te.test_t, np.inf), 1)
-    gap = t[:, 1] / t[:, 0] - 1
-    print("  runner-up within 2% of the best: {:.1f}%; within 5%: {:.1f}%; within 10%: {:.1f}%".format(*(100 * np.mean(gap < g) for g in (0.02, 0.05, 0.10))))
+    print(runner_up_line(te.test_t))
     best = np.nanmin(te.test_t, 1)
     r = np.log(np.nanmin(te.train_t, 1) / best)
     print(f"  one measurement against the other (the best algorithm's): rms {100 * np.sqrt(np.mean(r**2)):.1f}%")
@@ -68,67 +69,29 @@ def _fit_eval(hidden, kind, n, seed, kw):
 
 
 def _grid(grid):
-    flat = [j for jobs in grid.values() for j in jobs]
-    res = pool_map(_fit_eval, flat)
-    out, at = {}, 0
-    for label, jobs in grid.items():
-        out[label] = res[at : at + len(jobs)]
-        at += len(jobs)
-    return out
+    return run_grid(_fit_eval, grid)
 
 
 def capacity():
     res = _grid({arch_name(h): [(h, "soft", None, s, {}) for s in range(3)] for h in ARCHS})
     print("series: time lost on the test set against network size (soft labels, the whole pool, mean of 3 seeds)")
     for label, rows in res.items():
-        print(_line(f"{label} ({rows[0]['params']} w)", rows))
+        print(fmt_rows(f"{label} ({rows[0]['params']} w)", rows))
     others()
-    save("capacity_series", res)
+    save_json("capacity_series", res)
 
 
 def others():
-    from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
-    from sklearn.neighbors import KNeighborsClassifier
-    from sklearn.tree import DecisionTreeClassifier
-
-    tr, te = load_series(POOL), load_series(TEST)
-    y = oracle_picks(tr.train_t)
-    mu, sd = tr.X.mean(0), tr.X.std(0)
-    scale = lambda X: (X - mu) / sd
-    models = {
-        "nearest measured shape": KNeighborsClassifier(1),
-        "5 nearest shapes": KNeighborsClassifier(5),
-        "tree, 16 leaves": DecisionTreeClassifier(max_leaf_nodes=16, random_state=0),
-        "tree, 64 leaves": DecisionTreeClassifier(max_leaf_nodes=64, random_state=0),
-        "tree, unbounded": DecisionTreeClassifier(random_state=0),
-        "random forest": RandomForestClassifier(200, random_state=0),
-        "boosted trees": HistGradientBoostingClassifier(random_state=0),
-    }
-    print("  other learners, trained on the fastest algorithm's label:")
-    for name, m in models.items():
-        m.fit(scale(tr.X), y)
-        proba = np.zeros((len(te), 3))
-        proba[:, m.classes_] = m.predict_proba(scale(te.X))
-        picks = np.argmax(np.where(te.mask, proba, -1.0), 1)
-        print(f"    {name:<24} {fmt(summary(time_lost(picks, te.test_t), te.test_t, picks))}")
+    eval_sklearn(load_series(POOL), load_series(TEST), forest=True)
 
 
 def losses():
-    kinds = {
-        "ce (hard label)": ("ce", {}),
-        "soft tau=0.02": ("soft", {"tau": 0.02}),
-        "soft tau=0.05": ("soft", {"tau": 0.05}),
-        "soft tau=0.15": ("soft", {"tau": 0.15}),
-        "soft tau=0.5": ("soft", {"tau": 0.5}),
-        "expected regret": ("regret", {}),
-        "regression of ln t": ("reg", {}),
-    }
     for n in (400, None):
         for h in ([32], [32, 32]):
-            res = _grid({label: [(h, kind, n, s, kw) for s in range(SEEDS)] for label, (kind, kw) in kinds.items()})
+            res = _grid({label: [(h, kind, n, s, kw) for s in range(SEEDS)] for label, (kind, kw) in LOSS_KINDS.items()})
             print(f"series: targets, network {arch_name(h)}, {res['ce (hard label)'][0]['n']} workloads, mean of {SEEDS} seeds")
             for label, rows in res.items():
-                print(_line(label, rows))
+                print(fmt_rows(label, rows))
 
 
 def data():
@@ -138,29 +101,13 @@ def data():
         out[arch_name(h)] = res
         print(f"series: network {arch_name(h)}, from scratch, mean of {SEEDS} seeds (a tune's seconds: one measurement of each workload's algorithms)")
         for rows in res.values():
-            print(_line(f"{rows[0]['n']:>5} workloads {_mean(rows, 'cost'):4.0f} s", rows))
-    save("data_series", out)
+            print(fmt_rows(f"{rows[0]['n']:>5} workloads {mean_metric(rows, 'cost'):4.0f} s", rows))
+    save_json("data_series", out)
 
 
 def _active(hidden, seed, start, step, total):
     """Workloads chosen where the network is least sure, `step` at a time from `start` random ones."""
-    pool, te = load_series(POOL), load_series(TEST)
-    rng = np.random.default_rng(seed)
-    have = list(rng.choice(len(pool), start, replace=False))
-    rows = {}
-    while True:
-        tr = pool.subset(np.array(have))
-        model, obj = fit(tr, hidden, "soft", seed=seed)
-        s, _ = evaluate(model, obj, te)
-        s.update(n=len(have), cost=float(tr.cost.sum()), train=0.0)
-        rows[len(have)] = s
-        if len(have) >= total:
-            return rows
-        rest = np.setdiff1d(np.arange(len(pool)), have)
-        p = np.sort(nnlib.masked_softmax(model.forward(pool.X[rest]), pool.mask[rest]), 1)
-        take = min(step, total - len(have))
-        by_margin = rest[np.argsort(p[:, -1] - p[:, -2])[: take - take // 2]]
-        have += list(by_margin) + list(rng.choice(np.setdiff1d(rest, by_margin), take // 2, replace=False))
+    return active_loop(load_series(POOL), load_series(TEST), hidden, seed, start, step, total)
 
 
 def active():
@@ -169,22 +116,14 @@ def active():
     scratch = _grid({n: [(h, "soft", n, s, {}) for s in range(SEEDS)] for n in sizes})
     print(f"series: network {arch_name(h)}, workloads chosen where the network is unsure against workloads at random, mean of {SEEDS} seeds")
     for n in sizes:
-        print(_line(f"{n:>5} chosen", [run[n] for run in runs]))
-        print(_line(f"{n:>5} random", scratch[n]))
+        print(fmt_rows(f"{n:>5} chosen", [run[n] for run in runs]))
+        print(fmt_rows(f"{n:>5} random", scratch[n]))
 
 
 def extrapolate():
     """Trained on the shorter outputs, tested on the longer: a network past its data."""
-    from explore import _extrapolate
-
     ds = load_series((0, 1, 2, 3, 4))
-    col = nnlib.SERIES_DIALS.index("len")
-    for cut in (64, 200, 500):
-        res = [_extrapolate(ds, col, cut, [32], seed) for seed in range(3)]
-        mean = lambda i, k: float(np.mean([r[0][i][k] for r in res]))
-        print(f"series: trained on len < {cut} ({res[0][1]} workloads), tested on len >= {cut} ({res[0][2]}), network 32, mean of 3 seeds")
-        for i, label in enumerate(("as it is", "inputs held at the trained range")):
-            print(f"    {label:<34} mean {100 * mean(i, 'mean'):6.2f}%  p99 {100 * mean(i, 'p99'):6.1f}%  worst {100 * mean(i, 'worst'):7.1f}%  >2%: {100 * mean(i, 'over2'):4.1f}%")
+    report_extrapolate(ds, nnlib.SERIES_DIALS.index("len"), "len", (64, 200, 500), [32], "series", unit="workloads")
 
 
 def entry():
@@ -209,8 +148,8 @@ def entry():
     show("the live entry as measured (with noise)", measured, te.entry.sum() / best.sum() - 1)
     for label, rows in res.items():
         print(
-            f"  network {label:<6} at {NN_NS[label]:3.0f} ns a decision          mean {100 * _mean(rows, 'entry_mean'):5.2f}%   total time {100 * _mean(rows, 'entry_total'):+5.2f}%   "
-            f">2%: {100 * _mean(rows, 'entry_over2'):4.1f}%   (its picks alone lose {100 * _mean(rows, 'mean'):.2f}%)"
+            f"  network {label:<6} at {NN_NS[label]:3.0f} ns a decision          mean {100 * mean_metric(rows, 'entry_mean'):5.2f}%   total time {100 * mean_metric(rows, 'entry_total'):+5.2f}%   "
+            f">2%: {100 * mean_metric(rows, 'entry_over2'):4.1f}%   (its picks alone lose {100 * mean_metric(rows, 'mean'):.2f}%)"
         )
 
 

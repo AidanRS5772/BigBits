@@ -10,7 +10,7 @@ use crate::tuning::tuner::measure::{
     less_harness, on_big_stack, pad, time_fit, Level, PadBuf, Probe,
 };
 use crate::tuning::tuner::out::Tuned;
-use crate::tuning::tuner::sweep::{cutoff_sweep, geo_to, keep, lost, with_knob};
+use crate::tuning::tuner::sweep::{cutoff_sweep, geo_to, keep, keep_or_take, lost, with_knob};
 use crate::tuning::tuner::tables::{self, Plan, Row, Spec};
 use crate::tuning::{install, prepare};
 use crate::utils::div::{
@@ -41,6 +41,35 @@ pub(crate) fn placed_divisor(d: usize, pass: usize) -> PadBuf {
     let mut dv = pad(d, d as u64 * 41 + 3, 2 * pass);
     dv[d - 1] |= 1 << 63;
     dv
+}
+
+/// A division probe's `(divisor, n_orig, n_work, quo)` buffers. Allocation order matches
+/// Knuth's anti-aliasing placement (`placed_divisor` shifted further on pass 1: docs/div.md).
+pub(crate) fn div_buffers(q: usize, d: usize, pass: usize) -> (PadBuf, PadBuf, PadBuf, PadBuf) {
+    (
+        placed_divisor(d, pass),
+        numerator(q, d, pass),
+        numerator(q, d, pass),
+        pad(q - 1, 7, pass),
+    )
+}
+
+// Median ns-per-limb across every remainder shape's numerator copy probe.
+fn median_copy_rate(
+    shapes: &[(bool, usize, usize, bool)],
+    t: &[f64],
+    stride: impl Fn(bool, usize, usize) -> usize,
+) -> f64 {
+    let mut at = 0;
+    let mut rates = Vec::new();
+    for &(rem, q, d, _) in shapes {
+        if rem {
+            rates.push(t[at] / (q - 1 + d) as f64);
+        }
+        at += stride(rem, q, d);
+    }
+    rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    rates.get(rates.len() / 2).copied().unwrap_or(0.0)
 }
 
 /// A probe with a remainder restores its numerator before each call: that copy alone, timed on
@@ -166,12 +195,7 @@ fn static_bz_top_timings(level: Level) -> Vec<DivTiming> {
                     probes.push(copy_probe(q, d, pass));
                 }
                 for force in &forces {
-                    let dv = placed_divisor(d, pass);
-                    let (n0, mut n, mut quo) = (
-                        numerator(q, d, pass),
-                        numerator(q, d, pass),
-                        pad(q - 1, 7, pass),
-                    );
+                    let (dv, n0, mut n, mut quo) = div_buffers(q, d, pass);
                     let p = Probe::new("static_bz_top", move || {
                         if rem {
                             n.copy_from_slice(&n0);
@@ -191,16 +215,7 @@ fn static_bz_top_timings(level: Level) -> Vec<DivTiming> {
         });
         crate::tuning::restore(&saved);
         let t = &measured.ns;
-        let mut at = 0;
-        let mut rates = Vec::new();
-        for &(rem, q, d, _) in &shapes {
-            if rem {
-                rates.push(t[at] / (q - 1 + d) as f64);
-            }
-            at += rem as usize + 2;
-        }
-        rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let rate = rates.get(rates.len() / 2).copied().unwrap_or(0.0);
+        let rate = median_copy_rate(&shapes, t, |rem, _, _| rem as usize + 2);
         let mut at = 0;
         shapes
             .iter()
@@ -251,7 +266,6 @@ fn top_block_scale(t: &[DivTiming], tie: f64) -> Option<Tuned> {
         .min_by(|&a, &b| losses[a].0.partial_cmp(&losses[b].0).unwrap())
         .expect("candidates");
     let previous = crate::tuning::k::div::bz_top_padded_cost_scale();
-    let (best, lb, lp) = (cands[b], losses[b], loss(previous));
     let range = format!(
         "sweep {:.2}-{:.0}, {} values over {} shapes of forced static BZ",
         cands[0],
@@ -259,11 +273,14 @@ fn top_block_scale(t: &[DivTiming], tie: f64) -> Option<Tuned> {
         cands.len(),
         both.len()
     );
-    let (value, evidence) = if lp.0 - lb.0 <= tie {
-        (previous, format!("{range}: kept, measured time lost mean {:.2}%, worst {:.1}%, within the tie band of the best ({best:.3}: {:.2}%)", 100.0 * lp.0, 100.0 * lp.1, 100.0 * lb.0))
-    } else {
-        (best, format!("{range}: measured time lost mean {:.2}%, worst {:.1}%; the previous value {previous} lost {:.2}%, worst {:.1}%", 100.0 * lb.0, 100.0 * lb.1, 100.0 * lp.0, 100.0 * lp.1))
-    };
+    let (value, _, evidence) = keep_or_take(
+        &range,
+        "",
+        (cands[b], losses[b]),
+        Some((previous, loss(previous))),
+        tie,
+        |v| format!("{v:.3}"),
+    );
     Some(Tuned {
         key: "bz_top_padded_cost_scale",
         value: Value::Float(value),
@@ -337,12 +354,7 @@ pub fn division_timings(level: Level, report: bool) -> (Vec<DivTiming>, f64) {
                 if !timed(alg, force, q, d) {
                     continue;
                 }
-                let dv = placed_divisor(d, pass);
-                let (n0, mut n, mut quo) = (
-                    numerator(q, d, pass),
-                    numerator(q, d, pass),
-                    pad(q - 1, 7, pass),
-                );
+                let (dv, n0, mut n, mut quo) = div_buffers(q, d, pass);
                 probes.push(Probe::new("div", move || {
                     if rem {
                         n.copy_from_slice(&n0);
@@ -373,25 +385,13 @@ pub fn division_timings(level: Level, report: bool) -> (Vec<DivTiming>, f64) {
     let t = &measured.ns;
     // One mistimed copy would bend its shape's timings: each is held to three times the median
     // rate a limb over all copies, plus 5 ns for the call.
-    let probes_of = |rem: bool, q: usize, d: usize| {
+    let rate = median_copy_rate(&shapes, t, |rem, q, d| {
         rem as usize
             + runs
                 .iter()
                 .filter(|&&(alg, force)| timed(alg, force, q, d))
                 .count()
-    };
-    let rate = {
-        let mut at = 0;
-        let mut r = Vec::new();
-        for &(rem, q, d, _) in &shapes {
-            if rem {
-                r.push(t[at] / (q - 1 + d) as f64);
-            }
-            at += probes_of(rem, q, d);
-        }
-        r.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        r.get(r.len() / 2).copied().unwrap_or(0.0)
-    };
+    });
     let mut bounded = 0;
     let mut at = 0;
     let timings = shapes
@@ -509,12 +509,7 @@ impl Spec for SmallSpec {
                 continue;
             }
             picks.push(i as u32);
-            let dv = placed_divisor(d, pass);
-            let (n0, mut n, mut quo) = (
-                numerator(q, d, pass),
-                numerator(q, d, pass),
-                pad(q - 1, 7, pass),
-            );
+            let (dv, n0, mut n, mut quo) = div_buffers(q, d, pass);
             probes.push(Probe::new("div", move || {
                 if rem {
                     n.copy_from_slice(&n0);
@@ -606,7 +601,7 @@ pub fn small_table(level: Level, rem: bool) -> (Vec<u32>, String) {
 /// to `out`; for each entry, on the half held out, the time lost against the best forced
 /// algorithm by the network's picks (on the shapes the tables leave it) and by the entry; and
 /// BZ's top block, padded or Knuth, by its network (`bz_top_pick.net`) and by the static cutoff rule.
-pub fn division(level: Level, out: &std::path::Path, _refit: bool) -> std::io::Result<()> {
+pub fn division(level: Level, out: &std::path::Path) -> std::io::Result<()> {
     let (all, noise) = division_timings(level, true);
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;

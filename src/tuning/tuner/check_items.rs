@@ -59,21 +59,25 @@ fn h(parts: &[&[u64]]) -> u64 {
     x
 }
 
-fn mul_items(r: &mut Rng, v: &mut Vec<Item>) {
-    for (l, s) in [
-        (30, 30),
-        (60, 40),
-        (64, 64),
-        (100, 100),
-        (200, 60),
-        (400, 400),
-        (1000, 1000),
-        (3000, 3000),
-    ] {
-        let (a, b) = (r.vec(l), r.vec(s));
-        let mut out = vec![0; l + s];
-        v.push(item("mul", format!("mul_dyn {l}x{s}"), move |hs| {
-            let t = mul_dyn(&a, &b, &mut out[..l + s - 1]);
+type BinU64 = fn(&[u64], &[u64], &mut [u64]) -> u64;
+type UnU64 = fn(&[u64], &mut [u64]) -> u64;
+type MidFn = fn(&[u64], &[u64], &mut [u64]) -> (u64, u64);
+type UnVoid = fn(&[u64], &mut [u64]);
+
+struct List<'a> {
+    sec: &'static str,
+    v: &'a mut Vec<Item>,
+}
+
+impl<'a> List<'a> {
+    fn new(sec: &'static str, v: &'a mut Vec<Item>) -> Self {
+        Self { sec, v }
+    }
+
+    fn bin(&mut self, name: String, a: Vec<u64>, b: Vec<u64>, out_len: usize, w: usize, f: BinU64) {
+        let mut out = vec![0; out_len];
+        self.v.push(item(self.sec, name, move |hs| {
+            let t = f(&a, &b, &mut out[..w]);
             if hs {
                 h(&[&out, &[t]])
             } else {
@@ -81,27 +85,11 @@ fn mul_items(r: &mut Rng, v: &mut Vec<Item>) {
             }
         }));
     }
-    for (l, s) in [(64, 64), (400, 400), (1000, 1000)] {
-        let (a, b) = (r.vec(l), r.vec(s));
-        let mut out = vec![0; l + s];
-        v.push(item(
-            "mul",
-            format!("mul_static<2048> {l}x{s}"),
-            move |hs| {
-                let t = mul_static::<2048>(&a, &b, &mut out[..l + s - 1]);
-                if hs {
-                    h(&[&out, &[t]])
-                } else {
-                    black_box(t)
-                }
-            },
-        ));
-    }
-    for n in [60, 80, 300, 400, 2000, 6000] {
-        let a = r.vec(n);
-        let mut out = vec![0; 2 * n];
-        v.push(item("mul", format!("sqr_dyn {n}"), move |hs| {
-            let t = sqr_dyn(&a, &mut out[..2 * n - 1]);
+
+    fn un(&mut self, name: String, a: Vec<u64>, out_len: usize, w: usize, f: UnU64) {
+        let mut out = vec![0; out_len];
+        self.v.push(item(self.sec, name, move |hs| {
+            let t = f(&a, &mut out[..w]);
             if hs {
                 h(&[&out, &[t]])
             } else {
@@ -109,81 +97,23 @@ fn mul_items(r: &mut Rng, v: &mut Vec<Item>) {
             }
         }));
     }
-    for n in [60, 80, 3000, 4000] {
-        let a = r.vec(n);
-        let mut out = vec![0; 2 * n];
-        v.push(item("mul", format!("sqr_static<8192> {n}"), move |hs| {
-            let t = sqr_static::<8192>(&a, &mut out[..2 * n - 1]);
-            if hs {
-                h(&[&out, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
-    }
-    for o in [20, 30, 300, 330, 600] {
-        let (a, b) = (r.vec(o), r.vec(o));
-        let (a2, b2) = (a.clone(), b.clone());
-        let mut out = vec![0; o];
-        v.push(item("mul", format!("hi_mul_dyn {o}"), move |hs| {
-            let t = hi_mul_dyn(&a, &b, &mut out);
-            if hs {
-                h(&[&out, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
-        let mut out2 = vec![0; o];
-        v.push(item("mul", format!("hi_mul_static<1024> {o}"), move |hs| {
-            let t = hi_mul_static::<1024>(&a2, &b2, &mut out2);
-            if hs {
-                h(&[&out2, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
-        let mut out3 = vec![0; o];
-        let a3 = r.vec(o);
-        v.push(item("mul", format!("hi_sqr_dyn {o}"), move |hs| {
-            let t = hi_sqr_dyn(&a3, &mut out3);
-            if hs {
-                h(&[&out3, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
-    }
-    for n in [100, 130, 700] {
-        let (long, short) = (r.vec(2 * n - 1), r.vec(n));
+
+    fn mid(&mut self, name: String, long: Vec<u64>, short: Vec<u64>, n: usize, f: MidFn) {
         let mut out = vec![0; n];
-        v.push(item("mul", format!("mid_mul_dyn {n}"), move |hs| {
-            let (x, y) = mid_mul_dyn(&long, &short, &mut out);
+        self.v.push(item(self.sec, name, move |hs| {
+            let (x, y) = f(&long, &short, &mut out);
             if hs {
                 h(&[&out, &[x, y]])
             } else {
                 black_box(x ^ y)
             }
         }));
-        let (l2, s2) = (r.vec(2 * n - 1), r.vec(n));
-        let mut out2 = vec![0; n];
-        v.push(item(
-            "mul",
-            format!("mid_mul_static<2048> {n}"),
-            move |hs| {
-                let (x, y) = mid_mul_static::<2048>(&l2, &s2, &mut out2);
-                if hs {
-                    h(&[&out2, &[x, y]])
-                } else {
-                    black_box(x ^ y)
-                }
-            },
-        ));
     }
-    for m in [300, 400, 1536] {
-        let a = r.vec(m);
-        let mut out = vec![0; m];
-        v.push(item("mul", format!("sqr_mod_bnm1_dyn {m}"), move |hs| {
-            sqr_mod_bnm1_dyn(&a, &mut out);
+
+    fn un_void(&mut self, name: String, a: Vec<u64>, out_len: usize, f: UnVoid) {
+        let mut out = vec![0; out_len];
+        self.v.push(item(self.sec, name, move |hs| {
+            f(&a, &mut out);
             if hs {
                 h(&[&out])
             } else {
@@ -191,32 +121,170 @@ fn mul_items(r: &mut Rng, v: &mut Vec<Item>) {
             }
         }));
     }
+
+    fn muls(&mut self, r: &mut Rng, label: &str, shapes: &[(usize, usize)], f: BinU64) {
+        for &(l, s) in shapes {
+            let (a, b) = (r.vec(l), r.vec(s));
+            self.bin(format!("{label} {l}x{s}"), a, b, l + s, l + s - 1, f);
+        }
+    }
+
+    fn sqrs(&mut self, r: &mut Rng, label: &str, sizes: &[usize], f: UnU64) {
+        for &n in sizes {
+            let a = r.vec(n);
+            self.un(format!("{label} {n}"), a, 2 * n, 2 * n - 1, f);
+        }
+    }
+
+    fn batch<const I: usize, const O: usize>(
+        &mut self,
+        name: String,
+        ins: [Vec<u64>; I],
+        forms: [Form<I>; O],
+        out_lens: [usize; O],
+        hash_signs: bool,
+        mut f: impl FnMut([&[u64]; I], &[Form<I>; O], [&mut [u64]; O]) -> [bool; O] + 'static,
+    ) {
+        let mut bufs: [Vec<u64>; O] = std::array::from_fn(|k| vec![0; out_lens[k]]);
+        self.v.push(item(self.sec, name, move |hs| {
+            let mut each = bufs.iter_mut();
+            let signs = f(
+                std::array::from_fn(|i| &ins[i][..]),
+                &forms,
+                std::array::from_fn(|_| &mut each.next().expect("a buffer an output")[..]),
+            );
+            if !hs {
+                return black_box(signs[0] as u64);
+            }
+            let signs = signs.map(|s| s as u64);
+            let mut parts: Vec<&[u64]> = bufs.iter().map(|b| &b[..]).collect();
+            if hash_signs {
+                parts.push(&signs[..]);
+            }
+            h(&parts)
+        }));
+    }
 }
 
-// `div_dyn` and `div_rem_dyn` of nl limbs by dl.
-fn div_pair(section: &'static str, r: &mut Rng, v: &mut Vec<Item>, (nl, dl): (usize, usize)) {
+fn triple_forms() -> [Form<2>; 3] {
+    [
+        Form::<2>::zero().with::<0, 0>(Coef::ONE),
+        Form::zero().with::<0, 1>(Coef::ONE),
+        Form::zero().with::<1, 1>(Coef::ONE),
+    ]
+}
+
+fn mul_items(r: &mut Rng, v: &mut Vec<Item>) {
+    let mut b = List::new("mul", v);
+    b.muls(
+        r,
+        "mul_dyn",
+        &[
+            (30, 30),
+            (60, 40),
+            (64, 64),
+            (100, 100),
+            (200, 60),
+            (400, 400),
+            (1000, 1000),
+            (3000, 3000),
+        ],
+        mul_dyn,
+    );
+    b.muls(
+        r,
+        "mul_static<2048>",
+        &[(64, 64), (400, 400), (1000, 1000)],
+        mul_static::<2048>,
+    );
+    b.sqrs(r, "sqr_dyn", &[60, 80, 300, 400, 2000, 6000], sqr_dyn);
+    b.sqrs(
+        r,
+        "sqr_static<8192>",
+        &[60, 80, 3000, 4000],
+        sqr_static::<8192>,
+    );
+    for o in [20, 30, 300, 330, 600] {
+        let (x, y) = (r.vec(o), r.vec(o));
+        b.bin(
+            format!("hi_mul_dyn {o}"),
+            x.clone(),
+            y.clone(),
+            o,
+            o,
+            hi_mul_dyn,
+        );
+        b.bin(
+            format!("hi_mul_static<1024> {o}"),
+            x,
+            y,
+            o,
+            o,
+            hi_mul_static::<1024>,
+        );
+        let z = r.vec(o);
+        b.un(format!("hi_sqr_dyn {o}"), z, o, o, hi_sqr_dyn);
+    }
+    for n in [100, 130, 700] {
+        let (l, s) = (r.vec(2 * n - 1), r.vec(n));
+        b.mid(format!("mid_mul_dyn {n}"), l, s, n, mid_mul_dyn);
+        let (l2, s2) = (r.vec(2 * n - 1), r.vec(n));
+        b.mid(
+            format!("mid_mul_static<2048> {n}"),
+            l2,
+            s2,
+            n,
+            mid_mul_static::<2048>,
+        );
+    }
+    for m in [300, 400, 1536] {
+        let a = r.vec(m);
+        b.un_void(format!("sqr_mod_bnm1_dyn {m}"), a, m, sqr_mod_bnm1_dyn);
+    }
+}
+
+// `(div, div_rem)` pair of `nl` limbs by `dl`.
+fn div_pair_with(
+    sec: &'static str,
+    r: &mut Rng,
+    v: &mut Vec<Item>,
+    (nl, dl): (usize, usize),
+    names: (&str, &str),
+    div_fn: BinU64,
+    rem_fn: fn(&mut [u64], &[u64], &mut [u64]) -> u64,
+) {
     let (n, d) = (r.vec(nl), r.vec(dl));
-    let mut q = vec![0; nl - dl];
     let (n2, d2) = (n.clone(), d.clone());
-    v.push(item(section, format!("div_dyn {nl}/{dl}"), move |hs| {
-        let t = div_dyn(&n, &d, &mut q);
-        if hs {
-            h(&[&q, &[t]])
-        } else {
-            black_box(t)
-        }
-    }));
-    let mut q2 = vec![0; nl - dl];
-    let mut nw = n2.clone();
-    v.push(item(section, format!("div_rem_dyn {nl}/{dl}"), move |hs| {
+    List::new(sec, v).bin(
+        format!("{} {nl}/{dl}", names.0),
+        n,
+        d,
+        nl - dl,
+        nl - dl,
+        div_fn,
+    );
+    let (mut q2, mut nw) = (vec![0; nl - dl], n2.clone());
+    v.push(item(sec, format!("{} {nl}/{dl}", names.1), move |hs| {
         nw.copy_from_slice(&n2);
-        let t = div_rem_dyn(&mut nw, &d2, &mut q2);
+        let t = rem_fn(&mut nw, &d2, &mut q2);
         if hs {
             h(&[&q2, &nw, &[t]])
         } else {
             black_box(t)
         }
     }));
+}
+
+fn div_pair(sec: &'static str, r: &mut Rng, v: &mut Vec<Item>, shape: (usize, usize)) {
+    div_pair_with(
+        sec,
+        r,
+        v,
+        shape,
+        ("div_dyn", "div_rem_dyn"),
+        div_dyn,
+        div_rem_dyn,
+    );
 }
 
 fn div_items(r: &mut Rng, v: &mut Vec<Item>) {
@@ -230,59 +298,22 @@ fn div_items(r: &mut Rng, v: &mut Vec<Item>) {
     ] {
         div_pair("div", r, v, shape);
     }
-    for (nl, dl) in [(200, 100), (2000, 1000)] {
-        let (n, d) = (r.vec(nl), r.vec(dl));
-        let mut q = vec![0; nl - dl];
-        let mut nw = n.clone();
-        let (n2, d2) = (n.clone(), d.clone());
-        let mut q2 = vec![0; nl - dl];
-        v.push(item(
+    for shape in [(200, 100), (2000, 1000)] {
+        div_pair_with(
             "div",
-            format!("div_static<2048> {nl}/{dl}"),
-            move |hs| {
-                let t = div_static::<2048>(&n, &d, &mut q);
-                if hs {
-                    h(&[&q, &[t]])
-                } else {
-                    black_box(t)
-                }
-            },
-        ));
-        v.push(item(
-            "div",
-            format!("div_rem_static<2048> {nl}/{dl}"),
-            move |hs| {
-                nw.copy_from_slice(&n2);
-                let t = div_rem_static::<2048>(&mut nw, &d2, &mut q2);
-                if hs {
-                    h(&[&q2, &nw, &[t]])
-                } else {
-                    black_box(t)
-                }
-            },
-        ));
+            r,
+            v,
+            shape,
+            ("div_static<2048>", "div_rem_static<2048>"),
+            div_static::<2048>,
+            div_rem_static::<2048>,
+        );
     }
+    let mut b = List::new("div", v);
     for rl in [30, 40, 500] {
         let d = r.vec(rl + 1);
-        let mut x = vec![0; rl];
-        let d2 = d.clone();
-        let mut x2 = vec![0; rl];
-        v.push(item("div", format!("rcp_dyn {rl}"), move |hs| {
-            rcp_dyn(&d, &mut x);
-            if hs {
-                h(&[&x])
-            } else {
-                black_box(x[0])
-            }
-        }));
-        v.push(item("div", format!("rcp_static<1024> {rl}"), move |hs| {
-            rcp_static::<1024>(&d2, &mut x2);
-            if hs {
-                h(&[&x2])
-            } else {
-                black_box(x2[0])
-            }
-        }));
+        b.un_void(format!("rcp_dyn {rl}"), d.clone(), rl, rcp_dyn);
+        b.un_void(format!("rcp_static<1024> {rl}"), d, rl, rcp_static::<1024>);
     }
 }
 
@@ -300,147 +331,130 @@ fn sqrt_items(r: &mut Rng, v: &mut Vec<Item>) {
     ];
     for xl in [16, 22, 32, 200, 700, 2000, 4000] {
         for (name, has_rem, dynf, statf) in modes {
-            let x0 = r.vec(xl);
-            let (mut x, mut s) = (x0.clone(), vec![0; xl.div_ceil(2)]);
-            v.push(item("sqrt", format!("{name}_dyn {xl}"), move |hs| {
-                x.copy_from_slice(&x0);
-                dynf(&mut x, &mut s);
-                if hs {
-                    if has_rem {
-                        h(&[&x, &s])
-                    } else {
-                        h(&[&s])
-                    }
-                } else {
-                    black_box(s[0])
-                }
-            }));
-            let x1 = r.vec(xl);
-            let (mut y, mut t) = (x1.clone(), vec![0; xl.div_ceil(2)]);
-            v.push(item(
-                "sqrt",
-                format!("{name}_static<4096> {xl}"),
-                move |hs| {
-                    y.copy_from_slice(&x1);
-                    statf(&mut y, &mut t);
+            for (suffix, f) in [("dyn", dynf), ("static<4096>", statf)] {
+                let x0 = r.vec(xl);
+                let (mut x, mut s) = (x0.clone(), vec![0; xl.div_ceil(2)]);
+                v.push(item("sqrt", format!("{name}_{suffix} {xl}"), move |hs| {
+                    x.copy_from_slice(&x0);
+                    f(&mut x, &mut s);
                     if hs {
                         if has_rem {
-                            h(&[&y, &t])
+                            h(&[&x, &s])
                         } else {
-                            h(&[&t])
+                            h(&[&s])
                         }
                     } else {
-                        black_box(t[0])
+                        black_box(s[0])
                     }
-                },
-            ));
+                }));
+            }
         }
     }
 }
 
 fn exp_ln_items(r: &mut Rng, v: &mut Vec<Item>, sizes: &[usize]) {
-    for &o in sizes {
-        // X in [0, 1) at full precision.
-        let x = r.vec(o);
+    let push_exp = |v: &mut Vec<Item>,
+                    name: String,
+                    x: Vec<u64>,
+                    o: usize,
+                    f: fn(&[u64], i64, &mut [u64]) -> u64| {
         let mut out = vec![0; o];
-        v.push(item("trans", format!("exp_dyn {o}"), move |hs| {
-            let k = exp_dyn(&x, EXP_FRACTION, &mut out).unwrap();
+        v.push(item("trans", name, move |hs| {
+            let k = f(&x, EXP_FRACTION, &mut out);
             if hs {
                 h(&[&out, &[k]])
             } else {
-                black_box(k) as u64
+                black_box(k)
             }
         }));
-        let x2 = r.vec(o);
-        let mut out2 = vec![0; o];
-        v.push(item("trans", format!("ln_dyn {o}"), move |hs| {
-            let (k, neg) = ln_dyn(&x2, 0, &mut out2).unwrap();
+    };
+    let push_ln = |v: &mut Vec<Item>,
+                   name: String,
+                   x: Vec<u64>,
+                   o: usize,
+                   f: fn(&[u64], i64, &mut [u64]) -> (i64, bool)| {
+        let mut out = vec![0; o];
+        v.push(item("trans", name, move |hs| {
+            let (k, neg) = f(&x, 0, &mut out);
             if hs {
-                h(&[&out2, &[k as u64, neg as u64]])
+                h(&[&out, &[k as u64, neg as u64]])
             } else {
                 black_box(k) as u64
             }
         }));
+    };
+    for &o in sizes {
+        // X in [0, 1) at full precision.
+        push_exp(v, format!("exp_dyn {o}"), r.vec(o), o, |x, m, o| {
+            exp_dyn(x, m, o).unwrap()
+        });
+        push_ln(v, format!("ln_dyn {o}"), r.vec(o), o, |x, m, o| {
+            ln_dyn(x, m, o).unwrap()
+        });
         if o + 4 <= 1100 {
-            let x3 = r.vec(o);
-            let mut out3 = vec![0; o];
-            v.push(item("trans", format!("exp_static<1100> {o}"), move |hs| {
-                let k = exp_static::<1100>(&x3, EXP_FRACTION, &mut out3).unwrap();
-                if hs {
-                    h(&[&out3, &[k]])
-                } else {
-                    black_box(k) as u64
-                }
-            }));
-            let x4 = r.vec(o);
-            let mut out4 = vec![0; o];
-            v.push(item("trans", format!("ln_static<1100> {o}"), move |hs| {
-                let (k, neg) = ln_static::<1100>(&x4, 0, &mut out4).unwrap();
-                if hs {
-                    h(&[&out4, &[k as u64, neg as u64]])
-                } else {
-                    black_box(k) as u64
-                }
-            }));
+            push_exp(
+                v,
+                format!("exp_static<1100> {o}"),
+                r.vec(o),
+                o,
+                |x, m, o| exp_static::<1100>(x, m, o).unwrap(),
+            );
+            push_ln(v, format!("ln_static<1100> {o}"), r.vec(o), o, |x, m, o| {
+                ln_static::<1100>(x, m, o).unwrap()
+            });
         }
     }
 }
 
 fn consts_items(v: &mut Vec<Item>) {
     // Past the 1024-limb tables the static constants are summed from scratch on every call.
+    let fns: [(&str, fn(&mut [u64])); 2] = [
+        ("ln2_static<1100>", |o| {
+            ln2_static::<1100>(o).unwrap();
+        }),
+        ("pi_static<1100>", |o| {
+            pi_static::<1100>(o).unwrap();
+        }),
+    ];
     for o in [1030, 1060] {
-        let mut out = vec![0; o];
-        v.push(item("consts", format!("ln2_static<1100> {o}"), move |hs| {
-            ln2_static::<1100>(&mut out).unwrap();
-            if hs {
-                h(&[&out])
-            } else {
-                black_box(out[0])
-            }
-        }));
-        let mut out2 = vec![0; o];
-        v.push(item("consts", format!("pi_static<1100> {o}"), move |hs| {
-            pi_static::<1100>(&mut out2).unwrap();
-            if hs {
-                h(&[&out2])
-            } else {
-                black_box(out2[0])
-            }
-        }));
+        for (label, f) in fns {
+            let mut out = vec![0; o];
+            v.push(item("consts", format!("{label} {o}"), move |hs| {
+                f(&mut out);
+                if hs {
+                    h(&[&out])
+                } else {
+                    black_box(out[0])
+                }
+            }));
+        }
     }
 }
 
 fn trans_items(r: &mut Rng, v: &mut Vec<Item>) {
-    for o in [64, 300, 1100] {
-        let (a, b) = (r.vec(o), r.vec(o));
-        let mut out = vec![0; o];
-        v.push(item("trans", format!("agm_dyn {o}"), move |hs| {
-            agm_dyn(&a, &b, &mut out);
-            if hs {
-                h(&[&out])
-            } else {
-                black_box(out[0])
-            }
-        }));
-    }
-    for o in [64, 300] {
-        let (a, b) = (r.vec(o), r.vec(o));
-        let mut out = vec![0; o];
-        v.push(item("trans", format!("agm_static<1024> {o}"), move |hs| {
-            agm_static::<1024>(&a, &b, &mut out).unwrap();
-            if hs {
-                h(&[&out])
-            } else {
-                black_box(out[0])
-            }
-        }));
+    let agm_modes: [(&str, &[usize], fn(&[u64], &[u64], &mut [u64])); 2] = [
+        ("agm_dyn", &[64, 300, 1100], agm_dyn),
+        ("agm_static<1024>", &[64, 300], |a, b, o| {
+            agm_static::<1024>(a, b, o).unwrap();
+        }),
+    ];
+    for (label, sizes, f) in agm_modes {
+        for &o in sizes {
+            let (a, b, mut out) = (r.vec(o), r.vec(o), vec![0; o]);
+            v.push(item("trans", format!("{label} {o}"), move |hs| {
+                f(&a, &b, &mut out);
+                if hs {
+                    h(&[&out])
+                } else {
+                    black_box(out[0])
+                }
+            }));
+        }
     }
     for g in [100, 300, 1200] {
-        let x = r.vec(1);
-        let shift = 64 + 40;
-        let (mut th2, mut th3) = (vec![0; g], vec![0; g + 1]);
+        let (x, mut th2, mut th3) = (r.vec(1), vec![0; g], vec![0; g + 1]);
         v.push(item("trans", format!("theta_dyn<5> {g}"), move |hs| {
-            let z = theta_dyn::<5>(&x, shift, &mut th2, &mut th3);
+            let z = theta_dyn::<5>(&x, 64 + 40, &mut th2, &mut th3);
             if hs {
                 h(&[&th2, &th3, &[z as u64]])
             } else {
@@ -476,7 +490,6 @@ const DIV_GRID: [(usize, usize); 20] = [
     (1200, 400),
 ];
 
-// One series through the typed entry: `ctx` to w limbs below its zero limbs.
 fn series_item<C: Series + 'static>(v: &mut Vec<Item>, name: String, ctx: C, w: usize) {
     let mut out = vec![0; w - ctx.zeros().min(w - 1)];
     v.push(item("series", name, move |hs| {
@@ -489,77 +502,72 @@ fn series_item<C: Series + 'static>(v: &mut Vec<Item>, name: String, ctx: C, w: 
     }));
 }
 
-// The series evaluators' own workloads: the synthetic family at shapes on both sides of each
-// decision the dispatch makes. (w, t, x): limbs, the terms the shift is set for, x's bits (0: x = 1).
 fn series_items(v: &mut Vec<Item>) {
-    fn hyper<S: HyperSeries + Synth + 'static>(v: &mut Vec<Item>, (w, t, xb): (usize, u64, u64)) {
-        let s = S::decay(64 * w as u64, t);
-        let x: &'static [u64] = if xb == 0 {
-            &[1]
-        } else {
-            x_static(xb, 131 * xb + w as u64)
-        };
-        series_item(
-            v,
-            format!("series hyper {} w{w} t{t} x{xb}", S::name()),
-            Hyper::<S>::new(x, xb + s).expect("x 2^-shift <= 1/2"),
-            w,
-        );
+    fn hyper<S: HyperSeries + Synth + 'static>(v: &mut Vec<Item>, shapes: &[(usize, u64, u64)]) {
+        for &(w, t, xb) in shapes {
+            let s = S::decay(64 * w as u64, t);
+            let x: &'static [u64] = if xb == 0 {
+                &[1]
+            } else {
+                x_static(xb, 131 * xb + w as u64)
+            };
+            series_item(
+                v,
+                format!("series hyper {} w{w} t{t} x{xb}", S::name()),
+                Hyper::<S>::new(x, xb + s).expect("x 2^-shift <= 1/2"),
+                w,
+            );
+        }
     }
-    fn engel<S: EngelSeries + Synth + 'static>(v: &mut Vec<Item>, (w, t): (usize, u64)) {
-        series_item(
-            v,
-            format!("series engel {} w{w} t{t}", S::name()),
-            Engel::<S>::new(S::decay(64 * w as u64, t)),
-            w,
-        );
+    fn engel<S: EngelSeries + Synth + 'static>(v: &mut Vec<Item>, shapes: &[(usize, u64)]) {
+        for &(w, t) in shapes {
+            series_item(
+                v,
+                format!("series engel {} w{w} t{t}", S::name()),
+                Engel::<S>::new(S::decay(64 * w as u64, t)),
+                w,
+            );
+        }
     }
-    fn bbp<S: BBPSeries + Synth + 'static>(v: &mut Vec<Item>, (w, t): (usize, u64)) {
-        series_item(
-            v,
-            format!("series bbp {} w{w} t{t}", S::name()),
-            Bbp::<S>::new(S::decay(64 * w as u64, t)),
-            w,
-        );
+    fn bbp<S: BBPSeries + Synth + 'static>(v: &mut Vec<Item>, shapes: &[(usize, u64)]) {
+        for &(w, t) in shapes {
+            series_item(
+                v,
+                format!("series bbp {} w{w} t{t}", S::name()),
+                Bbp::<S>::new(S::decay(64 * w as u64, t)),
+                w,
+            );
+        }
     }
-    // Small coefficients: a short series, Horner's ground, rect's, binary splitting's, and between them.
-    for shape in [
-        (16, 16, 128),
-        (64, 256, 64),
-        (64, 64, 4096),
-        (120, 500, 200),
-        (256, 64, 1024),
-        (500, 2000, 100),
-        (1000, 256, 128),
-        (1000, 64, 16384),
-        (1000, 400, 4000),
-    ] {
-        hyper::<Geo<8>>(v, shape);
-    }
-    // Large coefficients: two terms a division, and a tree that grows 112 bits a term.
-    for shape in [(64, 64, 256), (256, 256, 4096), (700, 100, 300)] {
-        hyper::<Geo<56>>(v, shape);
-    }
-    // Convergence from the coefficients: a factorial's, 32-bit denominators, and x = 1.
-    for shape in [
-        (30, 200, 1920),
-        (120, 600, 7680),
-        (500, 2000, 512),
-        (300, 2000, 0),
-    ] {
-        hyper::<Fact>(v, shape);
-    }
-    for shape in [(120, 100, 2000), (500, 300, 0)] {
-        hyper::<Den<32>>(v, shape);
-    }
-    for shape in [(8, 30), (120, 600), (700, 3000)] {
-        engel::<Fact>(v, shape);
-    }
-    engel::<Den<32>>(v, (300, 200));
-    for shape in [(8, 20), (120, 900), (700, 5000)] {
-        bbp::<Odd>(v, shape);
-    }
-    bbp::<Big<40>>(v, (300, 600));
+    hyper::<Geo<8>>(
+        v,
+        &[
+            (16, 16, 128),
+            (64, 256, 64),
+            (64, 64, 4096),
+            (120, 500, 200),
+            (256, 64, 1024),
+            (500, 2000, 100),
+            (1000, 256, 128),
+            (1000, 64, 16384),
+            (1000, 400, 4000),
+        ],
+    );
+    hyper::<Geo<56>>(v, &[(64, 64, 256), (256, 256, 4096), (700, 100, 300)]);
+    hyper::<Fact>(
+        v,
+        &[
+            (30, 200, 1920),
+            (120, 600, 7680),
+            (500, 2000, 512),
+            (300, 2000, 0),
+        ],
+    );
+    hyper::<Den<32>>(v, &[(120, 100, 2000), (500, 300, 0)]);
+    engel::<Fact>(v, &[(8, 30), (120, 600), (700, 3000)]);
+    engel::<Den<32>>(v, &[(300, 200)]);
+    bbp::<Odd>(v, &[(8, 20), (120, 900), (700, 5000)]);
+    bbp::<Big<40>>(v, &[(300, 600)]);
 }
 
 pub fn items() -> Vec<Item> {
@@ -596,27 +604,17 @@ pub const T95: [f64; 30] = [
 // nothing shared, which go one by one. Then the dynamic one's windows.
 fn batch_items(v: &mut Vec<Item>) {
     let mut r = Rng(0x6a09_e667_f3bc_c908);
-    let triple = [
-        Form::<2>::zero().with::<0, 0>(Coef::ONE),
-        Form::zero().with::<0, 1>(Coef::ONE),
-        Form::zero().with::<1, 1>(Coef::ONE),
-    ];
+    let mut b = List::new("batch", v);
+    let triple = triple_forms();
     for l in [24, 100, 400, 2000, 12000] {
-        let (a, b) = (r.vec(l), r.vec(l));
-        let mut outs = [vec![0; 2 * l], vec![0; 2 * l], vec![0; 2 * l]];
-        v.push(item(
-            "batch",
+        b.batch(
             format!("batch_mul_dyn triple {l}"),
-            move |hs| {
-                let [x, y, z] = &mut outs;
-                let signs = batch_mul_dyn([&a, &b], &triple, [x, y, z]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            [r.vec(l), r.vec(l)],
+            triple,
+            [2 * l; 3],
+            true,
+            batch_mul_dyn,
+        );
     }
     let complex = [
         Form::<4>::zero()
@@ -633,42 +631,26 @@ fn batch_items(v: &mut Vec<Item>) {
         ("complex", complex, 1500),
         ("apart", apart, 300),
     ] {
-        let ins = [r.vec(l), r.vec(l), r.vec(l), r.vec(l)];
-        let mut outs = [vec![0; 2 * l + 1], vec![0; 2 * l + 1]];
-        v.push(item(
-            "batch",
+        let ins = std::array::from_fn(|_| r.vec(l));
+        b.batch(
             format!("batch_mul_dyn {name} {l}"),
-            move |hs| {
-                let [x, y] = &mut outs;
-                let signs = batch_mul_dyn([&ins[0], &ins[1], &ins[2], &ins[3]], &forms, [x, y]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &signs.map(|s| s as u64)])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            ins,
+            forms,
+            [2 * l + 1; 2],
+            true,
+            batch_mul_dyn,
+        );
     }
     for l in [40, 600] {
-        let (a, b) = (r.vec(l), r.vec(l));
-        let mut outs = [vec![0; 2 * l], vec![0; 2 * l], vec![0; 2 * l]];
-        v.push(item(
-            "batch",
+        b.batch(
             format!("batch_mul_static<4200> triple {l}"),
-            move |hs| {
-                let [x, y, z] = &mut outs;
-                let signs = batch_mul_static::<4200, 2, 3>([&a, &b], &triple, [x, y, z]).unwrap();
-                if hs {
-                    h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            [r.vec(l), r.vec(l)],
+            triple,
+            [2 * l; 3],
+            true,
+            |ins, f, outs| batch_mul_static::<4200, 2, 3>(ins, f, outs).unwrap(),
+        );
     }
-    // Windows: the top `o` limbs of each output of batch_mul_dyn, a high product within a unit
-    // (so not an exact item, and not named as one: `check::exact`). The top half, where no input
-    // is cut, and a quarter, where each is cut to half; under the floor and past it.
     for (l, o) in [
         (60, 60),
         (400, 400),
@@ -677,43 +659,26 @@ fn batch_items(v: &mut Vec<Item>) {
         (2000, 500),
         (12000, 6000),
     ] {
-        let (a, b) = (r.vec(l), r.vec(l));
-        let mut outs = [vec![0; o], vec![0; o], vec![0; o]];
-        v.push(item(
-            "batch",
+        b.batch(
             format!("batch window triple {l} top {o}"),
-            move |hs| {
-                let [x, y, z] = &mut outs;
-                let signs = batch_mul_dyn([&a, &b], &triple, [x, y, z]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            [r.vec(l), r.vec(l)],
+            triple,
+            [o; 3],
+            true,
+            batch_mul_dyn,
+        );
     }
-    // A complex product's windows, and its real part in full beside the top of the other.
     for (l, lens) in [(150, [150, 150]), (1500, [1500, 1500]), (1500, [3001, 750])] {
-        let ins = [r.vec(l), r.vec(l), r.vec(l), r.vec(l)];
-        let mut outs = lens.map(|o| vec![0; o]);
-        v.push(item(
-            "batch",
+        let ins = std::array::from_fn(|_| r.vec(l));
+        b.batch(
             format!("batch window complex {l} top {lens:?}"),
-            move |hs| {
-                let [x, y] = &mut outs;
-                let signs = batch_mul_dyn([&ins[0], &ins[1], &ins[2], &ins[3]], &complex, [x, y]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &signs.map(|s| s as u64)])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            ins,
+            complex,
+            lens,
+            true,
+            batch_mul_dyn,
+        );
     }
-    // Batches with at most half as many terms as transforms, which `batch.sparse_to` is for, as
-    // a merge of binary splitting has them: two products with an operand in common, and three
-    // in a chain; between the two floors, where that one decides, and past it.
     let pair = [
         Form::<4>::zero().with::<0, 1>(Coef::ONE),
         Form::zero().with::<0, 2>(Coef::ONE),
@@ -732,26 +697,16 @@ fn batch_items(v: &mut Vec<Item>) {
         ("chain", chain, 1200),
     ] {
         let ins = [r.vec(l), r.vec(3 * l / 4), r.vec(l), r.vec(3 * l / 4)];
-        let mut outs = [vec![0; 2 * l], vec![0; 2 * l], vec![0; 2 * l]];
-        v.push(item(
-            "batch",
+        b.batch(
             format!("batch_mul_dyn {name} {l}"),
-            move |hs| {
-                let [x, y, z] = &mut outs;
-                let signs = batch_mul_dyn([&ins[0], &ins[1], &ins[2], &ins[3]], &forms, [x, y, z]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &outs[2], &signs.map(|s| s as u64)])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            ins,
+            forms,
+            [2 * l; 3],
+            true,
+            batch_mul_dyn,
+        );
     }
-    // The library's own batches, each as its kernel hands it over (the forms and windows of
-    // `tuner/sections/batch.rs`'s caller sets): a BBP merge and a Hyper merge in full, P's two
-    // products fused and the first shifted by what P has over Q; then, with windows, ln's chain
-    // pair, the AGM's first step, a round of rect's powers and a group of a theta level. Just
-    // past the floors, and where a transform has won.
+    // The library's own batches, each as its kernel hands it over (`tuner/sections/batch.rs`).
     let (one, c) = (Coef::ONE, |sh: u64, neg: bool| Coef { sh, neg });
     for l in [160, 1000, 6000] {
         let (s, m) = (3 * l / 4, 7 * l / 8);
@@ -762,7 +717,7 @@ fn batch_items(v: &mut Vec<Item>) {
             Form::zero().with::<1, 3>(one),
         ];
         own_batch(
-            v,
+            b.v,
             &mut r,
             format!("batch_mul_dyn merge of four {l}"),
             [l, s, l, s],
@@ -777,7 +732,7 @@ fn batch_items(v: &mut Vec<Item>) {
             Form::zero().with::<2, 5>(one),
         ];
         own_batch(
-            v,
+            b.v,
             &mut r,
             format!("batch_mul_dyn merge of six {l}"),
             [l, s, m, l, s, m],
@@ -786,13 +741,13 @@ fn batch_items(v: &mut Vec<Item>) {
         );
     }
     for l in [160, 1200, 6000] {
-        let (s, m) = (l / 2, 3 * l / 4);
+        let (s, m, x) = (l / 2, 3 * l / 4, l / 8);
         let pair = [
             Form::<3>::zero().with::<0, 1>(one),
             Form::zero().with::<0, 2>(one),
         ];
         own_batch(
-            v,
+            b.v,
             &mut r,
             format!("batch window chain pair {l}"),
             [l, s, 4 * s / 5],
@@ -804,14 +759,13 @@ fn batch_items(v: &mut Vec<Item>) {
             Form::zero().with::<0, 0>(one).with::<1, 1>(one),
         ];
         own_batch(
-            v,
+            b.v,
             &mut r,
             format!("batch window agm step {l}"),
             [l, l + 1],
             agm,
             Some([l + 2, l + 3]),
         );
-        let x = l / 8;
         let round = [
             Form::<5>::zero().with::<0, 1>(one),
             Form::zero().with::<0, 2>(one),
@@ -819,7 +773,7 @@ fn batch_items(v: &mut Vec<Item>) {
             Form::zero().with::<0, 4>(one),
         ];
         own_batch(
-            v,
+            b.v,
             &mut r,
             format!("batch window rect round {l}"),
             [l, x, 2 * x, 3 * x, 4 * x],
@@ -832,7 +786,7 @@ fn batch_items(v: &mut Vec<Item>) {
             Form::zero().with::<0, 2>(one),
         ];
         own_batch(
-            v,
+            b.v,
             &mut r,
             format!("batch window theta group {l}"),
             [l, m, s, 0, 0, 0],
@@ -853,137 +807,76 @@ fn own_batch<const I: usize, const O: usize>(
 ) {
     let ins = lens.map(|l| r.vec(l));
     let full = batch_out_lens(&std::array::from_fn(|i| &ins[i][..]), &forms);
-    let mut bufs: [Vec<u64>; O] =
-        std::array::from_fn(|k| vec![0; outs.map_or(full[k], |o| o[k].min(full[k])).max(1)]);
-    v.push(item("batch", name, move |hs| {
-        let mut each = bufs.iter_mut();
-        let signs = batch_mul_dyn(
-            std::array::from_fn(|i| &ins[i][..]),
-            &forms,
-            std::array::from_fn(|_| &mut each.next().expect("a buffer an output")[..]),
-        );
-        if !hs {
-            return black_box(signs[0] as u64);
-        }
-        let signs = signs.map(|s| s as u64);
-        h(&bufs
-            .iter()
-            .map(|b| &b[..])
-            .chain([&signs[..]])
-            .collect::<Vec<_>>())
-    }));
+    let out_lens = std::array::from_fn(|k| outs.map_or(full[k], |o| o[k].min(full[k])).max(1));
+    List::new("batch", v).batch(name, ins, forms, out_lens, true, batch_mul_dyn);
 }
 
-// The NTT entries every caller reaches, at sizes either side of the crate's pool floors: products
-// and squares, a middle product and a batch, the static ones at N = 8192. Section `ntt`'s own
-// items: the dispatchers reach the NTT only past the FFT's limits or on the static side.
+// The NTT entries every caller reaches, at sizes either side of the crate's pool floors.
 fn ntt_items(v: &mut Vec<Item>) {
     let mut r = Rng(0x2545_f491_4f6c_dd1d);
+    let mut b = List::new("ntt", v);
+    let triple = triple_forms();
     for n in [300, 1500, 4000] {
-        let (a, b) = (r.vec(n), r.vec(n));
-        let (a2, b2) = (a.clone(), b.clone());
-        let mut out = vec![0; 2 * n];
-        v.push(item("ntt", format!("ntt_entry_dyn {n}x{n}"), move |hs| {
-            let t = ntt_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
-            if hs {
-                h(&[&out, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
-        let mut out2 = vec![0; 2 * n];
-        v.push(item(
-            "ntt",
+        let (x, y) = (r.vec(n), r.vec(n));
+        b.bin(
+            format!("ntt_entry_dyn {n}x{n}"),
+            x.clone(),
+            y.clone(),
+            2 * n,
+            2 * n - 1,
+            ntt_entry_dyn,
+        );
+        b.bin(
             format!("ntt_entry_static<8192> {n}x{n}"),
-            move |hs| {
-                let t = ntt_entry_static::<8192>(&a2, &b2, &mut out2[..2 * n - 1]);
-                if hs {
-                    h(&[&out2, &[t]])
-                } else {
-                    black_box(t)
-                }
-            },
-        ));
-        let a3 = r.vec(n);
-        let mut out3 = vec![0; 2 * n];
-        v.push(item("ntt", format!("ntt_sqr_entry_dyn {n}"), move |hs| {
-            let t = ntt_sqr_entry_dyn(&a3, &mut out3[..2 * n - 1]);
-            if hs {
-                h(&[&out3, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
+            x,
+            y,
+            2 * n,
+            2 * n - 1,
+            ntt_entry_static::<8192>,
+        );
+        let z = r.vec(n);
+        b.un(
+            format!("ntt_sqr_entry_dyn {n}"),
+            z,
+            2 * n,
+            2 * n - 1,
+            ntt_sqr_entry_dyn,
+        );
     }
     for n in [700, 3000] {
-        let (long, short) = (r.vec(2 * n - 1), r.vec(n));
-        let mut out = vec![0; n];
-        v.push(item("ntt", format!("ntt_mid_mul_dyn {n}"), move |hs| {
-            let (x, y) = ntt_mid_mul_dyn(&long, &short, &mut out);
-            if hs {
-                h(&[&out, &[x, y]])
-            } else {
-                black_box(x ^ y)
-            }
-        }));
-        let (a, b) = (r.vec(n), r.vec(n));
-        let forms = [
-            Form::<2>::zero().with::<0, 0>(Coef::ONE),
-            Form::zero().with::<0, 1>(Coef::ONE),
-            Form::zero().with::<1, 1>(Coef::ONE),
-        ];
-        let mut outs: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0; 2 * n]);
-        v.push(item(
-            "ntt",
+        let (l, s) = (r.vec(2 * n - 1), r.vec(n));
+        b.mid(format!("ntt_mid_mul_dyn {n}"), l, s, n, ntt_mid_mul_dyn);
+        b.batch(
             format!("ntt_batch_mul_dyn triple {n}"),
-            move |hs| {
-                let [x, y, z] = &mut outs;
-                let signs = ntt_batch_mul_dyn([&a, &b], &forms, [x, y, z]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &outs[2]])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            [r.vec(n), r.vec(n)],
+            triple,
+            [2 * n; 3],
+            false,
+            ntt_batch_mul_dyn,
+        );
     }
     #[cfg(feature = "gpu")]
     {
-        for n in [16384usize, 32768, 65536, 131_072] {
-            let (a, b) = (r.vec(n), r.vec(n));
-            let mut out = vec![0; 2 * n];
-            v.push(item("ntt", format!("ntt_entry_dyn {n}x{n}"), move |hs| {
-                let t = ntt_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
-                if hs {
-                    h(&[&out, &[t]])
-                } else {
-                    black_box(t)
-                }
-            }));
-        }
-        for n in [65536usize, 131_072] {
-            let a = r.vec(n);
-            let mut out = vec![0; 2 * n];
-            v.push(item("ntt", format!("ntt_sqr_entry_dyn {n}"), move |hs| {
-                let t = ntt_sqr_entry_dyn(&a, &mut out[..2 * n - 1]);
-                if hs {
-                    h(&[&out, &[t]])
-                } else {
-                    black_box(t)
-                }
-            }));
-        }
+        b.muls(
+            &mut r,
+            "ntt_entry_dyn",
+            &[
+                (16384, 16384),
+                (32768, 32768),
+                (65536, 65536),
+                (131_072, 131_072),
+            ],
+            ntt_entry_dyn,
+        );
+        b.sqrs(
+            &mut r,
+            "ntt_sqr_entry_dyn",
+            &[65536, 131_072],
+            ntt_sqr_entry_dyn,
+        );
         let n = 65536usize;
-        let (long, short) = (r.vec(2 * n - 1), r.vec(n));
-        let mut out = vec![0; n];
-        v.push(item("ntt", format!("ntt_mid_mul_dyn {n}"), move |hs| {
-            let (x, y) = ntt_mid_mul_dyn(&long, &short, &mut out);
-            if hs {
-                h(&[&out, &[x, y]])
-            } else {
-                black_box(x ^ y)
-            }
-        }));
+        let (l, s) = (r.vec(2 * n - 1), r.vec(n));
+        b.mid(format!("ntt_mid_mul_dyn {n}"), l, s, n, ntt_mid_mul_dyn);
     }
 }
 
@@ -991,103 +884,65 @@ fn ntt_items(v: &mut Vec<Item>) {
 // squares, middle products, cyclic squares, batches, and Toom-3.
 fn fft_items(v: &mut Vec<Item>) {
     let mut r = Rng(0x736f_6d65_7073_6575);
+    let mut b = List::new("fft", v);
+    let triple = triple_forms();
     for n in [300usize, 1500, 4000, 8000] {
-        let (a, b) = (r.vec(n), r.vec(n));
-        let mut out = vec![0; 2 * n];
-        v.push(item("fft", format!("fft_entry_dyn {n}x{n}"), move |hs| {
-            let t = fft_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
-            if hs {
-                h(&[&out, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
-        let a2 = r.vec(n);
-        let mut out2 = vec![0; 2 * n];
-        v.push(item("fft", format!("fft_sqr_entry_dyn {n}"), move |hs| {
-            let t = fft_sqr_entry_dyn(&a2, &mut out2[..2 * n - 1]);
-            if hs {
-                h(&[&out2, &[t]])
-            } else {
-                black_box(t)
-            }
-        }));
+        let (x, y) = (r.vec(n), r.vec(n));
+        b.bin(
+            format!("fft_entry_dyn {n}x{n}"),
+            x,
+            y,
+            2 * n,
+            2 * n - 1,
+            fft_entry_dyn,
+        );
+        let z = r.vec(n);
+        b.un(
+            format!("fft_sqr_entry_dyn {n}"),
+            z,
+            2 * n,
+            2 * n - 1,
+            fft_sqr_entry_dyn,
+        );
     }
     for n in [700usize, 3000] {
-        let (long, short) = (r.vec(2 * n - 1), r.vec(n));
-        let mut out = vec![0; n];
-        v.push(item("fft", format!("fft_mid_mul_dyn {n}"), move |hs| {
-            let (x, y) = fft_mid_mul_dyn(&long, &short, &mut out);
-            if hs {
-                h(&[&out, &[x, y]])
-            } else {
-                black_box(x ^ y)
-            }
-        }));
+        let (l, s) = (r.vec(2 * n - 1), r.vec(n));
+        b.mid(format!("fft_mid_mul_dyn {n}"), l, s, n, fft_mid_mul_dyn);
         let m = bnm1_size(n);
         let a = r.vec(m);
-        let mut out_c = vec![0; m];
-        v.push(item(
-            "fft",
+        b.un_void(
             format!("fft_sqr_mod_bnm1_dyn {m}"),
-            move |hs| {
-                fft_sqr_mod_bnm1_dyn(&a, &mut out_c);
-                if hs {
-                    h(&[&out_c])
-                } else {
-                    black_box(out_c[0])
-                }
-            },
-        ));
-        let (a, b) = (r.vec(n), r.vec(n));
-        let forms = [
-            Form::<2>::zero().with::<0, 0>(Coef::ONE),
-            Form::zero().with::<0, 1>(Coef::ONE),
-            Form::zero().with::<1, 1>(Coef::ONE),
-        ];
-        let mut outs: [Vec<u64>; 3] = std::array::from_fn(|_| vec![0; 2 * n]);
-        v.push(item(
-            "fft",
+            a,
+            m,
+            fft_sqr_mod_bnm1_dyn,
+        );
+        b.batch(
             format!("fft_batch_mul triple {n}"),
-            move |hs| {
-                let [x, y, z] = &mut outs;
-                let signs = fft_batch_mul([&a, &b], &forms, [x, y, z]);
-                if hs {
-                    h(&[&outs[0], &outs[1], &outs[2]])
-                } else {
-                    black_box(signs[0] as u64)
-                }
-            },
-        ));
+            [r.vec(n), r.vec(n)],
+            triple,
+            [2 * n; 3],
+            false,
+            fft_batch_mul,
+        );
     }
+    let mut m = List::new("mul", v);
     for n in [120usize, 400] {
-        let (a, b) = (r.vec(n), r.vec(n));
-        let mut out = vec![0; 2 * n];
-        v.push(item(
-            "mul",
+        let (x, y) = (r.vec(n), r.vec(n));
+        m.bin(
             format!("toom_3_entry_dyn {n}x{n}"),
-            move |hs| {
-                let t = toom_3_entry_dyn(&a, &b, &mut out[..2 * n - 1]);
-                if hs {
-                    h(&[&out, &[t]])
-                } else {
-                    black_box(t)
-                }
-            },
-        ));
-        let a2 = r.vec(n);
-        let mut out2 = vec![0; 2 * n];
-        v.push(item(
-            "mul",
+            x,
+            y,
+            2 * n,
+            2 * n - 1,
+            toom_3_entry_dyn,
+        );
+        let z = r.vec(n);
+        m.un(
             format!("toom_3_sqr_entry_dyn {n}"),
-            move |hs| {
-                let t = toom_3_sqr_entry_dyn(&a2, &mut out2[..2 * n - 1]);
-                if hs {
-                    h(&[&out2, &[t]])
-                } else {
-                    black_box(t)
-                }
-            },
-        ));
+            z,
+            2 * n,
+            2 * n - 1,
+            toom_3_sqr_entry_dyn,
+        );
     }
 }

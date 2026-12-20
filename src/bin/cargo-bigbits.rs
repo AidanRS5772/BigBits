@@ -7,11 +7,19 @@
 //! `[profile.release]` and `Cargo.lock`, and runs `big_bits::tuning::cli()` from the project's
 //! directory so the project's `rustflags` and `.cargo/config.toml` apply.
 
+#[allow(dead_code)]
+#[path = "../tuning/file.rs"]
+mod toml;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use toml::{
+    parse_header, parse_toml_key_path, parse_toml_sections, parse_toml_string, split_inline_table,
+    split_kv, toml_escape, Header, ScannedLine, TomlScanner,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_TUNING_FILE: &str = "bigbits-tuning.toml";
@@ -27,11 +35,15 @@ Commands:
                            (defaults to BIGBITS_TUNING or bigbits-tuning.toml)
   status [--file FILE]     Show resolved layers, active features, and section status
   check [--file FILE] ...  Run the end-to-end check against the layers below
+  dispatch [...]           Check the table rule for dynamic dispatchers
+  division [--level L] [--out FILE]
+                           Measure forced Knuth/BZ/NR timings and report dispatch loss
   list [SECTION]           List knobs, kinds, and resolved values
-  dispatch | division | mul | mul-static | mid | mid-static | bnm1 |
-  batch | batch-static | bz-top | ln | series | rect ...
-                           Forwarded directly to `big_bits::tuning::cli()`
-  help                     Show this help (`cargo bigbits tuner-help` shows all tuner flags)
+  mul | mul-static | mid | mid-static | bnm1 | batch | batch-static |
+  bz-top | division | rect | series | ln --net [...]
+                           Train/analyze/collect a pick network (see `help tuner`)
+  help                     Show this help (`cargo bigbits tuner-help` or `help tuner`
+                           shows all tuner subcommand flags)
 
 Driver options:
   --allow-cross            Allow running even when the project target differs from the host
@@ -46,6 +58,7 @@ Driver options:
   --locked                 Require Cargo.lock is up to date
   -q, --quiet              Quiet harness compilation output
   -v, --verbose            Print generated harness details and Cargo commands
+  -h, --help               Print this help
   -V, --version            Print version
 
 Typical workflow:
@@ -133,12 +146,16 @@ fn parse_args(args: &[String]) -> Result<(DriverOpts, Vec<String>), String> {
                 i += 1;
             }
             "--fft-verify" => {
-                let v = args.get(i + 1).ok_or("--fft-verify requires one of: exact, 40, 80, 120, 160, 200")?;
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--fft-verify requires one of: exact, 40, 80, 120, 160, 200")?;
                 opts.fft_verify_override = Some(parse_verify_tier(v)?);
                 i += 1;
             }
             "--features" => {
-                let v = args.get(i + 1).ok_or("--features requires a comma-separated list")?;
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--features requires a comma-separated list")?;
                 for feat in v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
                     opts.extra_features.push(feat.to_string());
                 }
@@ -162,7 +179,11 @@ fn parse_args(args: &[String]) -> Result<(DriverOpts, Vec<String>), String> {
                 opts.fft_verify_override = Some(parse_verify_tier(&a["--fft-verify=".len()..])?);
             }
             _ if a.starts_with("--features=") => {
-                for feat in a["--features=".len()..].split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+                for feat in a["--features=".len()..]
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     opts.extra_features.push(feat.to_string());
                 }
             }
@@ -181,7 +202,9 @@ fn parse_verify_tier(s: &str) -> Result<Option<u16>, String> {
         "120" => Ok(Some(120)),
         "160" => Ok(Some(160)),
         "200" => Ok(Some(200)),
-        _ => Err(format!("unknown --fft-verify tier `{s}` (expected exact, 40, 80, 120, 160, or 200)")),
+        _ => Err(format!(
+            "unknown --fft-verify tier `{s}` (expected exact, 40, 80, 120, 160, or 200)"
+        )),
     }
 }
 
@@ -216,7 +239,10 @@ fn rustc_host_triple() -> Result<String, String> {
         .output()
         .map_err(|e| format!("failed to run `{}` -vV: {e}", Path::new(&rustc).display()))?;
     if !out.status.success() {
-        return Err(format!("`rustc -vV` failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "`rustc -vV` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines()
@@ -242,12 +268,15 @@ fn run_metadata(opts: &DriverOpts, no_deps: bool) -> Result<json::Value, String>
     if opts.locked {
         cmd.arg("--locked");
     }
-    let out = cmd.output().map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`cargo metadata` failed:\n{}", stderr.trim()));
     }
-    let text = String::from_utf8(out.stdout).map_err(|e| format!("non-UTF-8 `cargo metadata` output: {e}"))?;
+    let text = String::from_utf8(out.stdout)
+        .map_err(|e| format!("non-UTF-8 `cargo metadata` output: {e}"))?;
     json::parse(&text).map_err(|e| format!("failed to parse `cargo metadata` JSON: {e}"))
 }
 
@@ -282,12 +311,19 @@ fn cmd_init(opts: &DriverOpts, args: &[String]) -> Result<(), String> {
                 file_arg = Some(v.to_string());
                 i += 1;
             }
-            other => return Err(format!("init: unknown argument `{other}` (expected `--file FILE`)")),
+            other => {
+                return Err(format!(
+                    "init: unknown argument `{other}` (expected `--file FILE`)"
+                ))
+            }
         }
     }
 
     let meta = run_metadata(opts, true)?;
-    let ws_root = PathBuf::from(meta.get_str("workspace_root").ok_or("missing `workspace_root` in cargo metadata")?);
+    let ws_root = PathBuf::from(
+        meta.get_str("workspace_root")
+            .ok_or("missing `workspace_root` in cargo metadata")?,
+    );
 
     // Prefer `.cargo/config.toml`, unless legacy `.cargo/config` already exists alone.
     let dot_cargo = ws_root.join(".cargo");
@@ -309,15 +345,23 @@ fn cmd_init(opts: &DriverOpts, args: &[String]) -> Result<(), String> {
 
     match upsert_env_config(&existing, desired, explicit) {
         UpsertOutcome::AlreadySet(current) => {
-            println!("BIGBITS_TUNING is already configured in {} ({current})", config_path.display());
+            println!(
+                "BIGBITS_TUNING is already configured in {} ({current})",
+                config_path.display()
+            );
             if !explicit {
                 println!("pass `--file <path>` to change it.");
             }
         }
         UpsertOutcome::Updated(new_text) => {
-            fs::create_dir_all(&dot_cargo).map_err(|e| format!("failed to create {}: {e}", dot_cargo.display()))?;
-            fs::write(&config_path, new_text).map_err(|e| format!("failed to write {}: {e}", config_path.display()))?;
-            println!("configured BIGBITS_TUNING = \"{desired}\" in {}", config_path.display());
+            fs::create_dir_all(&dot_cargo)
+                .map_err(|e| format!("failed to create {}: {e}", dot_cargo.display()))?;
+            fs::write(&config_path, new_text)
+                .map_err(|e| format!("failed to write {}: {e}", config_path.display()))?;
+            println!(
+                "configured BIGBITS_TUNING = \"{desired}\" in {}",
+                config_path.display()
+            );
             let tuning_path = if Path::new(desired).is_absolute() {
                 PathBuf::from(desired)
             } else {
@@ -340,27 +384,25 @@ enum UpsertOutcome {
     Updated(String),
 }
 
-fn toml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn env_entry_line(file: &str) -> String {
     let esc = toml_escape(file);
     if Path::new(file).is_absolute() {
         format!("BIGBITS_TUNING = \"{esc}\"")
     } else {
         format!("BIGBITS_TUNING = {{ value = \"{esc}\", relative = true }}")
+    }
+}
+
+fn key_matches(
+    cur_section: &Option<Vec<String>>,
+    k_segs: &[String],
+    table: &str,
+    key: &str,
+) -> bool {
+    match cur_section.as_deref() {
+        Some([s]) if s == table => k_segs.len() == 1 && k_segs[0] == key,
+        Some([]) => k_segs.len() == 2 && k_segs[0] == table && k_segs[1] == key,
+        _ => false,
     }
 }
 
@@ -372,7 +414,7 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
     let mut scanner = TomlScanner::default();
     let mut cur_section: Option<Vec<String>> = Some(Vec::new()); // Some(vec![]) = root, None = [[array]]
     let mut env_section_range: Option<(usize, usize)> = None; // (header_line, end_exclusive)
-    let mut existing_key: Option<(usize, String)> = None;
+    let mut existing_key: Option<(usize, String, bool)> = None; // (line, val, at_root)
     let mut env_subtable_range: Option<(usize, usize)> = None;
 
     for (idx, line) in lines.iter().enumerate() {
@@ -411,24 +453,20 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
         }
         if let Some((key, val)) = split_kv(trimmed) {
             if let Some(k_segs) = parse_toml_key_path(key) {
-                let is_match = match cur_section.as_deref() {
-                    Some([s]) if s == "env" => k_segs.len() == 1 && k_segs[0] == "BIGBITS_TUNING",
-                    Some([]) => k_segs.len() == 2 && k_segs[0] == "env" && k_segs[1] == "BIGBITS_TUNING",
-                    _ => false,
-                };
-                if is_match {
-                    existing_key = Some((idx, val.to_string()));
+                if key_matches(&cur_section, &k_segs, "env", "BIGBITS_TUNING") {
+                    let at_root = cur_section.as_deref() == Some(&[][..]);
+                    existing_key = Some((idx, val.to_string(), at_root));
                 }
             }
         }
     }
 
-    if let Some((idx, raw_val)) = existing_key {
+    if let Some((idx, raw_val, at_root)) = existing_key {
         if !force_update || raw_val.trim() == entry_line.split_once('=').unwrap().1.trim() {
             return UpsertOutcome::AlreadySet(raw_val);
         }
         let mut out_lines: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
-        out_lines[idx] = if cur_section_at(&lines, idx).as_deref() == Some(&[][..]) {
+        out_lines[idx] = if at_root {
             format!("env.{entry_line}")
         } else {
             entry_line
@@ -490,395 +528,10 @@ fn upsert_env_config(text: &str, file: &str, force_update: bool) -> UpsertOutcom
     UpsertOutcome::Updated(out)
 }
 
-fn cur_section_at(lines: &[&str], target_idx: usize) -> Option<Vec<String>> {
-    let mut cur: Option<Vec<String>> = Some(Vec::new());
-    let mut scanner = TomlScanner::default();
-    for line in &lines[..target_idx] {
-        if let Some(scanned) = scanner.scan_line(line) {
-            if scanned.at_top {
-                match parse_header(scanned.code.trim()) {
-                    Some(Header::Table(segs)) => cur = Some(segs),
-                    Some(Header::ArrayTable(_)) => cur = None,
-                    None => {}
-                }
-            }
-        }
-    }
-    cur
-}
-
 fn join_lines(lines: &[String]) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum MultilineState {
-    #[default]
-    None,
-    Basic,   // inside """..."""
-    Literal, // inside '''...'''
-}
-
-#[derive(Debug, Default)]
-struct TomlScanner {
-    multiline: MultilineState,
-    bracket_depth: usize,
-}
-
-struct ScannedLine<'a> {
-    code: &'a str,
-    comment: &'a str,
-    at_top: bool,
-}
-
-impl TomlScanner {
-    /// Scans one TOML line while tracking multiline strings (`"""..."""`, `'''...'''`) and
-    /// bracket nesting across lines. Returns `None` if the line started inside a multiline string
-    /// (so it cannot begin a header or key/value pair).
-    fn scan_line<'a>(&mut self, line: &'a str) -> Option<ScannedLine<'a>> {
-        let started_in_multiline = self.multiline != MultilineState::None;
-        let started_depth = self.bracket_depth;
-        let b = line.as_bytes();
-        let mut i = 0;
-        let mut code_end = b.len();
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut esc = false;
-
-        while i < b.len() {
-            match self.multiline {
-                MultilineState::Basic => {
-                    if esc {
-                        esc = false;
-                        i += 1;
-                    } else if b[i] == b'\\' {
-                        esc = true;
-                        i += 1;
-                    } else if b[i] == b'"' {
-                        let mut q = 0;
-                        while i + q < b.len() && b[i + q] == b'"' {
-                            q += 1;
-                        }
-                        if q >= 3 {
-                            self.multiline = MultilineState::None;
-                            i += q.min(5);
-                        } else {
-                            i += q;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                MultilineState::Literal => {
-                    if b[i] == b'\'' {
-                        let mut q = 0;
-                        while i + q < b.len() && b[i + q] == b'\'' {
-                            q += 1;
-                        }
-                        if q >= 3 {
-                            self.multiline = MultilineState::None;
-                            i += q.min(5);
-                        } else {
-                            i += q;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                MultilineState::None => {
-                    if in_double {
-                        if esc {
-                            esc = false;
-                        } else if b[i] == b'\\' {
-                            esc = true;
-                        } else if b[i] == b'"' {
-                            in_double = false;
-                        }
-                        i += 1;
-                    } else if in_single {
-                        if b[i] == b'\'' {
-                            in_single = false;
-                        }
-                        i += 1;
-                    } else if b[i] == b'#' {
-                        code_end = i;
-                        break;
-                    } else if b[i..].starts_with(b"\"\"\"") {
-                        self.multiline = MultilineState::Basic;
-                        i += 3;
-                    } else if b[i..].starts_with(b"'''") {
-                        self.multiline = MultilineState::Literal;
-                        i += 3;
-                    } else if b[i] == b'"' {
-                        in_double = true;
-                        i += 1;
-                    } else if b[i] == b'\'' {
-                        in_single = true;
-                        i += 1;
-                    } else if matches!(b[i], b'[' | b'{') {
-                        self.bracket_depth += 1;
-                        i += 1;
-                    } else if matches!(b[i], b']' | b'}') {
-                        self.bracket_depth = self.bracket_depth.saturating_sub(1);
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-        }
-
-        if started_in_multiline {
-            None
-        } else {
-            Some(ScannedLine {
-                code: &line[..code_end],
-                comment: &line[code_end..],
-                at_top: started_depth == 0,
-            })
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Header {
-    Table(Vec<String>),
-    ArrayTable(Vec<String>),
-}
-
-fn unescape_basic_string(inner: &str, multiline: bool) -> Option<String> {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if !multiline && (c == '"' || c == '\n' || c == '\r') {
-            return None;
-        }
-        if c == '\\' {
-            match chars.next()? {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000c}'),
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
-}
-
-/// Parses a TOML bare, quoted, or dotted key path (such as `profile."release"`,
-/// `patch.'https://example.com/a.git'.foo`, or `"foo:0.1.0".path`) into its unescaped segments.
-fn parse_toml_key_path(s: &str) -> Option<Vec<String>> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let skip_ws = |i: &mut usize| {
-        while *i < b.len() && matches!(b[*i], b' ' | b'\t') {
-            *i += 1;
-        }
-    };
-    skip_ws(&mut i);
-    if i >= b.len() {
-        return None;
-    }
-    let mut segs = Vec::new();
-    loop {
-        skip_ws(&mut i);
-        if i >= b.len() {
-            return None;
-        }
-        let seg = if b[i] == b'"' {
-            i += 1;
-            let start = i;
-            let mut esc = false;
-            let mut closed = false;
-            while i < b.len() {
-                if esc {
-                    esc = false;
-                    i += 1;
-                } else if b[i] == b'\\' {
-                    esc = true;
-                    i += 1;
-                } else if b[i] == b'"' {
-                    closed = true;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return None;
-            }
-            let inner = &s[start..i];
-            i += 1;
-            unescape_basic_string(inner, false)?
-        } else if b[i] == b'\'' {
-            i += 1;
-            let start = i;
-            while i < b.len() && b[i] != b'\'' {
-                i += 1;
-            }
-            if i >= b.len() {
-                return None;
-            }
-            let inner = s[start..i].to_string();
-            i += 1;
-            inner
-        } else {
-            let start = i;
-            while i < b.len()
-                && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-')
-            {
-                i += 1;
-            }
-            if i == start {
-                return None;
-            }
-            s[start..i].to_string()
-        };
-        segs.push(seg);
-        skip_ws(&mut i);
-        if i == b.len() {
-            return Some(segs);
-        }
-        if b[i] != b'.' {
-            return None;
-        }
-        i += 1;
-    }
-}
-
-fn parse_header(trimmed: &str) -> Option<Header> {
-    if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
-        let inner = trimmed[2..trimmed.len() - 2].trim();
-        parse_toml_key_path(inner).map(Header::ArrayTable)
-    } else if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        let inner = trimmed[1..trimmed.len() - 1].trim();
-        parse_toml_key_path(inner).map(Header::Table)
-    } else {
-        None
-    }
-}
-
-fn parse_toml_sections(toml_text: &str) -> Vec<(Vec<String>, Vec<&str>)> {
-    let mut sections: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
-    let mut cur_name: Option<Vec<String>> = Some(Vec::new()); // empty vec = root table before first header
-    let mut cur_lines: Vec<&str> = Vec::new();
-    let mut scanner = TomlScanner::default();
-
-    for line in toml_text.lines() {
-        let hdr = scanner
-            .scan_line(line)
-            .filter(|s| s.at_top)
-            .and_then(|s| parse_header(s.code.trim()));
-        match hdr {
-            Some(Header::Table(segs)) => {
-                if let Some(prev) = cur_name.take() {
-                    if !prev.is_empty() || !cur_lines.is_empty() {
-                        sections.push((prev, std::mem::take(&mut cur_lines)));
-                    }
-                }
-                cur_name = Some(segs);
-                cur_lines.push(line);
-            }
-            Some(Header::ArrayTable(_)) => {
-                // `[[array-of-tables]]` terminates any preceding `[table]` section and is never
-                // copied as a `[profile.*]` / `[patch.*]` / `[replace]` section.
-                if let Some(prev) = cur_name.take() {
-                    if !prev.is_empty() || !cur_lines.is_empty() {
-                        sections.push((prev, std::mem::take(&mut cur_lines)));
-                    }
-                }
-                cur_lines.clear();
-            }
-            None => {
-                if cur_name.is_some() {
-                    cur_lines.push(line);
-                }
-            }
-        }
-    }
-    if let Some(prev) = cur_name {
-        if !prev.is_empty() || !cur_lines.is_empty() {
-            sections.push((prev, cur_lines));
-        }
-    }
-    sections
-}
-
-fn split_kv(trimmed: &str) -> Option<(&str, &str)> {
-    let b = trimmed.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut esc = false;
-    let mut eq_pos = None;
-    for (i, &c) in b.iter().enumerate() {
-        if in_double {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if c == b'\'' {
-                in_single = false;
-            }
-        } else if c == b'"' {
-            in_double = true;
-        } else if c == b'\'' {
-            in_single = true;
-        } else if c == b'=' {
-            eq_pos = Some(i);
-            break;
-        }
-    }
-    let pos = eq_pos?;
-    let k = trimmed[..pos].trim();
-    let v = trimmed[pos + 1..].trim();
-    if k.is_empty() || k.starts_with('[') {
-        return None;
-    }
-    Some((k, v))
-}
-
-fn parse_toml_string(val: &str) -> Option<String> {
-    let v = val.trim();
-    if let Some(inner) = v
-        .strip_prefix("\"\"\"")
-        .and_then(|s| s.strip_suffix("\"\"\""))
-    {
-        let inner = inner
-            .strip_prefix("\r\n")
-            .or_else(|| inner.strip_prefix('\n'))
-            .unwrap_or(inner);
-        return unescape_basic_string(inner, true);
-    }
-    if let Some(inner) = v.strip_prefix("'''").and_then(|s| s.strip_suffix("'''")) {
-        let inner = inner
-            .strip_prefix("\r\n")
-            .or_else(|| inner.strip_prefix('\n'))
-            .unwrap_or(inner);
-        return Some(inner.to_string());
-    }
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        return unescape_basic_string(&v[1..v.len() - 1], false);
-    }
-    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-        let inner = &v[1..v.len() - 1];
-        if inner.contains('\'') {
-            return None;
-        }
-        return Some(inner.to_string());
-    }
-    None
 }
 
 // --- Cargo config inspection (target & BIGBITS_TUNING) ---
@@ -895,9 +548,7 @@ fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInf
     let mut cur_section: Option<Vec<String>> = Some(Vec::new());
     let mut subtable_val: Option<String> = None;
     let mut subtable_rel = false;
-    let is_env_sub = |sec: &Option<Vec<String>>| {
-        matches!(sec.as_deref(), Some([a, b]) if a == "env" && b == "BIGBITS_TUNING")
-    };
+    let is_env_sub = |sec: &Option<Vec<String>>| matches!(sec.as_deref(), Some([a, b]) if a == "env" && b == "BIGBITS_TUNING");
 
     for line in text.lines() {
         let Some(scanned) = scanner.scan_line(line) else {
@@ -913,7 +564,8 @@ fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInf
         if let Some(hdr) = parse_header(trimmed) {
             if is_env_sub(&cur_section) {
                 if let Some(v) = subtable_val.take() {
-                    info.bigbits_tuning = Some(resolve_config_path(&v, subtable_rel, config_base_dir));
+                    info.bigbits_tuning =
+                        Some(resolve_config_path(&v, subtable_rel, config_base_dir));
                 }
                 subtable_rel = false;
             }
@@ -923,23 +575,17 @@ fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInf
             };
             continue;
         }
-        let Some((key, val)) = split_kv(trimmed) else { continue };
-        let Some(k_segs) = parse_toml_key_path(key) else { continue };
-        let is_build_target = match cur_section.as_deref() {
-            Some([s]) if s == "build" => k_segs.len() == 1 && k_segs[0] == "target",
-            Some([]) => k_segs.len() == 2 && k_segs[0] == "build" && k_segs[1] == "target",
-            _ => false,
+        let Some((key, val)) = split_kv(trimmed) else {
+            continue;
         };
-        let is_env_tuning = match cur_section.as_deref() {
-            Some([s]) if s == "env" => k_segs.len() == 1 && k_segs[0] == "BIGBITS_TUNING",
-            Some([]) => k_segs.len() == 2 && k_segs[0] == "env" && k_segs[1] == "BIGBITS_TUNING",
-            _ => false,
+        let Some(k_segs) = parse_toml_key_path(key) else {
+            continue;
         };
-        if is_build_target {
+        if key_matches(&cur_section, &k_segs, "build", "target") {
             if let Some(s) = parse_toml_string(val) {
                 info.build_target = Some(s);
             }
-        } else if is_env_tuning {
+        } else if key_matches(&cur_section, &k_segs, "env", "BIGBITS_TUNING") {
             if let Some(s) = parse_toml_string(val) {
                 info.bigbits_tuning = Some(PathBuf::from(s));
             } else if val.starts_with('{') && val.ends_with('}') {
@@ -973,43 +619,6 @@ fn parse_cargo_config_toml(text: &str, config_base_dir: &Path) -> CargoConfigInf
         }
     }
     info
-}
-
-fn split_inline_table(inner: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut esc = false;
-    let mut depth: usize = 0;
-    for (i, c) in inner.char_indices() {
-        if in_double {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
-        } else if c == '"' {
-            in_double = true;
-        } else if c == '\'' {
-            in_single = true;
-        } else if matches!(c, '[' | '{') {
-            depth += 1;
-        } else if matches!(c, ']' | '}') {
-            depth = depth.saturating_sub(1);
-        } else if c == ',' && depth == 0 {
-            parts.push(&inner[start..i]);
-            start = i + 1;
-        }
-    }
-    parts.push(&inner[start..]);
-    parts
 }
 
 fn resolve_config_path(val: &str, relative: bool, base_dir: &Path) -> PathBuf {
@@ -1100,7 +709,9 @@ fn extract_release_profiles_parts(cargo_toml: &str) -> ExtractedProfiles {
                     if let Some(scanned) = scanner.scan_line(line) {
                         if scanned.at_top {
                             if let Some((k, v)) = split_kv(scanned.code.trim()) {
-                                if parse_toml_key_path(k).as_deref() == Some(&["inherits".to_string()][..]) {
+                                if parse_toml_key_path(k).as_deref()
+                                    == Some(&["inherits".to_string()][..])
+                                {
                                     if let Some(parent) = parse_toml_string(v) {
                                         if !matches!(
                                             parent.as_str(),
@@ -1278,8 +889,8 @@ fn extract_patch_and_replace_parts(cargo_toml: &str, workspace_root: &Path) -> E
             for line in lines {
                 match scanner.scan_line(line) {
                     Some(ref scanned) if scanned.at_top => {
-                        let k_segs = split_kv(scanned.code.trim())
-                            .and_then(|(k, _)| parse_toml_key_path(k));
+                        let k_segs =
+                            split_kv(scanned.code.trim()).and_then(|(k, _)| parse_toml_key_path(k));
                         let matched = k_segs
                             .as_ref()
                             .and_then(|s| s.first())
@@ -1308,9 +919,7 @@ fn extract_patch_and_replace_parts(cargo_toml: &str, workspace_root: &Path) -> E
             continue;
         }
 
-        let keep = hdr
-            .first()
-            .is_some_and(|s| s == "patch" || s == "replace");
+        let keep = hdr.first().is_some_and(|s| s == "patch" || s == "replace");
         if !keep {
             continue;
         }
@@ -1379,9 +988,17 @@ struct ProjectInfo {
 
 fn discover_project(opts: &DriverOpts) -> Result<ProjectInfo, String> {
     let meta = run_metadata(opts, false)?;
-    let workspace_root = PathBuf::from(meta.get_str("workspace_root").ok_or("missing `workspace_root` in cargo metadata")?);
-    let target_directory = PathBuf::from(meta.get_str("target_directory").ok_or("missing `target_directory` in cargo metadata")?);
-    let packages = meta.get_array("packages").ok_or("missing `packages` in cargo metadata")?;
+    let workspace_root = PathBuf::from(
+        meta.get_str("workspace_root")
+            .ok_or("missing `workspace_root` in cargo metadata")?,
+    );
+    let target_directory = PathBuf::from(
+        meta.get_str("target_directory")
+            .ok_or("missing `target_directory` in cargo metadata")?,
+    );
+    let packages = meta
+        .get_array("packages")
+        .ok_or("missing `packages` in cargo metadata")?;
 
     let mut bb_pkgs: Vec<&json::Value> = packages
         .iter()
@@ -1403,20 +1020,29 @@ fn discover_project(opts: &DriverOpts) -> Result<ProjectInfo, String> {
         bb_pkgs.remove(0)
     } else {
         // Prefer a workspace member itself, then a direct dependency of a workspace member.
-        if let Some(pos) = bb_pkgs.iter().position(|p| p.get_str("id").is_some_and(|id| ws_members.contains(&id))) {
+        if let Some(pos) = bb_pkgs
+            .iter()
+            .position(|p| p.get_str("id").is_some_and(|id| ws_members.contains(&id)))
+        {
             bb_pkgs.remove(pos)
         } else {
             let ids: Vec<String> = bb_pkgs
                 .iter()
                 .filter_map(|p| p.get_str("id").map(String::from))
                 .collect();
-            return Err(format!("multiple versions of `big_bits` found in dependency graph:\n  {}", ids.join("\n  ")));
+            return Err(format!(
+                "multiple versions of `big_bits` found in dependency graph:\n  {}",
+                ids.join("\n  ")
+            ));
         }
     };
 
     let bb_id = bb.get_str("id").ok_or("missing `id` for `big_bits`")?;
     let bb_version = bb.get_str("version").unwrap_or("0.0.0").to_string();
-    let bb_manifest = PathBuf::from(bb.get_str("manifest_path").ok_or("missing `manifest_path` for `big_bits`")?);
+    let bb_manifest = PathBuf::from(
+        bb.get_str("manifest_path")
+            .ok_or("missing `manifest_path` for `big_bits`")?,
+    );
     let big_bits_dir = bb_manifest
         .parent()
         .ok_or("invalid `manifest_path` for `big_bits`")?
@@ -1440,11 +1066,13 @@ fn discover_project(opts: &DriverOpts) -> Result<ProjectInfo, String> {
         ("bigbits-fft", "https://github.com/AidanRS5772/bigbits-fft"),
         ("bigbits-ntt", "https://github.com/AidanRS5772/bigbits-ntt"),
     ] {
-        if let Some(pkg) = packages
-            .iter()
-            .find(|p| p.get_str("name") == Some(dep_name) && p.get("source").is_some_and(json::Value::is_null))
-        {
-            if let Some(dir) = pkg.get_str("manifest_path").and_then(|p| Path::new(p).parent()) {
+        if let Some(pkg) = packages.iter().find(|p| {
+            p.get_str("name") == Some(dep_name) && p.get("source").is_some_and(json::Value::is_null)
+        }) {
+            if let Some(dir) = pkg
+                .get_str("manifest_path")
+                .and_then(|p| Path::new(p).parent())
+            {
                 local_patches.push((git_url.to_string(), dep_name.to_string(), dir.to_path_buf()));
             }
         }
@@ -1482,7 +1110,13 @@ fn resolve_harness_features(project_features: &[String], opts: &DriverOpts) -> V
         Some(None) => {}
         Some(Some(bits)) => push_unique(format!("fft-verify-{bits}")),
         None => {
-            for tier in ["fft-verify-40", "fft-verify-80", "fft-verify-120", "fft-verify-160", "fft-verify-200"] {
+            for tier in [
+                "fft-verify-40",
+                "fft-verify-80",
+                "fft-verify-120",
+                "fft-verify-160",
+                "fft-verify-200",
+            ] {
                 if project_features.iter().any(|f| f == tier) {
                     push_unique(tier.to_string());
                 }
@@ -1577,7 +1211,8 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     fs::write(path, content).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(true)
@@ -1590,8 +1225,14 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
 
     // Cross-compilation guard: refuse timing commands when target != host unless --allow-cross.
     let host = rustc_host_triple()?;
-    let env_target = env::var("CARGO_BUILD_TARGET").ok().filter(|s| !s.is_empty());
-    let effective_target = opts.target.clone().or(env_target).or(cfg.build_target.clone());
+    let env_target = env::var("CARGO_BUILD_TARGET")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let effective_target = opts
+        .target
+        .clone()
+        .or(env_target)
+        .or(cfg.build_target.clone());
     if let Some(ref tgt) = effective_target {
         if tgt != &host && is_timing_command(cmd_name) && !opts.allow_cross {
             return Err(format!(
@@ -1602,7 +1243,8 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
     }
 
     let features = resolve_harness_features(&info.project_features, opts);
-    let ws_cargo_toml = fs::read_to_string(info.workspace_root.join("Cargo.toml")).unwrap_or_default();
+    let ws_cargo_toml =
+        fs::read_to_string(info.workspace_root.join("Cargo.toml")).unwrap_or_default();
     let release_profiles = extract_release_profiles_parts(&ws_cargo_toml);
     let patches = extract_patch_and_replace_parts(&ws_cargo_toml, &info.workspace_root);
 
@@ -1678,13 +1320,16 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
         let stamp = format!("{:016x}", fnv1a(&lock_bytes));
         let prev = fs::read_to_string(&stamp_path).ok();
         if !dst_lock.exists() || manifest_changed || prev.as_deref() != Some(stamp.as_str()) {
-            fs::write(&dst_lock, &lock_bytes).map_err(|e| format!("failed to copy Cargo.lock: {e}"))?;
+            fs::write(&dst_lock, &lock_bytes)
+                .map_err(|e| format!("failed to copy Cargo.lock: {e}"))?;
             let _ = fs::write(&stamp_path, &stamp);
         }
     }
 
     // Effective BIGBITS_TUNING configured by env or `.cargo/config.toml`.
-    let env_tuning = env::var_os("BIGBITS_TUNING").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let env_tuning = env::var_os("BIGBITS_TUNING")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
     let configured_tuning = env_tuning.or(cfg.bigbits_tuning);
 
     // Prepare forwarded CLI args. For `tune` when BIGBITS_TUNING is not configured yet and no
@@ -1740,13 +1385,17 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
     // harness for the host so it can actually run unless the user explicitly passed `--target`.
     if let Some(ref t) = opts.target {
         cargo.arg("--target").arg(t);
-    } else if effective_target.as_deref().is_some_and(|t| t != host) && !is_timing_command(cmd_name) {
+    } else if effective_target.as_deref().is_some_and(|t| t != host) && !is_timing_command(cmd_name)
+    {
         cargo.arg("--target").arg(&host);
     }
     cargo.arg("--").args(&forwarded);
 
     if opts.verbose {
-        eprintln!("--- harness Cargo.toml ({}) ---\n{manifest}---", harness_manifest.display());
+        eprintln!(
+            "--- harness Cargo.toml ({}) ---\n{manifest}---",
+            harness_manifest.display()
+        );
         eprintln!("running: {cargo:?}");
     }
 
@@ -1800,7 +1449,12 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
                 eprintln!("{hint}");
             }
         }
-        Ok(ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
+        Ok(ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1),
+        ))
     }
 }
 
@@ -1852,7 +1506,10 @@ mod json {
     }
 
     pub fn parse(input: &str) -> Result<Value, String> {
-        let mut p = Parser { b: input.as_bytes(), i: 0 };
+        let mut p = Parser {
+            b: input.as_bytes(),
+            i: 0,
+        };
         let v = p.value()?;
         p.ws();
         if p.i != p.b.len() {
@@ -1871,7 +1528,9 @@ mod json {
             self.b.get(self.i).copied()
         }
         fn bump(&mut self) -> Result<u8, String> {
-            let c = self.peek().ok_or_else(|| format!("unexpected EOF at {}", self.i))?;
+            let c = self
+                .peek()
+                .ok_or_else(|| format!("unexpected EOF at {}", self.i))?;
             self.i += 1;
             Ok(c)
         }
@@ -1880,7 +1539,11 @@ mod json {
                 self.i += lit.len();
                 Ok(())
             } else {
-                Err(format!("expected {:?} at offset {}", String::from_utf8_lossy(lit), self.i))
+                Err(format!(
+                    "expected {:?} at offset {}",
+                    String::from_utf8_lossy(lit),
+                    self.i
+                ))
             }
         }
         fn value(&mut self) -> Result<Value, String> {
@@ -1902,7 +1565,10 @@ mod json {
                 Some(b'[') => self.array().map(Value::Arr),
                 Some(b'{') => self.object().map(Value::Obj),
                 Some(b'-' | b'0'..=b'9') => self.number().map(Value::Num),
-                Some(c) => Err(format!("unexpected byte {:?} at offset {}", c as char, self.i)),
+                Some(c) => Err(format!(
+                    "unexpected byte {:?} at offset {}",
+                    c as char, self.i
+                )),
                 None => Err("unexpected EOF".to_string()),
             }
         }
@@ -1916,7 +1582,8 @@ mod json {
                 while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
                     self.i += 1;
                 }
-                let chunk = std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?;
+                let chunk =
+                    std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?;
                 out.push_str(chunk);
                 match self.bump()? {
                     b'"' => return Ok(out),
@@ -1935,15 +1602,23 @@ mod json {
                                 self.expect(b"\\u")?;
                                 let u2 = self.hex4()?;
                                 if !(0xDC00..=0xDFFF).contains(&u2) {
-                                    return Err(format!("invalid UTF-16 surrogate pair at {}", self.i));
+                                    return Err(format!(
+                                        "invalid UTF-16 surrogate pair at {}",
+                                        self.i
+                                    ));
                                 }
-                                let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                let cp =
+                                    0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
                                 out.push(char::from_u32(cp).ok_or("invalid Unicode scalar")?);
                             } else {
-                                out.push(char::from_u32(u1 as u32).ok_or("invalid Unicode scalar")?);
+                                out.push(
+                                    char::from_u32(u1 as u32).ok_or("invalid Unicode scalar")?,
+                                );
                             }
                         }
-                        other => return Err(format!("invalid escape \\{} at {}", other as char, self.i)),
+                        other => {
+                            return Err(format!("invalid escape \\{} at {}", other as char, self.i))
+                        }
                     },
                     _ => unreachable!(),
                 }
@@ -1981,7 +1656,8 @@ mod json {
                 }
             }
             let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?;
-            s.parse::<f64>().map_err(|_| format!("invalid number `{s}`"))
+            s.parse::<f64>()
+                .map_err(|_| format!("invalid number `{s}`"))
         }
         fn array(&mut self) -> Result<Vec<Value>, String> {
             self.bump()?; // '['
@@ -1997,7 +1673,12 @@ mod json {
                 match self.bump()? {
                     b',' => continue,
                     b']' => return Ok(out),
-                    c => return Err(format!("expected ',' or ']' in array, got {:?} at {}", c as char, self.i)),
+                    c => {
+                        return Err(format!(
+                            "expected ',' or ']' in array, got {:?} at {}",
+                            c as char, self.i
+                        ))
+                    }
                 }
             }
         }
@@ -2022,7 +1703,12 @@ mod json {
                 match self.bump()? {
                     b',' => continue,
                     b'}' => return Ok(map),
-                    c => return Err(format!("expected ',' or '}}' in object, got {:?} at {}", c as char, self.i)),
+                    c => {
+                        return Err(format!(
+                            "expected ',' or '}}' in object, got {:?} at {}",
+                            c as char, self.i
+                        ))
+                    }
                 }
             }
         }
@@ -2035,7 +1721,10 @@ mod tests {
 
     #[test]
     fn test_json_parser() {
-        let v = json::parse(r#"{"a": [1, -2.5, true, false, null, "hi\n\"\\u0041\u0042\uD83D\uDE00"], "b": {}}"#).unwrap();
+        let v = json::parse(
+            r#"{"a": [1, -2.5, true, false, null, "hi\n\"\\u0041\u0042\uD83D\uDE00"], "b": {}}"#,
+        )
+        .unwrap();
         let arr = v.get_array("a").unwrap();
         assert_eq!(arr.len(), 6);
         assert_eq!(arr[0], json::Value::Num(1.0));
@@ -2052,24 +1741,38 @@ mod tests {
         // Fresh empty file.
         assert_eq!(
             upsert_env_config("", "bigbits-tuning.toml", false),
-            UpsertOutcome::Updated("[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n".into())
+            UpsertOutcome::Updated(
+                "[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n"
+                    .into()
+            )
         );
 
         // Existing other section, no [env].
         let orig = "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n";
-        let UpsertOutcome::Updated(with_env) = upsert_env_config(orig, "bigbits-tuning.toml", false) else {
+        let UpsertOutcome::Updated(with_env) =
+            upsert_env_config(orig, "bigbits-tuning.toml", false)
+        else {
             panic!("expected Updated");
         };
         assert!(with_env.contains("rustflags"));
-        assert!(with_env.contains("[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n"));
+        assert!(with_env.contains(
+            "[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n"
+        ));
 
         // Idempotent when already set without explicit --file.
-        assert!(matches!(upsert_env_config(&with_env, "bigbits-tuning.toml", false), UpsertOutcome::AlreadySet(_)));
+        assert!(matches!(
+            upsert_env_config(&with_env, "bigbits-tuning.toml", false),
+            UpsertOutcome::AlreadySet(_)
+        ));
         // Protects existing custom path (like BigBits' presets/local.toml) when --file isn't forced.
         let checkout = "[alias]\ntune = \"x\"\n\n[env]\nBIGBITS_TUNING = { value = \"presets/local.toml\", relative = true }\n";
-        assert!(matches!(upsert_env_config(checkout, "bigbits-tuning.toml", false), UpsertOutcome::AlreadySet(_)));
+        assert!(matches!(
+            upsert_env_config(checkout, "bigbits-tuning.toml", false),
+            UpsertOutcome::AlreadySet(_)
+        ));
         // Explicit --file updates in place.
-        let UpsertOutcome::Updated(changed) = upsert_env_config(checkout, "custom.toml", true) else {
+        let UpsertOutcome::Updated(changed) = upsert_env_config(checkout, "custom.toml", true)
+        else {
             panic!("expected Updated");
         };
         assert!(changed.contains("BIGBITS_TUNING = { value = \"custom.toml\", relative = true }"));
@@ -2077,7 +1780,9 @@ mod tests {
 
         // Existing [env] with other variables keeps them and inserts before next section.
         let mixed = "[env]\nFOO = \"bar\" # comment\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n";
-        let UpsertOutcome::Updated(inserted) = upsert_env_config(mixed, "bigbits-tuning.toml", false) else {
+        let UpsertOutcome::Updated(inserted) =
+            upsert_env_config(mixed, "bigbits-tuning.toml", false)
+        else {
             panic!("expected Updated");
         };
         let env_pos = inserted.find("[env]").unwrap();
@@ -2094,10 +1799,19 @@ mod tests {
             base,
         );
         assert_eq!(cfg.build_target.as_deref(), Some("aarch64-unknown-none"));
-        assert_eq!(cfg.bigbits_tuning, Some(PathBuf::from("/work/app/bigbits-tuning.toml")));
+        assert_eq!(
+            cfg.bigbits_tuning,
+            Some(PathBuf::from("/work/app/bigbits-tuning.toml"))
+        );
 
-        let sub = parse_cargo_config_toml("[env.BIGBITS_TUNING]\nvalue = \"t/my.toml\"\nrelative = true\n", base);
-        assert_eq!(sub.bigbits_tuning, Some(PathBuf::from("/work/app/t/my.toml")));
+        let sub = parse_cargo_config_toml(
+            "[env.BIGBITS_TUNING]\nvalue = \"t/my.toml\"\nrelative = true\n",
+            base,
+        );
+        assert_eq!(
+            sub.bigbits_tuning,
+            Some(PathBuf::from("/work/app/t/my.toml"))
+        );
     }
 
     #[test]
@@ -2135,7 +1849,12 @@ big_bits = \"0.1\"
 
     #[test]
     fn test_resolve_harness_features() {
-        let proj = vec!["default".into(), "std".into(), "gpu".into(), "fft-verify-120".into()];
+        let proj = vec![
+            "default".into(),
+            "std".into(),
+            "gpu".into(),
+            "fft-verify-120".into(),
+        ];
         let f = resolve_harness_features(&proj, &DriverOpts::default());
         assert_eq!(f, vec!["tune", "gpu", "fft-verify-120"]);
 
@@ -2145,22 +1864,36 @@ big_bits = \"0.1\"
             extra_features: vec!["_bench_internals".into()],
             ..Default::default()
         };
-        assert_eq!(resolve_harness_features(&proj, &override_opts), vec!["tune"]);
+        assert_eq!(
+            resolve_harness_features(&proj, &override_opts),
+            vec!["tune"]
+        );
 
         let verify_opts = DriverOpts {
             gpu_override: Some(true),
             fft_verify_override: Some(Some(200)),
             ..Default::default()
         };
-        assert_eq!(resolve_harness_features(&[], &verify_opts), vec!["tune", "gpu", "fft-verify-200"]);
+        assert_eq!(
+            resolve_harness_features(&[], &verify_opts),
+            vec!["tune", "gpu", "fft-verify-200"]
+        );
     }
 
     #[test]
     fn test_parse_args_mixed_positions() {
-        let raw: Vec<String> = ["--offline", "tune", "fft", "--gpu", "--level", "quick", "--fft-verify=120"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let raw: Vec<String> = [
+            "--offline",
+            "tune",
+            "fft",
+            "--gpu",
+            "--level",
+            "quick",
+            "--fft-verify=120",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let (opts, pass) = parse_args(&raw).unwrap();
         assert!(opts.offline);
         assert_eq!(opts.gpu_override, Some(true));
@@ -2239,8 +1972,14 @@ lto = \"fat\"
         let got = extract_release_profiles(toml);
         assert!(got.contains("[profile.real-base]"), "{got}");
         assert!(got.contains("lto = \"fat\""), "{got}");
-        assert!(!got.contains("opt-level = 0"), "multiline basic leaked: {got}");
-        assert!(!got.contains("lto = false"), "multiline literal leaked: {got}");
+        assert!(
+            !got.contains("opt-level = 0"),
+            "multiline basic leaked: {got}"
+        );
+        assert!(
+            !got.contains("lto = false"),
+            "multiline literal leaked: {got}"
+        );
         assert!(!got.contains("fake-parent"), "{got}");
     }
 
@@ -2262,14 +2001,20 @@ FOO = \"1\"
 BIGBITS_TUNING = \"ignored.toml\"
 ";
         let cfg = parse_cargo_config_toml(text, base);
-        assert_eq!(cfg.build_target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(
+            cfg.build_target.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
         assert_eq!(cfg.bigbits_tuning, None);
 
-        let UpsertOutcome::Updated(updated) = upsert_env_config(text, "bigbits-tuning.toml", false) else {
+        let UpsertOutcome::Updated(updated) = upsert_env_config(text, "bigbits-tuning.toml", false)
+        else {
             panic!("expected Updated");
         };
         let env_pos = updated.find("\n[env]\n").unwrap();
-        let bb_pos = updated.find("BIGBITS_TUNING = { value = \"bigbits-tuning.toml\"").unwrap();
+        let bb_pos = updated
+            .find("BIGBITS_TUNING = { value = \"bigbits-tuning.toml\"")
+            .unwrap();
         let arr_pos = updated.find("[[custom_array]]").unwrap();
         assert!(env_pos < bb_pos && bb_pos < arr_pos, "{updated}");
     }
@@ -2304,13 +2049,24 @@ name = \"bench_after_replace\"
 ";
         let (got, sources) = extract_patch_and_replace_sections(toml, ws);
         assert!(!got.contains("fake"), "multiline string leaked: {got}");
-        assert!(!got.contains("bench_after_replace"), "[[bench]] leaked: {got}");
         assert!(
-            got.contains("rayon = { path = \"/work/proj/../local-rayon\", version = \"1.10\" } # local fork"),
+            !got.contains("bench_after_replace"),
+            "[[bench]] leaked: {got}"
+        );
+        assert!(
+            got.contains(
+                "rayon = { path = \"/work/proj/../local-rayon\", version = \"1.10\" } # local fork"
+            ),
             "{got}"
         );
-        assert!(got.contains("abs_dep = { path = \"/opt/abs-dep\" }"), "{got}");
-        assert!(got.contains("git_dep = { git = \"https://example.com/repo.git\", branch = \"main\" }"), "{got}");
+        assert!(
+            got.contains("abs_dep = { path = \"/opt/abs-dep\" }"),
+            "{got}"
+        );
+        assert!(
+            got.contains("git_dep = { git = \"https://example.com/repo.git\", branch = \"main\" }"),
+            "{got}"
+        );
         assert!(
             got.contains("bigbits-fft = { path = \"/work/proj/vendor/bigbits-fft\" }"),
             "{got}"
@@ -2329,7 +2085,10 @@ name = \"bench_after_replace\"
 
     #[test]
     fn test_extract_out_arg_and_locked_hint() {
-        let a1: Vec<String> = ["tune", "--out=a.toml"].into_iter().map(String::from).collect();
+        let a1: Vec<String> = ["tune", "--out=a.toml"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         assert_eq!(extract_out_arg(&a1), Some(PathBuf::from("a.toml")));
         let a2: Vec<String> = ["tune", "--out", "a.toml", "--out=b.toml"]
             .into_iter()
@@ -2345,16 +2104,37 @@ name = \"bench_after_replace\"
         assert_eq!(extract_out_arg(&a4), None);
 
         assert!(locked_failure_hint(&DriverOpts::default()).is_none());
-        let h_locked = locked_failure_hint(&DriverOpts { locked: true, ..Default::default() }).unwrap();
-        assert!(h_locked.contains("--locked") && h_locked.contains("nalgebra") && h_locked.contains("big_bits/tune"), "{h_locked}");
-        let h_frozen = locked_failure_hint(&DriverOpts { frozen: true, ..Default::default() }).unwrap();
-        assert!(h_frozen.contains("--frozen") && h_frozen.contains("--offline") && h_frozen.contains("Cargo.lock"), "{h_frozen}");
+        let h_locked = locked_failure_hint(&DriverOpts {
+            locked: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            h_locked.contains("--locked")
+                && h_locked.contains("nalgebra")
+                && h_locked.contains("big_bits/tune"),
+            "{h_locked}"
+        );
+        let h_frozen = locked_failure_hint(&DriverOpts {
+            frozen: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            h_frozen.contains("--frozen")
+                && h_frozen.contains("--offline")
+                && h_frozen.contains("Cargo.lock"),
+            "{h_frozen}"
+        );
     }
 
     #[test]
     fn test_toml_adversarial_quoted_headers_dotted_keys_and_git_url_dedup() {
         // parse_toml_string handles single-line multiline strings cleanly and rejects bare triple quotes.
-        assert_eq!(parse_toml_string("\"\"\"../foo\"\"\"").as_deref(), Some("../foo"));
+        assert_eq!(
+            parse_toml_string("\"\"\"../foo\"\"\"").as_deref(),
+            Some("../foo")
+        );
         assert_eq!(parse_toml_string("'''../bar'''").as_deref(), Some("../bar"));
         assert_eq!(parse_toml_string("\"\"\""), None);
         assert_eq!(parse_toml_string("'''"), None);
@@ -2390,23 +2170,45 @@ bigbits-fft.path = \"vendor/fft\"
 \"baz:0.1.0\".path = \"../baz\"
 ";
         let profs = extract_release_profiles_parts(toml);
-        assert!(profs.root.contains("profile.release.lto = \"fat\""), "{profs:?}");
-        assert!(profs.root.contains("profile.release.inherits = \"my-base\""), "{profs:?}");
-        assert!(profs.sections.contains("[profile . \"my-base\"]"), "{profs:?}");
-        assert!(profs.sections.contains("[profile.'release'.package.\"big_bits\"]"), "{profs:?}");
+        assert!(
+            profs.root.contains("profile.release.lto = \"fat\""),
+            "{profs:?}"
+        );
+        assert!(
+            profs
+                .root
+                .contains("profile.release.inherits = \"my-base\""),
+            "{profs:?}"
+        );
+        assert!(
+            profs.sections.contains("[profile . \"my-base\"]"),
+            "{profs:?}"
+        );
+        assert!(
+            profs
+                .sections
+                .contains("[profile.'release'.package.\"big_bits\"]"),
+            "{profs:?}"
+        );
         assert!(!profs.sections.contains("[[bin]]"), "{profs:?}");
 
         let patches = extract_patch_and_replace_parts(toml, ws);
         assert!(
-            patches.root.contains("patch.crates-io.root_dep.path = \"/work/ws/../root-dep\""),
+            patches
+                .root
+                .contains("patch.crates-io.root_dep.path = \"/work/ws/../root-dep\""),
             "{patches:?}"
         );
         assert!(
-            patches.sections.contains("bigbits-fft.path = \"/work/ws/vendor/fft\""),
+            patches
+                .sections
+                .contains("bigbits-fft.path = \"/work/ws/vendor/fft\""),
             "{patches:?}"
         );
         assert!(
-            patches.sections.contains("\"foo=bar\" = { \"path\" = \"/work/ws/vendor/eq\" }"),
+            patches
+                .sections
+                .contains("\"foo=bar\" = { \"path\" = \"/work/ws/vendor/eq\" }"),
             "{patches:?}"
         );
         assert!(
@@ -2414,16 +2216,22 @@ bigbits-fft.path = \"vendor/fft\"
             "{patches:?}"
         );
         assert!(
-            patches.sections.contains("\"baz:0.1.0\".path = \"/work/ws/../baz\""),
+            patches
+                .sections
+                .contains("\"baz:0.1.0\".path = \"/work/ws/../baz\""),
             "{patches:?}"
         );
         assert!(
-            patches.sources.contains(&normalize_patch_source("https://github.com/AidanRS5772/bigbits-fft")),
+            patches.sources.contains(&normalize_patch_source(
+                "https://github.com/AidanRS5772/bigbits-fft"
+            )),
             "{:?}",
             patches.sources
         );
         assert!(
-            patches.sources.contains(&normalize_patch_source("https://github.com/AidanRS5772/bigbits-ntt")),
+            patches.sources.contains(&normalize_patch_source(
+                "https://github.com/AidanRS5772/bigbits-ntt"
+            )),
             "{:?}",
             patches.sources
         );
@@ -2436,7 +2244,11 @@ bigbits-fft.path = \"vendor/fft\"
         let UpsertOutcome::Updated(updated) = upsert_env_config(cfg_text, "new.toml", true) else {
             panic!("expected Updated");
         };
-        assert_eq!(updated.matches("\n[env]\n").count() + usize::from(updated.starts_with("[env]\n")), 1, "{updated}");
+        assert_eq!(
+            updated.matches("\n[env]\n").count() + usize::from(updated.starts_with("[env]\n")),
+            1,
+            "{updated}"
+        );
         assert!(updated.contains("value = \"new.toml\""), "{updated}");
 
         // Empty `--target ""` and `--manifest-path ""` are rejected just like `--target=`.

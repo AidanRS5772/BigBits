@@ -18,39 +18,21 @@ saw (the later reps), so it holds both kinds of error: between shapes and betwee
 
 from __future__ import annotations
 
-import json
 import sys
-from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
 import nnlib
-from nnlib import evaluate, fit, fmt, oracle_picks, split, summary, time_lost
+from nnlib import (
+    LOSS_KINDS, active_loop, arch_name, eval_sklearn, evaluate, fit, fmt, fmt_rows as _line,
+    load_dataset as load, mean_metric as _mean, oracle_picks, pool_map, report_extrapolate,
+    run_grid, runner_up_line, save_json as save, split, summary, time_lost,
+)
 
-JOBS = 4
+JOBS = nnlib.DEFAULT_JOBS
 ARCHS = [[], [4], [8], [16], [32], [8, 8], [16, 16], [32, 32], [64, 64], [16, 16, 16]]
 SIZES = [25, 50, 100, 200, 400, 800, 1600, 3200]
 SEEDS = 5
-
-
-def load(which, tag="p"):
-    return nnlib.load_mul(tag) if which == "mul" else nnlib.load_div(tag)
-
-
-def arch_name(h):
-    return "linear" if not h else "-".join(map(str, h))
-
-
-def pool_map(fn, jobs):
-    if JOBS <= 1:
-        return [fn(*j) for j in jobs]
-    with ProcessPoolExecutor(JOBS) as ex:
-        return list(ex.map(fn, *zip(*jobs)))
-
-
-def save(name, obj):
-    nnlib.OUT.mkdir(exist_ok=True)
-    (nnlib.OUT / f"{name}.json").write_text(json.dumps(obj, indent=1))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -59,15 +41,12 @@ def save(name, obj):
 def landscape(which, tag="p"):
     ds = load(which, tag)
     tr, te = split(ds)
-    k = len(ds.algs)
     best = oracle_picks(ds.test_t)
     print(f"{ds.name}: {len(ds)} shapes ({len(tr)} to train on, {len(te)} held out), inputs {ds.input_names}")
     print(f"  one tune of every shape: {ds.cost.sum():.0f} s (one rep, with elimination)")
     print("  the fastest algorithm: " + ", ".join(f"{a} {100 * np.mean(best == i):.1f}%" for i, a in enumerate(ds.algs)))
     # How close the runner-up is: a shape within a few percent is a tie no learner needs right.
-    t = np.sort(np.where(np.isfinite(ds.test_t), ds.test_t, np.inf), 1)
-    gap = t[:, 1] / t[:, 0] - 1
-    print("  runner-up within 2% of the best: {:.1f}% of shapes; within 5%: {:.1f}%; within 10%: {:.1f}%".format(*(100 * np.mean(gap < g) for g in (0.02, 0.05, 0.10))))
+    print(runner_up_line(ds.test_t, suffix=" of shapes"))
     # Measurement noise: the first rep against the later ones, for each shape's best algorithm.
     first, later = ds.train_t[np.arange(len(ds)), best], ds.test_t[np.arange(len(ds)), best]
     r = np.log(first / later)
@@ -97,30 +76,12 @@ def _fit_eval(which, tag, hidden, kind, n, seed, kw):
     return s
 
 
-def _mean(rows, key):
-    return float(np.mean([r[key] for r in rows]))
-
-
 def _seeded(which, tag, hidden, kind, n, kw=None, seeds=SEEDS):
     return [(which, tag, hidden, kind, n, s, kw or {}) for s in range(seeds)]
 
 
 def _run_grid(grid):
-    """`grid`: {label: jobs}. Returns {label: the jobs' results}."""
-    flat = [j for jobs in grid.values() for j in jobs]
-    res = pool_map(_fit_eval, flat)
-    out, at = {}, 0
-    for label, jobs in grid.items():
-        out[label] = res[at : at + len(jobs)]
-        at += len(jobs)
-    return out
-
-
-def _line(label, rows):
-    return (
-        f"  {label:<22} mean {100 * _mean(rows, 'mean'):5.2f}%  p95 {100 * _mean(rows, 'p95'):5.1f}%  p99 {100 * _mean(rows, 'p99'):5.1f}%  "
-        f"worst {100 * _mean(rows, 'worst'):6.1f}%  >2%: {100 * _mean(rows, 'over2'):4.1f}%  weighted {100 * _mean(rows, 'weighted'):5.2f}%  (train {100 * _mean(rows, 'train'):.2f}%)"
-    )
+    return run_grid(_fit_eval, grid, workers=JOBS)
 
 
 def capacity(which, tag="p"):
@@ -136,45 +97,14 @@ def capacity(which, tag="p"):
 
 def others(which, tag="p"):
     """Other learners on the same pool and the same held-out shapes: what the network is up against."""
-    from sklearn.ensemble import HistGradientBoostingClassifier
-    from sklearn.neighbors import KNeighborsClassifier
-    from sklearn.tree import DecisionTreeClassifier
-
-    tr, te = split(load(which, tag))
-    y = oracle_picks(tr.train_t)
-    mu, sd = tr.X.mean(0), tr.X.std(0)
-    scale = lambda X: (X - mu) / sd
-    models = {
-        "nearest measured shape": KNeighborsClassifier(1),
-        "5 nearest shapes": KNeighborsClassifier(5),
-        "tree, 16 leaves": DecisionTreeClassifier(max_leaf_nodes=16, random_state=0),
-        "tree, 64 leaves": DecisionTreeClassifier(max_leaf_nodes=64, random_state=0),
-        "tree, unbounded": DecisionTreeClassifier(random_state=0),
-        "boosted trees": HistGradientBoostingClassifier(random_state=0),
-    }
-    print("  other learners, trained on the fastest algorithm's label:")
-    for name, m in models.items():
-        m.fit(scale(tr.X), y)
-        proba = np.zeros((len(te), tr.train_t.shape[1]))
-        proba[:, m.classes_] = m.predict_proba(scale(te.X))
-        picks = np.argmax(np.where(te.mask, proba, -1.0), 1)
-        print(f"    {name:<24} {fmt(summary(time_lost(picks, te.test_t), te.test_t, picks))}")
+    eval_sklearn(*split(load(which, tag)))
 
 
 def losses(which, tag="p"):
     """The training targets, on two network sizes and two amounts of data."""
-    kinds = {
-        "ce (hard label)": ("ce", {}),
-        "soft tau=0.02": ("soft", {"tau": 0.02}),
-        "soft tau=0.05": ("soft", {"tau": 0.05}),
-        "soft tau=0.15": ("soft", {"tau": 0.15}),
-        "soft tau=0.5": ("soft", {"tau": 0.5}),
-        "expected regret": ("regret", {}),
-        "regression of ln t": ("reg", {}),
-    }
     for n in (200, None):
         for h in ([16], [32, 32]):
-            grid = {label: _seeded(which, tag, h, kind, n, kw) for label, (kind, kw) in kinds.items()}
+            grid = {label: _seeded(which, tag, h, kind, n, kw) for label, (kind, kw) in LOSS_KINDS.items()}
             res = _run_grid(grid)
             print(f"{which}/{tag}: targets, network {arch_name(h)}, {res['ce (hard label)'][0]['n']} shapes, mean of {SEEDS} seeds")
             for label, rows in res.items():
@@ -190,7 +120,7 @@ def data(which, tag="p"):
         res = _run_grid(grid)
         out[arch_name(h)] = res
         print(f"{which}/{tag}: network {arch_name(h)}, from scratch, mean of {SEEDS} seeds (a tune's seconds: one rep of each shape's algorithms)")
-        for n, rows in res.items():
+        for rows in res.values():
             print(_line(f"{rows[0]['n']:>5} shapes {_mean(rows, 'cost'):6.0f} s", rows))
     save(f"data_{which}_{tag}", out)
 
@@ -198,32 +128,13 @@ def data(which, tag="p"):
 def _active(which, tag, hidden, seed, start, step, total):
     """Shapes chosen where the network is least sure, `step` at a time from `start` random ones."""
     pool, te = split(load(which, tag))
-    rng = np.random.default_rng(seed)
-    have = list(rng.choice(len(pool), start, replace=False))
-    rows = []
-    while True:
-        tr = pool.subset(np.array(have))
-        model, obj = fit(tr, hidden, "soft", seed=seed)
-        s, _ = evaluate(model, obj, te)
-        s.update(n=len(have), cost=float(tr.cost.sum()), train=0.0)
-        rows.append(s)
-        if len(have) >= total:
-            return rows
-        # The margin between the two most likely algorithms, on the shapes not yet measured.
-        rest = np.setdiff1d(np.arange(len(pool)), have)
-        p = np.sort(nnlib.masked_softmax(model.forward(pool.X[rest]), pool.mask[rest]), 1)
-        margin = p[:, -1] - p[:, -2]
-        # Half by margin, half at random: the network can't be unsure of a region it has never seen.
-        take = min(step, total - len(have))
-        by_margin = rest[np.argsort(margin)[: take - take // 2]]
-        others = np.setdiff1d(rest, by_margin)
-        have += list(by_margin) + list(rng.choice(others, take // 2, replace=False))
+    return list(active_loop(pool, te, hidden, seed, start, step, total).values())
 
 
 def active(which, tag="p"):
     h = [16, 16]
     sizes = [50, 100, 200, 400, 800]
-    runs = pool_map(_active, [(which, tag, h, s, 50, 50, sizes[-1]) for s in range(SEEDS)])
+    runs = pool_map(_active, [(which, tag, h, s, 50, 50, sizes[-1]) for s in range(SEEDS)], workers=JOBS)
     scratch = _run_grid({n: _seeded(which, tag, h, "soft", n) for n in sizes})
     print(f"{which}/{tag}: network {arch_name(h)}, shapes chosen where the network is unsure against shapes at random, mean of {SEEDS} seeds")
     for n in sizes:
@@ -261,13 +172,10 @@ def transfer(which, target="p", seed_tag="e"):
             jobs[("seeded", n)] = [(which, target, seed_tag, h, n, s, "seeded") for s in range(SEEDS)]
             if n:
                 jobs[("scratch", n)] = [(which, target, seed_tag, h, n, s, "scratch") for s in range(SEEDS)]
-        flat = [j for js in jobs.values() for j in js]
-        res = pool_map(_transfer, flat)
+        res = run_grid(_transfer, jobs, workers=JOBS)
         print(f"{which}: network {arch_name(h)} for machine `{target}`, seeded with machine `{seed_tag}`'s network or from scratch, mean of {SEEDS} seeds")
-        at, out = 0, {}
-        for (mode, n), js in jobs.items():
-            rows = res[at : at + len(js)]
-            at += len(js)
+        out = {}
+        for (mode, n), rows in res.items():
             out[f"{mode}_{n}"] = rows
             print(_line(f"{mode:<8}{n:>5} {_mean(rows, 'cost'):5.0f} s", rows))
         save(f"transfer_{which}_{target}_from_{seed_tag}_{arch_name(h)}", out)
@@ -293,28 +201,11 @@ def machines(which, a="p", b="e"):
     print(f"  `{a}`'s best picks on `{b}`: {fmt(summary(time_lost(pa[ok], B.test_t[ok])))}")
 
 
-def _extrapolate(ds, col, cut, hidden, seed):
-    """Trained under `cut` in input `col`, tested at and past it: (as it is, inputs held at the cut)."""
-    inside = ds.inputs[:, col] < cut
-    tr, te = ds.subset(inside), ds.subset(~inside)
-    model, obj = fit(tr, hidden, "soft", seed=seed)
-    raw = obj.picks(model.forward(te.X), te.mask)
-    # Held: every feature kept inside the range the training saw.
-    held = obj.picks(model.forward(np.clip(te.X, tr.X.min(0), tr.X.max(0))), te.mask)
-    return [summary(time_lost(p, te.test_t), te.test_t, p) for p in (raw, held)], len(tr), len(te)
-
-
 def extrapolate(which, tag="p"):
     """Past the sizes a tune measured: what a network picks where it has no data."""
     ds = load(which, tag)
     col, name = (1, "s") if which == "mul" else (2, "d")
-    for cut in (64, 256, 1024, 3000):
-        res = [_extrapolate(ds, col, cut, [16], seed) for seed in range(3)]
-        (_, n_tr, n_te) = res[0]
-        mean = lambda i, k: float(np.mean([r[0][i][k] for r in res]))
-        print(f"{ds.name}: trained on {name} < {cut} ({n_tr} shapes), tested on {name} >= {cut} ({n_te} shapes), network 16, mean of 3 seeds")
-        for i, label in enumerate(("as it is", "inputs held at the trained range")):
-            print(f"    {label:<34} mean {100 * mean(i, 'mean'):6.2f}%  p99 {100 * mean(i, 'p99'):6.1f}%  worst {100 * mean(i, 'worst'):7.1f}%  >2%: {100 * mean(i, 'over2'):4.1f}%")
+    report_extrapolate(ds, col, name, (64, 256, 1024, 3000), [16], ds.name)
 
 
 def floor(which, tag="p"):
