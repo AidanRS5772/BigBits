@@ -7,14 +7,17 @@
 //! context reads `resolved::`, and only tests may: `src/utils` always reads accessors.
 //! Doc-hidden and unstable until Phase 3.
 //!
-//! Without the `std` feature this module is the accessors, the resolved constants, `table` and
-//! `hash` alone (static code reads the first three): the schema, the file format and the
-//! resolver are the build script's and the tools', and need the heap. build.rs includes those
-//! files by path and is compiled with the package's features, so none of them can hold a
-//! `cfg(feature)`: the fence is here, on the `mod` lines, and `table` and `hash` stay on `core`.
+//! Without the `std` feature this module is the accessors (`k`), the resolved constants
+//! (`resolved`), the network dimension constants (`dims`), `TABLE_INIT`, and `table` alone: the
+//! reflection arrays (`PATHS`, `RESOLVED_BITS`, `TABLE_OF`, `NET_OF`, `NET_INIT`,
+//! `all_accessor_bits`), `hash`, the schema, the file format, and the resolver are gated behind
+//! `std`. `build.rs` includes those shared files by path and is compiled with the package's
+//! features, so none of them can hold a `cfg(feature)`: the fence is here (and on the generated
+//! reflection items), and `table` stays on `core`.
 
 #[cfg(feature = "std")]
 pub mod file;
+#[cfg(feature = "std")]
 pub mod hash;
 #[cfg(feature = "std")]
 pub mod resolve;
@@ -33,22 +36,42 @@ pub use resolve::Value;
 #[cfg(feature = "std")]
 use schema_types::{Knob, Section};
 
-#[cfg(feature = "std")]
+// Compile-time cross-check between static dispatcher constants in `utils::mul` and the
+// schema-generated `dims::*` constants (runs in both `no_std` and `std` builds).
 const _: () = {
     use crate::utils::mul::{
         BATCH_STATIC_NET_HIDDEN, BATCH_STATIC_NET_IN, BATCH_STATIC_NET_OUT, MID_STATIC_NET_HIDDEN,
         MID_STATIC_NET_IN, MID_STATIC_NET_OUT, MUL_STATIC_NET_HIDDEN, MUL_STATIC_NET_IN,
         MUL_STATIC_NET_OUT,
     };
-    assert!(MUL_STATIC_NET_IN == schema::MUL_STATIC_NET.0 as usize);
-    assert!(MUL_STATIC_NET_HIDDEN == schema::MUL_STATIC_NET.1 as usize);
-    assert!(MUL_STATIC_NET_OUT == schema::MUL_STATIC_NET.2 as usize);
-    assert!(MID_STATIC_NET_IN == schema::MID_STATIC_NET.0 as usize);
-    assert!(MID_STATIC_NET_HIDDEN == schema::MID_STATIC_NET.1 as usize);
-    assert!(MID_STATIC_NET_OUT == schema::MID_STATIC_NET.2 as usize);
-    assert!(BATCH_STATIC_NET_IN == schema::BATCH_STATIC_NET.0 as usize);
-    assert!(BATCH_STATIC_NET_HIDDEN == schema::BATCH_STATIC_NET.1 as usize);
-    assert!(BATCH_STATIC_NET_OUT == schema::BATCH_STATIC_NET.2 as usize);
+    assert!(MUL_STATIC_NET_IN == dims::mul_static_pick::NET_IN);
+    assert!(MUL_STATIC_NET_HIDDEN == dims::mul_static_pick::NET_HIDDEN);
+    assert!(MUL_STATIC_NET_OUT == dims::mul_static_pick::NET_OUT);
+    assert!(
+        dims::mul_static_pick::NET_LEN
+            == crate::utils::net::len(MUL_STATIC_NET_IN, MUL_STATIC_NET_HIDDEN, MUL_STATIC_NET_OUT)
+    );
+    assert!(resolved::mul_static_pick::NET.len() == dims::mul_static_pick::NET_LEN);
+    assert!(MID_STATIC_NET_IN == dims::mid_static_pick::NET_IN);
+    assert!(MID_STATIC_NET_HIDDEN == dims::mid_static_pick::NET_HIDDEN);
+    assert!(MID_STATIC_NET_OUT == dims::mid_static_pick::NET_OUT);
+    assert!(
+        dims::mid_static_pick::NET_LEN
+            == crate::utils::net::len(MID_STATIC_NET_IN, MID_STATIC_NET_HIDDEN, MID_STATIC_NET_OUT)
+    );
+    assert!(resolved::mid_static_pick::NET.len() == dims::mid_static_pick::NET_LEN);
+    assert!(BATCH_STATIC_NET_IN == dims::batch_static_pick::NET_IN);
+    assert!(BATCH_STATIC_NET_HIDDEN == dims::batch_static_pick::NET_HIDDEN);
+    assert!(BATCH_STATIC_NET_OUT == dims::batch_static_pick::NET_OUT);
+    assert!(
+        dims::batch_static_pick::NET_LEN
+            == crate::utils::net::len(
+                BATCH_STATIC_NET_IN,
+                BATCH_STATIC_NET_HIDDEN,
+                BATCH_STATIC_NET_OUT,
+            )
+    );
+    assert!(resolved::batch_static_pick::NET.len() == dims::batch_static_pick::NET_LEN);
 };
 
 /// The schema every knob is declared in.
@@ -368,5 +391,409 @@ pub fn install(h: Handle) {
         HandleInner::Scalar(i, bits) => CELLS[i].store(bits, core::sync::atomic::Ordering::Relaxed),
         HandleInner::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, core::sync::atomic::Ordering::Release),
         HandleInner::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, core::sync::atomic::Ordering::Release),
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod codegen_tests {
+    use super::*;
+    use crate::tuning::schema_types::{net_len, Alg, Ty};
+
+    const GENERATED_SRC: &str = include_str!(concat!(env!("OUT_DIR"), "/tuning.rs"));
+
+    #[test]
+    fn test_ty_net_helpers_and_boundaries() {
+        const SAMPLE: Ty = Ty::Net {
+            inputs: 8,
+            hidden: 32,
+            outputs: 8,
+        };
+        const SAMPLE_DIMS: Option<(usize, usize, usize)> = SAMPLE.net_dims();
+        const SAMPLE_LEN: Option<usize> = SAMPLE.net_len();
+        assert_eq!(SAMPLE_DIMS, Some((8, 32, 8)));
+        assert_eq!(SAMPLE_LEN, Some(net_len(8, 32, 8)));
+        assert_eq!(SAMPLE_LEN, Some(8 * 32 + 32 + 32 * 8 + 8));
+
+        for (i, h, o, want) in [
+            (0u16, 0u16, 0u16, 0usize),
+            (1, 1, 1, 4),
+            (0, 5, 3, 23),
+            (5, 0, 3, 3),
+            (5, 3, 0, 18),
+            (100, 200, 50, 100 * 200 + 200 + 200 * 50 + 50),
+        ] {
+            let net = Ty::Net {
+                inputs: i,
+                hidden: h,
+                outputs: o,
+            };
+            assert_eq!(net.net_dims(), Some((i as usize, h as usize, o as usize)));
+            assert_eq!(net.net_len(), Some(want));
+            assert_eq!(net.net_len(), Some(net_len(i, h, o)));
+            assert_eq!(
+                net.net_len(),
+                Some(crate::utils::net::len(i as usize, h as usize, o as usize))
+            );
+        }
+
+        static DUMMY_ALGS: &[Alg] = &[Alg { name: "a", min: 0 }];
+        for non_net in [
+            Ty::Usize,
+            Ty::U64,
+            Ty::F64,
+            Ty::Bool,
+            Ty::Table {
+                algs: DUMMY_ALGS,
+                measure: "n",
+                inputs: 1,
+            },
+        ] {
+            assert_eq!(non_net.net_dims(), None, "{non_net:?}");
+            assert_eq!(non_net.net_len(), None, "{non_net:?}");
+        }
+    }
+
+    #[test]
+    fn test_dims_cover_all_twelve_networks_and_match_schema() {
+        let cases: &[(
+            &str,
+            (usize, usize, usize, usize),
+            (u16, u16, u16),
+            usize,
+            usize,
+        )] = &[
+            (
+                "mul_pick.net",
+                (
+                    dims::mul_pick::NET_IN,
+                    dims::mul_pick::NET_HIDDEN,
+                    dims::mul_pick::NET_OUT,
+                    dims::mul_pick::NET_LEN,
+                ),
+                schema::MUL_NET,
+                resolved::mul_pick::NET.len(),
+                k::mul_pick::net().len(),
+            ),
+            (
+                "mul_static_pick.net",
+                (
+                    dims::mul_static_pick::NET_IN,
+                    dims::mul_static_pick::NET_HIDDEN,
+                    dims::mul_static_pick::NET_OUT,
+                    dims::mul_static_pick::NET_LEN,
+                ),
+                schema::MUL_STATIC_NET,
+                resolved::mul_static_pick::NET.len(),
+                k::mul_static_pick::net().len(),
+            ),
+            (
+                "mid_pick.net",
+                (
+                    dims::mid_pick::NET_IN,
+                    dims::mid_pick::NET_HIDDEN,
+                    dims::mid_pick::NET_OUT,
+                    dims::mid_pick::NET_LEN,
+                ),
+                schema::MID_NET,
+                resolved::mid_pick::NET.len(),
+                k::mid_pick::net().len(),
+            ),
+            (
+                "mid_static_pick.net",
+                (
+                    dims::mid_static_pick::NET_IN,
+                    dims::mid_static_pick::NET_HIDDEN,
+                    dims::mid_static_pick::NET_OUT,
+                    dims::mid_static_pick::NET_LEN,
+                ),
+                schema::MID_STATIC_NET,
+                resolved::mid_static_pick::NET.len(),
+                k::mid_static_pick::net().len(),
+            ),
+            (
+                "bnm1_pick.net",
+                (
+                    dims::bnm1_pick::NET_IN,
+                    dims::bnm1_pick::NET_HIDDEN,
+                    dims::bnm1_pick::NET_OUT,
+                    dims::bnm1_pick::NET_LEN,
+                ),
+                schema::BNM1_NET,
+                resolved::bnm1_pick::NET.len(),
+                k::bnm1_pick::net().len(),
+            ),
+            (
+                "batch_pick.net",
+                (
+                    dims::batch_pick::NET_IN,
+                    dims::batch_pick::NET_HIDDEN,
+                    dims::batch_pick::NET_OUT,
+                    dims::batch_pick::NET_LEN,
+                ),
+                schema::BATCH_NET,
+                resolved::batch_pick::NET.len(),
+                k::batch_pick::net().len(),
+            ),
+            (
+                "batch_static_pick.net",
+                (
+                    dims::batch_static_pick::NET_IN,
+                    dims::batch_static_pick::NET_HIDDEN,
+                    dims::batch_static_pick::NET_OUT,
+                    dims::batch_static_pick::NET_LEN,
+                ),
+                schema::BATCH_STATIC_NET,
+                resolved::batch_static_pick::NET.len(),
+                k::batch_static_pick::net().len(),
+            ),
+            (
+                "bz_top_pick.net",
+                (
+                    dims::bz_top_pick::NET_IN,
+                    dims::bz_top_pick::NET_HIDDEN,
+                    dims::bz_top_pick::NET_OUT,
+                    dims::bz_top_pick::NET_LEN,
+                ),
+                schema::BZ_TOP_NET,
+                resolved::bz_top_pick::NET.len(),
+                k::bz_top_pick::net().len(),
+            ),
+            (
+                "div_pick.net",
+                (
+                    dims::div_pick::NET_IN,
+                    dims::div_pick::NET_HIDDEN,
+                    dims::div_pick::NET_OUT,
+                    dims::div_pick::NET_LEN,
+                ),
+                schema::DIV_NET,
+                resolved::div_pick::NET.len(),
+                k::div_pick::net().len(),
+            ),
+            (
+                "rect_len.net",
+                (
+                    dims::rect_len::NET_IN,
+                    dims::rect_len::NET_HIDDEN,
+                    dims::rect_len::NET_OUT,
+                    dims::rect_len::NET_LEN,
+                ),
+                schema::RECT_LEN_NET,
+                resolved::rect_len::NET.len(),
+                k::rect_len::net().len(),
+            ),
+            (
+                "series.pick_net",
+                (
+                    dims::series::PICK_NET_IN,
+                    dims::series::PICK_NET_HIDDEN,
+                    dims::series::PICK_NET_OUT,
+                    dims::series::PICK_NET_LEN,
+                ),
+                schema::SERIES_NET,
+                resolved::series::PICK_NET.len(),
+                k::series::pick_net().len(),
+            ),
+            (
+                "ln_pick.net",
+                (
+                    dims::ln_pick::NET_IN,
+                    dims::ln_pick::NET_HIDDEN,
+                    dims::ln_pick::NET_OUT,
+                    dims::ln_pick::NET_LEN,
+                ),
+                schema::LN_NET,
+                resolved::ln_pick::NET.len(),
+                k::ln_pick::net().len(),
+            ),
+        ];
+
+        // Ensure `cases` exhaustively and uniquely covers every `Ty::Net` knob in `SCHEMA`.
+        let mut schema_net_paths: Vec<String> = resolve::flat(schema::SCHEMA)
+            .into_iter()
+            .filter(|f| matches!(f.knob.ty, Ty::Net { .. }))
+            .map(|f| f.path)
+            .collect();
+        let mut case_paths: Vec<String> = cases.iter().map(|c| c.0.to_string()).collect();
+        schema_net_paths.sort();
+        case_paths.sort();
+        assert_eq!(case_paths, schema_net_paths);
+        assert_eq!(NNETS, cases.len());
+
+        for &(path, (di, dh, do_, dlen), (si, sh, so), resolved_len, live_len) in cases {
+            let k = knob(path).unwrap_or_else(|| panic!("missing knob {path}"));
+            assert_eq!(k.ty.net_dims(), Some((di, dh, do_)), "{path} net_dims");
+            assert_eq!(k.ty.net_len(), Some(dlen), "{path} net_len");
+            assert_eq!(
+                (di, dh, do_),
+                (si as usize, sh as usize, so as usize),
+                "{path} schema const"
+            );
+            assert_eq!(dlen, net_len(si, sh, so), "{path} schema net_len");
+            assert_eq!(
+                dlen,
+                crate::utils::net::len(di, dh, do_),
+                "{path} utils::net::len"
+            );
+            assert_eq!(resolved_len, dlen, "{path} resolved slice len");
+            assert_eq!(live_len, dlen, "{path} accessor slice len");
+        }
+    }
+
+    #[test]
+    fn test_dims_usable_as_const_generics() {
+        let mul_x = [0.0f32; dims::mul_static_pick::NET_IN];
+        let mul_pick = crate::utils::net::pick::<
+            { dims::mul_static_pick::NET_IN },
+            { dims::mul_static_pick::NET_HIDDEN },
+            { dims::mul_static_pick::NET_OUT },
+            5,
+        >(k::mul_static_pick::net(), &mul_x, [true; 5]);
+        assert!(mul_pick < 5);
+
+        let mid_x = [0.0f32; dims::mid_static_pick::NET_IN];
+        let mid_pick = crate::utils::net::pick::<
+            { dims::mid_static_pick::NET_IN },
+            { dims::mid_static_pick::NET_HIDDEN },
+            { dims::mid_static_pick::NET_OUT },
+            3,
+        >(k::mid_static_pick::net(), &mid_x, [true; 3]);
+        assert!(mid_pick < 3);
+
+        let batch_x = [0.0f32; dims::batch_static_pick::NET_IN];
+        let batch_pick = crate::utils::net::pick::<
+            { dims::batch_static_pick::NET_IN },
+            { dims::batch_static_pick::NET_HIDDEN },
+            { dims::batch_static_pick::NET_OUT },
+            3,
+        >(k::batch_static_pick::net(), &batch_x, [true; 3]);
+        assert!(batch_pick < 3);
+
+        // Also exercise the non-`net` knob name (`series.pick_net`).
+        let series_x = [0.0f32; dims::series::PICK_NET_IN];
+        let series_pick = crate::utils::net::pick::<
+            { dims::series::PICK_NET_IN },
+            { dims::series::PICK_NET_HIDDEN },
+            { dims::series::PICK_NET_OUT },
+            3,
+        >(k::series::pick_net(), &series_x, [true; 3]);
+        assert!(series_pick < 3);
+    }
+
+    #[test]
+    fn test_two_input_table_accessors_match_table_init() {
+        for (path, got) in [
+            ("mul.kara", k::mul::kara()),
+            ("div_small.dyn_small", k::div_small::dyn_small()),
+            ("div_small.dyn_rem_small", k::div_small::dyn_rem_small()),
+            ("series.small", k::series::small()),
+        ] {
+            let idx = index(path).unwrap_or_else(|| panic!("missing table knob {path}"));
+            let t_idx = TABLE_OF[idx];
+            assert_ne!(t_idx, usize::MAX, "{path} must be a table knob");
+            assert_eq!(got, &TABLE_INIT[t_idx], "{path} accessor vs TABLE_INIT");
+        }
+    }
+
+    #[test]
+    fn test_codegen_reflection_gating_and_no_std_surface() {
+        let lines: Vec<&str> = GENERATED_SRC.lines().collect();
+        let line_of = |prefix: &str| -> usize {
+            lines
+                .iter()
+                .position(|l| l.trim_start().starts_with(prefix))
+                .unwrap_or_else(|| panic!("generated tuning.rs missing `{prefix}`"))
+        };
+        // Collect every contiguous doc-comment / attribute line immediately preceding `idx`.
+        let attrs_of = |idx: usize| -> Vec<&str> {
+            let mut start = idx;
+            while start > 0 {
+                let prev = lines[start - 1].trim();
+                if prev.starts_with("///") || prev.starts_with("#[") {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            lines[start..idx].iter().map(|l| l.trim()).collect()
+        };
+
+        // Items that MUST be gated behind `#[cfg(feature = "std")]` (OPT-TUNING-09).
+        for prefix in [
+            "pub const NKNOBS: usize =",
+            "pub const PATHS: [&str; NKNOBS] =",
+            "pub const RESOLVED_BITS: [u64; NKNOBS] =",
+            "pub const TABLE_OF: [usize; NKNOBS] =",
+            "pub const NNETS: usize =",
+            "pub const NET_OF: [usize; NKNOBS] =",
+            "pub static NET_INIT: [&[f32]; NNETS] =",
+            "pub fn all_accessor_bits() -> [u64; NKNOBS] {",
+        ] {
+            let idx = line_of(prefix);
+            let attrs = attrs_of(idx);
+            assert!(
+                attrs.contains(&"#[cfg(feature = \"std\")]"),
+                "`{prefix}` must be gated behind `#[cfg(feature = \"std\")]`, attrs={attrs:?}"
+            );
+        }
+
+        // Live cells MUST be gated behind `#[cfg(feature = "tune")]`.
+        for prefix in [
+            "pub(crate) static NET_CELLS:",
+            "pub(crate) static CELLS:",
+            "pub(crate) static TABLE_CELLS:",
+        ] {
+            let idx = line_of(prefix);
+            let attrs = attrs_of(idx);
+            assert!(
+                attrs.contains(&"#[cfg(feature = \"tune\")]"),
+                "`{prefix}` must be gated behind `#[cfg(feature = \"tune\")]`, attrs={attrs:?}"
+            );
+        }
+
+        // Items that MUST remain un-gated for `#![no_std]`.
+        for prefix in [
+            "pub const NTABLES: usize =",
+            "pub static TABLE_INIT: [crate::tuning::table::Table2; NTABLES] =",
+            "pub mod dims {",
+            "pub mod resolved {",
+            "pub mod k {",
+        ] {
+            let idx = line_of(prefix);
+            let attrs = attrs_of(idx);
+            assert!(
+                !attrs.iter().any(|a| a.contains("#[cfg(")),
+                "`{prefix}` must stay un-gated for no_std, attrs={attrs:?}"
+            );
+        }
+
+        // `pub mod dims` must stay completely un-gated throughout.
+        let dims_start = line_of("pub mod dims {");
+        let resolved_start = line_of("pub mod resolved {");
+        let dims_body = lines[dims_start..resolved_start].join("\n");
+        assert!(
+            !dims_body.contains("#[cfg("),
+            "`pub mod dims` must contain no cfg gates"
+        );
+
+        // Under `not(feature = "tune")`, accessors in `k::` must read `resolved::` directly
+        // (and per-table promoted `const TABLE: Table2` for 2-input tables) rather than
+        // referencing `NET_INIT` or `TABLE_INIT`, so unused dynamic tables and networks
+        // dead-strip cleanly from linked `#![no_std]` binaries.
+        let k_start = line_of("pub mod k {");
+        let all_bits_start = line_of("pub fn all_accessor_bits()");
+        let k_body = lines[k_start..all_bits_start].join("\n");
+        assert!(
+            !k_body.contains("NET_INIT"),
+            "k:: accessors must never reference NET_INIT directly"
+        );
+        assert!(
+            !k_body.contains("TABLE_INIT"),
+            "k:: accessors must not borrow TABLE_INIT directly (pins dynamic tables in no_std)"
+        );
+        assert!(
+            k_body.contains("const TABLE: crate::tuning::table::Table2 ="),
+            "2-input table accessors must construct a per-table const Table2 from resolved::"
+        );
     }
 }
