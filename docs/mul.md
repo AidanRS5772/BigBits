@@ -122,14 +122,17 @@ replaces it, so **tests must find boundaries with `is_school`, never from defaul
 `mul.chunking_karatsuba` and `mul.karatsuba` scale `mul_work` (the static series model's product count).
 
 **Schoolbook basecase and linear rows (`utils.rs`, `mul::strips`, section `base` v5).** Every scalar
-row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set2`, `sub`, `add4`, `diag`) lives in
-`utils.rs`, since Knuth's division and `add_mul`/`sub_mul` run them too (`mul.rs` depends on
-`utils.rs`, never the other way):
+row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set2`, `sub`, `set4`, `add4`, `diag`)
+lives in `utils.rs`, since Knuth's division and `add_mul`/`sub_mul` run them too (`mul.rs` depends
+on `utils.rs`, never the other way):
 - **x86-64 with ADX (`Adx`):** 8-limb `mulx`/`adcx`/`adox` loops for `add_c`, `set_c`, and `sub`
-  (with swapped CF/OF chains in `sub`), 4-limb `set2` (`adx_set2_row`, also backing `mul_prim2`),
-  four-row `add4` (`adx_add4_row`), and `diag` (`adx_sqr_diag`). Runtime detection in `utils/mod.rs`
-  uses `#![no_std]` `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and
-  AVX2+FMA).
+  (with swapped CF/OF chains in `sub`), 4-limb rolling 2-row `set2` (`adx_set2_row`, zero-spill
+  12-GPR single-pass, also backing `mul_prim2` and `mul_buf` `s = 2`), four-row write-only `set4`
+  and accumulating `add4` (`adx_row4_impl!`), and 8-limb `diag` (using `dec rcx; adox {b}, {b};
+  jnz` to restore `OF` without `jrcxz` in the hot loop). `mul_col` uses an 8-limb dual-chain
+  `mulx`/`adcx`/`adox` dot product (`mul_col_adx`, `len >= 24`) while short-window column loops
+  keep a leaf `mul`/`add`/`adc` fast path. Runtime detection in `utils/mod.rs` uses `#![no_std]`
+  `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and AVX2+FMA).
 - **x86-64 without ADX (`Base`):** 4-limb staged `mul`/`add`/`adc` loops for `add_c`, `set_c`
   (shared with `mul_add_prim_base`), and `sub`; Rust `double_add_sqr_diag` default for `diag`.
 - **AArch64 (`Base`):** 4-limb `mul`/`umulh` loops for `add_c`, live-`C` `set_c` (`aarch64_set_row`,
@@ -137,26 +140,32 @@ row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set2`, `sub`, `add4`,
   (`subs`/`sbcs`/`cinc cc`), register-rotating four-row `add4`, and `diag` (`adcs` + `extr`/`orr`).
   `mul_col` uses a 4-limb tree reduction.
 
-Above the scalar rows, `mul_buf`, `sqr_buf`, `mid_mul_buf`, and `hi_mul_buf` implement the
-[schoolbook optimization plan](schoolbook_optimization_plan.md) behind section `base` v5 knobs:
-- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` and `sqr_fixed_2`/`sqr_fixed_3`
-  in `sqr_buf`, bypassing the scalar row-dispatch prologue for tiny equal shapes.
-- Four-row products (`mul_buf_four_rows` via `Rows::add4`, gated by `bl >= 4 && al <= base.four_row_max`)
-  and doubled-multiplier squares (`sqr_doubled_rows`, gated by `4 <= n <= base.sqr_doubled_max`).
+Above the scalar rows, `mul_buf`, `sqr_buf`, `mid_mul_buf`, `hi_mul_buf`, and `hi_sqr_buf` implement
+the [schoolbook optimization plan](schoolbook_optimization_plan.md) behind section `base` v5 knobs:
+- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` (with `3×3` and ADX `4×4` split
+  out of line so `mul_buf` keeps a lean prologue; `bl == 1, 2` route directly to `mul_set1_buf` /
+  `mul_set2_buf`) and `sqr_fixed_2`/`sqr_fixed_3` in `sqr_buf`.
+- Four-row products (`mul_buf_four_rows` via `Rows::set4`/`add4`, gated by `bl >= 4 && al <=
+  base.four_row_max`, split into its own `rows_dispatch!` frame from single-row `mul_buf_single`)
+  and doubled-multiplier squares (`sqr_doubled_rows` using `Rows::set4`/`add4` up to
+  `four_row_max.max(16)`, gated by `4 <= n <= base.sqr_doubled_max`, split from `sqr_buf_diag_scalar`).
 - Bit-identical row-based middle product (`mid_mul_buf_by_rows`, gated by `n >= base.mid_row_min`,
   default 16).
-- **`mul::strips` in `src/utils/mul.rs`** (pure `core`, `#[inline(never)]` ~3–4.6 KB frames, gated off by default
-  via `BASE_NEVER = 1 << 30` until tuned by `cargo tune tune base`): AArch64 NEON 28-bit strips
-  (`STRIP28_MAX_S = 112`), x86-64 AVX2 28-bit strips (`STRIP28_MAX_S = 112`), and x86-64 AVX2+FMA
-  48-bit 5-op split strips (`STRIP48_MAX_S = 96`, selected when `base.x86_fma_strips` is true; exact
-  under all four IEEE 754 rounding modes). Full products and high products gate strips by harmonic
-  mean (`2*l*s/(l+s) >= base.simd_mul_min` and `2*w*s/(w+s) >= base.simd_hi_min` after trimming
-  operands to `w + 1` limbs); squares and middle products gate by `n >= base.simd_sqr_min` /
-  `base.simd_mid_min`. Arbitrary long lengths `l` run in fixed-size panels (`112` / `96` limbs).
+- **`mul::strips` in `src/utils/mul.rs`** (pure `core`, `#[inline(never)]` ~3–4.6 KB 32-byte-aligned
+  frames, gated off by default via `BASE_NEVER = 1 << 30` until tuned by `cargo tune tune base`):
+  AArch64 NEON 28-bit strips (`STRIP28_MAX_S = 112`), x86-64 AVX2 28-bit strips (`STRIP28_MAX_S =
+  112`), and x86-64 AVX2+FMA 48-bit 5-op split strips (`STRIP48_MAX_S = 114`, selected when
+  `base.x86_fma_strips` is true, with 2× unrolled `strip_acc`, YMM-vectorized `pack`, and explicit
+  unaligned tail copies; exact under all four IEEE 754 rounding modes). Full products and high
+  products gate strips by harmonic mean (`2*l*s/(l+s) >= base.simd_mul_min` and
+  `2*w*s/(w+s) >= base.simd_hi_min` after trimming operands to `w + HI_MUL_GUARD_LIMBS` (`w + 2`)
+  limbs); `hi_sqr_buf` runs half-triangle `hi_sqr_*_strips` above a scaled threshold
+  `min + min * 7 / 8`; full squares and middle products gate by `n >= base.simd_sqr_min` /
+  `base.simd_mid_min`. Arbitrary long lengths `l` run in fixed-size panels (`112` / `114` limbs).
 
-**High products.** `hi_mul_buf` runs output strips when its harmonic-mean gate fires, otherwise
-its columns kernel up to `mul.hi_mul_row` limbs of window and its rows kernel above (`mul.hi_sqr_row`
-for squares); the guarded product takes over above the partial cutoffs.
+**High products.** `hi_mul_buf` and `hi_sqr_buf` run output strips when their harmonic-mean gate
+fires, otherwise their columns kernel up to `mul.hi_mul_row` / `mul.hi_sqr_row` limbs of window and
+their rows kernel above; the guarded product takes over above the partial cutoffs.
 
 **Harness:** `benches/schoolbook_profile.rs` (`cargo bench --bench schoolbook_profile -- time
 [FILTER] | check | list`) times 319 cases across linear rows, balanced/unbalanced/thin schoolbook

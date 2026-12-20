@@ -1957,3 +1957,67 @@ End-to-end `tuning_bias --compare` (`--procs 4`) against untouched `167224d`:
   kernels; all 5 ADX asm kernels additionally model-checked across 4/8/64-bit words.
 - Native x86-64 ADX+AVX2+FMA tuning & benchmarking handoff commands are documented in
   `docs/tuning_implementation.md` ("The x86 handoff").
+
+### Native x86-64 Pass (Coffee Lake i7-8750H, BMI2 + ADX + AVX2 + FMA)
+Executed natively on Linux x86-64 (Intel Core i7-8750H, 6C/12T; AVX-512 / IFMA / AVX-IFMA not
+present on host and remain deferred):
+
+- **Fixes landed before benchmarking:**
+  - Removed `-C target-cpu=native --no-default-features -D warnings` dead-code build errors in
+    `src/utils/mod.rs`.
+  - Fixed a 3-ulp `hi_mul_buf` SIMD strip truncation bug (and 2-ulp direct `hi_*_strips` skip bug)
+    by keeping `w + HI_MUL_GUARD_LIMBS` (`w + 2`) limbs and setting `skip = d.saturating_sub(bl + 1)`
+    in `define_strip_entries!` (every `hi_*_strips` engine now holds `<= 1` ulp).
+- **Optimizations landed (one-at-a-time A/B verified):**
+  - **O1 (`adx_set2_row`):** Replaced XMM-spilling 2-pass kernel with a 12-GPR zero-spill 4×
+    unrolled rolling 2-row `mulx`/`adcx`/`adox` + `dec rcx; jnz` kernel (`lin/prim2`: 1.15–1.27×
+    faster; `thin/mul_dyn/256x2`: 1.22×).
+  - **O2 (`fma48` + `STRIP48_MAX_S = 114`):** 32-byte aligned panel buffers (`AlignedBuf`),
+    explicit unaligned tail copy removing `vzeroupper; call memcpy`, YMM-vectorized `fma48::pack`
+    (halving XMM→GPR transfers 16→8), 2× unrolled `fma48::strip_acc` with direct pointer increments,
+    `STRIP48_MAX_S = 114` (covering `112 + 2` guard limbs), and stopping `try_simd_strip!` from
+    falling through to `avx2_28` when `x86_fma_strips = true`.
+  - **O3 (`Rows::set4` + `sqr_doubled_rows`):** Write-only `Adx::set4` (shared `adx_row4_impl!`
+    omitting `adox {w}, [{o}]`) used in `mul_buf_four_rows` (`rem == 0`) and `sqr_doubled_rows`
+    (`i == 0`), lifting `sqr_doubled_rows`'s 4-row tail cap from `16` to `four_row_max.max(16)`,
+    and extending `base.rs`'s `four_row_max` sweep to `96` and strip sweeps to `112`.
+  - **O4 (`hi_sqr_*_strips`):** Added half-triangle `hi_sqr_fma48_strips`, `hi_sqr_avx2_strips`,
+    and `hi_sqr_neon_strips` wired into `hi_sqr_buf` above `min + min * 7 / 8` (`hisqr_buf/32..112`:
+    1.10–1.41× faster, down to `0.475 cyc/n²`).
+  - **O5 (`mul_col_adx`):** Added 8-limb dual-chain `mulx`/`adcx`/`adox` `mul_col_adx` (`len >= 24`,
+    `#[cold]` out-of-line) with leaf short-window loops for `hi_mul_buf_cols`, `hi_sqr_buf_cols`,
+    and `mid_mul_buf_cols` (`lin/col/24..512`: 1.05–1.20× faster, `1.83 cyc/l` at 512).
+  - **O6 (`Adx::diag`):** 8× unroll with `dec rcx; adox {b}, {b}; jnz` restoring `OF` without
+    in-loop `jrcxz` (~0.85 cyc/limb saved on the diagonal pass).
+  - **O7 (`mul_buf`/`sqr_buf` frame splits & thin `bl <= 2`):** Split `mul_fixed_3_buf` / ADX
+    `mul_fixed_4_buf`, routed `mul_buf` `bl == 1, 2` to `mul_set1_buf`/`mul_set2_buf` (1.20–1.26×
+    on `thin/mul_buf/*x2`), and split `mul_buf_four`/`mul_buf_single` and `sqr_buf_doubled_scalar`/
+    `sqr_buf_diag_scalar` into separate `rows_dispatch!` frames.
+  - **Evaluated and skipped:** `fma51` (base $2^{51}$ breaks directed-rounding exactness under 5-op
+    FMA split, and base $2^{50}$ only saves 7.8% FMAs while losing byte-aligned `vpshufb` unpack
+    and 1-strip 6-limb pack) and BMI2-without-ADX `Rows` backend (narrow legacy Haswell-only scope
+    already covered by `fma48`, +33% `rows_dispatch!` code duplication).
+
+`cargo tune tune base --level normal` selected:
+`prim_adx = 8`, `limb_adx = 10`, `mid_row_min = 5`, `four_row_max = 96`,
+`sqr_doubled_max = 1048576` (always-on), `x86_fma_strips = true`, `simd_mul_min = 33`,
+`simd_sqr_min = 1073741824` (always-on doubled scalar now matches `sqr_fma48_strips` to ~80),
+`simd_mid_min = 25`, `simd_hi_min = 13` (`check base: after / before 0.9444 [0.9344, 0.9544]`
+over 273 workloads).
+
+Interleaved `schoolbook_profile` results (all 319 cases):
+- **Apples-to-apples codegen (`baseline_tuned` → `final_ab_tuned`, identical tuning):** **1.050×**
+  overall (`cur / base = 0.953×`); `lin/prim2` 1.154×, `thin/mul_buf` 1.135×, `sqr_buf` 1.093×,
+  `lin/col` 1.087×, `hi_buf` 1.080× (up to 1.30× at 112), `mid_buf` up to 1.26×, `hisqr_buf` up to 1.33×.
+- **Total end-to-end (`baseline_default` → `final_base_tuned`):** **1.139×** overall
+  (`cur / base = 0.878×`); `unbal/mul_buf` 1.327×, `sqr_buf` 1.263× (up to 1.45×; `0.895 cyc/n²` at
+  96), `drawn_sorted` 1.257×, `hi_buf` 1.231× (up to 1.70×; `0.637 cyc/n²` at 112), `mul_buf`
+  1.206× (up to 1.40×), `pagecross/sqr_buf` 1.180×, `lin/prim2` 1.166×, `mid_buf` 1.122× (up to
+  1.51×; `1.187 cyc/n²` at 96), `hisqr_buf/32..112` 1.10–1.41× (`0.475 cyc/n²` at 112).
+- **Verification:** `cargo test --lib` (696 passed, skipping pre-existing unrelated x86
+  `test_fft_and_ntt_calm_floors`), `cargo test --lib --features tune -- test_tuning` (50 passed,
+  including `random_knobs` with `"base"`), `threads`/`one_thread`/`static_no_pool`, `scripts/no_std.sh`
+  (debug + release, identical digest `0xde911ec1e2ff14bf`), `-C target-cpu=native --no-default-features -D warnings`
+  (debug + release), `-C force-frame-pointers=yes --release --no-default-features`, and 319/319
+  `schoolbook_profile -- check` cases across default and tuned builds.
+

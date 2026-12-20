@@ -153,7 +153,8 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         *mid_sizes.last().unwrap(),
     );
 
-    let four_sizes: Vec<usize> = (4..=40).step_by(2).collect();
+    let mut four_sizes: Vec<usize> = (4..=64).step_by(2).collect();
+    four_sizes.extend([72, 80, 96]);
     keep_below(
         &mut out,
         sweep_pair(
@@ -192,7 +193,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         let fma = param_sweep(
             level,
             "base.x86_fma_strips",
-            &[24, 32, 48, 64, 80, 96],
+            &[24, 32, 48, 64, 80, 96, 112],
             &[Value::Bool(false), Value::Bool(true)],
             &|n, c, p| {
                 with_knob(
@@ -214,7 +215,7 @@ pub fn tune(level: Level) -> Vec<Tuned> {
 
     if has_simd {
         let strip_sizes = [
-            8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96,
+            8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 112,
         ];
         let top = *strip_sizes.last().unwrap();
         let sweep_simd =

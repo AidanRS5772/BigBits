@@ -69,6 +69,18 @@ starting buffer. The two changes only work together. Test:
 
 **`hi_sqr_buf(&[], ..)`** underflowed; it has `hi_mul_buf`'s empty-input guard now.
 
+**`hi_mul_buf` SIMD strip truncation reaching 3 ulps (`hi_*_strips` reaching 2 ulps).** `hi_mul_buf`'s
+strip path truncated both operands to `w + 1` limbs (one guard limb below the window) and
+`define_strip_entries!` skipped `a` down to `w + 1` limbs (`d.saturating_sub(bl)`). Dropping both
+low tails loses up to `2 - 2/B` units of `out[0]`, and the strip engine's low-digit cutoff drops
+another `~2^-9` (`fma48`) or `~2^-28` (`avx2_28`/`neon28`), pushing `floor(exact) - floor(got)` to
+3 ulps on crafted saturated operands (`A = B^(w+2) - 1 - 3B^2`, `B_num = B^(w+2) - 1 - B^w`,
+reproduced on `avx2_28` at `w = 16`), violating the `<= 2` ulp check in `assert_hi_window_ulps` and
+`schoolbook_profile.rs`. Fixed by keeping `w + HI_MUL_GUARD_LIMBS` (`w + 2`) limbs in `hi_mul_buf`,
+changing `hi_*_strips` to `d.saturating_sub(bl + 1)`, and sizing `HI_DIG` for `max_s + w_limbs + 1`
+limbs, holding every `hi_mul` path to `<= 1` ulp. Test:
+`test_hi_mul_strips_two_sided_truncation_bound`.
+
 ## Division
 
 **NR quotient one too small on an exact division.** `nr_refine_quo`'s error band used the raw top

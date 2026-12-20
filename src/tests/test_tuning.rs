@@ -3099,6 +3099,7 @@ pub(super) mod random {
 
     /// Each migrated section adds its check here.
     pub(crate) const SECTION_CHECKS: &[(&str, Check)] = &[
+        ("base", crate::tests::test_mul::base_random_knob_check),
         ("fft", crate::tests::test_mul::fft_random_knob_check),
         ("ntt", crate::tests::test_mul::ntt_random_knob_check),
         ("mul", crate::tests::test_mul::random_knob_check),

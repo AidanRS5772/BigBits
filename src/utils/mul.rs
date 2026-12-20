@@ -138,9 +138,103 @@ pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
     }
 }
 
+// Dual-chain ADX column dot product: accumulates even terms on CF (`adcx`) and odd terms on OF
+// (`adox`) in 8-limb (4-pair) blocks, merging once at exit before handling the `len % 8` tail.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "bmi2,adx")]
+unsafe fn mul_col_adx(mut a: *const u64, mut b: *const u64, len: usize, acc: &mut [u64; 3]) {
+    debug_assert!(len >= 8 && acc[2] <= (u64::MAX >> 1));
+    let (mut e0, mut e1, mut e2) = (acc[0], acc[1], acc[2]);
+    let n8 = len / 8;
+    asm!(
+        "xor {z:e}, {z:e}",
+        "xor {o0:e}, {o0:e}",
+        "xor {o1:e}, {o1:e}",
+        "xor {o2:e}, {o2:e}",
+        ".p2align 4",
+        "2:",
+        "mov rdx, [{a}]",
+        "mulx {h}, {l}, [{b}]",
+        "adcx {e0}, {l}",
+        "adcx {e1}, {h}",
+        "adcx {e2}, {z}",
+        "mov rdx, [{a} + 8]",
+        "mulx {h}, {l}, [{b} - 8]",
+        "adox {o0}, {l}",
+        "adox {o1}, {h}",
+        "adox {o2}, {z}",
+        "mov rdx, [{a} + 16]",
+        "mulx {h}, {l}, [{b} - 16]",
+        "adcx {e0}, {l}",
+        "adcx {e1}, {h}",
+        "adcx {e2}, {z}",
+        "mov rdx, [{a} + 24]",
+        "mulx {h}, {l}, [{b} - 24]",
+        "adox {o0}, {l}",
+        "adox {o1}, {h}",
+        "adox {o2}, {z}",
+        "mov rdx, [{a} + 32]",
+        "mulx {h}, {l}, [{b} - 32]",
+        "adcx {e0}, {l}",
+        "adcx {e1}, {h}",
+        "adcx {e2}, {z}",
+        "mov rdx, [{a} + 40]",
+        "mulx {h}, {l}, [{b} - 40]",
+        "adox {o0}, {l}",
+        "adox {o1}, {h}",
+        "adox {o2}, {z}",
+        "mov rdx, [{a} + 48]",
+        "mulx {h}, {l}, [{b} - 48]",
+        "adcx {e0}, {l}",
+        "adcx {e1}, {h}",
+        "adcx {e2}, {z}",
+        "mov rdx, [{a} + 56]",
+        "mulx {h}, {l}, [{b} - 56]",
+        "adox {o0}, {l}",
+        "adox {o1}, {h}",
+        "adox {o2}, {z}",
+        "lea {a}, [{a} + 64]",
+        "lea {b}, [{b} - 64]",
+        "dec rcx",
+        "jnz 2b",
+        "add {e0}, {o0}",
+        "adc {e1}, {o1}",
+        "adc {e2}, {o2}",
+        a = inout(reg) a,
+        b = inout(reg) b,
+        inout("rcx") n8 => _,
+        e0 = inout(reg) e0,
+        e1 = inout(reg) e1,
+        e2 = inout(reg) e2,
+        o0 = out(reg) _,
+        o1 = out(reg) _,
+        o2 = out(reg) _,
+        h = out(reg) _,
+        l = out(reg) _,
+        z = out(reg) _,
+        out("rdx") _,
+        options(nostack, readonly),
+    );
+    let rem = len & 7;
+    if rem != 0 {
+        for k in 0..rem {
+            let p = (*a.add(k) as u128) * (*b.sub(k) as u128);
+            let (s0, c0) = e0.overflowing_add(p as u64);
+            let (s1, c1) = e1.overflowing_add((p >> 64) as u64);
+            let (s1, c2) = s1.overflowing_add(c0 as u64);
+            e0 = s0;
+            e1 = s1;
+            e2 += (c1 as u64) + (c2 as u64);
+        }
+    }
+    *acc = [e0, e1, e2];
+}
+
 // acc2:acc1:acc0 += Σ a[k] * b[-k] over k < len (b read descending).
 #[inline(always)]
-unsafe fn mul_col(
+unsafe fn mul_col<const ADX: bool>(
     a: *const u64,
     b: *const u64,
     len: usize,
@@ -149,68 +243,76 @@ unsafe fn mul_col(
     acc2: &mut u64,
 ) {
     #[cfg(target_arch = "x86_64")]
-    asm!(
-        "test {n4}, {n4}",
-        "jz 3f",
-        "2:",
-        "mov rax, [{a}]",
-        "mul qword ptr [{b}]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "mov rax, [{a} + 8]",
-        "mul qword ptr [{b} - 8]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "mov rax, [{a} + 16]",
-        "mul qword ptr [{b} - 16]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "mov rax, [{a} + 24]",
-        "mul qword ptr [{b} - 24]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "add {a}, 32",
-        "sub {b}, 32",
-        "dec {n4}",
-        "jnz 2b",
-        "3:",
-        "test {rem}, {rem}",
-        "jz 5f",
-        "mov rax, [{a}]",
-        "mul qword ptr [{b}]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "cmp {rem}, 1",
-        "je 5f",
-        "mov rax, [{a} + 8]",
-        "mul qword ptr [{b} - 8]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "cmp {rem}, 2",
-        "je 5f",
-        "mov rax, [{a} + 16]",
-        "mul qword ptr [{b} - 16]",
-        "add {acc0}, rax",
-        "adc {acc1}, rdx",
-        "adc {acc2}, 0",
-        "5:",
-        a = inout(reg) a => _,
-        b = inout(reg) b => _,
-        n4 = inout(reg) len / 4 => _,
-        rem = in(reg) len % 4,
-        acc0 = inout(reg) *acc0,
-        acc1 = inout(reg) *acc1,
-        acc2 = inout(reg) *acc2,
-        out("rax") _,
-        out("rdx") _,
-        options(nostack, readonly),
-    );
+    {
+        if ADX && len >= 24 && adx_available() {
+            let mut acc = [*acc0, *acc1, *acc2];
+            mul_col_adx(a, b, len, &mut acc);
+            (*acc0, *acc1, *acc2) = (acc[0], acc[1], acc[2]);
+            return;
+        }
+        asm!(
+            "test {n4}, {n4}",
+            "jz 3f",
+            "2:",
+            "mov rax, [{a}]",
+            "mul qword ptr [{b}]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "mov rax, [{a} + 8]",
+            "mul qword ptr [{b} - 8]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "mov rax, [{a} + 16]",
+            "mul qword ptr [{b} - 16]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "mov rax, [{a} + 24]",
+            "mul qword ptr [{b} - 24]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "add {a}, 32",
+            "sub {b}, 32",
+            "dec {n4}",
+            "jnz 2b",
+            "3:",
+            "test {rem}, {rem}",
+            "jz 5f",
+            "mov rax, [{a}]",
+            "mul qword ptr [{b}]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "cmp {rem}, 1",
+            "je 5f",
+            "mov rax, [{a} + 8]",
+            "mul qword ptr [{b} - 8]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "cmp {rem}, 2",
+            "je 5f",
+            "mov rax, [{a} + 16]",
+            "mul qword ptr [{b} - 16]",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
+            "5:",
+            a = inout(reg) a => _,
+            b = inout(reg) b => _,
+            n4 = inout(reg) len / 4 => _,
+            rem = in(reg) len % 4,
+            acc0 = inout(reg) *acc0,
+            acc1 = inout(reg) *acc1,
+            acc2 = inout(reg) *acc2,
+            out("rax") _,
+            out("rdx") _,
+            options(nostack, readonly),
+        );
+    }
     #[cfg(target_arch = "aarch64")]
     asm!(
         "cbz {n4}, 3f",
@@ -288,7 +390,7 @@ unsafe fn mul_col(
 }
 
 #[inline(always)]
-pub fn mul_elem(
+fn mul_elem_with<const ADX: bool>(
     a: &[u64],
     b: &[u64],
     n: usize,
@@ -300,7 +402,7 @@ pub fn mul_elem(
     let mf = n.min(a.len() - 1);
     if mi <= mf {
         unsafe {
-            mul_col(
+            mul_col::<ADX>(
                 a.as_ptr().add(mi),
                 b.as_ptr().add(n - mi),
                 mf - mi + 1,
@@ -313,6 +415,18 @@ pub fn mul_elem(
     let out = *acc0;
     (*acc0, *acc1, *acc2) = (*acc1, *acc2, 0);
     out
+}
+
+#[inline(always)]
+pub fn mul_elem(
+    a: &[u64],
+    b: &[u64],
+    n: usize,
+    acc0: &mut u64,
+    acc1: &mut u64,
+    acc2: &mut u64,
+) -> u64 {
+    mul_elem_with::<true>(a, b, n, acc0, acc1, acc2)
 }
 
 // Fixed-size unrolled equal-length product a[..N] * b[..N] -> out[..2N - 1], returning top limb.
@@ -357,26 +471,58 @@ fn mul_fixed_eq<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     top
 }
 
-// Four-row schoolbook pass: `b.len() % 4` single rows (or zero prefix), then 4-row `K::add4` groups.
+#[inline(never)]
+fn mul_fixed_3_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let top = mul_fixed_eq::<3>(a, b, out);
+    absorb_top(out, 5, top)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "bmi2,adx")]
+unsafe fn mul_fixed_4_adx(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let top = mul_fixed_eq::<4>(a, b, out);
+    absorb_top(out, 7, top)
+}
+
+#[inline(never)]
+fn mul_fixed_4_base(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let top = mul_fixed_eq::<4>(a, b, out);
+    absorb_top(out, 7, top)
+}
+
+#[inline(always)]
+fn mul_fixed_4_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if adx_available() {
+        return unsafe { mul_fixed_4_adx(a, b, out) };
+    }
+    mul_fixed_4_base(a, b, out)
+}
+
+// Four-row schoolbook pass: `b.len() % 4` single rows (or write-only `K::set4` when `rem == 0`),
+// then 4-row `K::add4` groups.
 #[inline(always)]
 fn mul_buf_four_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (al, bl) = (a.len(), b.len());
     let rem = bl % 4;
-    let mut top = 0u64;
-    if rem == 0 {
-        out[..al].fill(0);
+    let (mut top, mut i) = if rem == 0 {
+        let [w0, w1, w2, w3] =
+            unsafe { K::set4(a, [b[0], b[1], b[2], b[3]], &mut out[..al], [0; 4]) };
+        out[al] = w0;
+        out[al + 1] = w1;
+        out[al + 2] = w2;
+        (w3, 4)
     } else {
-        top = unsafe { K::set(b[0], a, out) };
-        for i in 1..rem {
-            out[i - 1 + al] = top;
-            top = unsafe { K::add(b[i], a, &mut out[i..]) };
+        let mut t = unsafe { K::set(b[0], a, out) };
+        for r in 1..rem {
+            out[r - 1 + al] = t;
+            t = unsafe { K::add(b[r], a, &mut out[r..]) };
         }
-    }
-    let mut i = rem;
+        (t, rem)
+    };
     while i < bl {
-        if i > 0 {
-            out[i - 1 + al] = top;
-        }
+        out[i - 1 + al] = top;
         let [w0, w1, w2, w3] = unsafe {
             K::add4(
                 a,
@@ -395,29 +541,31 @@ fn mul_buf_four_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 }
 
 #[inline(always)]
-fn mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+fn mul_buf_four_entry<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let top = mul_buf_four_rows::<K>(a, b, out);
+    absorb_top(out, a.len() + b.len() - 1, top)
+}
+
+#[inline(always)]
+fn mul_buf_single_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (al, bl) = (a.len(), b.len());
-    let top = if bl >= 4 && al <= k::base::four_row_max() {
-        mul_buf_four_rows::<K>(a, b, out)
-    } else {
-        let (&first, rows) = b.split_first().unwrap();
-        let mut top = unsafe { K::set(first, a, out) };
-        for (i, &s) in rows.iter().enumerate() {
-            out[i + al] = top;
-            top = unsafe { K::add(s, a, &mut out[i + 1..]) };
-        }
-        top
-    };
+    let (&first, rows) = b.split_first().unwrap();
+    let mut top = unsafe { K::set(first, a, out) };
+    for (i, &s) in rows.iter().enumerate() {
+        out[i + al] = top;
+        top = unsafe { K::add(s, a, &mut out[i + 1..]) };
+    }
     absorb_top(out, al + bl - 1, top)
 }
 
-rows_dispatch!(fn mul_buf_scalar(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_rows);
+rows_dispatch!(fn mul_buf_four(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_four_entry);
+rows_dispatch!(fn mul_buf_single(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_single_rows);
 
 pub(crate) mod strips {
     //! Pure-`core` output-strip SIMD engines (`#![no_std]`-clean, `#[inline(never)]` ~3–4.6 KB frames):
     //! - AArch64 NEON 28-bit (`STRIP28_MAX_S = 112`, 16 columns = 7 limbs)
     //! - x86-64 AVX2 28-bit (`STRIP28_MAX_S = 112`, 16 columns = 7 limbs)
-    //! - x86-64 AVX2+FMA 48-bit 5-op split (`STRIP48_MAX_S = 96`, 8 columns = 6 limbs; exact under
+    //! - x86-64 AVX2+FMA 48-bit 5-op split (`STRIP48_MAX_S = 114`, 8 columns = 6 limbs; exact under
     //!   all four IEEE 754 FP rounding modes)
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -429,9 +577,14 @@ pub(crate) mod strips {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) const STRIP28_MAX_S: usize = 112;
 
-    /// Panel width for 48-bit FMA split strips (`96 * 64 / 48 = 128` exact digits).
+    /// Panel width for 48-bit FMA split strips (`114 * 64 / 48 = 152` exact digits; covers all
+    /// `STRIP28_MAX_S = 112` windows plus `HI_MUL_GUARD_LIMBS = 2`, well below 16,383-digit headroom).
     #[cfg(target_arch = "x86_64")]
-    pub(crate) const STRIP48_MAX_S: usize = 96;
+    pub(crate) const STRIP48_MAX_S: usize = 114;
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[repr(C, align(32))]
+    struct AlignedBuf<T, const N: usize>([T; N]);
 
     // Subtract columns `2n - 1` (128 bits) and `2n` (low 64 bits) from strip-computed middle top limbs.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -547,8 +700,27 @@ pub(crate) mod strips {
                         $four
                     }
                     let mut t = [0u8; $tail_b];
-                    ptr.add($step_b * whole)
-                        .copy_to_nonoverlapping(t.as_mut_ptr(), bytes - $step_b * whole);
+                    let rem = bytes - $step_b * whole;
+                    let (src_t, dst_t) = (ptr.add($step_b * whole), t.as_mut_ptr());
+                    let mut off = 0usize;
+                    while off + 8 <= rem {
+                        (dst_t.add(off) as *mut u64)
+                            .write_unaligned((src_t.add(off) as *const u64).read_unaligned());
+                        off += 8;
+                    }
+                    if off + 4 <= rem {
+                        (dst_t.add(off) as *mut u32)
+                            .write_unaligned((src_t.add(off) as *const u32).read_unaligned());
+                        off += 4;
+                    }
+                    if off + 2 <= rem {
+                        (dst_t.add(off) as *mut u16)
+                            .write_unaligned((src_t.add(off) as *const u16).read_unaligned());
+                        off += 2;
+                    }
+                    if off < rem {
+                        *dst_t.add(off) = *src_t.add(off);
+                    }
                     for i in whole..steps {
                         let ($p, $o) = (t.as_ptr().add($step_b * (i - whole)), dst.add(4 * i));
                         $four
@@ -604,8 +776,8 @@ pub(crate) mod strips {
                 assert!(out.len() >= len, "out is not large enough for multiplication");
                 #[allow(unused_unsafe)]
                 let top = unsafe {
-                    let mut da_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
-                    let mut db_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let mut da_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
+                    let mut db_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
                     let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let q = unpack_padded(0, b, db);
@@ -645,8 +817,8 @@ pub(crate) mod strips {
                 #[allow(unused_unsafe)]
                 unsafe {
                     let mut t_buf = MaybeUninit::<[u64; $max_s + $w_limbs + 3]>::uninit();
-                    let mut da_buf = MaybeUninit::<[$elem; $mid_dig + 2 * $pad]>::uninit();
-                    let mut db_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let mut da_buf = MaybeUninit::<AlignedBuf<$elem, { $mid_dig + 2 * $pad }>>::uninit();
+                    let mut db_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
                     let t = t_buf.as_mut_ptr() as *mut u64;
                     let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
@@ -664,14 +836,14 @@ pub(crate) mod strips {
                 let (al, bl, w) = (a.len(), b.len(), out.len());
                 let d = (al + bl - 1) - w;
                 debug_assert!(d >= 1 && (1..=$max_s).contains(&bl) && (1..=$max_s).contains(&w));
-                let skip = d.saturating_sub(bl);
+                let skip = d.saturating_sub(bl + 1);
                 let (a_eff, d_eff) = (&a[skip..], d - skip);
                 let z = ($w_limbs - (d_eff - 1) % $w_limbs) % $w_limbs;
                 #[allow(unused_unsafe)]
                 unsafe {
                     let mut t_buf = MaybeUninit::<[u64; $max_s + $w_limbs + 3]>::uninit();
-                    let mut da_buf = MaybeUninit::<[$elem; $hi_dig + 2 * $pad]>::uninit();
-                    let mut db_buf = MaybeUninit::<[$elem; $dig + 2 * $pad]>::uninit();
+                    let mut da_buf = MaybeUninit::<AlignedBuf<$elem, { $hi_dig + 2 * $pad }>>::uninit();
+                    let mut db_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
                     let t = t_buf.as_mut_ptr() as *mut u64;
                     let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
@@ -694,7 +866,7 @@ pub(crate) mod strips {
 
         const PAD: usize = 24;
         const DIG: usize = STRIP28_MAX_S * 64 / 28 + 8;
-        const HI_DIG: usize = (STRIP28_MAX_S + 7) * 64 / 28 + 8;
+        const HI_DIG: usize = (STRIP28_MAX_S + 8) * 64 / 28 + 8;
         const MID_DIG: usize = (2 * STRIP28_MAX_S + 6) * 64 / 28 + 8;
 
         #[inline(always)]
@@ -895,10 +1067,62 @@ pub(crate) mod strips {
             };
             absorb_top(out, len, top)
         }
+
+        #[inline(never)]
+        pub(crate) fn hi_sqr_neon_strips(x: &[u64], out: &mut [u64]) -> u64 {
+            let (n, w) = (x.len(), out.len());
+            let d = (2 * n - 1) - w;
+            debug_assert!(
+                d >= 1 && (1..=STRIP28_MAX_S).contains(&n) && (1..=STRIP28_MAX_S).contains(&w)
+            );
+            let i0 = (d - 1) / 7;
+            let at0 = 7 * i0;
+            let off = (d - 1) - at0;
+            let total = 2 * n - at0;
+            unsafe {
+                let mut t_buf = MaybeUninit::<[u64; STRIP28_MAX_S + 15]>::uninit();
+                let mut da_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
+                let mut db2_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
+                let t = t_buf.as_mut_ptr() as *mut u64;
+                let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
+                let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
+                let p = unpack_padded(0, x, da);
+                for i in (0..p).step_by(4) {
+                    vst1q_u32(db2.add(i), vshlq_n_u32::<1>(vld1q_u32(da.add(i))));
+                }
+                pad_zeros(db2, p);
+
+                let mut diag_a = [0u32; 32];
+                let diag_ptr = diag_a.as_mut_ptr().add(16);
+                let mut carry = 0u64;
+                let (mut out_at, mut i) = (0usize, i0);
+                while out_at < total {
+                    let (k, h) = (16 * i, 8 * i);
+                    let j0 = k.saturating_sub(p);
+                    let j1 = h.min(p).max(j0);
+                    let mut c = strip(da, db2, k, j0, j1, k >= p && j0 + 12 <= j1, false);
+                    if h < p {
+                        core::ptr::copy_nonoverlapping(da.add(h), diag_ptr, 16);
+                        let dc = strip(diag_ptr, da.add(h), 0, 0, 16, false, true);
+                        for m in 0..8 {
+                            c[m] = vaddq_u64(c[m], dc[m]);
+                        }
+                    }
+                    carry = pack(&c, carry, t.add(out_at));
+                    out_at += 7;
+                    i += 1;
+                }
+                let ts = core::slice::from_raw_parts(t, total);
+                out.copy_from_slice(&ts[off + 1..off + 1 + w]);
+                ts[off + 1 + w]
+            }
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(crate) use neon28::{hi_neon_strips, mid_neon_strips, mul_neon_strips, sqr_neon_strips};
+    pub(crate) use neon28::{
+        hi_neon_strips, hi_sqr_neon_strips, mid_neon_strips, mul_neon_strips, sqr_neon_strips,
+    };
 
     // ─── x86-64 AVX2 28-bit Output Strips ───────────────────────────────────────
 
@@ -909,7 +1133,7 @@ pub(crate) mod strips {
 
         const PAD: usize = 24;
         const DIG: usize = STRIP28_MAX_S * 64 / 28 + 8;
-        const HI_DIG: usize = (STRIP28_MAX_S + 7) * 64 / 28 + 8;
+        const HI_DIG: usize = (STRIP28_MAX_S + 8) * 64 / 28 + 8;
         const MID_DIG: usize = (2 * STRIP28_MAX_S + 6) * 64 / 28 + 8;
 
         #[inline]
@@ -1072,8 +1296,8 @@ pub(crate) mod strips {
                 out.len() >= len,
                 "out is not large enough for multiplication"
             );
-            let mut da_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
-            let mut db2_buf = MaybeUninit::<[u32; DIG + 2 * PAD]>::uninit();
+            let mut da_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
+            let mut db2_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
             let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
             let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
             let p = unpack_padded(0, x, da);
@@ -1117,10 +1341,70 @@ pub(crate) mod strips {
             }
             absorb_top(out, len, top)
         }
+
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        pub(crate) unsafe fn hi_sqr_avx2_strips(x: &[u64], out: &mut [u64]) -> u64 {
+            let (n, w) = (x.len(), out.len());
+            let d = (2 * n - 1) - w;
+            debug_assert!(
+                d >= 1 && (1..=STRIP28_MAX_S).contains(&n) && (1..=STRIP28_MAX_S).contains(&w)
+            );
+            let i0 = (d - 1) / 7;
+            let at0 = 7 * i0;
+            let off = (d - 1) - at0;
+            let total = 2 * n - at0;
+            let mut t_buf = MaybeUninit::<[u64; STRIP28_MAX_S + 15]>::uninit();
+            let mut da_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
+            let mut db2_buf = MaybeUninit::<AlignedBuf<u32, { DIG + 2 * PAD }>>::uninit();
+            let t = t_buf.as_mut_ptr() as *mut u64;
+            let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
+            let db2 = (db2_buf.as_mut_ptr() as *mut u32).add(PAD);
+            let p = unpack_padded(0, x, da);
+            for i in (0..p).step_by(4) {
+                let v = _mm_loadu_si128(da.add(i) as *const __m128i);
+                _mm_storeu_si128(db2.add(i) as *mut __m128i, _mm_slli_epi32::<1>(v));
+            }
+            pad_zeros(db2, p);
+
+            let (mut ta, mut tb) = ([0u32; 48], [0u32; 18]);
+            let mut carry = 0u64;
+            let (mut out_at, mut i) = (0usize, i0);
+            while out_at < total {
+                let (k, h) = ((16 * i) as isize, 8 * i);
+                let j0 = (k + 1 - p as isize).max(-1);
+                let j1 = (h.min(p) as isize).max(j0);
+                let mut s = [_mm256_setzero_si256(); 4];
+                if j1 > j0 {
+                    let saved = *db2.add(h);
+                    *db2.add(h) = 0;
+                    strip_add(
+                        da.offset(k - j0),
+                        db2.offset(j0),
+                        (j1 - j0) as usize,
+                        &mut s,
+                    );
+                    *db2.add(h) = saved;
+                }
+                if h < p {
+                    core::ptr::copy_nonoverlapping(da.add(h), ta.as_mut_ptr().add(16), 16);
+                    core::ptr::copy_nonoverlapping(da.add(h), tb.as_mut_ptr().add(1), 16);
+                    strip_add(ta.as_ptr().add(17), tb.as_ptr(), 16, &mut s);
+                }
+                carry = pack!(s, carry, t.add(out_at));
+                out_at += 7;
+                i += 1;
+            }
+            let ts = core::slice::from_raw_parts(t, total);
+            out.copy_from_slice(&ts[off + 1..off + 1 + w]);
+            ts[off + 1 + w]
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) use avx2_28::{hi_avx2_strips, mid_avx2_strips, mul_avx2_strips, sqr_avx2_strips};
+    pub(crate) use avx2_28::{
+        hi_avx2_strips, hi_sqr_avx2_strips, mid_avx2_strips, mul_avx2_strips, sqr_avx2_strips,
+    };
 
     // ─── x86-64 AVX2 + FMA 48-bit 5-op Split Output Strips ──────────────────────
 
@@ -1131,7 +1415,7 @@ pub(crate) mod strips {
 
         const PAD: usize = 8;
         const DIG: usize = STRIP48_MAX_S * 4 / 3 + 8;
-        const HI_DIG: usize = (STRIP48_MAX_S + 6) * 4 / 3 + 8;
+        const HI_DIG: usize = (STRIP48_MAX_S + 7) * 4 / 3 + 8;
         const MID_DIG: usize = (2 * STRIP48_MAX_S + 6) * 4 / 3 + 8;
 
         const ONE: f64 = (1u64 << 52) as f64;
@@ -1179,12 +1463,14 @@ pub(crate) mod strips {
         }
 
         // 5-op FMA split accumulation; exact under all four IEEE 754 FP rounding modes.
+        // 2x unrolled over `b` with direct pointer increments to eliminate indexed broadcasts
+        // and amortize loop control.
         #[inline]
         #[target_feature(enable = "avx2,fma")]
         unsafe fn strip_acc(
             mut a: *const f64,
             mut b: *const f64,
-            steps: usize,
+            mut steps: usize,
             acc: &mut [__m256i; 4],
         ) {
             if steps == 0 {
@@ -1198,7 +1484,42 @@ pub(crate) mod strips {
             let mut h0 = _mm256_add_epi64(acc[2], dh);
             let mut h1 = _mm256_add_epi64(acc[3], dh);
             let (c, k) = (_mm256_set1_pd(C), _mm256_set1_pd(C + D));
-            for _ in 0..steps {
+            while steps >= 2 {
+                let x0 = _mm256_loadu_pd(a);
+                let y0 = _mm256_loadu_pd(a.add(4));
+                let d0 = _mm256_broadcast_sd(&*b);
+                let u0 = _mm256_fmadd_pd(x0, d0, c);
+                let v0 = _mm256_fmadd_pd(y0, d0, c);
+                let x1 = _mm256_loadu_pd(a.sub(1));
+                let y1 = _mm256_loadu_pd(a.add(3));
+                let d1 = _mm256_broadcast_sd(&*b.add(1));
+                h0 = _mm256_add_epi64(h0, _mm256_castpd_si256(u0));
+                h1 = _mm256_add_epi64(h1, _mm256_castpd_si256(v0));
+                l0 = _mm256_add_epi64(
+                    l0,
+                    _mm256_castpd_si256(_mm256_fmadd_pd(x0, d0, _mm256_sub_pd(k, u0))),
+                );
+                l1 = _mm256_add_epi64(
+                    l1,
+                    _mm256_castpd_si256(_mm256_fmadd_pd(y0, d0, _mm256_sub_pd(k, v0))),
+                );
+                let u1 = _mm256_fmadd_pd(x1, d1, c);
+                let v1 = _mm256_fmadd_pd(y1, d1, c);
+                h0 = _mm256_add_epi64(h0, _mm256_castpd_si256(u1));
+                h1 = _mm256_add_epi64(h1, _mm256_castpd_si256(v1));
+                l0 = _mm256_add_epi64(
+                    l0,
+                    _mm256_castpd_si256(_mm256_fmadd_pd(x1, d1, _mm256_sub_pd(k, u1))),
+                );
+                l1 = _mm256_add_epi64(
+                    l1,
+                    _mm256_castpd_si256(_mm256_fmadd_pd(y1, d1, _mm256_sub_pd(k, v1))),
+                );
+                a = a.sub(2);
+                b = b.add(2);
+                steps -= 2;
+            }
+            if steps != 0 {
                 let (x, y, d) = (
                     _mm256_loadu_pd(a),
                     _mm256_loadu_pd(a.add(4)),
@@ -1215,25 +1536,32 @@ pub(crate) mod strips {
                     l1,
                     _mm256_castpd_si256(_mm256_fmadd_pd(y, d, _mm256_sub_pd(k, v))),
                 );
-                a = a.sub(1);
-                b = b.add(1);
             }
             *acc = [l0, l1, h0, h1];
         }
 
+        // Shifts `h` by one lane in YMM (`[prev_h1[3], h0[0..3], h1[0..3]]`) and adds `l + h_shifted`
+        // before extracting to GPRs, halving cross-domain XMM->GPR Port-5 transfers from 16 to 8.
         #[inline]
         #[target_feature(enable = "avx2,fma")]
-        unsafe fn pack(acc: &[__m256i; 4], high_in: u64, carry_in: u64) -> ([u64; 6], u64, u64) {
-            let (mut l, mut h) = ([0u64; 8], [0u64; 8]);
-            _mm256_storeu_si256(l.as_mut_ptr() as *mut __m256i, acc[0]);
-            _mm256_storeu_si256(l.as_mut_ptr().add(4) as *mut __m256i, acc[1]);
-            _mm256_storeu_si256(h.as_mut_ptr() as *mut __m256i, acc[2]);
-            _mm256_storeu_si256(h.as_mut_ptr().add(4) as *mut __m256i, acc[3]);
-            let mut c = l;
-            c[0] = c[0].wrapping_add(high_in);
-            for i in 1..8 {
-                c[i] = c[i].wrapping_add(h[i - 1]);
-            }
+        unsafe fn pack(
+            acc: &[__m256i; 4],
+            prev_h1: __m256i,
+            carry_in: u64,
+        ) -> ([u64; 6], __m256i, u64) {
+            let hs0 =
+                _mm256_alignr_epi8::<8>(acc[2], _mm256_permute2x128_si256::<0x03>(acc[2], prev_h1));
+            let hs1 =
+                _mm256_alignr_epi8::<8>(acc[3], _mm256_permute2x128_si256::<0x21>(acc[2], acc[3]));
+            let mut c = [0u64; 8];
+            _mm256_storeu_si256(
+                c.as_mut_ptr() as *mut __m256i,
+                _mm256_add_epi64(acc[0], hs0),
+            );
+            _mm256_storeu_si256(
+                c.as_mut_ptr().add(4) as *mut __m256i,
+                _mm256_add_epi64(acc[1], hs1),
+            );
             let x = [
                 c[0] + carry_in,
                 c[2] << 32,
@@ -1254,7 +1582,7 @@ pub(crate) mod strips {
             for i in 0..6 {
                 f = _addcarry_u64(f, x[i], y[i], &mut r[i]);
             }
-            (r, h[7], (c[7] >> 48) + f as u64)
+            (r, acc[3], (c[7] >> 48) + f as u64)
         }
 
         #[inline]
@@ -1268,8 +1596,9 @@ pub(crate) mod strips {
             out: &mut [u64],
         ) -> u64 {
             let p = unpack_padded(0, a, da);
-            let (len, mut carry, mut high, mut top) = (n - 1, Q, 0u64, 0u64);
+            let (len, mut carry, mut top) = (n - 1, Q, 0u64);
             let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            let mut prev_h1 = zero;
             for (i, at) in (0..n).step_by(6).enumerate() {
                 let k = 8 * i;
                 let j0 = (k + 1).saturating_sub(p);
@@ -1281,10 +1610,10 @@ pub(crate) mod strips {
                     j1 - j0,
                     &mut acc,
                 );
-                let (r, nh, nc) = pack(&acc, high, carry);
-                (high, carry) = (nh, nc);
+                let (r, nh, nc) = pack(&acc, prev_h1, carry);
+                (prev_h1, carry) = (nh, nc);
                 if at + 6 <= len {
-                    out[at..at + 6].copy_from_slice(&r);
+                    (out.as_mut_ptr().add(at) as *mut [u64; 6]).write(r);
                 } else {
                     store_tail(out, at, len, &r, &mut top);
                 }
@@ -1303,8 +1632,9 @@ pub(crate) mod strips {
             limbs: usize,
             t: *mut u64,
         ) {
-            let (mut carry, mut high) = (Q, 0u64);
+            let mut carry = Q;
             let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            let mut prev_h1 = zero;
             for at in (0..limbs).step_by(6) {
                 let j0 = (k + 1).saturating_sub(p);
                 let j1 = (k + 8).min(q).max(j0);
@@ -1315,8 +1645,8 @@ pub(crate) mod strips {
                     j1 - j0,
                     &mut acc,
                 );
-                let (r, nh, nc) = pack(&acc, high, carry);
-                (high, carry) = (nh, nc);
+                let (r, nh, nc) = pack(&acc, prev_h1, carry);
+                (prev_h1, carry) = (nh, nc);
                 (t.add(at) as *mut [u64; 6]).write(r);
                 k += 8;
             }
@@ -1350,8 +1680,8 @@ pub(crate) mod strips {
                 out.len() >= len,
                 "out is not large enough for multiplication"
             );
-            let mut da_buf = MaybeUninit::<[f64; DIG + 2 * PAD]>::uninit();
-            let mut db2_buf = MaybeUninit::<[f64; DIG + 2 * PAD]>::uninit();
+            let mut da_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
+            let mut db2_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
             let da = (da_buf.as_mut_ptr() as *mut f64).add(PAD);
             let db2 = (db2_buf.as_mut_ptr() as *mut f64).add(PAD);
             let p = unpack_padded(0, x, da);
@@ -1361,9 +1691,10 @@ pub(crate) mod strips {
             }
             pad_zeros(db2, p);
 
-            let mut ta = [0.0f64; 24];
-            let (mut carry, mut high, mut top) = (Q, 0u64, 0u64);
+            let mut ta = AlignedBuf([0.0f64; 24]);
+            let (mut carry, mut top) = (Q, 0u64);
             let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            let mut prev_h1 = zero;
             for (i, at) in (0..2 * n).step_by(6).enumerate() {
                 let (k, h) = (8 * i, 4 * i);
                 let j0 = (k + 1).saturating_sub(p);
@@ -1376,23 +1707,81 @@ pub(crate) mod strips {
                     &mut acc,
                 );
                 if h < p {
-                    core::ptr::copy_nonoverlapping(da.add(h), ta.as_mut_ptr().add(8), 8);
-                    strip_acc(ta.as_ptr().add(8), da.add(h), 8, &mut acc);
+                    core::ptr::copy_nonoverlapping(da.add(h), ta.0.as_mut_ptr().add(8), 8);
+                    strip_acc(ta.0.as_ptr().add(8), da.add(h), 8, &mut acc);
                 }
-                let (r, nh, nc) = pack(&acc, high, carry);
-                (high, carry) = (nh, nc);
+                let (r, nh, nc) = pack(&acc, prev_h1, carry);
+                (prev_h1, carry) = (nh, nc);
                 if at + 6 <= len {
-                    out[at..at + 6].copy_from_slice(&r);
+                    (out.as_mut_ptr().add(at) as *mut [u64; 6]).write(r);
                 } else {
                     store_tail(out, at, len, &r, &mut top);
                 }
             }
             absorb_top(out, len, top)
         }
+
+        #[inline(never)]
+        #[target_feature(enable = "avx2,fma")]
+        pub(crate) unsafe fn hi_sqr_fma48_strips(x: &[u64], out: &mut [u64]) -> u64 {
+            let (n, w) = (x.len(), out.len());
+            let d = (2 * n - 1) - w;
+            debug_assert!(
+                d >= 1 && (1..=STRIP48_MAX_S).contains(&n) && (1..=STRIP48_MAX_S).contains(&w)
+            );
+            let i0 = (d - 1) / 6;
+            let at0 = 6 * i0;
+            let off = (d - 1) - at0;
+            let total = 2 * n - at0;
+            let mut t_buf = MaybeUninit::<[u64; STRIP48_MAX_S + 13]>::uninit();
+            let mut da_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
+            let mut db2_buf = MaybeUninit::<AlignedBuf<f64, { DIG + 2 * PAD }>>::uninit();
+            let t = t_buf.as_mut_ptr() as *mut u64;
+            let da = (da_buf.as_mut_ptr() as *mut f64).add(PAD);
+            let db2 = (db2_buf.as_mut_ptr() as *mut f64).add(PAD);
+            let p = unpack_padded(0, x, da);
+            let two = _mm256_set1_pd(2.0);
+            for i in (0..p).step_by(4) {
+                _mm256_storeu_pd(db2.add(i), _mm256_mul_pd(_mm256_loadu_pd(da.add(i)), two));
+            }
+            pad_zeros(db2, p);
+
+            let mut ta = AlignedBuf([0.0f64; 24]);
+            let mut carry = Q;
+            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            let mut prev_h1 = zero;
+            let (mut out_at, mut i) = (0usize, i0);
+            while out_at < total {
+                let (k, h) = (8 * i, 4 * i);
+                let j0 = (k + 1).saturating_sub(p);
+                let j1 = h.min(p).max(j0);
+                let mut acc = [init_l, init_l, zero, zero];
+                strip_acc(
+                    da.offset(k as isize - j0 as isize),
+                    db2.add(j0),
+                    j1 - j0,
+                    &mut acc,
+                );
+                if h < p {
+                    core::ptr::copy_nonoverlapping(da.add(h), ta.0.as_mut_ptr().add(8), 8);
+                    strip_acc(ta.0.as_ptr().add(8), da.add(h), 8, &mut acc);
+                }
+                let (r, nh, nc) = pack(&acc, prev_h1, carry);
+                (prev_h1, carry) = (nh, nc);
+                (t.add(out_at) as *mut [u64; 6]).write(r);
+                out_at += 6;
+                i += 1;
+            }
+            let ts = core::slice::from_raw_parts(t, total);
+            out.copy_from_slice(&ts[off + 1..off + 1 + w]);
+            ts[off + 1 + w]
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub(crate) use fma48::{hi_fma48_strips, mid_fma48_strips, mul_fma48_strips, sqr_fma48_strips};
+    pub(crate) use fma48::{
+        hi_fma48_strips, hi_sqr_fma48_strips, mid_fma48_strips, mul_fma48_strips, sqr_fma48_strips,
+    };
 }
 
 // Harmonic-mean gate `2*a*b/(a+b) >= min` in u128 so arbitrary knob values never overflow.
@@ -1412,10 +1801,11 @@ macro_rules! try_simd_strip {
             }
             #[cfg(target_arch = "x86_64")]
             {
-                if k::base::x86_fma_strips() && $fits(strips::STRIP48_MAX_S) && avx2_fma_available() {
-                    return unsafe { strips::$fma($($arg),+) };
-                }
-                if $fits(strips::STRIP28_MAX_S) && avx2_available() {
+                if k::base::x86_fma_strips() && avx2_fma_available() {
+                    if $fits(strips::STRIP48_MAX_S) {
+                        return unsafe { strips::$fma($($arg),+) };
+                    }
+                } else if $fits(strips::STRIP28_MAX_S) && avx2_available() {
                     return unsafe { strips::$avx2($($arg),+) };
                 }
             }
@@ -1435,18 +1825,26 @@ pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         "out is not large enough for multiplication"
     );
     if al == bl && al <= 4 {
-        let top = match al {
+        return match al {
             1 => {
                 let t = a[0] as u128 * b[0] as u128;
                 out[0] = t as u64;
-                (t >> 64) as u64
+                absorb_top(out, 1, (t >> 64) as u64)
             }
-            2 => mul_fixed_eq::<2>(a, b, out),
-            3 => mul_fixed_eq::<3>(a, b, out),
-            4 => mul_fixed_eq::<4>(a, b, out),
+            2 => {
+                let top = mul_fixed_eq::<2>(a, b, out);
+                absorb_top(out, 3, top)
+            }
+            3 => mul_fixed_3_buf(a, b, out),
+            4 => mul_fixed_4_buf(a, b, out),
             _ => unreachable!(),
         };
-        return absorb_top(out, len, top);
+    }
+    if bl == 1 {
+        return mul_set1_buf(a, b[0], out);
+    }
+    if bl == 2 {
+        return mul_set2_buf(a, b[0], b[1], out);
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     try_simd_strip!(
@@ -1457,34 +1855,32 @@ pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         mul_avx2_strips,
         (a, b, out)
     );
-    mul_buf_scalar(a, b, out)
+    if bl >= 4 && al <= k::base::four_row_max() {
+        return mul_buf_four(a, b, out);
+    }
+    mul_buf_single(a, b, out)
 }
 
 #[cfg(test)]
-rows_dispatch!(
-    pub(crate) fn mul_buf_by_four_rows(a: &[u64], b: &[u64], out: &mut [u64]) -> u64
-    = mul_buf_four_rows_entry
-);
-
-#[cfg(test)]
-#[inline(always)]
-fn mul_buf_four_rows_entry<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+pub(crate) fn mul_buf_by_four_rows(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let len = a.len() + b.len() - 1;
     assert!(out.len() >= len && b.len() >= 4);
-    let top = mul_buf_four_rows::<K>(a, b, out);
-    absorb_top(out, len, top)
+    mul_buf_four(a, b, out)
 }
 
 // Copy-free thin products (s = 1, 2): write out[..l + s - 1] directly from `long` and return the
-// top limb without copying `long` into `out` first.
+// top limb (or absorb it into `out[l + s - 1]` if `out` is wider) without copying `long` into
+// `out` first.
 #[inline(always)]
 fn mul_set1_rows<K: Rows>(long: &[u64], s0: u64, out: &mut [u64]) -> u64 {
-    if s0 == 0 {
+    let top = if s0 == 0 {
         out[..long.len()].fill(0);
-        return 0;
-    }
-    unsafe { K::set(s0, long, out) }
+        0
+    } else {
+        unsafe { K::set(s0, long, out) }
+    };
+    absorb_top(out, long.len(), top)
 }
 
 rows_dispatch!(
@@ -1495,18 +1891,20 @@ rows_dispatch!(
 #[inline(always)]
 fn mul_set2_rows<K: Rows>(long: &[u64], p0: u64, p1: u64, out: &mut [u64]) -> u64 {
     let l = long.len();
-    if p1 == 0 {
+    let top = if p1 == 0 {
         out[l] = if p0 == 0 {
             out[..l].fill(0);
             0
         } else {
             unsafe { K::set(p0, long, out) }
         };
-        return 0;
-    }
-    let top = unsafe { K::set2(p0, p1, long, out) };
-    out[l] = top as u64;
-    (top >> 64) as u64
+        0
+    } else {
+        let top = unsafe { K::set2(p0, p1, long, out) };
+        out[l] = top as u64;
+        (top >> 64) as u64
+    };
+    absorb_top(out, l + 1, top)
 }
 
 rows_dispatch!(
@@ -1675,13 +2073,11 @@ pub fn school_at(kara: &crate::tuning::table::Table2, l: usize, s: usize) -> boo
 fn karatsuba_mul(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
     let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let (l, s) = (long.len(), short.len());
-    if s == 1 || s == 2 {
-        let top = if s == 1 {
-            mul_set1_buf(long, short[0], out)
-        } else {
-            mul_set2_buf(long, short[0], short[1], out)
-        };
-        return absorb_top(out, l + s - 1, top);
+    if s == 1 {
+        return mul_set1_buf(long, short[0], out);
+    }
+    if s == 2 {
+        return mul_set2_buf(long, short[0], short[1], out);
     }
     if is_school(l, s) {
         return mul_buf(long, short, out);
@@ -3578,14 +3974,21 @@ fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
     }
 }
 
-fn sqr_elem(buf: &[u64], n: usize, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) -> u64 {
+#[inline(always)]
+fn sqr_elem_with<const ADX: bool>(
+    buf: &[u64],
+    n: usize,
+    acc0: &mut u64,
+    acc1: &mut u64,
+    acc2: &mut u64,
+) -> u64 {
     let mi = n.saturating_sub(buf.len() - 1);
     let mf = ((n + 1) / 2).min(buf.len());
     if mi < mf {
         let (mut s0, mut s1, mut s2) = (0, 0, 0);
         unsafe {
             let p = buf.as_ptr();
-            mul_col(p.add(mi), p.add(n - mi), mf - mi, &mut s0, &mut s1, &mut s2);
+            mul_col::<ADX>(p.add(mi), p.add(n - mi), mf - mi, &mut s0, &mut s1, &mut s2);
         }
         add_twice([s0, s1, s2], acc0, acc1, acc2);
     }
@@ -3598,6 +4001,11 @@ fn sqr_elem(buf: &[u64], n: usize, acc0: &mut u64, acc1: &mut u64, acc2: &mut u6
     let out = *acc0;
     (*acc0, *acc1, *acc2) = (*acc1, *acc2, 0);
     out
+}
+
+#[inline(always)]
+fn sqr_elem(buf: &[u64], n: usize, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) -> u64 {
+    sqr_elem_with::<true>(buf, n, acc0, acc1, acc2)
 }
 
 // 4x4 corner of a doubled-multiplier square: 8 limbs of x^2 + below_bit * x + o, where
@@ -3628,7 +4036,7 @@ fn sqr_corner(x: [u64; 4], v: [u64; 4], below_bit: u64, o: [u64; 4]) -> [u64; 8]
 fn sqr_doubled_rows<K: Rows>(x: &[u64], out: &mut [u64]) -> u64 {
     let n = x.len();
     debug_assert!(n >= 1 && out.len() >= 2 * n - 1);
-    let tail4 = n.min(16) & !3;
+    let tail4 = n.min(k::base::four_row_max().max(16)) & !3;
     let split = n - tail4;
     let mut below = 0u64;
 
@@ -3670,16 +4078,17 @@ fn sqr_doubled_rows<K: Rows>(x: &[u64], out: &mut [u64]) -> u64 {
             out[2 * i + 4..2 * i + 7].copy_from_slice(&r[4..7]);
             return r[7];
         }
-        if i == 0 {
-            out[4..n].fill(0);
-        }
-        let w = unsafe {
-            K::add4(
-                &x[i + 4..],
-                v4,
-                &mut out[2 * i + 4..n + i],
-                [r[4], r[5], r[6], r[7]],
-            )
+        let w = if i == 0 {
+            unsafe { K::set4(&x[4..], v4, &mut out[4..n], [r[4], r[5], r[6], r[7]]) }
+        } else {
+            unsafe {
+                K::add4(
+                    &x[i + 4..],
+                    v4,
+                    &mut out[2 * i + 4..n + i],
+                    [r[4], r[5], r[6], r[7]],
+                )
+            }
         };
         out[n + i..n + i + 4].copy_from_slice(&w);
         below = x4[3] >> 63;
@@ -3689,23 +4098,27 @@ fn sqr_doubled_rows<K: Rows>(x: &[u64], out: &mut [u64]) -> u64 {
 }
 
 #[inline(always)]
-fn sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
-    let n = buf.len();
-    let len = 2 * n - 1;
-    let top = if n <= k::base::sqr_doubled_max() {
-        sqr_doubled_rows::<K>(buf, &mut out[..len])
-    } else {
-        out[0] = 0;
-        out[n] = unsafe { K::set(buf[0], &buf[1..], &mut out[1..]) };
-        for i in 1..n - 1 {
-            out[n + i] = unsafe { K::add(buf[i], &buf[i + 1..], &mut out[2 * i + 1..]) };
-        }
-        unsafe { K::diag(buf, &mut out[..len], 0) }
-    };
+fn sqr_buf_doubled_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
+    let len = 2 * buf.len() - 1;
+    let top = sqr_doubled_rows::<K>(buf, &mut out[..len]);
     absorb_top(out, len, top)
 }
 
-rows_dispatch!(fn sqr_buf_scalar(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_rows);
+#[inline(always)]
+fn sqr_buf_diag_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
+    let n = buf.len();
+    let len = 2 * n - 1;
+    out[0] = 0;
+    out[n] = unsafe { K::set(buf[0], &buf[1..], &mut out[1..]) };
+    for i in 1..n - 1 {
+        out[n + i] = unsafe { K::add(buf[i], &buf[i + 1..], &mut out[2 * i + 1..]) };
+    }
+    let top = unsafe { K::diag(buf, &mut out[..len], 0) };
+    absorb_top(out, len, top)
+}
+
+rows_dispatch!(fn sqr_buf_doubled_scalar(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_doubled_rows);
+rows_dispatch!(fn sqr_buf_diag_scalar(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_diag_rows);
 
 #[inline(always)]
 fn sqr_fixed_2(x: &[u64], out: &mut [u64]) -> u64 {
@@ -3784,24 +4197,20 @@ pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
         sqr_avx2_strips,
         (buf, out)
     );
-    sqr_buf_scalar(buf, out)
+    if n <= k::base::sqr_doubled_max() {
+        return sqr_buf_doubled_scalar(buf, out);
+    }
+    sqr_buf_diag_scalar(buf, out)
 }
 
 #[cfg(test)]
-rows_dispatch!(
-    pub(crate) fn sqr_buf_doubled(buf: &[u64], out: &mut [u64]) -> u64 = sqr_buf_doubled_entry
-);
-
-#[cfg(test)]
-#[inline(always)]
-fn sqr_buf_doubled_entry<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
+pub(crate) fn sqr_buf_doubled(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
     let len = 2 * buf.len() - 1;
     assert!(out.len() >= len);
-    let top = sqr_doubled_rows::<K>(buf, out);
-    absorb_top(out, len, top)
+    sqr_buf_doubled_scalar(buf, out)
 }
 
 //KARATSUBA SQUARE
@@ -4732,7 +5141,7 @@ fn hi_mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     }
     let d = (a.len() + b.len() - 1).saturating_sub(out.len());
     if d == 0 {
-        return mul_buf_rows::<K>(a, b, out);
+        return mul_buf(a, b, out);
     }
     let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
 
@@ -4758,8 +5167,8 @@ fn hi_mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     add_guard_carry(out, top, acc0, acc1)
 }
 
-// The window by columns: the two guard columns, then one column per limb.
-pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+#[inline(always)]
+fn hi_mul_buf_cols_inner<const ADX: bool>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if a.is_empty() || b.is_empty() {
         return 0;
     }
@@ -4769,13 +5178,27 @@ pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     }
     let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
     if d >= 2 {
-        mul_elem(a, b, d - 2, &mut acc0, &mut acc1, &mut acc2);
+        mul_elem_with::<ADX>(a, b, d - 2, &mut acc0, &mut acc1, &mut acc2);
     }
-    mul_elem(a, b, d - 1, &mut acc0, &mut acc1, &mut acc2);
+    mul_elem_with::<ADX>(a, b, d - 1, &mut acc0, &mut acc1, &mut acc2);
     for (n, o) in (d..).zip(out.iter_mut()) {
-        *o = mul_elem(a, b, n, &mut acc0, &mut acc1, &mut acc2);
+        *o = mul_elem_with::<ADX>(a, b, n, &mut acc0, &mut acc1, &mut acc2);
     }
     acc0
+}
+
+#[cold]
+#[inline(never)]
+fn hi_mul_buf_cols_long(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    hi_mul_buf_cols_inner::<true>(a, b, out)
+}
+
+// The window by columns: the two guard columns, then one column per limb.
+pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    if out.len() >= 22 {
+        return hi_mul_buf_cols_long(a, b, out);
+    }
+    hi_mul_buf_cols_inner::<false>(a, b, out)
 }
 
 pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -4790,8 +5213,8 @@ pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     {
         let (min, w) = (k::base::simd_hi_min(), out.len());
         if min < BASE_NEVER && w >= min.max(4) {
-            let a_eff = &a[a.len().saturating_sub(w + 1)..];
-            let b_eff = &b[b.len().saturating_sub(w + 1)..];
+            let a_eff = &a[a.len().saturating_sub(w + HI_MUL_GUARD_LIMBS)..];
+            let b_eff = &b[b.len().saturating_sub(w + HI_MUL_GUARD_LIMBS)..];
             let (long, short) = if a_eff.len() >= b_eff.len() {
                 (a_eff, b_eff)
             } else {
@@ -4973,7 +5396,7 @@ fn hi_sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
     let n = buf.len();
     let d = (2 * n - 1).saturating_sub(out.len());
     if d == 0 {
-        return sqr_buf_rows::<K>(buf, out);
+        return sqr_buf(buf, out);
     }
 
     // The two columns below the window give the carry into it.
@@ -5014,7 +5437,8 @@ fn hi_sqr_buf_rows<K: Rows>(buf: &[u64], out: &mut [u64]) -> u64 {
 }
 
 // The window by columns: the two guard columns, then one column per limb.
-pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 {
+#[inline(always)]
+fn hi_sqr_buf_cols_inner<const ADX: bool>(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
@@ -5024,16 +5448,51 @@ pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 {
     }
     let (mut acc0, mut acc1, mut acc2) = (0, 0, 0);
     if d >= 2 {
-        sqr_elem(buf, d - 2, &mut acc0, &mut acc1, &mut acc2);
+        sqr_elem_with::<ADX>(buf, d - 2, &mut acc0, &mut acc1, &mut acc2);
     }
-    sqr_elem(buf, d - 1, &mut acc0, &mut acc1, &mut acc2);
+    sqr_elem_with::<ADX>(buf, d - 1, &mut acc0, &mut acc1, &mut acc2);
     for (n, o) in (d..).zip(out.iter_mut()) {
-        *o = sqr_elem(buf, n, &mut acc0, &mut acc1, &mut acc2);
+        *o = sqr_elem_with::<ADX>(buf, n, &mut acc0, &mut acc1, &mut acc2);
     }
     acc0
 }
 
+#[cold]
+#[inline(never)]
+fn hi_sqr_buf_cols_long(buf: &[u64], out: &mut [u64]) -> u64 {
+    hi_sqr_buf_cols_inner::<true>(buf, out)
+}
+
+pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 {
+    if out.len() >= 44 {
+        return hi_sqr_buf_cols_long(buf, out);
+    }
+    hi_sqr_buf_cols_inner::<false>(buf, out)
+}
+
 pub fn hi_sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let (min, w) = (k::base::simd_hi_min(), out.len());
+        if min < BASE_NEVER && !buf.is_empty() {
+            let sqr_min = (min + ((min as u64 * 7) / 8) as usize).max(4);
+            if w >= sqr_min {
+                let d = (2 * buf.len() - 1).saturating_sub(w);
+                if d > 0 {
+                    let x_eff = &buf[buf.len().saturating_sub(w + HI_MUL_GUARD_LIMBS)..];
+                    let n = x_eff.len();
+                    try_simd_strip!(
+                        harmonic_gate(w, n, sqr_min),
+                        |cap| n <= cap && w <= cap,
+                        hi_sqr_neon_strips,
+                        hi_sqr_fma48_strips,
+                        hi_sqr_avx2_strips,
+                        (x_eff, out)
+                    );
+                }
+            }
+        }
+    }
     // Narrow windows give short rows, whose per-row cost loses to columns.
     if out.len() <= k::mul::hi_sqr_row() {
         return hi_sqr_buf_cols(buf, out);
@@ -5218,15 +5677,33 @@ rows_dispatch!(
     = mid_mul_buf_rows
 );
 
-pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
-    debug_assert_mid_mul_shape(long, short, out);
+#[inline(always)]
+fn mid_mul_buf_cols_inner<const ADX: bool>(
+    long: &[u64],
+    short: &[u64],
+    out: &mut [u64],
+) -> (u64, u64) {
     let (mut acc0, mut acc1) = middle_correction(long, short);
     let mut acc2: u64 = 0;
     let n = short.len();
     for (i, elem) in ((n - 1)..=(2 * n - 2)).zip(out) {
-        *elem = mul_elem(long, short, i, &mut acc0, &mut acc1, &mut acc2);
+        *elem = mul_elem_with::<ADX>(long, short, i, &mut acc0, &mut acc1, &mut acc2);
     }
     (acc0, acc1)
+}
+
+#[cold]
+#[inline(never)]
+fn mid_mul_buf_cols_long(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    mid_mul_buf_cols_inner::<true>(long, short, out)
+}
+
+pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    debug_assert_mid_mul_shape(long, short, out);
+    if short.len() >= 24 {
+        return mid_mul_buf_cols_long(long, short, out);
+    }
+    mid_mul_buf_cols_inner::<false>(long, short, out)
 }
 
 pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
