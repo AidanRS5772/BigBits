@@ -2575,9 +2575,11 @@ mod sound_scratch_and_net {
     #[test]
     fn test_ntt_and_fft_fast_paths_match_full_knobs() {
         use crate::utils::{
-            fft_calm_points, fft_tuning, ntt_calm, ntt_off_pool, ntt_spec_uses_gpu, ntt_tuning,
-            ntt_tuning_static, FftKnobs, NttKnobs, FFT_ONE, NTT_NEVER, NTT_ONE,
+            fft_calm_points, fft_tuning, ntt_calm, ntt_off_pool, ntt_tuning, ntt_tuning_static,
+            FftKnobs, NttKnobs, FFT_ONE, NTT_NEVER, NTT_ONE,
         };
+        #[cfg(not(miri))]
+        use crate::utils::ntt_spec_uses_gpu;
 
         let ntt = NttKnobs::read();
         let n_calm = ntt.calm();
