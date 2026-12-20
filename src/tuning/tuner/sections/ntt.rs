@@ -21,9 +21,11 @@ use crate::tuning::tuner::sweep::roof_sweep_whole;
 use crate::tuning::tuner::sweep::{
     cutoff_sweep_whole, geo_to, ints, keep, map_roof_never, param_sweep, with_knob,
 };
+#[cfg(feature = "gpu")]
+use crate::utils::mul::ntt_sqr_mod_bnm1_dyn;
 use crate::utils::mul::{
     ntt_batch_mul_dyn, ntt_batch_mul_static, ntt_entry_dyn, ntt_entry_static, ntt_mid_mul_dyn,
-    ntt_mid_mul_static, ntt_sqr_entry_dyn, ntt_sqr_entry_static, ntt_sqr_mod_bnm1_dyn, Coef, Form,
+    ntt_mid_mul_static, ntt_sqr_entry_dyn, ntt_sqr_entry_static, Coef, Form,
 };
 use crate::utils::{NTT_NEVER, NTT_ONE};
 

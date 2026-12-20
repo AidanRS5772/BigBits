@@ -116,6 +116,7 @@ pub(crate) trait Rows {
 pub(crate) struct Base;
 
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(miri, allow(dead_code))]
 pub(crate) struct Adx;
 
 // Two x86-64 kernels park values in xmm registers (mul_prim2_adx, div_prim2_asm), static code's
@@ -287,6 +288,7 @@ pub(crate) fn cpu_features() -> u32 {
 #[cfg(target_arch = "x86_64")]
 macro_rules! x86_has {
     ($name:ident, $cfg:meta, $mask:expr) => {
+        #[cfg_attr(miri, allow(dead_code))]
         #[inline(always)]
         pub(crate) fn $name() -> bool {
             #[cfg(miri)]
@@ -569,11 +571,13 @@ const fn opt_ntt(v: u64) -> Option<usize> {
 #[doc(hidden)]
 pub const NTT_ONE: bigbits_ntt::Tuning = bigbits_ntt::Tuning::preset(1);
 
+#[cfg(feature = "std")]
 const NTT_POOL_LEAST: usize = match bigbits_ntt::Tuning::min_preset_pool_from() {
     Some(v) => v,
     None => usize::MAX,
 };
 
+#[cfg(feature = "std")]
 const NTT_POOL_LEAST64: usize = match bigbits_ntt::Tuning::min_preset_pool_from64() {
     Some(v) => v,
     None => usize::MAX,
@@ -656,6 +660,7 @@ impl NttKnobs {
 
     /// Max coefficients an NTT call can take without reaching any pool floor (30-bit `27/8 * points < from`,
     /// and 60-bit `3/2 * points < from64` once `wide` enables the 60-bit tier).
+    #[cfg(feature = "std")]
     pub fn calm(&self) -> usize {
         let tuned = if self.threads > 1 {
             opt_ntt(self.pool_from as u64).unwrap_or(usize::MAX)
@@ -718,6 +723,7 @@ impl NttKnobs {
     }
 }
 
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn ntt_calm() -> usize {
     NttKnobs::read().calm()
@@ -771,6 +777,7 @@ pub const FFT_NEVER: usize = 1 << 31;
 #[doc(hidden)]
 pub const FFT_ONE: bigbits_fft::Tuning = bigbits_fft::Tuning::preset(1);
 
+#[cfg(feature = "std")]
 #[inline(always)]
 const fn opt_fft(v: usize) -> Option<usize> {
     if v > (1 << 30) {
@@ -780,6 +787,7 @@ const fn opt_fft(v: usize) -> Option<usize> {
     }
 }
 
+#[cfg(feature = "std")]
 const fn min_opts(opts: [Option<usize>; 4]) -> usize {
     let (mut best, mut i) = (usize::MAX, 0);
     while i < 4 {
@@ -793,6 +801,7 @@ const fn min_opts(opts: [Option<usize>; 4]) -> usize {
     best
 }
 
+#[cfg(feature = "std")]
 const FFT_PRESET_POOL_LEAST: usize = {
     let p = bigbits_fft::Tuning::preset(2);
     min_opts([
@@ -807,6 +816,7 @@ const FFT_PRESET_POOL_LEAST: usize = {
 };
 
 /// Section `fft` knobs, read once per call.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FftKnobs {
@@ -818,6 +828,7 @@ pub struct FftKnobs {
     pub par_linear_from: usize,
 }
 
+#[cfg(feature = "std")]
 impl FftKnobs {
     pub fn read() -> Self {
         use crate::tuning::k::fft;
@@ -832,7 +843,6 @@ impl FftKnobs {
     }
 
     /// `bigbits_fft::Tuning` for `width` threads (`width <= 1` always returns `FFT_ONE`).
-    #[cfg(feature = "std")]
     pub fn at(&self, width: usize) -> bigbits_fft::Tuning {
         if width <= 1 {
             return FFT_ONE;
@@ -863,6 +873,7 @@ impl FftKnobs {
     }
 }
 
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn fft_calm_points() -> usize {
     FftKnobs::read().calm_points()
@@ -954,7 +965,7 @@ fn reserve_empty(buf: &mut Vec<MaybeUninit<u64>>, n: usize) {
     }
 }
 
-// Thread-local pooled scratch vectors (`buf[..buf.len()]` always initialized; cleared and returned on drop).
+// Thread-local pooled scratch vectors (len == 0; storage handed out via spare capacity and returned on drop).
 #[cfg(feature = "std")]
 pub struct DynScratch {
     buf: Vec<MaybeUninit<u64>>,
@@ -1051,58 +1062,6 @@ impl DynScratch {
             .map(|size| split_uninit_off(&mut rest, size))
             .collect()
     }
-
-    // Transitional Wave 1B compatibility wrappers (removed in Wave 1C once callers migrate to `*_uninit`).
-    // Preserves previously written limbs in `buf[..buf.len()]` while held (required by `sqrt::DynWrap`
-    // until Wave 1B migrates it) and zero-initializes any newly extended tail.
-    pub fn get(&mut self, n: usize) -> &mut [u64] {
-        let old_len = self.buf.len();
-        if self.buf.capacity() < n {
-            if old_len == 0 {
-                let _ = SCRATCH_POOL.try_with(|cell| {
-                    // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
-                    let pool = unsafe { &mut *cell.get() };
-                    if let Some(idx) = best_fit_index(pool, n) {
-                        if self.buf.capacity() > 0 {
-                            core::mem::swap(&mut self.buf, &mut pool[idx]);
-                        } else {
-                            self.buf = pool.swap_remove(idx);
-                        }
-                    }
-                });
-            }
-            if self.buf.capacity() < n {
-                if old_len == 0 {
-                    reserve_empty(&mut self.buf, n);
-                } else {
-                    self.buf.reserve(n - old_len);
-                }
-            }
-        }
-        if old_len < n {
-            let grow = n - old_len;
-            let tail = &mut self.buf.spare_capacity_mut()[..grow];
-            // SAFETY: zero bytes are valid `u64`s, `tail` covers `old_len..n` within capacity,
-            // and `self.buf[..old_len]` was already initialized by our invariant.
-            unsafe {
-                core::ptr::write_bytes(tail.as_mut_ptr(), 0, grow);
-                self.buf.set_len(n);
-            }
-        }
-        // SAFETY: `self.buf[..self.buf.len()]` is initialized and `n <= self.buf.len()`.
-        unsafe { assume_init_mut(&mut self.buf[..n]) }
-    }
-
-    pub fn get_splits<const N: usize>(&mut self, sizes: [usize; N]) -> [&mut [u64]; N] {
-        let mut rest = self.get(total(sizes.iter().copied()));
-        sizes.map(|size| split_off(&mut rest, size))
-    }
-
-    // get_splits for a count known only at run time.
-    pub fn get_split_vec(&mut self, sizes: impl Iterator<Item = usize> + Clone) -> Vec<&mut [u64]> {
-        let mut rest = self.get(total(sizes.clone()));
-        sizes.map(|size| split_off(&mut rest, size)).collect()
-    }
 }
 
 /// Zero-initializes `buf` and returns it as `&mut [u64]`.
@@ -1185,14 +1144,6 @@ fn total(mut sizes: impl Iterator<Item = usize>) -> usize {
     sizes
         .try_fold(0usize, |sum, size| sum.checked_add(size))
         .expect("scratch split size overflow")
-}
-
-// The next `size` limbs of `rest`, which keeps what follows them.
-#[inline(always)]
-fn split_off<'a>(rest: &mut &'a mut [u64], size: usize) -> &'a mut [u64] {
-    let (s, r) = core::mem::take(rest).split_at_mut(size);
-    *rest = r;
-    s
 }
 
 #[cfg(feature = "std")]
@@ -1280,34 +1231,6 @@ impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScrat
     #[inline(always)]
     pub fn rows_uninit(&mut self) -> [&mut [MaybeUninit<u64>]; K] {
         self.get_splits_uninit([N; K])
-    }
-
-    /// First `n` limbs with unspecified contents; caller must write before reading.
-    #[inline(always)]
-    pub unsafe fn get(&mut self, n: usize) -> &mut [u64] {
-        let uninit = self.get_uninit(n);
-        #[cfg(debug_assertions)]
-        {
-            // SAFETY: `get_uninit` initialized every element with poison under `debug_assertions`.
-            unsafe { assume_init_mut(uninit) }
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            init_zero(uninit)
-        }
-    }
-
-    /// Consecutive uninitialized slices of the requested sizes.
-    #[inline(always)]
-    pub unsafe fn get_splits<const M: usize>(&mut self, sizes: [usize; M]) -> [&mut [u64]; M] {
-        let mut rest = unsafe { self.get(total(sizes.iter().copied())) };
-        sizes.map(|size| split_off(&mut rest, size))
-    }
-
-    /// `K` uninitialized buffers of `N` limbs each.
-    #[inline(always)]
-    pub unsafe fn rows(&mut self) -> [&mut [u64]; K] {
-        unsafe { self.get_splits([N; K]) }
     }
 }
 

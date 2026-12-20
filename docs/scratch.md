@@ -5,11 +5,14 @@ that takes scratch writes a limb before it reads it.
 
 ## `DynScratch` (the dynamic path)
 
-With the `std` feature only: static code names it nowhere. A thread-local pool of `Vec<u64>`. `DynScratch::acquire()` pops one (or starts an empty one) and
-its `Drop` pushes it back. `get(n)` grows the vector with zeros when it is too short and otherwise
-returns it as its last user left it. `get_splits([a, b, …])` cuts consecutive buffers from one
-vector; `get_split_vec(sizes)` does the same for a count known at run time. Named `ScratchGuard`
-until 2026-11-17.
+With the `std` feature only: static code names it nowhere. A thread-local pool of
+`Vec<MaybeUninit<u64>>`. `DynScratch::acquire()` pops one (or starts an empty one),
+`acquire_for(n)` pops the best-fit pooled buffer of capacity `>= n` (falling back to the largest
+pooled buffer or fresh allocation), and its `Drop` clears and pushes it back. `get_uninit(n)` hands
+out `&mut [MaybeUninit<u64>]` from spare capacity; `get_splits_uninit([a, b, …])` cuts consecutive
+uninitialized slices from one vector; `get_split_vec_uninit(sizes)` does the same for a count known
+at run time. Callers initialize via `init_zero`, `init_fill`, `init_copy`, or explicit writes +
+`assume_init_mut` / `assume_init_ref`. Named `ScratchGuard` until 2026-11-17.
 
 ## `StaticScratch<N, K, E, C>` (the static path)
 
@@ -18,7 +21,7 @@ C·K·N + E limbs of uninitialised storage in the frame that declares the guard.
 
 ```rust
 let mut scratch = StaticScratch::<N, 2, 3>::new();        // 2N + 3 limbs, untouched
-let [work, err] = unsafe { scratch.get_splits([len, len + 1]) };
+let [work, err] = scratch.get_splits_uninit([len, len + 1]);
 ```
 
 - **The guard is the storage.** A slice it hands out borrows it, so it lives no longer than the
@@ -26,19 +29,21 @@ let [work, err] = unsafe { scratch.get_splits([len, len + 1]) };
   frame should hold them. A function that would otherwise be inlined into a caller holding its own
   guards keeps `#[inline(never)]` (`ntt_static`, `ntt_mid_static`, `hi_mul_shifted`, the series
   leaves, `ntt_batch_static`).
-- **`get(n)`, `get_splits([…])`, `rows()`** mirror `DynScratch`, so a static function reads like
-  its dynamic twin. `rows()` is K buffers of N limbs. Each call hands out unspecified contents;
-  nothing survives from one call to the next.
-- **They are `unsafe`.** The caller's obligation is that each limb is written before it is read.
-  A request past `LEN` panics in every build (it would be out of bounds).
+- **`get_uninit(n)`, `get_splits_uninit([…])`, `rows_uninit()`** mirror `DynScratch`, so a static
+  function reads like its dynamic twin. `rows_uninit()` is K buffers of N limbs. Each call hands
+  out `&mut [MaybeUninit<u64>]`; nothing survives from one call to the next.
+- **Getters are safe.** Because they return `&mut [MaybeUninit<u64>]`, callers initialize elements
+  with `init_zero`, `init_fill`, `init_copy`, or write every element before calling
+  `assume_init_mut` / `assume_init_ref`. A request past `LEN` panics in every build (it would be
+  out of bounds).
 - **K, E and C are literals, constants or bare const parameters.** Stable Rust has no
   `{ 2 * N }`. `[[u64; N]; K]` is contiguous, and `repr(C)` puts the E-limb tail straight after
   it, which is where the multiples and the few limbs past N come from. There is no N / 2: take a
   prefix, which costs nothing, since unused limbs are never touched.
 - **A count that is a product of two parameters is C copies of the K rows**
   (`[[[u64; N]; K]; C]`, as contiguous as one array): `<N, I, 0, 2>` is 2·I·N limbs in a function
-  generic over I, where `{ 2 * I }` can't be written. `get` and `get_splits` hand out limbs
-  across the copies; `rows()` is the first K rows.
+  generic over I, where `{ 2 * I }` can't be written. `get_uninit` and `get_splits_uninit` hand out
+  limbs across the copies; `rows_uninit()` is the first K rows.
 - **Cost.** A call pays for the limbs it writes, not for N. What remains is the frame's stack
   probe, one store a page. `new()` returns an associated constant: an array-repeat of
   `MaybeUninit::uninit()` is written element by element in unoptimized builds, five times slower
@@ -64,15 +69,16 @@ and fill where the twin fills. The fills that the zeroed arrays used to supply:
 
 ### The debug fill
 
-Under `debug_assertions` every request is filled with a pattern (`static_scratch_poison` swaps it;
-the default is neither 0 nor all ones), so code that counted on zeros fails the debug suite the same
-way on every run instead of passing whenever the stack happened to hold zeros.
-`test_static_scratch.rs` runs every static entry under four patterns and requires identical output,
-which also catches a read that an approximate result's error bound would hide. Removing any fill in
-the table above fails it.
+Under `debug_assertions` every `get_uninit` request (both `StaticScratch` and `DynScratch`) is
+filled with a pattern (`static_scratch_poison` swaps it; the default is neither 0 nor all ones), so
+code that counted on zeros fails the debug suite the same way on every run instead of passing
+whenever the stack or pool happened to hold zeros. `test_static_scratch.rs` runs every static entry
+under four patterns and requires identical output, which also catches a read that an approximate
+result's error bound would hide. Removing any fill in the table above fails it.
 
-It cannot see a read that never changes an output. Stable Rust has no Miri, and Miri can't run the
-inline asm, so reading each converted body is the control for those.
+The debug fill cannot see a read that never changes an output, while nightly Miri (via the
+`#[cfg(miri)]` portable fallbacks) checks slice validity and uninitialized reads directly on
+`StaticScratch`, `DynScratch`, and the small-input scratch paths.
 
 ### Guard sizes
 
@@ -98,7 +104,7 @@ inline asm, so reading each converted body is the control for those.
 Everything else is one N-limb row for each array it replaced.
 
 **Rows by a count that is a parameter.** The static batch's copies number its inputs, so that
-guard takes I as K (`StaticScratch<N, I>`, `rows()`), which a bare const parameter can be. Its
+guard takes I as K (`StaticScratch<N, I>`, `rows_uninit()`), which a bare const parameter can be. Its
 spectra number them too, each longer than a row: they are an array of I guards
 (`[NttBatchSpectrum<N>; I]`). Until 2026-12-03 they were C copies of the K rows, which nothing
 uses now; the parameter stays on the guard. (The batch wrapped a transform past N inside N

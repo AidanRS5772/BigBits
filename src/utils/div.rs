@@ -1241,6 +1241,7 @@ pub(crate) fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) 
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline(always)]
 pub(crate) fn div_3_2_limb_portable(
     u2: u64,
@@ -2451,6 +2452,7 @@ pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline(always)]
 pub(crate) fn div_prim_asm_portable(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
     let len = buf.len();
@@ -2702,6 +2704,7 @@ pub(crate) unsafe fn div_prim2_asm(
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline(always)]
 pub(crate) fn div_prim2_asm_portable(
     buf: &mut [u64],

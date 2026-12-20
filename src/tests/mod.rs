@@ -28,8 +28,8 @@ mod test_verify;
 mod verify;
 
 use crate::utils::div::div_dyn;
-use crate::utils::mul::{mul_buf, mul_vec};
-use crate::utils::utils::{add_buf, eq_buf, sub_buf, trim_lz};
+use crate::utils::mul::mul_buf;
+use crate::utils::utils::{add_buf, eq_buf, trim_lz};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 

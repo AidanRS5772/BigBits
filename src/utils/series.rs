@@ -1649,7 +1649,7 @@ impl<const N: usize, S: WideEngelSeries> StaticNodeEngel<N, S> {
     }
 
     // (P, Q, shift) with S = P / (Q 2^shift).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     pub(crate) fn ratio(&self, ctx: &Shift) -> (&[u64], &[u64], i64) {
         let shift = self
             .shift_for(ctx, 0)

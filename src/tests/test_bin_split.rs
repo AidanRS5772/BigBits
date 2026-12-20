@@ -3,7 +3,6 @@ use crate::utils::consts::consts::{
     ln2_build, ln2_dyn, ln2_end, ln2_static, ln2_static_sum, pi_build, pi_dyn, pi_end, pi_static,
     pi_static_sum, LN2_LIMBS, PI_LIMBS,
 };
-use crate::utils::div::div_dyn;
 use crate::utils::mul::mul_dyn;
 use crate::utils::series::*;
 use crate::utils::utils::{add_buf, add_prim, cmp_buf, sub_buf, trim_lz};

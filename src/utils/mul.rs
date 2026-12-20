@@ -585,6 +585,7 @@ fn mul_buf_single_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 rows_dispatch!(fn mul_buf_four(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_four_entry);
 rows_dispatch!(fn mul_buf_single(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = mul_buf_single_rows);
 
+#[cfg_attr(miri, allow(dead_code, unused_imports))]
 pub(crate) mod strips {
     //! Pure-`core` output-strip SIMD engines (`#![no_std]`-clean, `#[inline(never)]` ~3–4.6 KB frames):
     //! - AArch64 NEON 28-bit (`STRIP28_MAX_S = 112`, 16 columns = 7 limbs)
@@ -1888,7 +1889,7 @@ pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     mul_buf_single(a, b, out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 pub(crate) fn mul_buf_by_four_rows(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let (a, b) = if a.len() > b.len() { (a, b) } else { (b, a) };
     let len = a.len() + b.len() - 1;
@@ -4398,7 +4399,7 @@ pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
     sqr_buf_diag_scalar(buf, out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 pub(crate) fn sqr_buf_doubled(buf: &[u64], out: &mut [u64]) -> u64 {
     if buf.is_empty() {
         return 0;

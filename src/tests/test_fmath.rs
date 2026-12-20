@@ -123,11 +123,6 @@ fn test_fmath_log2_is_exact_at_powers_of_two() {
     assert_eq!(fmath::ln(1.0), 0.0);
 }
 
-// |got - want| <= bound |want|.
-fn within(got: f64, want: f64, bound: f64) -> bool {
-    got == want || (got - want).abs() <= bound * want.abs()
-}
-
 #[test]
 fn test_fmath_logs_hold_their_bound() {
     let mut xs: Vec<f64> = spread(4, 300_000)

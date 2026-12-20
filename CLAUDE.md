@@ -19,6 +19,7 @@ cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Ros
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
 cargo test --test static_no_pool              # no static entry starts rayon's pool
+cargo test --test pi_serial_no_pool --test theta_serial_no_pool   # serial dynamic pi/theta stay off pool
 cargo test --test cargo_bigbits               # Phase 3 `cargo-bigbits` driver end-to-end tests
 cargo test --bin cargo-bigbits --no-default-features   # pure-std driver unit tests
 scripts/no_std.sh [--release]                 # the build without std (warnings denied), its
@@ -56,9 +57,10 @@ presets/         aarch64.toml (the M1's tune, for every aarch64 target); local.t
 src/bit_nums/    number types over utils
 src/tests/       the suite (cfg(all(test, feature = "std")))
 tests/           one test a file where a process is the unit (set_threads fixes the pool;
-                 static_no_pool.rs: no static entry starts it; cargo_bigbits.rs: Phase 3 driver
-                 end-to-end tests); no_std.rs, the static family through public names, run against
-                 the builds with std and without
+                 static_no_pool.rs: no static entry starts it; pi_serial_no_pool.rs and
+                 theta_serial_no_pool.rs: serial/small dynamic pi and theta stay off it;
+                 cargo_bigbits.rs: Phase 3 driver end-to-end tests); no_std.rs, the static
+                 family through public names, run against the builds with std and without
 benches/         utils_bench (Criterion), tuning_bias, profiles, probes/
 docs/            the reference for each area
 scripts/nn_tuner the neural-network dispatch exploration (Python); its collectors are

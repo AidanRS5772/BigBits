@@ -945,7 +945,7 @@ fn test_sub_prim_borrow_stays_within_slice() {
 #[should_panic(expected = "scratch split size overflow")]
 fn test_scratch_splits_reject_size_overflow() {
     let mut scratch = DynScratch::acquire();
-    let _ = scratch.get_splits([usize::MAX, 1]);
+    let _ = scratch.get_splits_uninit([usize::MAX, 1]);
 }
 
 // ─── add_mul / sub_mul ──────────────────────────────────────────────────────

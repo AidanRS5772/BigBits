@@ -127,6 +127,14 @@ name = "static_no_pool"
 required-features = ["std"]
 
 [[test]]
+name = "pi_serial_no_pool"
+required-features = ["std"]
+
+[[test]]
+name = "theta_serial_no_pool"
+required-features = ["std"]
+
+[[test]]
 name = "cargo_bigbits"
 required-features = ["std"]
 

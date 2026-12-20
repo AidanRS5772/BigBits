@@ -4,16 +4,21 @@
 #[cfg(debug_assertions)]
 use super::SCRATCH_POISON_LOCK;
 use super::{rand_nonzero_vec, structured_vec};
+#[cfg(debug_assertions)]
 use crate::tuning::resolved;
+#[cfg(debug_assertions)]
 use crate::utils::consts::consts::{ln2_static_sum, pi_static_sum};
 use crate::utils::div::*;
 use crate::utils::mul::*;
+#[cfg(debug_assertions)]
 use crate::utils::series::*;
+#[cfg(debug_assertions)]
 use crate::utils::sqrt::*;
 #[cfg(debug_assertions)]
-use crate::utils::static_scratch_poison;
 use crate::utils::trans::*;
-use crate::utils::{StaticScratch, FFT_ONE, NTT_ONE};
+#[cfg(debug_assertions)]
+use crate::utils::{assume_init_ref, init_zero, static_scratch_poison};
+use crate::utils::{init_fill, StaticScratch, FFT_ONE, NTT_ONE};
 use bigbits_fft::{limb::SpectrumPlan as FftSpectrumPlan, Product as FftProduct};
 use bigbits_ntt::{Bound, Product, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
@@ -40,27 +45,27 @@ fn test_static_scratch_layout() {
 #[test]
 fn test_static_scratch_buffers_are_disjoint_and_in_order() {
     let mut g = StaticScratch::<5, 2, 3>::new();
-    let base = unsafe { g.get(13) }.as_ptr() as usize;
+    let base = g.get_uninit(13).as_ptr() as usize;
     assert_eq!(base, &g as *const _ as usize, "the guard is the storage");
-    assert!(unsafe { g.get(0) }.is_empty());
+    assert!(g.get_uninit(0).is_empty());
 
-    let [a, b, c] = unsafe { g.get_splits([4, 0, 9]) };
+    let [a, b, c] = g.get_splits_uninit([4, 0, 9]);
     assert_eq!((a.len(), b.len(), c.len()), (4, 0, 9));
     assert_eq!(a.as_ptr() as usize, base);
     assert_eq!(c.as_ptr() as usize, base + 8 * 4);
-    a.fill(1);
-    c.fill(2);
+    let a = init_fill(a, 1);
+    let c = init_fill(c, 2);
     assert!(a.iter().all(|&l| l == 1) && c.iter().all(|&l| l == 2));
 
     // The tail is past the rows, which never reach it.
-    let rows = unsafe { g.rows() };
+    let rows = g.rows_uninit();
     for (i, r) in rows.iter().enumerate() {
         assert_eq!(r.len(), 5);
         assert_eq!(r.as_ptr() as usize, base + 8 * 5 * i);
     }
     let [r0, r1] = rows;
-    r0.fill(3);
-    r1.fill(4);
+    let r0 = init_fill(r0, 3);
+    let r1 = init_fill(r1, 4);
     assert!(r0.iter().all(|&l| l == 3) && r1.iter().all(|&l| l == 4));
 
     // With copies of the rows (a count that is a product of two parameters) the limbs are still
@@ -68,20 +73,20 @@ fn test_static_scratch_buffers_are_disjoint_and_in_order() {
     fn copies<const I: usize>() {
         let mut g = StaticScratch::<5, I, 3, 2>::new();
         let base = &g as *const _ as usize;
-        let [low, high, tail] = unsafe { g.get_splits([5 * I, 5 * I, 3]) };
+        let [low, high, tail] = g.get_splits_uninit([5 * I, 5 * I, 3]);
         assert_eq!(low.as_ptr() as usize, base);
         assert_eq!(high.as_ptr() as usize, base + 8 * 5 * I);
         assert_eq!(tail.as_ptr() as usize, base + 8 * 10 * I);
-        low.fill(1);
-        high.fill(2);
-        tail.fill(3);
+        let low = init_fill(low, 1);
+        let high = init_fill(high, 2);
+        let tail = init_fill(tail, 3);
         assert!(
             low.iter().all(|&l| l == 1)
                 && high.iter().all(|&l| l == 2)
                 && tail.iter().all(|&l| l == 3)
         );
         // One buffer across both copies, which neither holds alone.
-        assert_eq!(unsafe { g.get(7 * I) }.len(), 7 * I);
+        assert_eq!(g.get_uninit(7 * I).len(), 7 * I);
     }
     copies::<1>();
     copies::<4>();
@@ -91,21 +96,21 @@ fn test_static_scratch_buffers_are_disjoint_and_in_order() {
 #[should_panic(expected = "exceeds its 13 limbs")]
 fn test_static_scratch_rejects_request_past_capacity() {
     let mut g = StaticScratch::<5, 2, 3>::new();
-    let _ = unsafe { g.get(14) };
+    let _ = g.get_uninit(14);
 }
 
 #[test]
 #[should_panic(expected = "exceeds its 13 limbs")]
 fn test_static_scratch_rejects_splits_past_capacity() {
     let mut g = StaticScratch::<5, 2, 3>::new();
-    let _ = unsafe { g.get_splits([7, 7]) };
+    let _ = g.get_splits_uninit([7, 7]);
 }
 
 #[test]
 #[should_panic(expected = "scratch split size overflow")]
 fn test_static_scratch_splits_reject_size_overflow() {
     let mut g = StaticScratch::<5, 2, 3>::new();
-    let _ = unsafe { g.get_splits([usize::MAX, 1]) };
+    let _ = g.get_splits_uninit([usize::MAX, 1]);
 }
 
 // Debug builds fill every request, so a read of unwritten scratch sees the pattern, never a stale
@@ -120,19 +125,24 @@ fn test_static_scratch_debug_poison() {
     assert!(default != 0 && default != u64::MAX);
 
     let mut g = StaticScratch::<4, 1, 2>::new();
-    let s = unsafe { g.get(6) };
-    assert!(s.iter().all(|&l| l == 0x1111_2222_3333_4444));
-    s.fill(0);
+    let s = g.get_uninit(6);
+    // SAFETY: `get_uninit` fills with poison under `debug_assertions`.
+    assert!(unsafe { assume_init_ref(s) }
+        .iter()
+        .all(|&l| l == 0x1111_2222_3333_4444));
+    init_zero(s);
     assert_eq!(
         static_scratch_poison(!0x1111_2222_3333_4444),
         0x1111_2222_3333_4444
     );
-    let [a, b] = unsafe { g.get_splits([2, 3]) };
-    assert!(a
+    let [a, b] = g.get_splits_uninit([2, 3]);
+    // SAFETY: `get_splits_uninit` fills with poison under `debug_assertions`.
+    assert!(unsafe { assume_init_ref(a) }
         .iter()
-        .chain(b.iter())
+        .chain(unsafe { assume_init_ref(b) }.iter())
         .all(|&l| l == !0x1111_2222_3333_4444));
-    assert!(unsafe { g.rows() }[0]
+    // SAFETY: `rows_uninit` fills with poison under `debug_assertions`.
+    assert!(unsafe { assume_init_ref(g.rows_uninit()[0]) }
         .iter()
         .all(|&l| l == !0x1111_2222_3333_4444));
 
@@ -1324,24 +1334,16 @@ mod sound_scratch_and_net {
             assert!(init_zero(vec_splits[2]).is_empty());
             assert_eq!(init_fill(vec_splits[3], 5), &[5; 4]);
 
-            // Transitional `get`, `get_splits`, `get_split_vec`: after `get_uninit` (len == 0),
-            // `get` zero-initializes; while held, `get` preserves written prefix and zeroes growth
-            // (as `sqrt::DynWrap` expects); calling `get_uninit` again resets len to 0 safely.
-            let g = s.get(4);
-            assert_eq!(g, &[0; 4]);
-            g.copy_from_slice(&[10, 20, 30, 40]);
-            let [g0, g1] = s.get_splits([4, 6]);
-            assert_eq!(g0, &[10, 20, 30, 40]);
-            assert_eq!(g1, &[0; 6]);
-            // Growing past current capacity while `len > 0` preserves initialized prefix and zeroes tail.
-            let big = s.get(128);
-            assert_eq!(&big[..4], &[10, 20, 30, 40]);
-            assert!(big[4..].iter().all(|&v| v == 0));
-            // Calling `get_uninit` resets `len` so a subsequent `get` re-initializes cleanly.
-            let _ = s.get_uninit(8);
-            let gv = s.get_split_vec([3, 5].into_iter());
-            assert_eq!(gv[0], &[0; 3]);
-            assert_eq!(gv[1], &[0; 5]);
+            // Growing past current capacity via `get_uninit`, `get_splits_uninit`, and
+            // `get_split_vec_uninit` reallocates cleanly without touching stale bytes.
+            let big = init_fill(s.get_uninit(128), 0x5555);
+            assert_eq!(big, &[0x5555; 128]);
+            let [g0, g1] = s.get_splits_uninit([4, 6]);
+            assert_eq!(init_copy(g0, &[10, 20, 30, 40]), &[10, 20, 30, 40]);
+            assert_eq!(init_zero(g1), &[0; 6]);
+            let mut gv = s.get_split_vec_uninit([3, 5].into_iter());
+            assert_eq!(init_zero(gv[0]), &[0; 3]);
+            assert_eq!(init_zero(gv[1]), &[0; 5]);
         })
         .join()
         .unwrap();

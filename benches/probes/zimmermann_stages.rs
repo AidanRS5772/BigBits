@@ -114,8 +114,8 @@ mod measured {
             &mut div,
             &mut sqr,
             &mut |square_len, finish| {
-                let mut guard = DynScratch::acquire();
-                finish(guard.get(square_len));
+                let mut guard = DynScratch::acquire_for(square_len);
+                finish(init_zero(guard.get_uninit(square_len)));
             },
             SqrtKnobs::dyn_read(output),
         );

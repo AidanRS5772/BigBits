@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::tuning::k;
 #[cfg(target_arch = "x86_64")]
 use crate::utils::Adx;
@@ -223,6 +223,7 @@ macro_rules! aors_aarch {
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline]
 pub(crate) unsafe fn add_asm_portable(
     dst: *mut u64,
@@ -244,6 +245,7 @@ pub(crate) unsafe fn add_asm_portable(
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline]
 pub(crate) unsafe fn sub_asm_portable(
     dst: *mut u64,
@@ -265,6 +267,7 @@ pub(crate) unsafe fn sub_asm_portable(
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline]
 pub(crate) unsafe fn carry_asm_portable<const ADD: bool>(buf: *mut u64, len: usize) -> bool {
     for i in 0..len {
@@ -1955,6 +1958,7 @@ impl Rows for Base {
     test,
     not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
 ))]
+#[cfg_attr(test, allow(dead_code))]
 #[inline]
 pub(crate) fn base_sub_portable(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
     // Borrow stays below B: s*x + borrow <= (B - 1)*B, so high limb + borrow bit fits in u64.
@@ -2082,6 +2086,7 @@ pub fn fold_mod_bnm1(x: &[u64], out: &mut [u64]) {
     canon_mod_bnm1(out);
 }
 
+#[cfg(feature = "std")]
 pub fn sub_mod_bnm1(a: &mut [u64], b: &[u64]) {
     debug_assert_eq!(a.len(), b.len());
     if sub_buf(a, b) {
@@ -2121,6 +2126,7 @@ pub fn shl_buf(buf: &mut [u64], sh: u8) -> u64 {
 
 // Copies the top out.len() limbs of (src << sh) into out; reads one limb below
 // the copied window for the shifted-in bits and zero-pads when src is shorter.
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 pub(crate) fn shl_top_copy(src: &[u64], out: &mut [u64], sh: u8) {
     let copy_len = src.len().min(out.len());
     let src_start = src.len() - copy_len;

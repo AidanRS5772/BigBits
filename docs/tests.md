@@ -18,6 +18,7 @@ cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2
 cargo test --test threads --test one_thread        # set_threads: tests/, a process for each mode
 cargo test --test static_no_pool                   # no static entry starts the pool
+cargo test --test pi_serial_no_pool --test theta_serial_no_pool  # serial dynamic pi/theta stay off pool
 cargo test --test cargo_bigbits                    # Phase 3 `cargo-bigbits` driver end-to-end tests
 cargo test --bin cargo-bigbits --no-default-features  # pure-std driver unit tests
 scripts/no_std.sh [--release]                      # the build without std and tests/no_std.rs on both builds
@@ -145,6 +146,11 @@ and π past their tables), and the global pool can then still be built
 (`ThreadPoolBuilder::build_global` fails once a pool exists, and one width asked would make
 one). A second build must fail: the check's own check. Slipping one `ntt_tuning` call in fails
 it.
+
+**`tests/pi_serial_no_pool.rs`**, **`tests/theta_serial_no_pool.rs`** (each a process of its own,
+`required-features = ["std"]`) — serial `pi_build` (below `consts.dyn_pi_par`) and non-threaded
+or small `theta_dyn`/`theta_dyn_at` (plus calm `exp_dyn`, `ln_dyn`, `agm_dyn`) must leave rayon's
+global pool unstarted so a subsequent `set_threads(2)` still succeeds.
 
 **`tests/no_std.rs`** — the static family through public names alone, an ordinary test program
 that `cargo test --no-default-features --test no_std` links against the crate built

@@ -209,6 +209,7 @@ impl Run {
 pub(crate) struct Saved {
     pub(crate) threads: usize,
     pub(crate) runs: HashMap<String, ([Run; 2], f64)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) skipped: usize,
 }
 
