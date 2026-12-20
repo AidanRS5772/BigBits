@@ -3487,3 +3487,241 @@ fn test_batch_facts_are_the_pick() {
     // Every way (Terms, FftShared, NttShared, Apart) is the pick somewhere: the test reaches each branch.
     assert!(ways.iter().all(|&w| w > 0), "{ways:?} of {seen}");
 }
+
+// ─── BUG-MUL-03 prep: document current `batch_net_pool` boundaries ──────────
+
+#[test]
+fn test_batch_net_pool_current_boundaries() {
+    // Documents the current `batch_net_pool` proxy checks via `batch_facts_at`:
+    //   fft_par   : `fft.digits / 2 >= kn.par.0`
+    //   ntt_par   : `ntt.digits > kn.par.1`
+    //   apart_par : `apart.digits / 2 >= kn.par.0`
+    //   fallback  : `4 * longest >= kn.par.0 || 2 * longest > kn.par.1`
+    let forms = [
+        Form::<2>::zero()
+            .with::<0, 0>(Coef::ONE)
+            .with::<0, 1>(c(128, false)),
+        Form::<2>::zero().with::<1, 1>(Coef::ONE),
+    ];
+    let x0 = rand_nonzero_vec(100, 0xB001);
+    let x1 = rand_nonzero_vec(100, 0xB002);
+    let inputs = [&x0[..], &x1[..]];
+    let full = [usize::MAX; 2];
+
+    let fft_shape = fft_batch_shape(&inputs, &forms);
+    let ntt_shape = ntt_batch_shape(&inputs, &forms);
+    assert!(fft_shape.sound && ntt_shape.sound);
+    let fft_half = (fft_shape.digits as usize) / 2;
+    let ntt_digs = ntt_shape.digits as usize;
+    // Because of the 128-bit shift, `fft_half > 4 * 100` and `ntt_digs > 2 * 100`.
+    assert!(fft_half > 4 * 100 && ntt_digs > 2 * 100);
+
+    let base = BatchKnobs {
+        terms_to: 0,
+        sparse_to: 0,
+        par: (usize::MAX, usize::MAX),
+        ..BatchKnobs::read()
+    };
+
+    // Exact FFT pool boundary (`fft.digits / 2 >= kn.par.0`).
+    let below_fft = BatchKnobs {
+        par: (fft_half + 1, usize::MAX),
+        ..base
+    };
+    let at_fft = BatchKnobs {
+        par: (fft_half, usize::MAX),
+        ..base
+    };
+    let f_below = &batch_facts_at(&inputs, &forms, &full, &below_fft)[0];
+    let f_at = &batch_facts_at(&inputs, &forms, &full, &at_fft)[0];
+    assert_eq!(f_below.longest, 100);
+    assert!(!f_below.pool, "fft_half < par.0 must not pool");
+    assert_eq!(*f_below.x.last().unwrap(), 0.0);
+    assert!(f_at.pool, "fft_half == par.0 must pool");
+
+    // Exact NTT pool boundary (`ntt.digits > kn.par.1`).
+    let at_ntt = BatchKnobs {
+        par: (usize::MAX, ntt_digs),
+        ..base
+    };
+    let above_ntt = BatchKnobs {
+        par: (usize::MAX, ntt_digs - 1),
+        ..base
+    };
+    assert!(
+        !batch_facts_at(&inputs, &forms, &full, &at_ntt)[0].pool,
+        "ntt.digits == par.1 must not pool"
+    );
+    assert!(
+        batch_facts_at(&inputs, &forms, &full, &above_ntt)[0].pool,
+        "ntt.digits > par.1 must pool"
+    );
+
+    // Fallback `4 * longest >= par.0` and `2 * longest > par.1` boundaries on unshifted forms
+    // (where `fft_shape.digits / 2 < 4 * longest` and `ntt_shape.digits == 2 * longest - 1`).
+    let plain = [
+        Form::<2>::zero().with::<0, 1>(Coef::ONE),
+        Form::<2>::zero().with::<0, 0>(Coef::ONE),
+    ];
+    let below_4l = BatchKnobs {
+        par: (4 * 100 + 1, usize::MAX),
+        ..base
+    };
+    let at_4l = BatchKnobs {
+        par: (4 * 100, usize::MAX),
+        ..base
+    };
+    assert!(!batch_facts_at(&inputs, &plain, &full, &below_4l)[0].pool);
+    assert!(batch_facts_at(&inputs, &plain, &full, &at_4l)[0].pool);
+
+    let at_2l = BatchKnobs {
+        par: (usize::MAX, 2 * 100),
+        ..base
+    };
+    let above_2l = BatchKnobs {
+        par: (usize::MAX, 2 * 100 - 1),
+        ..base
+    };
+    assert!(!batch_facts_at(&inputs, &plain, &full, &at_2l)[0].pool);
+    assert!(batch_facts_at(&inputs, &plain, &full, &above_2l)[0].pool);
+}
+
+// ─── Sound MaybeUninit scratch coverage for batch paths (release Miri) ──────
+
+#[test]
+fn test_batch_sound_scratch_small_miri() {
+    use crate::utils::{DynScratch, StaticScratch};
+
+    // Exercises `batch_operands`, `ntt_batch_accumulate`, `batch_terms_dyn`,
+    // `batch_terms_static`, and windowed `batch_mul_dyn_at` under release Miri (plus
+    // FFT/NTT transform engines outside Miri where aarch64 NEON asm/intrinsics run).
+    let x0 = [
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0x8123_4567_89AB_CDEF,
+        0x7000_0000_0000_0001,
+    ];
+    let x1 = [
+        0xDEAD_BEEF_CAFE_BABEu64,
+        0xF000_0000_0000_0003,
+        0x1111_2222_3333_4444,
+    ];
+    let x2 = [0x0123_4567_89AB_CDEFu64, 0x9999_9999_9999_9999];
+    let inputs = [&x0[..], &x1[..], &x2[..]];
+
+    // Direct Miri exercise of `batch_operands` (`unsafe assume_init_ref`):
+    // - slot 0: pre = 0 (no copy, borrows input directly)
+    // - slot 1: pre = 3, top limb 0x1111... << 3 does NOT carry (copy len == input len)
+    // - slot 2: pre = 5, top limb 0x9999... << 5 DOES carry into extra limb (copy len == len + 1)
+    {
+        let pre = [0u8, 3, 5];
+        let copy_lens = [0usize, x1.len(), x2.len() + 1];
+        let mut dyn_copies = DynScratch::acquire_for(copy_lens.iter().sum());
+        let ys_dyn = batch_operands(&inputs, dyn_copies.get_splits_uninit(copy_lens), &pre);
+        assert_eq!(ys_dyn[0], &x0[..]);
+        assert_eq!(ys_dyn[1].len(), x1.len());
+        assert_eq!(ys_dyn[2].len(), x2.len() + 1);
+        assert_eq!(ys_dyn[2][x2.len()], x2[1] >> (64 - 5));
+
+        let mut static_copies = StaticScratch::<8, 3>::new();
+        let mut rows = static_copies.rows_uninit().into_iter();
+        let bufs = copy_lens.map(|len| &mut rows.next().unwrap()[..len]);
+        let ys_static = batch_operands(&inputs, bufs, &pre);
+        assert_eq!(ys_static, ys_dyn);
+    }
+
+    // Direct Miri exercise of `ntt_batch_accumulate` (`unsafe assume_init_mut`):
+    // tests both `acc.len() == lo.len()` and `acc.len() > lo.len()` with signed negative `hi` limbs.
+    {
+        let lo = [u64::MAX, 5, 1, 0];
+        let mid = [2, u64::MAX, 3, 4];
+        let hi = [u64::MAX, 0, 1u64 << 63, 7]; // hi[0] and hi[2] have sign bit set
+        let mut dyn_acc = DynScratch::acquire_for(6);
+        let acc_d = ntt_batch_accumulate(&lo, &mid, &hi, dyn_acc.get_uninit(6));
+        let mut static_acc = StaticScratch::<8>::new();
+        let acc_s = ntt_batch_accumulate(&lo, &mid, &hi, static_acc.get_uninit(6));
+        assert_eq!(acc_d, acc_s);
+        // Exact same-length case (`high` slice is empty).
+        let mut exact_acc = StaticScratch::<4>::new();
+        let acc_exact = ntt_batch_accumulate(&lo, &mid, &hi, exact_acc.get_uninit(4));
+        assert_eq!(acc_exact, &acc_d[..4]);
+    }
+
+    // Misaligned bit shifts force `batch_operands` pre-shift copies with carry into an extra limb.
+    let forms = [
+        Form::<3>::zero()
+            .with::<0, 1>(c(5, false))
+            .with::<0, 2>(c(11, true))
+            .with::<1, 2>(c(19, false)),
+        Form::<3>::zero()
+            .with::<0, 0>(Coef::ONE)
+            .with::<1, 1>(c(7, true))
+            .with::<0, 2>(c(3, false)),
+    ];
+
+    let got_terms = run(batch_mul_terms_dyn::<3, 2>, inputs, &forms, 0);
+    assert_outputs(&got_terms, &inputs, &forms, "miri batch_terms_dyn");
+
+    // `bigbits-fft` (NEON `fcmla` asm) and `bigbits-ntt` (NEON `sqrdmulh` intrinsic) use
+    // aarch64 ops Miri does not support, so run transform-engine sub-checks outside Miri.
+    #[cfg(not(miri))]
+    {
+        let (got_fft_d, _) = run_on(batch_out_lens(&inputs, &forms), |outs| {
+            let r = fft_batch_mul_at(
+                inputs,
+                &forms,
+                outs,
+                BatchSplit::Solved,
+                true,
+                Some(&FFT_ONE),
+            );
+            (r.map(|(n, _)| n), r.map(|(_, r)| r))
+        });
+        assert_outputs(&got_fft_d, &inputs, &forms, "miri fft_batch_dyn");
+
+        let (got_apart, _) = run_on(batch_out_lens(&inputs, &forms), |outs| {
+            let r = fft_batch_apart_mul_at(inputs, &forms, outs, Some(&FFT_ONE));
+            (r.map(|(n, _)| n), r.map(|(_, r)| r))
+        });
+        assert_outputs(&got_apart, &inputs, &forms, "miri fft_batch_apart");
+
+        let (got_fft_s, _) = run_on(batch_out_lens(&inputs, &forms), |outs| {
+            let r = fft_batch_mul_static_at::<32, 3, 2>(inputs, &forms, outs, &FFT_ONE).unwrap();
+            (r, ())
+        });
+        assert_outputs(&got_fft_s, &inputs, &forms, "miri fft_batch_static");
+
+        let (got_ntt_d, _) = run_on(batch_out_lens(&inputs, &forms), |outs| {
+            let r = ntt_batch_mul_dyn_at(inputs, &forms, outs, BatchSplit::Solved, Some(&NTT_ONE));
+            (r.map(|(n, _)| n), r.map(|(_, r)| r))
+        });
+        assert_outputs(&got_ntt_d, &inputs, &forms, "miri ntt_batch_dyn");
+
+        let (got_ntt_s, _) = run_on(batch_out_lens(&inputs, &forms), |outs| {
+            let r = ntt_batch_mul_static_at::<32, 3, 2>(
+                inputs,
+                &forms,
+                outs,
+                BatchSplit::Solved,
+                Some(&NTT_ONE),
+            )
+            .unwrap();
+            (r.map(|(n, _)| n), r.map(|(_, r)| r))
+        });
+        assert_outputs(&got_ntt_s, &inputs, &forms, "miri ntt_batch_static");
+    }
+
+    let (got_sta, _) = run_on(batch_out_lens(&inputs, &forms), |outs| {
+        let r = batch_mul_static::<32, 3, 2>(inputs, &forms, outs).unwrap();
+        (r, ())
+    });
+    assert_outputs(&got_sta, &inputs, &forms, "miri batch_mul_static");
+
+    // Windowed dynamic batch exercises `batch_mul_dyn_at`'s cut scratch buffer.
+    let full = batch_out_lens(&inputs, &forms);
+    let win_lens = [full[0] - 2, full[1] - 2];
+    let mut w0 = vec![0u64; win_lens[0]];
+    let mut w1 = vec![0u64; win_lens[1]];
+    let _ = batch_mul_dyn(inputs, &forms, [&mut w0[..], &mut w1[..]]);
+    assert_eq!(w0.len(), win_lens[0]);
+    assert_eq!(w1.len(), win_lens[1]);
+}

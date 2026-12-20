@@ -6851,3 +6851,815 @@ fn test_hi_mul_strips_two_sided_truncation_bound() {
         }
     }
 }
+
+// ─── BUG-MUL-04: mul_static capacity debug_assert ───────────────────────────
+
+#[test]
+#[should_panic(expected = "multiplication exceeds static capacity")]
+fn test_mul_static_rejects_insufficient_static_capacity() {
+    let mut out = [0u64; 4];
+    mul_static::<2>(&[1, 1, 1], &[1, 1], &mut out);
+}
+
+// ─── BUG-MUL-05: release-safe API bounds (mul_elem, mid_mul_*, mul/sqr entries) ──
+
+#[test]
+fn test_mul_elem_empty_slices_and_oob_column_safe() {
+    for &(a, b) in &[
+        (&[][..], &[1u64, 2][..]),
+        (&[1u64, 2][..], &[][..]),
+        (&[][..], &[][..]),
+    ] {
+        for &col in &[0usize, 1, 5, usize::MAX] {
+            let (mut a0, mut a1, mut a2) = (0u64, 0u64, 0u64);
+            assert_eq!(mul_elem(a, b, col, &mut a0, &mut a1, &mut a2), 0);
+            assert_eq!((a0, a1, a2), (0, 0, 0));
+
+            let (mut a0, mut a1, mut a2) = (0x1111, 0x2222, 0x3333);
+            assert_eq!(mul_elem(a, b, col, &mut a0, &mut a1, &mut a2), 0x1111);
+            assert_eq!((a0, a1, a2), (0x2222, 0x3333, 0));
+        }
+    }
+
+    // Column strictly past the product's range drains accumulators without out-of-bounds reads.
+    for &col in &[3usize, 100, usize::MAX] {
+        let (mut a0, mut a1, mut a2) = (7, 8, 9);
+        assert_eq!(
+            mul_elem(
+                &[0xDEAD, 0xBEEF],
+                &[0xCAFE, 0xBABE],
+                col,
+                &mut a0,
+                &mut a1,
+                &mut a2
+            ),
+            7
+        );
+        assert_eq!((a0, a1, a2), (8, 9, 0));
+    }
+}
+
+#[test]
+#[should_panic(expected = "short must not be empty")]
+fn test_mid_mul_buf_rejects_empty_short() {
+    let mut out = [];
+    mid_mul_buf(&[], &[], &mut out);
+}
+
+#[test]
+#[should_panic(expected = "size of out must be the same size as short")]
+fn test_mid_mul_buf_rejects_short_out() {
+    // s = 32 hits row accumulation where a missing release assert would overflow `out`.
+    let long = [1u64; 63];
+    let short = [2u64; 32];
+    let mut out = [0u64; 4];
+    mid_mul_buf(&long, &short, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "size of out must be the same size as short")]
+fn test_mid_mul_buf_rejects_long_out() {
+    let long = [1u64; 5];
+    let short = [2u64; 3];
+    let mut out = [0u64; 4];
+    mid_mul_buf(&long, &short, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "long must be exactly 2*short-1 limbs")]
+fn test_mid_mul_buf_rejects_short_long() {
+    let long = [1u64; 4];
+    let short = [2u64; 3];
+    let mut out = [0u64; 3];
+    mid_mul_buf(&long, &short, &mut out);
+}
+
+#[test]
+#[should_panic(expected = "long must be exactly 2*short-1 limbs")]
+fn test_mid_mul_buf_rejects_long_long() {
+    let long = [1u64; 6];
+    let short = [2u64; 3];
+    let mut out = [0u64; 3];
+    mid_mul_buf(&long, &short, &mut out);
+}
+
+#[test]
+fn test_mid_mul_entries_reject_invalid_shapes_in_release() {
+    fn must_panic(label: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
+        assert!(
+            std::panic::catch_unwind(f).is_err(),
+            "{label} must panic in both debug and release builds"
+        );
+    }
+
+    // Invalid (long_len, short_len, out_len) tuples covering empty short, wrong long, and short/long out.
+    let bad_shapes = [
+        (0usize, 0usize, 0usize),
+        (1, 0, 0),
+        (4, 3, 3),
+        (6, 3, 3),
+        (5, 3, 2),
+        (5, 3, 4),
+        (63, 32, 4),
+    ];
+    for (ll, sl, ol) in bad_shapes {
+        let long = vec![1u64; ll];
+        let short = vec![2u64; sl];
+        let tag = format!("({ll},{sl},{ol})");
+        must_panic(&format!("mid_mul_buf {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mid_mul_buf(&long, &short, &mut out);
+        });
+        must_panic(&format!("mid_mul_buf_by_rows {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mid_mul_buf_by_rows(&long, &short, &mut out);
+        });
+        must_panic(&format!("mid_mul_buf_cols {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mid_mul_buf_cols(&long, &short, &mut out);
+        });
+        must_panic(&format!("mid_mul_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mid_mul_dyn(&long, &short, &mut out);
+        });
+        must_panic(&format!("mid_mul_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mid_mul_static::<64>(&long, &short, &mut out);
+        });
+        must_panic(&format!("fft_mid_mul_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            fft_mid_mul_dyn(&long, &short, &mut out);
+        });
+        must_panic(&format!("fft_mid_mul_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            fft_mid_mul_static::<64>(&long, &short, &mut out);
+        });
+        must_panic(&format!("ntt_mid_mul_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            ntt_mid_mul_dyn(&long, &short, &mut out);
+        });
+        must_panic(&format!("ntt_mid_mul_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            ntt_mid_mul_static::<64>(&long, &short, &mut out);
+        });
+    }
+
+    for (ll, sl) in [(0usize, 0usize), (1, 0), (4, 3), (6, 3)] {
+        let long = vec![1u64; ll];
+        let short = vec![2u64; sl];
+        must_panic(&format!("middle_correction ({ll},{sl})"), || {
+            middle_correction(&long, &short);
+        });
+    }
+}
+
+#[test]
+fn test_mul_entries_reject_short_out_in_release() {
+    fn must_panic(label: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
+        assert!(
+            std::panic::catch_unwind(f).is_err(),
+            "{label} must panic on short output in release"
+        );
+    }
+
+    // Empty operands must return 0 safely without touching `out`.
+    let mut empty = [];
+    assert_eq!(mul_add_prim(&mut empty, 5, 7), 7);
+    assert_eq!(karatsuba_entry_dyn(&[], &[1, 2], &mut empty), 0);
+    assert_eq!(karatsuba_entry_static::<8>(&[], &[1, 2], &mut empty), 0);
+    assert_eq!(toom_3_entry_dyn(&[], &[1, 2], &mut empty), 0);
+    assert_eq!(toom_3_entry_static::<8>(&[], &[1, 2], &mut empty), 0);
+    assert_eq!(karatsuba_sqr_entry_dyn(&[], &mut empty), 0);
+    assert_eq!(karatsuba_sqr_entry_static::<8>(&[], &mut empty), 0);
+    assert_eq!(toom_3_sqr_entry_dyn(&[], &mut empty), 0);
+    assert_eq!(toom_3_sqr_entry_static::<8>(&[], &mut empty), 0);
+    assert_eq!(karatsuba_core(&[], &[], 0, &mut empty, &mut [], &mut []), 0);
+
+    // Guarded high-product/square entries reject degenerate out >= full_len in release,
+    // including the split (`full_len > N`) static paths; exact-fit `full_len == out.len() + 1`
+    // in `hi_sqr_guarded_static` split path must match `sqr_buf` without underflowing `x0`.
+    {
+        let a3 = [0x1234_5678_9ABC_DEF0u64, 0xFEDC_BA98_7654_3210, 0x7];
+        let mut exact_s = [0u64; 5];
+        let c_s = hi_sqr_guarded_static::<5>(&a3, &mut exact_s);
+        let mut exact_d = [0u64; 5];
+        let c_d = hi_sqr_guarded_dyn(&a3, &mut exact_d);
+        let (want, want_c) = sqr_ref_parts(&a3);
+        assert_eq_result(&exact_s, c_s, &want, want_c, "hi_sqr_guarded_static exact");
+        assert_eq!((exact_s, c_s), (exact_d, c_d));
+
+        must_panic("hi_mul_guarded_dyn oversized out", || {
+            let mut out = [0u64; 4];
+            hi_mul_guarded_dyn(&[1, 2], &[3, 4], &mut out);
+        });
+        must_panic("hi_mul_guarded_static split oversized out", || {
+            let mut out = [0u64; 5];
+            hi_mul_guarded_static::<4>(&[], &[1, 2, 3, 4, 5], &mut out);
+        });
+        must_panic("hi_sqr_guarded_dyn oversized out", || {
+            let mut out = [0u64; 4];
+            hi_sqr_guarded_dyn(&[1, 2], &mut out);
+        });
+        must_panic("hi_sqr_guarded_static split oversized out", || {
+            let mut out = [0u64; 6];
+            hi_sqr_guarded_static::<4>(&[1, 2, 3], &mut out);
+        });
+        must_panic("powi_dyn_entry pow=0 empty out", || {
+            let mut out = [];
+            powi_dyn_entry(&[3], 0, &mut out);
+        });
+        must_panic("powi_static_entry pow=0 empty out", || {
+            let mut out = [];
+            powi_static_entry::<4>(&[3], 0, &mut out);
+        });
+    }
+
+    // Thin s=1, s=2 and general products into under-sized outputs must panic rather than UB.
+    for &(al, bl, ol) in &[(4usize, 1usize, 3usize), (4, 2, 4), (6, 6, 10)] {
+        let a = vec![3u64; al];
+        let b = vec![5u64; bl];
+        let tag = format!("({al},{bl},{ol})");
+        must_panic(&format!("mul_buf {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mul_buf(&a, &b, &mut out);
+        });
+        must_panic(&format!("mul_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mul_dyn(&a, &b, &mut out);
+        });
+        must_panic(&format!("mul_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            mul_static::<16>(&a, &b, &mut out);
+        });
+        must_panic(&format!("karatsuba_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            karatsuba_entry_dyn(&a, &b, &mut out);
+        });
+        must_panic(&format!("karatsuba_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            karatsuba_entry_static::<16>(&a, &b, &mut out);
+        });
+        must_panic(&format!("toom_3_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            toom_3_entry_dyn(&a, &b, &mut out);
+        });
+        must_panic(&format!("toom_3_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            toom_3_entry_static::<16>(&a, &b, &mut out);
+        });
+        must_panic(&format!("fft_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            fft_entry_dyn(&a, &b, &mut out);
+        });
+        must_panic(&format!("fft_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            fft_entry_static::<16>(&a, &b, &mut out);
+        });
+        must_panic(&format!("ntt_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            ntt_entry_dyn(&a, &b, &mut out);
+        });
+        must_panic(&format!("ntt_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            ntt_entry_static::<16>(&a, &b, &mut out);
+        });
+    }
+
+    // Squaring entries into under-sized outputs must panic in release.
+    for &(n, ol) in &[(2usize, 2usize), (6, 10)] {
+        let x = vec![7u64; n];
+        let tag = format!("({n},{ol})");
+        must_panic(&format!("sqr_buf {tag}"), || {
+            let mut out = vec![0u64; ol];
+            sqr_buf(&x, &mut out);
+        });
+        must_panic(&format!("sqr_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            sqr_dyn(&x, &mut out);
+        });
+        must_panic(&format!("sqr_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            sqr_static::<16>(&x, &mut out);
+        });
+        must_panic(&format!("karatsuba_sqr_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            karatsuba_sqr_entry_dyn(&x, &mut out);
+        });
+        must_panic(&format!("karatsuba_sqr_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            karatsuba_sqr_entry_static::<16>(&x, &mut out);
+        });
+        must_panic(&format!("toom_3_sqr_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            toom_3_sqr_entry_dyn(&x, &mut out);
+        });
+        must_panic(&format!("toom_3_sqr_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            toom_3_sqr_entry_static::<16>(&x, &mut out);
+        });
+        must_panic(&format!("fft_sqr_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            fft_sqr_entry_dyn(&x, &mut out);
+        });
+        must_panic(&format!("fft_sqr_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            fft_sqr_entry_static::<16>(&x, &mut out);
+        });
+        must_panic(&format!("ntt_sqr_entry_dyn {tag}"), || {
+            let mut out = vec![0u64; ol];
+            ntt_sqr_entry_dyn(&x, &mut out);
+        });
+        must_panic(&format!("ntt_sqr_entry_static {tag}"), || {
+            let mut out = vec![0u64; ol];
+            ntt_sqr_entry_static::<16>(&x, &mut out);
+        });
+    }
+}
+
+// ─── BUG-MUL-01: powi_sz exact limb boundaries ──────────────────────────────
+
+#[test]
+fn test_powi_sz_exact_limb_boundaries() {
+    // 2^32 squared = 2^64 requires 2 limbs (`[0, 1]`), not 1.
+    assert_eq!(powi_sz(&[1u64 << 32], 2), (2, 2));
+    let mut out_d = [0u64; 2];
+    let mut out_s = [0u64; 2];
+    powi_dyn_entry(&[1u64 << 32], 2, &mut out_d);
+    powi_static_entry::<2>(&[1u64 << 32], 2, &mut out_s);
+    assert_eq!(out_d, [0, 1]);
+    assert_eq!(out_s, [0, 1]);
+
+    // 1^pow = 1 always requires 1 limb, never 0.
+    assert_eq!(powi_sz(&[1], 1), (1, 1));
+    assert_eq!(powi_sz(&[1], 3), (1, 1));
+    assert_eq!(powi_sz(&[1], 1000), (1, 1));
+    let mut one_d = [0u64; 1];
+    let mut one_s = [0u64; 1];
+    powi_dyn_entry(&[1], 3, &mut one_d);
+    powi_static_entry::<1>(&[1], 3, &mut one_s);
+    assert_eq!(one_d, [1]);
+    assert_eq!(one_s, [1]);
+
+    // Exact 2^64 boundaries via smaller power-of-two bases.
+    assert_eq!(powi_sz(&[1u64 << 16], 4), (2, 2));
+    assert_eq!(powi_sz(&[1u64 << 8], 8), (2, 2));
+    assert_eq!(powi_sz(&[1u64 << 1], 64), (2, 2));
+
+    // Boundary powers 2^(64k) = ([0, 1])^k have exactly k + 1 limbs.
+    for k in 1..=5usize {
+        let (min, max) = powi_sz(&[0, 1], k);
+        assert_eq!(min, k + 1, "2^(64*{k}) min limbs");
+        assert!(max >= min, "2^(64*{k}) max >= min");
+        let mut out_d = vec![0u64; max];
+        let mut out_s = vec![0u64; max];
+        powi_dyn_entry(&[0, 1], k, &mut out_d);
+        powi_static_entry::<16>(&[0, 1], k, &mut out_s);
+        let mut want = vec![0u64; k + 1];
+        want[k] = 1;
+        assert_eq!(&out_d[..crate::utils::utils::buf_len(&out_d)], &want[..]);
+        assert_eq!(&out_s[..crate::utils::utils::buf_len(&out_s)], &want[..]);
+    }
+    assert_eq!(powi_sz(&[0, 1], 64), (65, 65));
+    assert_eq!(powi_sz(&[0, 1], 65), (66, 66));
+    assert_eq!(powi_sz(&[1, 1], 65), (66, 67)); // 2^64 + 1 (non-power-of-two)
+
+    // (B - 1)^65 = (2^64 - 1)^65 has 65 limbs (= max), while (2^63)^65 has exact 64 limbs
+    // and (2^63 + 1)^65 (non-power-of-two) has range (64, 65) with actual length 64 (= min).
+    assert_eq!(powi_sz(&[u64::MAX], 65), (64, 65));
+    assert_eq!(powi_sz(&[1u64 << 63], 65), (64, 64));
+    assert_eq!(powi_sz(&[(1u64 << 63) + 1], 65), (64, 65));
+    let mut b_minus_1_d = vec![0u64; 65];
+    let mut b_minus_1_s = vec![0u64; 65];
+    powi_dyn_entry(&[u64::MAX], 65, &mut b_minus_1_d);
+    powi_static_entry::<65>(&[u64::MAX], 65, &mut b_minus_1_s);
+    assert_eq!(b_minus_1_d, b_minus_1_s);
+    assert_eq!(crate::utils::utils::buf_len(&b_minus_1_d), 65);
+
+    let mut half_b_d = vec![0u64; 65];
+    let mut half_b_s = vec![0u64; 65];
+    powi_dyn_entry(&[(1u64 << 63) + 1], 65, &mut half_b_d);
+    powi_static_entry::<65>(&[(1u64 << 63) + 1], 65, &mut half_b_s);
+    assert_eq!(half_b_d, half_b_s);
+    assert_eq!(crate::utils::utils::buf_len(&half_b_d), 64);
+
+    // Edge cases: pow == 0 -> (1, 1), zero base with pow > 0 -> (0, 0), untrimmed powers of two,
+    // `powi_static_entry` with `out.len() > N`, and huge `pow` saturating safely.
+    assert_eq!(powi_sz(&[], 0), (1, 1));
+    assert_eq!(powi_sz(&[0, 0], 0), (1, 1));
+    assert_eq!(powi_sz(&[123], 0), (1, 1));
+    assert_eq!(powi_sz(&[], 5), (0, 0));
+    assert_eq!(powi_sz(&[0, 0], 5), (0, 0));
+    assert_eq!(powi_sz(&[0, 1, 0], 2), (3, 3));
+    assert_eq!(powi_sz(&[0, 0, 1u64 << 63, 0], 2), (6, 6));
+    assert_eq!(powi_sz(&[0, 0, 1u64 << 63, 0], 64), (192, 192));
+    let mut wide_out = [9u64; 8];
+    powi_static_entry::<4>(&[1, 1], 3, &mut wide_out);
+    assert_eq!(wide_out, [1, 3, 3, 1, 0, 0, 0, 0]);
+    let (sat_min, sat_max) = powi_sz(&[u64::MAX, u64::MAX], usize::MAX);
+    assert!(sat_min <= sat_max);
+    assert_eq!(sat_max, usize::MAX);
+}
+
+// ─── BUG-MUL-03 prep: document current *_net_pool boundaries ────────────────
+
+#[test]
+fn test_mul_mid_bnm1_net_pool_current_boundaries() {
+    // Documents the current `mul_net_pool`, `mid_net_pool`, and `bnm1_net_pool` thresholds
+    // (kept aligned with the trained networks until Wave 4A/4C proxy alignment + retune).
+    let mul_kn = MulPickKnobs {
+        fft_calm: 16_384,
+        ntt_calm: 30_000,
+        ntt_threads: 8,
+        gpu_from: Some(25_000),
+        ..MulPickKnobs::read()
+    };
+    // `mul_net_pool` FFT threshold: `2 * (l + s) >= fft_calm`.
+    assert!(!mul_net_pool(4096, 4095, &mul_kn));
+    assert!(mul_net_pool(4096, 4096, &mul_kn));
+    // `mul_net_pool` NTT threshold: `(l + s - 1) > ntt_calm`.
+    let mul_ntt_only = MulPickKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: 1000,
+        gpu_from: None,
+        ..mul_kn
+    };
+    assert!(!mul_net_pool(501, 500, &mul_ntt_only)); // coefs = 1000 == ntt_calm
+    assert!(mul_net_pool(501, 501, &mul_ntt_only)); // coefs = 1001 > ntt_calm
+                                                    // `mul_net_pool` GPU threshold: `(l + s - 1) >= gpu_from`.
+    let mul_gpu_only = MulPickKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_from: Some(1000),
+        ..mul_kn
+    };
+    assert!(!mul_net_pool(500, 500, &mul_gpu_only)); // coefs = 999 < 1000
+    assert!(mul_net_pool(501, 500, &mul_gpu_only)); // coefs = 1000 >= 1000
+                                                    // Below pool threshold, `mul_net_inputs` never queries `threads`.
+    let x = mul_net_inputs(100, 100, false, &mul_kn, || {
+        panic!("mul_net_inputs must not query threads when mul_net_pool is false")
+    });
+    assert_eq!(x[MUL_NET_INPUTS.len() - 1], 0.0);
+
+    // `mid_net_pool`: `8 * s >= fft_calm || (2 * s + 1) > ntt_calm || (2 * s + 1) >= gpu_spec_from`.
+    let mid_fft_only = MidPickKnobs {
+        fft_calm: 16_384,
+        ntt_calm: usize::MAX,
+        ntt_threads: 8,
+        gpu_spec_from: None,
+        ..MidPickKnobs::read()
+    };
+    assert!(!mid_net_pool(2047, &mid_fft_only)); // 8 * 2047 = 16376 < 16384
+    assert!(mid_net_pool(2048, &mid_fft_only)); // 8 * 2048 = 16384 >= 16384
+    let mid_ntt_only = MidPickKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: 1001,
+        gpu_spec_from: None,
+        ..mid_fft_only
+    };
+    assert!(!mid_net_pool(500, &mid_ntt_only)); // 2*500 + 1 = 1001 == ntt_calm
+    assert!(mid_net_pool(501, &mid_ntt_only)); // 2*501 + 1 = 1003 > ntt_calm
+    let mid_gpu_only = MidPickKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_spec_from: Some(1001),
+        ..mid_fft_only
+    };
+    assert!(!mid_net_pool(499, &mid_gpu_only)); // 999 < 1001
+    assert!(mid_net_pool(500, &mid_gpu_only)); // 1001 >= 1001
+    let mx = mid_net_inputs(100, &mid_fft_only, || {
+        panic!("mid_net_inputs must not query threads when mid_net_pool is false")
+    });
+    assert_eq!(mx[MID_NET_INPUTS.len() - 1], 0.0);
+
+    // `bnm1_net_pool`: `4 * m >= fft_calm || 2 * a_len > ntt_calm || (ntt_can && m >= gpu_spec_from)`.
+    let bnm1_fft_only = Bnm1PickKnobs {
+        fft_calm: 16_384,
+        ntt_calm: usize::MAX,
+        ntt_threads: 8,
+        gpu_spec_from: None,
+        ..Bnm1PickKnobs::read()
+    };
+    assert!(!bnm1_net_pool(100, 4095, true, &bnm1_fft_only)); // 4 * 4095 = 16380
+    assert!(bnm1_net_pool(100, 4096, true, &bnm1_fft_only)); // 4 * 4096 = 16384
+    let bnm1_ntt_only = Bnm1PickKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: 1000,
+        gpu_spec_from: None,
+        ..bnm1_fft_only
+    };
+    assert!(!bnm1_net_pool(500, 1000, true, &bnm1_ntt_only)); // 2 * 500 == 1000
+    assert!(bnm1_net_pool(501, 1000, true, &bnm1_ntt_only)); // 2 * 501 = 1002 > 1000
+    let bnm1_gpu_only = Bnm1PickKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_spec_from: Some(1024),
+        ..bnm1_fft_only
+    };
+    assert!(!bnm1_net_pool(100, 1024, false, &bnm1_gpu_only)); // !ntt_can
+    assert!(!bnm1_net_pool(100, 1023, true, &bnm1_gpu_only)); // m < 1024
+    assert!(bnm1_net_pool(100, 1024, true, &bnm1_gpu_only)); // ntt_can && m >= 1024
+    let bx = bnm1_net_inputs(100, 128, &bnm1_fft_only, || {
+        panic!("bnm1_net_inputs must not query threads when bnm1_net_pool is false")
+    });
+    assert_eq!(bx[BNM1_NET_INPUTS.len() - 1], 0.0);
+}
+
+// ─── Sound MaybeUninit scratch coverage (fast enough for release Miri) ──────
+
+#[test]
+fn test_sound_scratch_small_mul_sqr_hi_mid_powi_miri() {
+    // Exercises every refactored `MaybeUninit<u64>` scratch path in `mul.rs` on small inputs
+    // so Miri with `-C debug-assertions=off` verifies zero uninitialized `&mut [u64]` exists.
+    let a9 = [
+        0xFFFF_FFFF_FFFF_FFFFu64,
+        0x0123_4567_89AB_CDEF,
+        0,
+        0x8000_0000_0000_0001,
+        0xFEDC_BA98_7654_3210,
+        0xFFFF_FFFF_0000_0000,
+        1,
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA,
+    ];
+    let b9 = [
+        0x9876_5432_10FE_DCBAu64,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x0000_0001_0000_0000,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0,
+        0x1111_2222_3333_4444,
+        0xDEAD_BEEF_CAFE_BABE,
+        0xFFFF_FFFF_FFFF_FFFE,
+        0x3333_3333_3333_3333,
+    ];
+    let b6 = &b9[..6];
+    let b4 = &b9[..4];
+    let a10 = [
+        a9[0],
+        a9[1],
+        a9[2],
+        a9[3],
+        a9[4],
+        a9[5],
+        a9[6],
+        a9[7],
+        a9[8],
+        0x9999_8888_7777_6666,
+    ];
+    let b5 = &b9[..5];
+
+    // 1. Direct mul_dyn / mul_static / karatsuba_entry_* / karatsuba_core (balanced + split_mul)
+    // and Toom-3 (Toom-(3,3) on 9x9, Toom-(3,2) on 9x6, 2-way split_mul on 10x5).
+    for (a, b) in [
+        (&a9[..], &b9[..]),
+        (&a9[..], b6),
+        (&a9[..], b4),
+        (&a10[..], b5),
+    ] {
+        let len = a.len() + b.len() - 1;
+        let (want, want_c) = mul_ref_parts(a, b);
+        for (name, got_c, got) in [
+            {
+                let mut o = vec![0u64; len];
+                let c = mul_dyn(a, b, &mut o);
+                ("mul_dyn", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = mul_static::<32>(a, b, &mut o);
+                ("mul_static", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = karatsuba_entry_dyn(a, b, &mut o);
+                ("kara_dyn", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = karatsuba_entry_static::<32>(a, b, &mut o);
+                ("kara_static", c, o)
+            },
+            {
+                // Forces Toom-(3,3) on 9x9, Toom-(3,2) on 9x6, and 2-way split_mul on 10x5.
+                let mut o = vec![0u64; len];
+                let c = toom_3_entry_dyn_at(a, b, &mut o, 5);
+                ("toom3_dyn", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = toom_3_entry_static_at::<32>(a, b, &mut o, 5);
+                ("toom3_static", c, o)
+            },
+        ] {
+            assert_eq_result(&got, got_c, &want, want_c, name);
+        }
+        // Public `karatsuba_core` wrapper (takes `&mut [u64]`).
+        let (split, cross_len) = karatsuba_split(a.len(), b.len());
+        let mut o = vec![0u64; len];
+        let mut cross = vec![0u64; cross_len];
+        let mut scratch = vec![0u64; find_karatsuba_scratch(a.len(), b.len())];
+        let c = karatsuba_core(a, b, split, &mut o, &mut cross, &mut scratch);
+        assert_eq_result(&o, c, &want, want_c, "karatsuba_core");
+    }
+
+    // 1b. Force `karatsuba_core_uninit` (both balanced 65x65 and unbalanced split_mul 135x65)
+    // past `mul.kara`'s schoolbook ceiling so Miri actually exercises `karatsuba_core_uninit`.
+    {
+        let a65: Vec<u64> = (0..65)
+            .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xFFFF_0000_0000_0001)
+            .collect();
+        let b65: Vec<u64> = (0..65)
+            .map(|i| (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x8000_0000_FFFF_FFFF)
+            .collect();
+        let a135: Vec<u64> = (0..135)
+            .map(|i| (i as u64).wrapping_mul(0x94D0_49BB_1331_11EB) ^ 0xAAAA_5555_AAAA_5555)
+            .collect();
+        for (a, b, tag) in [
+            (&a65[..], &b65[..], "kara_65x65"),
+            (&a135[..], &b65[..], "kara_135x65"),
+        ] {
+            assert!(
+                !is_school(a.len(), b.len()),
+                "{tag} must enter karatsuba_core_uninit"
+            );
+            let len = a.len() + b.len() - 1;
+            let mut want = vec![0u64; len];
+            let want_c = mul_buf(a, b, &mut want);
+            let mut od = vec![0u64; len];
+            let cd = karatsuba_entry_dyn(a, b, &mut od);
+            let mut os = vec![0u64; len];
+            let cs = karatsuba_entry_static::<256>(a, b, &mut os);
+            assert_eq_result(&od, cd, &want, want_c, tag);
+            assert_eq_result(&os, cs, &want, want_c, tag);
+        }
+    }
+
+    // 1c. Degenerate / carry-extreme operands for Toom-(3,3), Toom-(3,2), and Toom-3 square
+    // (`trim_top` shortening, all-zero middle, `b0 < b1` vs `b0 > b1` vs `b0 == b1`, max carry).
+    {
+        let zero_mid = [1u64, 0, 0, 0, 0, 0, 0, 0, 1];
+        let all_max = [u64::MAX; 9];
+        let b_lo_lt_hi = [0u64, 0, 0, 1, 2, 3]; // b0 < b1 in Toom-(3,2)
+        let b_lo_eq_hi = [7u64, 8, 9, 7, 8, 9]; // b0 == b1 -> bsm1 == 0
+        let b_lo_gt_hi = [u64::MAX, u64::MAX, u64::MAX, 1, 0, 0]; // b0 > b1
+        for (a, b, tag) in [
+            (&zero_mid[..], &zero_mid[..], "toom33_zero_mid"),
+            (&all_max[..], &all_max[..], "toom33_all_max"),
+            (&zero_mid[..], &b_lo_lt_hi[..], "toom32_b0_lt_b1"),
+            (&all_max[..], &b_lo_eq_hi[..], "toom32_b0_eq_b1"),
+            (&all_max[..], &b_lo_gt_hi[..], "toom32_b0_gt_b1"),
+        ] {
+            let len = a.len() + b.len() - 1;
+            let (want, want_c) = mul_ref_parts(a, b);
+            let mut od = vec![0u64; len];
+            let cd = toom_3_entry_dyn_at(a, b, &mut od, 5);
+            let mut os = vec![0u64; len];
+            let cs = toom_3_entry_static_at::<32>(a, b, &mut os, 5);
+            assert_eq_result(&od, cd, &want, want_c, tag);
+            assert_eq_result(&os, cs, &want, want_c, tag);
+        }
+        for (x, tag) in [
+            (&zero_mid[..], "toom3_sqr_zero_mid"),
+            (&all_max[..], "toom3_sqr_all_max"),
+            (&[0u64; 9][..], "toom3_sqr_all_zero"),
+        ] {
+            let len = 2 * x.len() - 1;
+            let (want, want_c) = sqr_ref_parts(x);
+            let mut od = vec![0u64; len];
+            let cd = toom_3_sqr_entry_dyn_at(x, &mut od, 5);
+            let mut os = vec![0u64; len];
+            let cs = toom_3_sqr_entry_static_at::<32>(x, &mut os, 5);
+            assert_eq_result(&od, cd, &want, want_c, tag);
+            assert_eq_result(&os, cs, &want, want_c, tag);
+        }
+    }
+
+    // 2. Squares: sqr_dyn / sqr_static / karatsuba_sqr_entry_* / toom_3_sqr_entry_*.
+    {
+        let len = 2 * a9.len() - 1;
+        let (want, want_c) = sqr_ref_parts(&a9);
+        for (name, got_c, got) in [
+            {
+                let mut o = vec![0u64; len];
+                let c = sqr_dyn(&a9, &mut o);
+                ("sqr_dyn", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = sqr_static::<32>(&a9, &mut o);
+                ("sqr_static", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = karatsuba_sqr_entry_dyn(&a9, &mut o);
+                ("kara_sqr_dyn", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = karatsuba_sqr_entry_static::<32>(&a9, &mut o);
+                ("kara_sqr_static", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = toom_3_sqr_entry_dyn_at(&a9, &mut o, 5);
+                ("toom3_sqr_dyn", c, o)
+            },
+            {
+                let mut o = vec![0u64; len];
+                let c = toom_3_sqr_entry_static_at::<32>(&a9, &mut o, 5);
+                ("toom3_sqr_static", c, o)
+            },
+        ] {
+            assert_eq_result(&got, got_c, &want, want_c, name);
+        }
+    }
+
+    // 3. Guarded high products & squares (both inline full_len <= N and split full_len > N static paths).
+    {
+        let mut out_d = [0u64; 5];
+        let c_d = hi_mul_guarded_dyn(&a9, &b9, &mut out_d);
+        let mut out_s_inline = [0u64; 5];
+        let c_si = hi_mul_guarded_static::<32>(&a9, &b9, &mut out_s_inline);
+        let mut out_s_split = [0u64; 5];
+        let c_ss = hi_mul_guarded_static::<10>(&a9, &b9, &mut out_s_split);
+        assert_eq!((out_d, c_d), (out_s_inline, c_si));
+        assert_eq!((out_d, c_d), (out_s_split, c_ss));
+
+        let mut sd = [0u64; 5];
+        let c_sd = hi_sqr_guarded_dyn(&a9, &mut sd);
+        let mut ssi = [0u64; 5];
+        let c_ssi = hi_sqr_guarded_static::<32>(&a9, &mut ssi);
+        let mut sss = [0u64; 5];
+        let c_sss = hi_sqr_guarded_static::<10>(&a9, &mut sss);
+        assert_eq!((sd, c_sd), (ssi, c_ssi));
+        assert_eq!((sd, c_sd), (sss, c_sss));
+    }
+
+    // 4. Middle products (row, col, dyn, static).
+    {
+        let long = &a9[..7];
+        let short = &b9[..4];
+        let mut o_buf = [0u64; 4];
+        let mut o_row = [0u64; 4];
+        let mut o_col = [0u64; 4];
+        let mut o_dyn = [0u64; 4];
+        let mut o_sta = [0u64; 4];
+        let c_buf = mid_mul_buf(long, short, &mut o_buf);
+        let c_row = mid_mul_buf_by_rows(long, short, &mut o_row);
+        let c_col = mid_mul_buf_cols(long, short, &mut o_col);
+        let c_dyn = mid_mul_dyn(long, short, &mut o_dyn);
+        let c_sta = mid_mul_static::<16>(long, short, &mut o_sta);
+        assert_eq!((o_buf, c_buf), (o_row, c_row));
+        assert_eq!((o_buf, c_buf), (o_col, c_col));
+        assert_eq!((o_buf, c_buf), (o_dyn, c_dyn));
+        assert_eq!((o_buf, c_buf), (o_sta, c_sta));
+    }
+
+    // 5. powi_dyn_entry, powi_static_entry, and sqr_mod_bnm1_dyn (SqrFold path).
+    {
+        let base = &[0xDEAD_BEEF_CAFE_BABEu64, 0x1234];
+        let (_, max) = powi_sz(base, 5);
+        let mut pd = vec![0u64; max];
+        let mut ps = vec![0u64; max];
+        powi_dyn_entry(base, 5, &mut pd);
+        powi_static_entry::<16>(base, 5, &mut ps);
+        assert_eq!(pd, ps);
+
+        let mut mod_fold = [0u64; 10];
+        sqr_mod_bnm1_dyn(&a9, &mut mod_fold);
+        let mut full_sq = [0u64; 18];
+        sqr_buf(&a9, &mut full_sq);
+        let mut mod_want = [0u64; 10];
+        crate::utils::utils::fold_mod_bnm1(&full_sq, &mut mod_want);
+        assert_eq!(mod_fold, mod_want);
+    }
+
+    // 6. Small FFT & NTT products / squares / cyclic squares (tests external-crate scratch init).
+    // `bigbits-fft` (NEON `fcmla` asm) and `bigbits-ntt` (NEON `sqrdmulh` intrinsic) use
+    // aarch64 ops Miri does not support, so run this block outside Miri.
+    #[cfg(not(miri))]
+    {
+        let (want, want_c) = mul_ref_parts(&a9, &b9);
+        let mut f_d = [0u64; 17];
+        let mut f_s = [0u64; 17];
+        let mut n_d = [0u64; 17];
+        let mut n_s = [0u64; 17];
+        let cf_d = fft_entry_dyn_at(&a9, &b9, &mut f_d, &FFT_ONE);
+        let cf_s = fft_entry_static_at::<32>(&a9, &b9, &mut f_s, &FFT_ONE);
+        let cn_d = ntt_entry_dyn_at(&a9, &b9, &mut n_d, &NTT_ONE);
+        let cn_s = ntt_entry_static_at::<32>(&a9, &b9, &mut n_s, &NTT_ONE);
+        assert_eq_result(&f_d, cf_d, &want, want_c, "fft_entry_dyn_at");
+        assert_eq_result(&f_s, cf_s, &want, want_c, "fft_entry_static_at");
+        assert_eq_result(&n_d, cn_d, &want, want_c, "ntt_entry_dyn_at");
+        assert_eq_result(&n_s, cn_s, &want, want_c, "ntt_entry_static_at");
+
+        let mut mod_d = [0u64; 16];
+        let mut mod_s = [0u64; 16];
+        let mut mod_ntt = [0u64; 16];
+        fft_sqr_mod_bnm1_dyn_at(&a9, &mut mod_d, &FFT_ONE);
+        fft_sqr_mod_bnm1_static_at::<32>(&a9, &mut mod_s, &FFT_ONE);
+        ntt_sqr_mod_bnm1_dyn_at(&a9, &mut mod_ntt, &NTT_ONE);
+        assert_eq!(mod_d, mod_s);
+        assert_eq!(mod_d, mod_ntt);
+    }
+}
