@@ -696,10 +696,14 @@ fn test_acc_add_empty_rhs() {
     let mut lhs = vec![u64::MAX];
     assert!(!add_buf(&mut lhs, &[]));
     assert_eq!(lhs, vec![u64::MAX]);
+    assert!(!add_buf(&mut [], &[]));
+    assert!(!sub_buf(&mut lhs, &[]));
+    assert_eq!(lhs, vec![u64::MAX]);
+    assert!(!sub_buf(&mut [], &[]));
 }
 
 #[test]
-#[should_panic(expected = "lhs must be longer then rhs")]
+#[should_panic(expected = "lhs must be longer than rhs")]
 fn test_add_buf_rejects_short_lhs() {
     add_buf(&mut [0], &[1, 2]);
 }
@@ -738,7 +742,7 @@ fn test_sub_buf_underflow() {
 }
 
 #[test]
-#[should_panic(expected = "lhs must be longer then rhs")]
+#[should_panic(expected = "lhs must be longer than rhs")]
 fn test_sub_buf_rejects_short_lhs() {
     sub_buf(&mut [0], &[1, 2]);
 }
@@ -848,6 +852,42 @@ fn test_inc_buf_dec_buf_roundtrip() {
         dec_buf(&mut v);
         assert_eq!(v, orig, "roundtrip failed for seed {seed}");
     }
+}
+
+#[test]
+fn test_inc_dec_buf_empty() {
+    assert!(inc_buf(&mut []));
+    assert!(dec_buf(&mut []));
+}
+
+#[test]
+fn test_add_sub_prim_edges_and_propagation() {
+    assert!(!add_prim(&mut [], 0));
+    assert!(add_prim(&mut [], 1));
+    assert!(!sub_prim(&mut [], 0));
+    assert!(sub_prim(&mut [], 1));
+
+    let mut v = [5u64, 9];
+    assert!(!add_prim(&mut v, 0));
+    assert_eq!(v, [5, 9]);
+    assert!(!sub_prim(&mut v, 0));
+    assert_eq!(v, [5, 9]);
+
+    let mut v = [u64::MAX - 3, u64::MAX, 5];
+    assert!(!add_prim(&mut v, 10));
+    assert_eq!(v, [6, 0, 6]);
+
+    let mut v = [3, 0, 5];
+    assert!(!sub_prim(&mut v, 10));
+    assert_eq!(v, [u64::MAX - 6, u64::MAX, 4]);
+
+    let mut v = [u64::MAX, u64::MAX];
+    assert!(add_prim(&mut v, u64::MAX));
+    assert_eq!(v, [u64::MAX - 1, 0]);
+
+    let mut v = [0, 0];
+    assert!(sub_prim(&mut v, u64::MAX));
+    assert_eq!(v, [1, u64::MAX]);
 }
 
 #[test]
@@ -1226,7 +1266,7 @@ fn test_shl_buf_zero_shift() {
 }
 
 #[test]
-#[should_panic(expected = "shift left must be less then 64")]
+#[should_panic(expected = "shift left must be less than 64")]
 fn test_shl_buf_rejects_whole_limb_shift() {
     shl_buf(&mut [1], 64);
 }
@@ -1300,7 +1340,7 @@ fn test_shr_buf_zero_shift() {
 }
 
 #[test]
-#[should_panic(expected = "shift right must be less then 64")]
+#[should_panic(expected = "shift right must be less than 64")]
 fn test_shr_buf_rejects_whole_limb_shift() {
     shr_buf(&mut [1], 64);
 }
