@@ -7,12 +7,12 @@ use bigbits_ntt::DeviceStorage;
 use bigbits_ntt::{
     Bound, Convolution, Product, Shape as NttShape, Sign, Spectrum, SpectrumPlan, Tuning,
 };
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::arch::asm;
 
 // SCHOOLBOOK MULTIPLICATION: O(ls) general, O(l) primitive passes.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "bmi2,adx")]
 unsafe fn mul_add_prim_adx(buf: &mut [u64], s: u64, c: u64) -> u64 {
     adx_set_row(s, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), c)
@@ -32,18 +32,18 @@ pub fn mul_prim(buf: &mut [u64], prim: u64) -> u64 {
 // buf = buf * prim + add in place, returning the top carry limb.
 #[inline]
 pub fn mul_add_prim(buf: &mut [u64], prim: u64, add: u64) -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if buf.len() >= k::base::prim_adx() && adx_available() {
             return unsafe { mul_add_prim_adx(buf, prim, add) };
         }
         unsafe { x86_base_set_row(prim, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), add) }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         unsafe { aarch64_set_row(prim, buf.as_ptr(), buf.as_mut_ptr(), buf.len(), add) }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let mut c = add;
         for e in buf {
@@ -57,7 +57,7 @@ pub fn mul_add_prim(buf: &mut [u64], prim: u64, add: u64) -> u64 {
 
 #[inline(always)]
 unsafe fn mul_asm(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     asm!(
         "mul {b_val}",
         "add {acc0}, rax",
@@ -71,7 +71,7 @@ unsafe fn mul_asm(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: 
         acc2 = inout(reg) *acc2,
         options(nostack, nomem),
     );
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     asm!(
         "mul {lo}, {a_val}, {b_val}",
         "umulh {hi}, {a_val}, {b_val}",
@@ -87,7 +87,7 @@ unsafe fn mul_asm(a_val: u64, b_val: u64, acc0: &mut u64, acc1: &mut u64, acc2: 
         acc2 = inout(reg) *acc2,
         options(nostack, nomem),
     );
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let lo = (*acc1 as u128) << 64 | *acc0 as u128;
         let (lo, carry) = lo.overflowing_add(a_val as u128 * b_val as u128);
@@ -109,15 +109,15 @@ pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
     if p1 == 0 {
         return mul_add_prim(buf, p0, 0) as u128;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     if adx_available() {
         return unsafe { adx_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1) };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         unsafe { aarch64_set2_row(buf.as_ptr(), buf.as_mut_ptr(), buf.len(), p0, p1) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(not(miri), target_arch = "aarch64")))]
     unsafe {
         let len = buf.len();
         let (mut acc0, mut acc1, mut acc2) = (0u64, 0u64, 0u64);
@@ -140,7 +140,7 @@ pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
 
 // Dual-chain ADX column dot product: accumulates even terms on CF (`adcx`) and odd terms on OF
 // (`adox`) in 8-limb (4-pair) blocks, merging once at exit before handling the `len % 8` tail.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "bmi2,adx")]
@@ -242,7 +242,7 @@ unsafe fn mul_col<const ADX: bool>(
     acc1: &mut u64,
     acc2: &mut u64,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if ADX && len >= 24 && adx_available() {
             let mut acc = [*acc0, *acc1, *acc2];
@@ -313,7 +313,7 @@ unsafe fn mul_col<const ADX: bool>(
             options(nostack, readonly),
         );
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     asm!(
         "cbz {n4}, 3f",
         "2:",
@@ -379,7 +379,7 @@ unsafe fn mul_col<const ADX: bool>(
         h3 = out(reg) _,
         options(nostack, readonly),
     );
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     for k in 0..len {
         let lo = (*acc1 as u128) << 64 | *acc0 as u128;
         let (lo, carry) = lo.overflowing_add(*a.add(k) as u128 * *b.sub(k) as u128);
@@ -477,7 +477,7 @@ fn mul_fixed_3_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     absorb_top(out, 5, top)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(never)]
 #[target_feature(enable = "bmi2,adx")]
 unsafe fn mul_fixed_4_adx(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -493,7 +493,7 @@ fn mul_fixed_4_base(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 
 #[inline(always)]
 fn mul_fixed_4_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     if adx_available() {
         return unsafe { mul_fixed_4_adx(a, b, out) };
     }
@@ -1785,13 +1785,13 @@ pub(crate) mod strips {
 }
 
 // Harmonic-mean gate `2*a*b/(a+b) >= min` in u128 so arbitrary knob values never overflow.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
 fn harmonic_gate(a: usize, b: usize, min: usize) -> bool {
     min < BASE_NEVER && b >= 4 && 2 * (a as u128) * (b as u128) >= (min as u128) * ((a + b) as u128)
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
 macro_rules! try_simd_strip {
     ($cond:expr, $fits:expr, $neon:ident, $fma:ident, $avx2:ident, ($($arg:expr),+)) => {{
         if $cond {
@@ -1846,7 +1846,7 @@ pub fn mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if bl == 2 {
         return mul_set2_buf(a, b[0], b[1], out);
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
     try_simd_strip!(
         harmonic_gate(al, bl, k::base::simd_mul_min()),
         |cap| bl <= cap,
@@ -2185,7 +2185,7 @@ pub fn addsub_divexact_by3(x: &mut [u64], y: &[u64], add: bool) {
 // The kernel: the sums' carry or borrow out, and h. The sums are a carry chain and the step's
 // subtraction another: CF (x86) or C (aarch64) is kept in a register across each block's steps.
 // x86: q = h - lo by sub, h = q - hi - borrow by sbb; aarch64 the same by subs and sbc.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 macro_rules! by3_x86 {
     ($op:literal, $x:expr, $y:expr, $len:expr) => {{
         let (cb, h): (u64, u64);
@@ -2262,7 +2262,7 @@ macro_rules! by3_x86 {
 }
 
 // $c0 is C before the first sum: 0 for adcs (no carry), 1 for sbcs (no borrow).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 macro_rules! by3_aarch {
     ($op:literal, $c0:expr, $x:expr, $y:expr, $len:expr) => {{
         let (c, h): (u64, u64);
@@ -2343,7 +2343,7 @@ macro_rules! by3_aarch {
 // len >= 1.
 #[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
 unsafe fn by3_asm<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (bool, u64) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         if ADD {
             by3_aarch!("adcs", 0u64, x, y, len)
@@ -2351,7 +2351,7 @@ unsafe fn by3_asm<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (b
             by3_aarch!("sbcs", 1u64, x, y, len)
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         if ADD {
             by3_x86!("adc", x, y, len)
@@ -2359,7 +2359,7 @@ unsafe fn by3_asm<const ADD: bool>(x: *mut u64, y: *const u64, len: usize) -> (b
             by3_x86!("sbb", x, y, len)
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         const D: u128 = (u64::MAX / 3) as u128;
         let (mut c, mut h) = (false, 0u64);
@@ -2421,7 +2421,7 @@ fn addsub_rsh1<const MODE: u8>(x: &mut [u64], y: &[u64]) {
 // on top, and the carry or borrow out shifted in at the top (which it returns). $ld is the operand
 // loaded and $om the op's memory operand, so (y - x) is ld y, om x; x is the one stored, a limb
 // behind. x86: 8 limbs a block, its CF kept in cb (0 or all ones) across the shrd that clobber it.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 macro_rules! rsh1_x86 {
     ($op:literal, $ld:literal, $om:literal, $x:expr, $y:expr, $len:expr) => {{
         let cb: u64;
@@ -2517,7 +2517,7 @@ macro_rules! rsh1_x86 {
 
 // aarch64: 4 limbs a block; extr leaves the flags alone, so C runs through. w is x's write cursor.
 // $c0 is C before the first limb: 0 for adcs (no carry), 1 for sbcs (no borrow).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 macro_rules! rsh1_aarch {
     ($op:literal, $ld:literal, $om:literal, $c0:expr, $x:expr, $y:expr, $len:expr) => {{
         let c: u64;
@@ -2585,7 +2585,7 @@ macro_rules! rsh1_aarch {
 // len >= 1.
 #[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
 unsafe fn rsh1_asm<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         match MODE {
             RSH1_ADD => rsh1_aarch!("adcs", "x", "y", 0u64, x, y, len),
@@ -2593,7 +2593,7 @@ unsafe fn rsh1_asm<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bo
             _ => rsh1_aarch!("sbcs", "y", "x", 1u64, x, y, len),
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         match MODE {
             RSH1_ADD => rsh1_x86!("adc", "x", "y", x, y, len),
@@ -2601,7 +2601,7 @@ unsafe fn rsh1_asm<const MODE: u8>(x: *mut u64, y: *const u64, len: usize) -> bo
             _ => rsh1_x86!("sbb", "y", "x", x, y, len),
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let step = |a: u64, b: u64, c: &mut bool| -> u64 {
             match MODE {
@@ -2656,7 +2656,7 @@ pub fn sub_twice(x: &mut [u64], y: &[u64]) -> u64 {
 // x[..len] -= 2 y[..len] (len >= 1), returning y's top bit plus the borrow (0..=2).
 #[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), inline(never))]
 unsafe fn sub_twice_asm(x: *mut u64, y: *const u64, len: usize) -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
         let owed: u64;
         asm!(
@@ -2785,7 +2785,7 @@ unsafe fn sub_twice_asm(x: *mut u64, y: *const u64, len: usize) -> u64 {
         );
         owed
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     {
         let owed: u64;
         asm!(
@@ -2849,7 +2849,7 @@ unsafe fn sub_twice_asm(x: *mut u64, y: *const u64, len: usize) -> u64 {
         );
         owed
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let (mut prev, mut borrow) = (0u64, false);
         for i in 0..len {
@@ -3928,7 +3928,7 @@ pub fn mul_arr<const N: usize>(a: &[u64], b: &[u64]) -> ([u64; N], u64) {
 // acc2:acc1:acc0 += 2 * s2:s1:s0.
 #[inline(always)]
 fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     unsafe {
         asm!(
             "add {acc0}, {s0}",
@@ -3946,7 +3946,7 @@ fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
             options(nostack, nomem),
         );
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
     unsafe {
         asm!(
             "adds {acc0}, {acc0}, {s0}",
@@ -3964,7 +3964,7 @@ fn add_twice(s: [u64; 3], acc0: &mut u64, acc1: &mut u64, acc2: &mut u64) {
             options(nostack, nomem),
         );
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let lo = (*acc1 as u128) << 64 | *acc0 as u128;
         let (lo, carry) = lo.overflowing_add(((s[1] as u128) << 64 | s[0] as u128) << 1);
@@ -4185,7 +4185,7 @@ pub fn sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
         };
         return absorb_top(out, len, top);
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
     try_simd_strip!(
         {
             let min = k::base::simd_sqr_min();
@@ -5209,7 +5209,7 @@ pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     if d == 0 {
         return mul_buf(a, b, out);
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let (min, w) = (k::base::simd_hi_min(), out.len());
         if min < BASE_NEVER && w >= min.max(4) {
@@ -5471,7 +5471,7 @@ pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 {
 }
 
 pub fn hi_sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let (min, w) = (k::base::simd_hi_min(), out.len());
         if min < BASE_NEVER && !buf.is_empty() {
@@ -5709,7 +5709,7 @@ pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> 
 pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     debug_assert_mid_mul_shape(long, short, out);
     let n = short.len();
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
     try_simd_strip!(
         {
             let min = k::base::simd_mid_min();

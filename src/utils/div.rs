@@ -1,3 +1,4 @@
+#[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::arch::asm;
 
 use crate::tuning::k;
@@ -1113,9 +1114,9 @@ pub fn reciprocal_3_2(d1: u64, d0: u64) -> u64 {
 // (u2 u1 u0) / (d1 d0) for (u2 u1) < (d1 d0), with v = reciprocal_3_2(d1, d0): the quotient limb
 // and the remainder's two limbs (algorithm 5). One asm block: each Knuth limb waits on the last
 // one's step.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+pub(crate) fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
     let (q, r1, r0): (u64, u64, u64);
     unsafe {
         asm!(
@@ -1170,9 +1171,9 @@ fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u6
     }
     (q, r1, r0)
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+pub(crate) fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
     let (q, r1, r0): (u64, u64, u64);
     unsafe {
         asm!(
@@ -1218,6 +1219,50 @@ fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u6
         );
     }
     (q, r1, r0)
+}
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline(always)]
+pub(crate) fn div_3_2_limb_portable(
+    u2: u64,
+    u1: u64,
+    u0: u64,
+    d1: u64,
+    d0: u64,
+    v: u64,
+) -> (u64, u64, u64) {
+    debug_assert!(d1 >> 63 == 1 && (u2 < d1 || (u2 == d1 && u1 < d0)));
+    // Möller & Granlund algorithm 5: q q0 = v * u2 + (u2, u1).
+    let qq0 = (v as u128 * u2 as u128).wrapping_add(((u2 as u128) << 64) | u1 as u128);
+    let mut q = (qq0 >> 64) as u64;
+    let q0 = qq0 as u64;
+
+    // rem = ((u1 - q * d1) * B + u0) - d - q * d0 mod B^2 (remainder for q + 1).
+    let d = ((d1 as u128) << 64) | d0 as u128;
+    let u10 = ((u1 as u128) << 64) | u0 as u128;
+    let mut rem = u10.wrapping_sub(((q as u128) + 1).wrapping_mul(d));
+
+    // Keep rem and q + 1 when hi(rem) < q0, else add d back and keep q.
+    if ((rem >> 64) as u64) < q0 {
+        q = q.wrapping_add(1);
+    } else {
+        rem = rem.wrapping_add(d);
+    }
+
+    // Rare correction when rem >= d.
+    if rem >= d {
+        rem -= d;
+        q = q.wrapping_add(1);
+    }
+
+    (q, (rem >> 64) as u64, rem as u64)
+}
+#[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline(always)]
+pub(crate) fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+    div_3_2_limb_portable(u2, u1, u0, d1, d0, v)
 }
 // One quotient limb of (of win) / d for a normalized d with (of win) < B d, leaving the remainder
 // in win and of zero: a 3/2 step on the top three limbs against d1 d0 (v = reciprocal_3_2), and
@@ -2185,9 +2230,9 @@ fn nr_rcp_attempt_static<const N: usize>(d: &[u64], rcp: &mut [u64]) -> bool {
 // limb. Each step divides r B + u0 (u0 the next limb of buf << s): q1 q0 = v r + (r + 1) B + u0,
 // rem = u0 - q1 d mod B, one fix when rem > q0 and a rare one when rem >= d. Only rem carries, and
 // q1 d = (r + 1) d + c d + h d (h = hi(v r), c its carry) leaves only h d after the multiply.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
+pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
     let len = buf.len();
     asm!(
         "2:",
@@ -2256,9 +2301,9 @@ unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u
     );
     r
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
+pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
     let len = buf.len();
     asm!(
         "2:",
@@ -2325,6 +2370,43 @@ unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u
     );
     r
 }
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline(always)]
+pub(crate) fn div_prim_asm_portable(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
+    let len = buf.len();
+    debug_assert!(len > 0 && s < 64 && d >> 63 == 1 && r < d);
+    let ns = 63 - s;
+    let mut cur = buf[len - 1];
+    for i in (0..len).rev() {
+        let nxt = if i > 0 { buf[i - 1] } else { 0 };
+        let u0 = (cur << s) | ((nxt >> 1) >> ns);
+        // Möller & Granlund algorithm 4: q1 q0 = v * r + (r + 1) * B + u0.
+        let qq0 = (v as u128 * r as u128).wrapping_add(((r as u128) << 64) | u0 as u128);
+        let mut q1 = ((qq0 >> 64) as u64).wrapping_add(1);
+        let q0 = qq0 as u64;
+        let mut rem = u0.wrapping_sub(q1.wrapping_mul(d));
+        if rem > q0 {
+            q1 = q1.wrapping_sub(1);
+            rem = rem.wrapping_add(d);
+        }
+        if rem >= d {
+            q1 = q1.wrapping_add(1);
+            rem = rem.wrapping_sub(d);
+        }
+        buf[i] = q1;
+        r = rem;
+        cur = nxt;
+    }
+    r
+}
+#[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline(always)]
+pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, r: u64) -> u64 {
+    div_prim_asm_portable(buf, d, v, s, r)
+}
 pub fn div_prim(buf: &mut [u64], prim: u64) -> u64 {
     if prim == 0 {
         panic!("Division by zero error")
@@ -2349,9 +2431,9 @@ pub fn div_prim(buf: &mut [u64], prim: u64) -> u64 {
 // chain), which needs a fourteenth register: v and d0 wait in xmm registers. aarch64 splits q into
 // h + r1 + c (h = hi(v r1), c the carry into it), so r1 d and c d come off the chain while v r1
 // multiplies and only h d waits on h: 12.2 cycles a limb on M1 against 13.2 for q d after q.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn div_prim2_asm(
+pub(crate) unsafe fn div_prim2_asm(
     buf: &mut [u64],
     d1: u64,
     d0: u64,
@@ -2440,9 +2522,9 @@ unsafe fn div_prim2_asm(
     );
     ((r1 as u128) << 64) | r0 as u128
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn div_prim2_asm(
+pub(crate) unsafe fn div_prim2_asm(
     buf: &mut [u64],
     d1: u64,
     d0: u64,
@@ -2538,6 +2620,47 @@ unsafe fn div_prim2_asm(
         options(nostack),
     );
     ((r1 as u128) << 64) | r0 as u128
+}
+#[cfg(any(
+    test,
+    not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+#[inline(always)]
+pub(crate) fn div_prim2_asm_portable(
+    buf: &mut [u64],
+    d1: u64,
+    d0: u64,
+    v: u64,
+    s: u32,
+    mut r1: u64,
+    mut r0: u64,
+) -> u128 {
+    let len = buf.len();
+    debug_assert!(len > 0 && s < 64 && d1 >> 63 == 1 && (r1 < d1 || (r1 == d1 && r0 < d0)));
+    let ns = 63 - s;
+    let mut cur = buf[len - 1];
+    for i in (0..len).rev() {
+        let nxt = if i > 0 { buf[i - 1] } else { 0 };
+        let u0 = (cur << s) | ((nxt >> 1) >> ns);
+        let q;
+        (q, r1, r0) = div_3_2_limb_portable(r1, r0, u0, d1, d0, v);
+        buf[i] = q;
+        cur = nxt;
+    }
+    ((r1 as u128) << 64) | r0 as u128
+}
+#[cfg(not(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline(always)]
+pub(crate) unsafe fn div_prim2_asm(
+    buf: &mut [u64],
+    d1: u64,
+    d0: u64,
+    v: u64,
+    s: u32,
+    r1: u64,
+    r0: u64,
+) -> u128 {
+    div_prim2_asm_portable(buf, d1, d0, v, s, r1, r0)
 }
 // Divides buf in place by a two-limb prim and returns the remainder; the quotient has
 // buf.len() - 1 limbs, so buf's top limb ends up zero. A one-limb prim goes to div_prim.
