@@ -173,9 +173,7 @@ fn test_nr_correction_rejects_distant_estimate_without_committing() {
             &d,
             &mut q,
             &mut full_product,
-            &mut |a, b, o| {
-                mul_dyn(a, b, o);
-            }
+            &mut |a, b, o| mul_dyn(a, b, o)
         ));
         let mut q = exact;
         if excessive {
@@ -183,19 +181,237 @@ fn test_nr_correction_rejects_distant_estimate_without_committing() {
         } else {
             sub_prim(&mut q, 100);
         }
-        let mut rem = [0; 5];
+        let mut rem = [MaybeUninit::uninit(); 5];
         let mut product = [0; 8];
-        assert!(!nr_rem_finish(
-            &n,
+        assert!(
+            nr_rem_finish(&n, &d, &mut q, &mut rem, &mut product, &mut |a, b, o| {
+                mul_dyn(a, b, o);
+            })
+            .is_none()
+        );
+        assert_eq!(n, original);
+    }
+}
+
+// Regression for BUG-DIV-03: when an overestimated quotient `q` makes `d * q >= B^(n.len())`,
+// `mul_dyn`/`mul_static` returns a nonzero overflow limb `prod_of`. `nr_exact_correction` must
+// treat `prod_of != 0` as part of the negative overshoot (even when `sub_buf(n, prod)` does not
+// borrow!) and either decrement `q` cleanly or return `false` for BZ fallback.
+#[test]
+fn test_nr_exact_correction_handles_product_overflow_limb() {
+    // Case 1 & 2: `prod_of == 1` with `borrowed == false`, recoverable in 1 or 2 decrements.
+    let d = [3, 5, 7, 1 << 63];
+    let n = [u64::MAX; 12];
+    let mut expected_rem = n;
+    let mut exact_q = [0u64; 9];
+    let req = division_preflight(&n, &d, &mut exact_q).unwrap();
+    assert_eq!(
+        div_rem_prepared_dyn(&mut expected_rem, &d, &mut exact_q, req, DivAlg::Knuth),
+        0
+    );
+
+    for delta in [1u64, 2] {
+        for use_static in [false, true] {
+            let mut q = exact_q;
+            assert!(!add_prim(&mut q, delta));
+            let mut check_prod = [0u64; 12];
+            assert_eq!(
+                mul_dyn(&d, &q, &mut check_prod),
+                1,
+                "overestimate by {delta} must overflow into prod_of == 1"
+            );
+            let mut check_sub = n;
+            assert!(
+                !sub_buf(&mut check_sub, &check_prod),
+                "overestimate by {delta} must exercise prod_of == 1 with borrowed == false"
+            );
+
+            let mut candidate = n;
+            let mut prod = [0u64; 12];
+            let ok = if use_static {
+                nr_exact_correction(&mut candidate, &d, &mut q, &mut prod, &mut |a, b, o| {
+                    mul_static::<16>(a, b, o)
+                })
+            } else {
+                nr_exact_correction(&mut candidate, &d, &mut q, &mut prod, &mut |a, b, o| {
+                    mul_dyn(a, b, o)
+                })
+            };
+            assert!(ok, "delta={delta} static={use_static}: should recover");
+            assert_eq!(q, exact_q, "delta={delta} static={use_static}: quotient");
+            assert_eq!(
+                candidate, expected_rem,
+                "delta={delta} static={use_static}: remainder"
+            );
+        }
+    }
+
+    // Case 3: `prod_of == 1` AND `borrowed == true` (`high_borrow == 2`), recoverable in 2 decrements.
+    // The buggy code ignored `prod_of` and stopped after the first `add_buf` carry, returning q = 2.
+    {
+        let d = [0, 0, 0, (1 << 63) + 100];
+        let n = [0, 0, 0, (1 << 63) + 200];
+        let mut q = [3u64];
+        let mut check_prod = [0u64; 4];
+        assert_eq!(mul_dyn(&d, &q, &mut check_prod), 1);
+        assert!(sub_buf(&mut n.clone(), &check_prod));
+
+        let mut candidate = n;
+        let mut prod = [0u64; 4];
+        assert!(nr_exact_correction(
+            &mut candidate,
             &d,
             &mut q,
-            &mut rem,
-            &mut product,
-            &mut |a, b, o| {
-                mul_dyn(a, b, o);
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+        assert_eq!(q, [1]);
+        assert_eq!(candidate, [0, 0, 0, 100]);
+    }
+
+    // Case 4: `prod_of == 2` with `borrowed == false` (`high_borrow == 2`), recoverable in 3 decrements.
+    {
+        let d = [0, 0, 0, 1 << 63];
+        let n = [0, 0, 0, (1 << 63) + 1];
+        let mut q = [4u64];
+        let mut check_prod = [0u64; 4];
+        assert_eq!(mul_dyn(&d, &q, &mut check_prod), 2);
+        assert!(!sub_buf(&mut n.clone(), &check_prod));
+
+        let mut candidate = n;
+        let mut prod = [0u64; 4];
+        assert!(nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q,
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+        assert_eq!(q, [1]);
+        assert_eq!(candidate, [0, 0, 0, 1]);
+    }
+
+    // Case 5: Exact boundary at `NR_DIV_MAX_CORRECTIONS` (32 succeeds, 33 fails).
+    {
+        let d = [u64::MAX; 4];
+        let n = [0, 0, 0, 1];
+        let mut q32 = [NR_DIV_MAX_CORRECTIONS as u64];
+        let mut candidate = n;
+        let mut prod = [0u64; 4];
+        assert!(nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q32,
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+        assert_eq!(q32, [0]);
+        assert_eq!(candidate, n);
+
+        let mut q33 = [NR_DIV_MAX_CORRECTIONS as u64 + 1];
+        let mut candidate = n;
+        let mut prod = [0u64; 4];
+        assert!(!nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q33,
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+    }
+
+    // Case 6: Large unrecoverable overestimate with `prod_of != 0` returns `false` cleanly.
+    {
+        let mut q = exact_q;
+        assert!(!add_prim(&mut q, 100));
+        let mut candidate = n;
+        let mut prod = [0u64; 12];
+        assert!(!nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q,
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+    }
+
+    // Case 7: Single-limb divisor `d.len() == 1` with `prod_of == 1` and `borrowed == false`.
+    {
+        let d = [2u64];
+        let n = [u64::MAX, u64::MAX];
+        let mut q = [0u64, 1 << 63]; // exact_q + 1 -> 2 * q = B^2 (prod_of = 1, prod = 0)
+        let mut candidate = n;
+        let mut prod = [0u64; 2];
+        assert!(nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q,
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+        assert_eq!(q, [u64::MAX, (1 << 63) - 1]);
+        assert_eq!(candidate, [1, 0]);
+    }
+
+    // Case 8: `prod_of == 1` + `borrowed == true` with all-zero low limbs in `d`, where an
+    // intermediate `add_buf` does NOT carry (3 decrements needed to clear `high_borrow == 2`).
+    {
+        let d = [0, 0, 0, 1 << 63];
+        let n = [1, 0, 0, 1];
+        let mut q = [3u64];
+        let mut check_prod = [0u64; 4];
+        assert_eq!(mul_dyn(&d, &q, &mut check_prod), 1);
+        assert!(sub_buf(&mut n.clone(), &check_prod));
+
+        let mut candidate = n;
+        let mut prod = [0u64; 4];
+        assert!(nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q,
+            &mut prod,
+            &mut |a, b, o| mul_dyn(a, b, o)
+        ));
+        assert_eq!(q, [0]);
+        assert_eq!(candidate, n);
+    }
+
+    // Case 9: `dec_buf(q)` underflow when `q == [0]` and `mul` reports `prod_of != 0`.
+    {
+        let d = [u64::MAX];
+        let mut candidate = [0u64];
+        let mut q = [0u64];
+        let mut prod = [0u64];
+        assert!(!nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q,
+            &mut prod,
+            &mut |_a, _b, o| {
+                o[0] = 0;
+                1
             }
         ));
-        assert_eq!(n, original);
+    }
+
+    // Case 10: Adversarial `prod_of == u64::MAX` alongside `borrowed == true` must not overflow
+    // `high_borrow` and must bail out immediately without touching `q`.
+    {
+        let d = [u64::MAX];
+        let mut candidate = [0u64];
+        let mut q = [7u64];
+        let mut prod = [0u64];
+        assert!(!nr_exact_correction(
+            &mut candidate,
+            &d,
+            &mut q,
+            &mut prod,
+            &mut |_a, _b, o| {
+                o[0] = u64::MAX; // sub_buf([0], [u64::MAX]) borrows -> borrowed = true
+                u64::MAX
+            }
+        ));
+        assert_eq!(q, [7]);
     }
 }
 
@@ -288,12 +504,13 @@ fn chain_rcp(d: &[u64], t: usize) -> Vec<u64> {
     let (sizes, steps, d_work) = chain_shape(d, t);
     let mut x = vec![0; t + 1];
     let (mut err, mut cor) = (vec![0; d_work.len() + 1], vec![0; d_work.len() + 1]);
+    let mut seed_n = [MaybeUninit::uninit(); 4];
     assert!(nr_rcp_chain(
         &d_work,
         &mut x,
         &mut err,
         &mut cor,
-        &mut [0; 4],
+        &mut seed_n,
         &sizes[..steps],
         &mut |a, b, o| mid_mul_dyn(a, b, o),
         &mut |a, b, o| hi_mul_dyn(a, b, o),
@@ -310,7 +527,10 @@ fn resume_rcp(seed: &[u64], d: &[u64], t: usize, x: &mut Vec<u64>) -> bool {
         carry.keep(seed, true);
     }
     *x = vec![0; t + 1];
-    let (mut err, mut cor) = (vec![0; d_work.len() + 1], vec![0; d_work.len() + 1]);
+    let (mut err, mut cor) = (
+        vec![MaybeUninit::uninit(); d_work.len() + 1],
+        vec![MaybeUninit::uninit(); d_work.len() + 1],
+    );
     nr_rcp_resume(
         &carry,
         &d_work,

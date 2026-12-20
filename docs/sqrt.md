@@ -40,7 +40,7 @@ cutoff explicitly (`usize::MAX`: classic stages everywhere).
 ### The wrapped remainder (dynamic only)
 
 A stage's remainder R = X − s² lies in [−(2s − 1), 2s]. Dynamic stages of at least
-`sqrt.dyn_wrapped_rem` root limbs whose m = `bnm1_size(k + 1)` is at most `FFT_BNM1_16BIT_CUTOFF`
+`sqrt.dyn_wrapped_rem` root limbs whose m = `bnm1_size(k + 1)` is at most `bigbits_ntt::SpectrumPlan::MAX_LEN64`
 form it from residues mod B^m − 1: they fold X before the child overwrites its top half
 (`fold_mod_bnm1`, then a limb rotation for a padded top), divide quotient-only, square s once with
 `sqr_mod_bnm1_dyn`, and read R's sign from the residue's top bit. That drops NR division's whole

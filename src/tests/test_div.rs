@@ -3,7 +3,7 @@ use crate::tuning::{k, resolved};
 use crate::utils::div::*;
 use crate::utils::mul::mul_dyn;
 use crate::utils::utils::{add_buf, cmp_buf, dec_buf, inc_buf, shl_buf, shr_buf, sub_buf, trim_lz};
-use crate::utils::DynScratch;
+use crate::utils::{init_zero, DynScratch};
 
 fn knuth_div_dyn(n: &[u64], d: &[u64], q: &mut [u64]) {
     if let Some(request) = division_preflight(n, d, q) {
@@ -971,11 +971,13 @@ fn run_bz_top_block_knuth(n: &mut [u64], d: &[u64], out: &mut [u64]) {
 fn run_bz_top_block_padded(n: &mut [u64], d: &[u64], out: &mut [u64]) {
     let dlen = d.len();
     let qlen = out.len();
-    let mut scratch = DynScratch::acquire();
-    let [top_n, q_tmp, div_scratch] = scratch.get_splits([2 * dlen, dlen, dlen]);
+    let mut scratch = DynScratch::acquire_for(4 * dlen);
+    let [top_n, q_tmp, div_scratch] = scratch.get_splits_uninit([2 * dlen, dlen, dlen]);
+    let top_n = init_zero(top_n);
+    let q_tmp = init_zero(q_tmp);
+    let div_scratch = init_zero(div_scratch);
 
     top_n[..n.len()].copy_from_slice(n);
-    top_n[n.len()..].fill(0);
 
     div_2_1(top_n, d, q_tmp, div_scratch, &mut |n, d, q| {
         mul_dyn(n, d, q);
@@ -2643,6 +2645,137 @@ fn test_dyn_div_pick_network() {
         DivAlg::Knuth,
         "logits that tie: the first allowed"
     );
+}
+
+// Regression for BUG-DIV-04: `div_net_inputs` clamps `q` and `d` to at least 1 so `(0, 0)`,
+// `(0, 5)`, and `(5, 0)` never underflow `q - 1` or divide by `d == 0`, and saturating addition
+// prevents overflow at `usize::MAX`.
+#[test]
+fn test_div_net_inputs_zero_guard() {
+    let kn = DivKnobs::read();
+    for rem in [false, true] {
+        for ((q, d), (cq, cd)) in [((0, 0), (1, 1)), ((0, 5), (1, 5)), ((5, 0), (5, 1))] {
+            let x = div_net_inputs(q, d, rem, &kn, || 1);
+            let want = div_net_inputs(cq, cd, rem, &kn, || 1);
+            assert!(
+                x.iter().all(|v| v.is_finite()),
+                "non-finite output for q={q} d={d} rem={rem}: {x:?}"
+            );
+            assert_eq!(x, want, "clamping mismatch for q={q} d={d} rem={rem}");
+        }
+        for (q, d) in [(usize::MAX, 1usize), (usize::MAX, usize::MAX)] {
+            let x = div_net_inputs(q, d, rem, &kn, || 1);
+            assert!(
+                x.iter().all(|v| v.is_finite()),
+                "non-finite output for extreme q={q} d={d} rem={rem}: {x:?}"
+            );
+        }
+    }
+}
+
+// Documents the current `div_net_pool` and `bz_top_net_pool` formulas (BUG-DIV-01 / BUG-DIV-02
+// prep, before Wave 4A aligns pool proxies and GPU thresholds with a matched retune).
+#[test]
+fn test_div_and_bz_top_net_pool_current_thresholds() {
+    // M1 thorough preset cutoffs (`fft.par_pair_from = 3457`, `ntt.pool_from = 69121` -> ntt_calm ~ 2046).
+    let div_m1 = DivKnobs {
+        net: k::div_pick::net(),
+        bz_leaf: 91,
+        mid_floor: 109,
+        partial_mul: 312,
+        fft_calm: 3457,
+        ntt_calm: 2046,
+    };
+    // `span = (q + d).max(2 * (q / 2 + 3))`; `2 * span >= fft_calm || span - 1 > ntt_calm`.
+    // At q = 1000, d = 100: span = 1100 -> 2 * span = 2200 < 3457 and 1099 <= 2046 -> false.
+    assert!(!div_net_pool(1000, 100, &div_m1));
+    assert!(!div_net_pool(1000, 728, &div_m1)); // span = 1728, 2 * span = 3456 < 3457
+    assert!(div_net_pool(1000, 729, &div_m1)); // span = 1729, 2 * span = 3458 >= 3457
+    assert!(div_net_pool(1000, 1000, &div_m1)); // span = 2000, 2 * span = 4000 >= 3457
+
+    // Smaller cutoffs: both FFT and NTT branches trigger at q = 1000, d = 100 (span = 1100).
+    let div_small_fft = DivKnobs {
+        fft_calm: 2048,
+        ntt_calm: usize::MAX,
+        ..div_m1
+    };
+    assert!(div_net_pool(1000, 100, &div_small_fft)); // 2 * 1100 = 2200 >= 2048
+    assert!(!div_net_pool(900, 100, &div_small_fft)); // 2 * 1000 = 2000 < 2048
+    assert!(div_net_pool(924, 100, &div_small_fft)); // 2 * 1024 = 2048 >= 2048
+
+    // Tiny `d` uses the `2 * (q / 2 + 3)` floor in `span`: q = 1000, d = 1 -> span = 1006.
+    assert!(!div_net_pool(1000, 1, &div_small_fft)); // 2 * 1006 = 2012 < 2048
+    assert!(div_net_pool(1036, 1, &div_small_fft)); // 2 * 1042 = 2084 >= 2048
+
+    let div_small_ntt = DivKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: 1000,
+        ..div_m1
+    };
+    assert!(div_net_pool(1000, 100, &div_small_ntt)); // span - 1 = 1099 > 1000
+    assert!(!div_net_pool(901, 100, &div_small_ntt)); // span = 1001, span - 1 = 1000 <= 1000
+    assert!(div_net_pool(902, 100, &div_small_ntt)); // span = 1002, span - 1 = 1001 > 1000
+
+    // `div_net_inputs` only calls `threads` when `div_net_pool` is true.
+    let calm_x = div_net_inputs(1000, 100, false, &div_m1, || {
+        panic!("calm div_net_inputs must not query pool")
+    });
+    assert_eq!(calm_x[DIV_NET_INPUTS.len() - 1], 0.0);
+    let hot_x = div_net_inputs(1000, 100, false, &div_small_fft, || 8);
+    assert_eq!(hot_x[DIV_NET_INPUTS.len() - 1], crate::utils::net::plog2(8));
+
+    // `bz_top_net_pool`: `4 * d >= fft_calm || d > ntt_calm`.
+    let bz_m1 = BzTopKnobs {
+        bz_leaf: 91,
+        fft_calm: 3457,
+        ntt_calm: 2046,
+        net: k::bz_top_pick::net(),
+    };
+    assert!(!bz_top_net_pool(864, &bz_m1)); // 4 * 864 = 3456 < 3457
+    assert!(bz_top_net_pool(865, &bz_m1)); // 4 * 865 = 3460 >= 3457
+    assert!(bz_top_net_pool(1000, &bz_m1)); // 4 * 1000 = 4000 >= 3457
+
+    // Smaller cutoffs around d = 1000 (FFT branch and NTT branch separately).
+    let bz_small_fft = BzTopKnobs {
+        fft_calm: 4000,
+        ntt_calm: usize::MAX,
+        ..bz_m1
+    };
+    assert!(!bz_top_net_pool(999, &bz_small_fft));
+    assert!(bz_top_net_pool(1000, &bz_small_fft));
+
+    let bz_small_ntt = BzTopKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: 1000,
+        ..bz_m1
+    };
+    assert!(!bz_top_net_pool(1000, &bz_small_ntt));
+    assert!(bz_top_net_pool(1001, &bz_small_ntt));
+
+    // `bz_top_net_inputs` only calls `threads` when `bz_top_net_pool` is true.
+    let bz_calm = bz_top_net_inputs(864, 400, &bz_m1, || {
+        panic!("calm bz_top_net_inputs must not query pool")
+    });
+    assert_eq!(bz_calm[BZ_TOP_NET_INPUTS.len() - 1], 0.0);
+    let bz_hot = bz_top_net_inputs(1000, 400, &bz_m1, || 8);
+    assert_eq!(
+        bz_hot[BZ_TOP_NET_INPUTS.len() - 1],
+        crate::utils::net::plog2(8)
+    );
+
+    // Consistency with live knobs on whichever target/preset is active.
+    let live_div = DivKnobs::read();
+    for (q, d) in [(1000usize, 100usize), (1000, 1000), (10_000, 5_000)] {
+        let span = q.saturating_add(d).max(2usize.saturating_mul(q / 2 + 3));
+        let want = 2usize.saturating_mul(span) >= live_div.fft_calm
+            || span.saturating_sub(1) > live_div.ntt_calm;
+        assert_eq!(div_net_pool(q, d, &live_div), want);
+    }
+    let live_bz = BzTopKnobs::read();
+    for d in [100usize, 1000, 10_000] {
+        let want = 4usize.saturating_mul(d) >= live_bz.fft_calm || d > live_bz.ntt_calm;
+        assert_eq!(bz_top_net_pool(d, &live_bz), want);
+    }
 }
 
 // The live dispatcher: Knuth where nothing else can run, the table's algorithm where it names

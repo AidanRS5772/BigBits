@@ -1,22 +1,19 @@
 use crate::tuning::k;
-use crate::utils::{
-    div::{
-        div_rem_static, div_static,
-        knuth_est, mul_u64_asm, reciprocal_3_2,
-    },
-    mul::{bnm1_size, sqr_static},
-    utils::{
-        add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, fold_mod_bnm1, shl_buf, shr_buf,
-        sub_buf, sub_mod_bnm1,
-    },
-    StaticScratch, FFT_BNM1_16BIT_CUTOFF,
-};
-#[cfg(feature = "std")]
-use crate::utils::DynScratch;
 #[cfg(feature = "std")]
 use crate::utils::div::{div_carry_dyn, div_dyn, div_rem_carry_dyn, div_rem_dyn, RcpCarry};
 #[cfg(feature = "std")]
-use crate::utils::mul::{sqr_dyn, sqr_mod_bnm1_dyn};
+use crate::utils::mul::{bnm1_size, sqr_dyn, sqr_mod_bnm1_dyn};
+#[cfg(feature = "std")]
+use crate::utils::utils::{fold_mod_bnm1, sub_mod_bnm1};
+#[cfg(feature = "std")]
+use crate::utils::DynScratch;
+use crate::utils::{
+    div::{div_rem_static, div_static, knuth_est, mul_u64_asm, reciprocal_3_2},
+    init_zero,
+    mul::sqr_static,
+    utils::{add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, shl_buf, shr_buf, sub_buf},
+    StaticScratch,
+};
 
 // x -= q_sqr; if that went negative, moves the remainder from s to s - 1 (rem + 2s - 1) and returns
 // true, for the caller to decrement s.
@@ -225,28 +222,31 @@ fn static_div<const N: usize>(n: &mut [u64], d: &[u64], q: &mut [u64], remainder
 // How a stage forms its remainder R = X - s^2 where it does not come from the division: a root's
 // kind, so a static root's stages name neither the pooled scratch nor the wrapped square.
 trait Wrap {
-    // X's residue, held from before the child overwrites X.
-    type Folded;
-    // X mod B^m - 1 where this stage takes the wrapped remainder, None where the division forms
-    // it. x is the stage's X = x B^(2 s_len - x.len()).
-    fn fold(&self, output: SqrtOutput, x: &[u64], s_len: usize) -> Option<Self::Folded>;
-    // R into x[..=s.len()] from X's residue and s, which loses a unit where R came out negative.
-    fn finish(folded: Self::Folded, x: &mut [u64], s: &mut [u64]);
+    // Runs `body(x, s, wrapped)` for one stage: when `wrapped` is true, folds X mod B^m - 1 before
+    // `body` overwrites `x` (so `body` skips the division remainder and low square) and finishes R
+    // into `x[..=s.len()]` afterwards, decrementing `s` if R came out negative.
+    fn with_stage(
+        &self,
+        output: SqrtOutput,
+        x: &mut [u64],
+        s: &mut [u64],
+        body: impl FnOnce(&mut [u64], &mut [u64], bool),
+    );
 }
 
 // A static root: every stage's remainder is its division's.
 struct NoWrap;
 
 impl Wrap for NoWrap {
-    type Folded = core::convert::Infallible;
-
     #[inline(always)]
-    fn fold(&self, _: SqrtOutput, _: &[u64], _: usize) -> Option<Self::Folded> {
-        None
-    }
-
-    fn finish(folded: Self::Folded, _: &mut [u64], _: &mut [u64]) {
-        match folded {}
+    fn with_stage(
+        &self,
+        _: SqrtOutput,
+        x: &mut [u64],
+        s: &mut [u64],
+        body: impl FnOnce(&mut [u64], &mut [u64], bool),
+    ) {
+        body(x, s, false);
     }
 }
 
@@ -261,28 +261,32 @@ struct DynWrap {
 
 #[cfg(feature = "std")]
 impl Wrap for DynWrap {
-    // The two residues' scratch (X's in its first m limbs, s^2's to come in the next) and m.
-    type Folded = (DynScratch, usize);
-
-    fn fold(&self, output: SqrtOutput, x: &[u64], s_len: usize) -> Option<Self::Folded> {
+    fn with_stage(
+        &self,
+        output: SqrtOutput,
+        x: &mut [u64],
+        s: &mut [u64],
+        body: impl FnOnce(&mut [u64], &mut [u64], bool),
+    ) {
+        let s_len = s.len();
         if !matches!(output, SqrtOutput::RootRem | SqrtOutput::Stage) || s_len < self.from {
-            return None;
+            body(x, s, false);
+            return;
         }
         let m = bnm1_size(s_len + 1);
         if m > bigbits_ntt::SpectrumPlan::MAX_LEN64 {
-            return None;
+            body(x, s, false);
+            return;
         }
-        let mut scratch = DynScratch::acquire();
-        let x_hat = &mut scratch.get(2 * m)[..m];
+        let mut scratch = DynScratch::acquire_for(2 * m);
+        let [x_hat_uninit, s_sqr_uninit] = scratch.get_splits_uninit([m, m]);
+        let x_hat = init_zero(x_hat_uninit);
         fold_mod_bnm1(x, x_hat);
         x_hat.rotate_right(2 * s_len - x.len());
-        Some((scratch, m))
-    }
 
-    fn finish((mut scratch, m): Self::Folded, x: &mut [u64], s: &mut [u64]) {
-        let s_len = s.len();
-        // The same limbs fold wrote: a guard's buffer keeps its contents while it holds them.
-        let [x_hat, s_sqr] = scratch.get_splits([m, m]);
+        body(x, s, true);
+
+        let s_sqr = init_zero(s_sqr_uninit);
         sqr_mod_bnm1_dyn(s, s_sqr);
         sub_mod_bnm1(x_hat, s_sqr);
         let rem = &mut x[..s_len + 1];
@@ -355,70 +359,70 @@ fn zimmerman_sqrt_entry<W: Wrap>(
     let hi = s_len - lo;
     let x_lo = x_len - 2 * hi;
 
-    // Where the stage takes the wrapped remainder, X's residue from before the child overwrites X.
-    let folded = wrap.fold(output, x, s_len);
+    // Where the stage takes the wrapped remainder, X's residue is folded before the child
+    // overwrites X and finished after this stage's division.
+    wrap.with_stage(output, x, s, |x, s, wrapped| {
+        let (s_lo, s_hi) = s.split_at_mut(lo);
+        zimmermann_sqrt_core(wrap, &mut x[x_lo..], s_hi, div_alg, sqr_alg, knobs);
+        let (reduced, saturated) = reduce_sqrt_rem(&mut x[x_lo..x_lo + hi + 1], s_hi);
 
-    let (s_lo, s_hi) = s.split_at_mut(lo);
-    zimmermann_sqrt_core(wrap, &mut x[x_lo..], s_hi, div_alg, sqr_alg, knobs);
-    let (reduced, saturated) = reduce_sqrt_rem(&mut x[x_lo..x_lo + hi + 1], s_hi);
-
-    // A padded x materializes its virtual low zeros, which a full x keeps below this window.
-    let numerator = if padded {
-        x.copy_within(..hi + x_lo + 1, lo - x_lo);
-        x[..lo - x_lo].fill(0);
-        x[s_len + 1..].fill(0);
-        &mut x[..]
-    } else {
-        &mut x[lo..s_len + lo]
-    };
-
-    // floor(N / 2 s_hi), with the remainder if a later step reads it.
-    let remainder = folded.is_none() && output != SqrtOutput::ApproxRoot;
-    if saturated {
-        if remainder {
-            numerator[lo..].fill(0);
-            add_buf(numerator, s_hi);
-            add_buf(numerator, s_hi);
-        }
-        s_lo.fill(u64::MAX);
-    } else {
-        let n_len = buf_len(numerator);
-        let overflow = div_alg(&mut numerator[..n_len], s_hi, s_lo, remainder);
-        debug_assert_eq!(overflow, 0, "Zimmermann quotient exceeded low half");
-        if shr_buf(s_lo, 1) != 0 && remainder {
-            add_buf(numerator, s_hi);
-        }
-        if reduced {
-            s_lo[lo - 1] |= 1 << 63;
-        }
-    }
-
-    if let Some(folded) = folded {
-        W::finish(folded, x, s);
-    } else if output != SqrtOutput::ApproxRoot
-        && (output != SqrtOutput::Root || numerator[lo..].iter().all(|&limb| limb == 0))
-    {
-        let mut finish = |rem: &mut [u64], s_lo_sqr: &mut [u64]| {
-            let overflow = sqr_alg(&s[..lo], s_lo_sqr);
-            debug_assert_eq!(overflow, 0, "Zimmermann low square exceeded its buffer");
-            let too_big = if output == SqrtOutput::Root {
-                cmp_buf(rem, s_lo_sqr).is_lt()
-            } else {
-                correct_sqrt(rem, s, s_lo_sqr)
-            };
-            if too_big {
-                dec_buf(s);
-            }
-        };
-        if padded {
-            x.copy_within(..x_len - lo, lo);
-            x[..lo].fill(0);
-            with_square_scratch(2 * lo, &mut |s_lo_sqr| finish(x, s_lo_sqr));
+        // A padded x materializes its virtual low zeros, which a full x keeps below this window.
+        let numerator = if padded {
+            x.copy_within(..hi + x_lo + 1, lo - x_lo);
+            x[..lo - x_lo].fill(0);
+            x[s_len + 1..].fill(0);
+            &mut x[..]
         } else {
-            let (rem, s_lo_sqr) = x[..s_len + 2 * lo + 1].split_at_mut(s_len + 1);
-            finish(rem, s_lo_sqr);
+            &mut x[lo..s_len + lo]
+        };
+
+        // floor(N / 2 s_hi), with the remainder if a later step reads it.
+        let remainder = !wrapped && output != SqrtOutput::ApproxRoot;
+        if saturated {
+            if remainder {
+                numerator[lo..].fill(0);
+                add_buf(numerator, s_hi);
+                add_buf(numerator, s_hi);
+            }
+            s_lo.fill(u64::MAX);
+        } else {
+            let n_len = buf_len(numerator);
+            let overflow = div_alg(&mut numerator[..n_len], s_hi, s_lo, remainder);
+            debug_assert_eq!(overflow, 0, "Zimmermann quotient exceeded low half");
+            if shr_buf(s_lo, 1) != 0 && remainder {
+                add_buf(numerator, s_hi);
+            }
+            if reduced {
+                s_lo[lo - 1] |= 1 << 63;
+            }
         }
-    }
+
+        if !wrapped
+            && output != SqrtOutput::ApproxRoot
+            && (output != SqrtOutput::Root || numerator[lo..].iter().all(|&limb| limb == 0))
+        {
+            let mut finish = |rem: &mut [u64], s_lo_sqr: &mut [u64]| {
+                let overflow = sqr_alg(&s[..lo], s_lo_sqr);
+                debug_assert_eq!(overflow, 0, "Zimmermann low square exceeded its buffer");
+                let too_big = if output == SqrtOutput::Root {
+                    cmp_buf(rem, s_lo_sqr).is_lt()
+                } else {
+                    correct_sqrt(rem, s, s_lo_sqr)
+                };
+                if too_big {
+                    dec_buf(s);
+                }
+            };
+            if padded {
+                x.copy_within(..x_len - lo, lo);
+                x[..lo].fill(0);
+                with_square_scratch(2 * lo, &mut |s_lo_sqr| finish(x, s_lo_sqr));
+            } else {
+                let (rem, s_lo_sqr) = x[..s_len + 2 * lo + 1].split_at_mut(s_len + 1);
+                finish(rem, s_lo_sqr);
+            }
+        }
+    });
     if output == SqrtOutput::RootRem {
         x[s_len + 1..].fill(0);
     }
@@ -462,8 +466,9 @@ fn sqrt_dyn_output(x: &mut [u64], s: &mut [u64], output: SqrtOutput, wrapped_cut
         if s.len() < k::sqrt::dyn_rcp_carry() {
             &mut dyn_div
         } else {
-            carry_scratch = DynScratch::acquire();
-            carry = RcpCarry::new(carry_scratch.get(s.len() / 8 + 8));
+            let carry_len = s.len() / 8 + 8;
+            carry_scratch = DynScratch::acquire_for(carry_len);
+            carry = RcpCarry::new(init_zero(carry_scratch.get_uninit(carry_len)));
             carried = |n: &mut [u64], d: &[u64], q: &mut [u64], remainder: bool| {
                 if remainder {
                     div_rem_carry_dyn(n, d, q, &mut carry)
@@ -482,8 +487,8 @@ fn sqrt_dyn_output(x: &mut [u64], s: &mut [u64], output: SqrtOutput, wrapped_cut
             div,
             &mut sqr_dyn,
             &mut |square_len, finish| {
-                let mut guard = DynScratch::acquire();
-                finish(guard.get(square_len));
+                let mut guard = DynScratch::acquire_for(square_len);
+                finish(init_zero(guard.get_uninit(square_len)));
             },
             knobs,
         );
@@ -510,8 +515,7 @@ fn sqrt_static_output<const N: usize>(x: &mut [u64], s: &mut [u64], output: Sqrt
             &mut sqr_static::<N>,
             &mut |square_len, finish| {
                 let mut scratch = StaticScratch::<N>::new();
-                // SAFETY: finish writes the low square over it before comparing.
-                finish(unsafe { scratch.get(square_len) });
+                finish(init_zero(scratch.get_uninit(square_len)));
             },
             knobs,
         );
