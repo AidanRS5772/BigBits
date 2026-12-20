@@ -1,5 +1,5 @@
 #[cfg(feature = "std")]
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
 #[cfg(debug_assertions)]
 use core::sync::atomic::AtomicU64;
@@ -201,49 +201,56 @@ pub(crate) const fn decode_x86_features(
     bits
 }
 
-// Queries CPUID and XGETBV(0) directly; returns 0 under SGX (CPUID faults inside enclaves).
+// Queries CPUID and XGETBV(0) directly; returns 0 under SGX (CPUID faults inside enclaves) or Miri.
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code, unused_unsafe)]
 pub(crate) fn x86_features_on_cpu() -> u32 {
-    use core::arch::x86_64::{__cpuid, __cpuid_count};
-    if cfg!(target_env = "sgx") {
-        return 0;
+    #[cfg(miri)]
+    {
+        0
     }
-    // SAFETY: every x86-64 CPU has CPUID, and XGETBV is guarded by XSAVE + OSXSAVE.
-    unsafe {
-        let max_leaf = __cpuid(0).eax;
-        if max_leaf < 1 {
+    #[cfg(not(miri))]
+    {
+        use core::arch::x86_64::{__cpuid, __cpuid_count};
+        if cfg!(target_env = "sgx") {
             return 0;
         }
-        let leaf1_ecx = __cpuid(1).ecx;
-        const XSAVE_OSXSAVE: u32 = (1 << 26) | (1 << 27);
-        let xcr0 = if (leaf1_ecx & XSAVE_OSXSAVE) == XSAVE_OSXSAVE {
-            let (lo, hi): (u32, u32);
-            core::arch::asm!(
-                "xgetbv",
-                in("ecx") 0u32,
-                out("eax") lo,
-                out("edx") hi,
-                options(nomem, nostack, preserves_flags),
-            );
-            ((hi as u64) << 32) | (lo as u64)
-        } else {
-            0
-        };
-        let (l7_0_ebx, l7_1_eax) = if max_leaf >= 7 {
-            let l7_0 = __cpuid_count(7, 0);
-            (
-                l7_0.ebx,
-                if l7_0.eax >= 1 {
-                    __cpuid_count(7, 1).eax
-                } else {
-                    0
-                },
-            )
-        } else {
-            (0, 0)
-        };
-        decode_x86_features(max_leaf, leaf1_ecx, xcr0, l7_0_ebx, l7_1_eax)
+        // SAFETY: every x86-64 CPU has CPUID, and XGETBV is guarded by XSAVE + OSXSAVE.
+        unsafe {
+            let max_leaf = __cpuid(0).eax;
+            if max_leaf < 1 {
+                return 0;
+            }
+            let leaf1_ecx = __cpuid(1).ecx;
+            const XSAVE_OSXSAVE: u32 = (1 << 26) | (1 << 27);
+            let xcr0 = if (leaf1_ecx & XSAVE_OSXSAVE) == XSAVE_OSXSAVE {
+                let (lo, hi): (u32, u32);
+                core::arch::asm!(
+                    "xgetbv",
+                    in("ecx") 0u32,
+                    out("eax") lo,
+                    out("edx") hi,
+                    options(nomem, nostack, preserves_flags),
+                );
+                ((hi as u64) << 32) | (lo as u64)
+            } else {
+                0
+            };
+            let (l7_0_ebx, l7_1_eax) = if max_leaf >= 7 {
+                let l7_0 = __cpuid_count(7, 0);
+                (
+                    l7_0.ebx,
+                    if l7_0.eax >= 1 {
+                        __cpuid_count(7, 1).eax
+                    } else {
+                        0
+                    },
+                )
+            } else {
+                (0, 0)
+            };
+            decode_x86_features(max_leaf, leaf1_ecx, xcr0, l7_0_ebx, l7_1_eax)
+        }
     }
 }
 
@@ -252,21 +259,28 @@ pub(crate) fn x86_features_on_cpu() -> u32 {
 #[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn cpu_features() -> u32 {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    const INIT: u32 = 1 << 31;
-    static CACHED: AtomicU32 = AtomicU32::new(0);
-    #[cold]
-    #[inline(never)]
-    fn ask() -> u32 {
-        let bits = x86_features_on_cpu();
-        CACHED.store(bits | INIT, Ordering::Relaxed);
-        bits
+    #[cfg(miri)]
+    {
+        0
     }
-    let v = CACHED.load(Ordering::Relaxed);
-    if v != 0 {
-        v & !INIT
-    } else {
-        ask()
+    #[cfg(not(miri))]
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        const INIT: u32 = 1 << 31;
+        static CACHED: AtomicU32 = AtomicU32::new(0);
+        #[cold]
+        #[inline(never)]
+        fn ask() -> u32 {
+            let bits = x86_features_on_cpu();
+            CACHED.store(bits | INIT, Ordering::Relaxed);
+            bits
+        }
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            v & !INIT
+        } else {
+            ask()
+        }
     }
 }
 
@@ -275,11 +289,15 @@ macro_rules! x86_has {
     ($name:ident, $cfg:meta, $mask:expr) => {
         #[inline(always)]
         pub(crate) fn $name() -> bool {
-            #[cfg($cfg)]
+            #[cfg(miri)]
+            {
+                false
+            }
+            #[cfg(all(not(miri), $cfg))]
             {
                 true
             }
-            #[cfg(not($cfg))]
+            #[cfg(all(not(miri), not($cfg)))]
             {
                 (cpu_features() & ($mask)) == ($mask)
             }
@@ -309,7 +327,7 @@ macro_rules! rows_dispatch {
         = $body:ident $(if $cond:expr)?) => {
         $(#[$outer])*
         $vis fn $name($($arg: $ty),*) -> $ret {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
             {
                 #[target_feature(enable = "bmi2,adx")]
                 fn adx($($arg: $ty),*) -> $ret {
@@ -417,12 +435,14 @@ thread_local! {
 }
 
 /// [`set_threads`] came after the pool had started.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadsError {
     /// The threads the pool is running with.
     pub threads: usize,
 }
 
+#[cfg(feature = "std")]
 impl core::fmt::Display for ThreadsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -433,6 +453,7 @@ impl core::fmt::Display for ThreadsError {
     }
 }
 
+#[cfg(feature = "std")]
 impl core::error::Error for ThreadsError {}
 
 /// Starts rayon's global pool with `threads` threads (including the calling thread; `1` = single-threaded,
@@ -742,6 +763,7 @@ pub const fn ntt_off_pool(t: &bigbits_ntt::Tuning) -> bigbits_ntt::Tuning {
 }
 
 /// Sentinel above `bigbits_fft::Tuning`'s 2^30 ceiling: maps to `None`.
+#[cfg(feature = "std")]
 #[doc(hidden)]
 pub const FFT_NEVER: usize = 1 << 31;
 
@@ -810,6 +832,7 @@ impl FftKnobs {
     }
 
     /// `bigbits_fft::Tuning` for `width` threads (`width <= 1` always returns `FFT_ONE`).
+    #[cfg(feature = "std")]
     pub fn at(&self, width: usize) -> bigbits_fft::Tuning {
         if width <= 1 {
             return FFT_ONE;
@@ -868,27 +891,206 @@ pub const fn fft_off_pool(_t: &bigbits_fft::Tuning) -> bigbits_fft::Tuning {
 
 #[cfg(feature = "std")]
 thread_local! {
-    static SCRATCH_POOL: RefCell<Vec<Vec<u64>>> = RefCell::new(Vec::new());
+    static SCRATCH_POOL: UnsafeCell<Vec<Vec<MaybeUninit<u64>>>> =
+        const { UnsafeCell::new(Vec::new()) };
 }
 
-// Thread-local pooled scratch vectors (contents unspecified on acquire; returned on drop).
+// Smallest pooled buffer whose capacity covers `n` limbs (best fit).
+#[cfg(feature = "std")]
+#[inline]
+fn best_fit_index(pool: &[Vec<MaybeUninit<u64>>], n: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, v) in pool.iter().enumerate() {
+        let cap = v.capacity();
+        if cap >= n && best.is_none_or(|(_, best_cap)| cap < best_cap) {
+            best = Some((i, cap));
+            if cap == n {
+                break;
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+// Best-fit index (smallest capacity >= n), falling back to the largest pooled buffer when none
+// fits so small cache-hot buffers are preserved and pool RSS stays bounded.
+#[cfg(feature = "std")]
+#[inline]
+fn select_pool_index(pool: &[Vec<MaybeUninit<u64>>], n: usize) -> Option<usize> {
+    let mut best_fit: Option<(usize, usize)> = None;
+    let mut largest: Option<(usize, usize)> = None;
+    for (i, v) in pool.iter().enumerate() {
+        let cap = v.capacity();
+        if cap >= n {
+            if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                best_fit = Some((i, cap));
+                if cap == n {
+                    return Some(i);
+                }
+            }
+        } else if best_fit.is_none() && largest.is_none_or(|(_, max_cap)| cap > max_cap) {
+            largest = Some((i, cap));
+        }
+    }
+    best_fit.or(largest).map(|(i, _)| i)
+}
+
+// Grows an empty (`len == 0`) scratch vector to at least `n` limbs without `realloc`-copying
+// dead uninitialized elements, preserving amortized doubling and overflow panic behavior.
+#[cfg(feature = "std")]
+#[inline]
+fn reserve_empty(buf: &mut Vec<MaybeUninit<u64>>, n: usize) {
+    debug_assert_eq!(buf.len(), 0);
+    if buf.capacity() >= n {
+        return;
+    }
+    if buf.capacity() > 0 {
+        const MAX_CAP: usize = isize::MAX as usize / core::mem::size_of::<MaybeUninit<u64>>();
+        let target = n.max(buf.capacity().saturating_mul(2).min(MAX_CAP));
+        *buf = Vec::new();
+        buf.reserve_exact(target);
+    } else {
+        buf.reserve(n);
+    }
+}
+
+// Thread-local pooled scratch vectors (`buf[..buf.len()]` always initialized; cleared and returned on drop).
 #[cfg(feature = "std")]
 pub struct DynScratch {
-    buf: Vec<u64>,
+    buf: Vec<MaybeUninit<u64>>,
 }
 
 #[cfg(feature = "std")]
 impl DynScratch {
     pub fn acquire() -> Self {
-        let buf = SCRATCH_POOL.with(|p| p.borrow_mut().pop().unwrap_or_default());
+        let buf = SCRATCH_POOL
+            .try_with(|cell| {
+                // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
+                let pool = unsafe { &mut *cell.get() };
+                pool.pop().unwrap_or_default()
+            })
+            .unwrap_or_default();
+        debug_assert_eq!(buf.len(), 0);
         Self { buf }
     }
 
-    pub fn get(&mut self, n: usize) -> &mut [u64] {
-        if self.buf.len() < n {
-            self.buf.resize(n, 0);
+    /// Acquires a pooled buffer with capacity for at least `n` limbs (best-fit pop, else
+    /// replaces the largest pooled buffer or allocates fresh).
+    pub fn acquire_for(n: usize) -> Self {
+        if n == 0 {
+            return Self { buf: Vec::new() };
         }
-        &mut self.buf[..n]
+        let popped = SCRATCH_POOL
+            .try_with(|cell| {
+                // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
+                let pool = unsafe { &mut *cell.get() };
+                select_pool_index(pool, n).map(|idx| pool.swap_remove(idx))
+            })
+            .ok()
+            .flatten();
+        let mut buf = match popped {
+            Some(b) => b,
+            None => Vec::with_capacity(n),
+        };
+        debug_assert_eq!(buf.len(), 0);
+        if buf.capacity() < n {
+            reserve_empty(&mut buf, n);
+        }
+        Self { buf }
+    }
+
+    /// First `n` limbs as uninitialized storage (filled with poison under `debug_assertions`).
+    /// Does not preserve contents from previous requests on this guard.
+    pub fn get_uninit(&mut self, n: usize) -> &mut [MaybeUninit<u64>] {
+        self.buf.clear();
+        if self.buf.capacity() < n {
+            let _ = SCRATCH_POOL.try_with(|cell| {
+                // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
+                let pool = unsafe { &mut *cell.get() };
+                if let Some(idx) = best_fit_index(pool, n) {
+                    if self.buf.capacity() > 0 {
+                        core::mem::swap(&mut self.buf, &mut pool[idx]);
+                    } else {
+                        self.buf = pool.swap_remove(idx);
+                    }
+                }
+            });
+            if self.buf.capacity() < n {
+                reserve_empty(&mut self.buf, n);
+            }
+        }
+        let spare = &mut self.buf.spare_capacity_mut()[..n];
+        // SAFETY: `MaybeUninit<MaybeUninit<u64>>` is `#[repr(transparent)]` over
+        // `MaybeUninit<u64>` with identical layout and validity.
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<MaybeUninit<u64>>(), n)
+        };
+        #[cfg(debug_assertions)]
+        slice.fill(MaybeUninit::new(
+            STATIC_SCRATCH_POISON.load(Ordering::Relaxed),
+        ));
+        slice
+    }
+
+    /// Consecutive uninitialized slices of the requested sizes.
+    pub fn get_splits_uninit<const M: usize>(
+        &mut self,
+        sizes: [usize; M],
+    ) -> [&mut [MaybeUninit<u64>]; M] {
+        let mut rest = self.get_uninit(total(sizes.iter().copied()));
+        sizes.map(|size| split_uninit_off(&mut rest, size))
+    }
+
+    // get_splits_uninit for a count known only at run time.
+    pub fn get_split_vec_uninit(
+        &mut self,
+        sizes: impl Iterator<Item = usize> + Clone,
+    ) -> Vec<&mut [MaybeUninit<u64>]> {
+        let mut rest = self.get_uninit(total(sizes.clone()));
+        sizes
+            .map(|size| split_uninit_off(&mut rest, size))
+            .collect()
+    }
+
+    // Transitional Wave 1B compatibility wrappers (removed in Wave 1C once callers migrate to `*_uninit`).
+    // Preserves previously written limbs in `buf[..buf.len()]` while held (required by `sqrt::DynWrap`
+    // until Wave 1B migrates it) and zero-initializes any newly extended tail.
+    pub fn get(&mut self, n: usize) -> &mut [u64] {
+        let old_len = self.buf.len();
+        if self.buf.capacity() < n {
+            if old_len == 0 {
+                let _ = SCRATCH_POOL.try_with(|cell| {
+                    // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
+                    let pool = unsafe { &mut *cell.get() };
+                    if let Some(idx) = best_fit_index(pool, n) {
+                        if self.buf.capacity() > 0 {
+                            core::mem::swap(&mut self.buf, &mut pool[idx]);
+                        } else {
+                            self.buf = pool.swap_remove(idx);
+                        }
+                    }
+                });
+            }
+            if self.buf.capacity() < n {
+                if old_len == 0 {
+                    reserve_empty(&mut self.buf, n);
+                } else {
+                    self.buf.reserve(n - old_len);
+                }
+            }
+        }
+        if old_len < n {
+            let grow = n - old_len;
+            let tail = &mut self.buf.spare_capacity_mut()[..grow];
+            // SAFETY: zero bytes are valid `u64`s, `tail` covers `old_len..n` within capacity,
+            // and `self.buf[..old_len]` was already initialized by our invariant.
+            unsafe {
+                core::ptr::write_bytes(tail.as_mut_ptr(), 0, grow);
+                self.buf.set_len(n);
+            }
+        }
+        // SAFETY: `self.buf[..self.buf.len()]` is initialized and `n <= self.buf.len()`.
+        unsafe { assume_init_mut(&mut self.buf[..n]) }
     }
 
     pub fn get_splits<const N: usize>(&mut self, sizes: [usize; N]) -> [&mut [u64]; N] {
@@ -901,6 +1103,80 @@ impl DynScratch {
         let mut rest = self.get(total(sizes.clone()));
         sizes.map(|size| split_off(&mut rest, size)).collect()
     }
+}
+
+/// Zero-initializes `buf` and returns it as `&mut [u64]`.
+#[inline(always)]
+pub fn init_zero(buf: &mut [MaybeUninit<u64>]) -> &mut [u64] {
+    // SAFETY: zero bytes are a valid `u64` (0) and `buf.as_mut_ptr()` is valid for `buf.len()` limbs.
+    unsafe {
+        core::ptr::write_bytes(buf.as_mut_ptr(), 0, buf.len());
+        assume_init_mut(buf)
+    }
+}
+
+/// Fills `buf` with `val` and returns it as `&mut [u64]`.
+#[inline(always)]
+pub fn init_fill(buf: &mut [MaybeUninit<u64>], val: u64) -> &mut [u64] {
+    buf.fill(MaybeUninit::new(val));
+    // SAFETY: every element of `buf` was just initialized with `val`.
+    unsafe { assume_init_mut(buf) }
+}
+
+/// Copies `src` into `dst` (panicking if lengths differ) and returns `dst` as `&mut [u64]`.
+#[inline(always)]
+pub fn init_copy<'a>(dst: &'a mut [MaybeUninit<u64>], src: &[u64]) -> &'a mut [u64] {
+    assert_eq!(
+        dst.len(),
+        src.len(),
+        "init_copy length mismatch: dst has {} limbs, src has {}",
+        dst.len(),
+        src.len()
+    );
+    // SAFETY: `dst` and `src` have equal length and cannot overlap (`&mut` vs `&`); copying
+    // initializes every element of `dst`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u64>(), src.len());
+        assume_init_mut(dst)
+    }
+}
+
+/// Splits the first `n` uninitialized limbs off `rest`, leaving the remainder in `rest`.
+#[inline(always)]
+pub fn split_uninit_off<'a>(
+    rest: &mut &'a mut [MaybeUninit<u64>],
+    n: usize,
+) -> &'a mut [MaybeUninit<u64>] {
+    assert!(
+        n <= rest.len(),
+        "split_uninit_off request of {n} limbs exceeds remaining {} limbs",
+        rest.len()
+    );
+    let (head, tail) = core::mem::take(rest).split_at_mut(n);
+    *rest = tail;
+    head
+}
+
+/// Reinterprets `buf` as an initialized `&mut [u64]`.
+///
+/// # Safety
+/// Every element of `buf` must have been initialized.
+#[inline(always)]
+pub unsafe fn assume_init_mut(buf: &mut [MaybeUninit<u64>]) -> &mut [u64] {
+    // SAFETY: `MaybeUninit<u64>` has the exact same layout as `u64`, and the caller guarantees
+    // every element is initialized.
+    unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u64>(), buf.len()) }
+}
+
+/// Reinterprets `buf` as an initialized `&[u64]`.
+///
+/// # Safety
+/// Every element of `buf` must have been initialized.
+#[inline(always)]
+pub unsafe fn assume_init_ref(buf: &[MaybeUninit<u64>]) -> &[u64] {
+    // SAFETY: `MaybeUninit<u64>` has the exact same layout as `u64`, and the caller guarantees
+    // every element is initialized.
+    unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u64>(), buf.len()) }
 }
 
 // The limbs a split's sizes ask for together.
@@ -922,8 +1198,16 @@ fn split_off<'a>(rest: &mut &'a mut [u64], size: usize) -> &'a mut [u64] {
 #[cfg(feature = "std")]
 impl Drop for DynScratch {
     fn drop(&mut self) {
-        let buf = core::mem::take(&mut self.buf);
-        SCRATCH_POOL.with(|p| p.borrow_mut().push(buf));
+        let mut buf = core::mem::take(&mut self.buf);
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        let _ = SCRATCH_POOL.try_with(|cell| {
+            // SAFETY: thread-local; no user code or re-entrant call runs while `pool` is borrowed.
+            let pool = unsafe { &mut *cell.get() };
+            pool.push(buf);
+        });
     }
 }
 
@@ -955,20 +1239,62 @@ impl<const N: usize, const K: usize, const E: usize, const C: usize> StaticScrat
         Self::UNINIT
     }
 
-    /// First `n` limbs with unspecified contents; caller must write before reading.
+    /// First `n` limbs as uninitialized storage (filled with poison under `debug_assertions`).
     #[inline(always)]
-    pub unsafe fn get(&mut self, n: usize) -> &mut [u64] {
+    pub fn get_uninit(&mut self, n: usize) -> &mut [MaybeUninit<u64>] {
+        const {
+            assert!(
+                core::mem::size_of::<Self>()
+                    == Self::LEN * core::mem::size_of::<MaybeUninit<u64>>()
+            );
+            assert!(core::mem::align_of::<Self>() == core::mem::align_of::<MaybeUninit<u64>>());
+        }
         assert!(
             n <= Self::LEN,
             "static scratch request of {n} limbs exceeds its {} limbs",
             Self::LEN
         );
-        // SAFETY: `body` + `tail` are `LEN` contiguous `u64`-aligned limbs with no padding, and `n <= LEN`.
-        let limbs =
-            unsafe { core::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), n) };
+        // SAFETY: `body` + `tail` are `LEN` contiguous `MaybeUninit<u64>` limbs with no padding,
+        // `self` is properly aligned for `u64`, and `n <= LEN`.
+        let limbs = unsafe {
+            core::slice::from_raw_parts_mut((self as *mut Self).cast::<MaybeUninit<u64>>(), n)
+        };
         #[cfg(debug_assertions)]
-        limbs.fill(STATIC_SCRATCH_POISON.load(Ordering::Relaxed));
+        limbs.fill(MaybeUninit::new(
+            STATIC_SCRATCH_POISON.load(Ordering::Relaxed),
+        ));
         limbs
+    }
+
+    /// Consecutive uninitialized slices of the requested sizes.
+    #[inline(always)]
+    pub fn get_splits_uninit<const M: usize>(
+        &mut self,
+        sizes: [usize; M],
+    ) -> [&mut [MaybeUninit<u64>]; M] {
+        let mut rest = self.get_uninit(total(sizes.iter().copied()));
+        sizes.map(|size| split_uninit_off(&mut rest, size))
+    }
+
+    /// `K` uninitialized buffers of `N` limbs each.
+    #[inline(always)]
+    pub fn rows_uninit(&mut self) -> [&mut [MaybeUninit<u64>]; K] {
+        self.get_splits_uninit([N; K])
+    }
+
+    /// First `n` limbs with unspecified contents; caller must write before reading.
+    #[inline(always)]
+    pub unsafe fn get(&mut self, n: usize) -> &mut [u64] {
+        let uninit = self.get_uninit(n);
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: `get_uninit` initialized every element with poison under `debug_assertions`.
+            unsafe { assume_init_mut(uninit) }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            init_zero(uninit)
+        }
     }
 
     /// Consecutive uninitialized slices of the requested sizes.
@@ -1013,7 +1339,7 @@ pub mod net {
         b: &[f32; O],
         x: &[f32; I],
     ) -> [f32; O] {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             const { assert!(O % 4 == 0) };
             macro_rules! simd_layer {
@@ -1083,7 +1409,7 @@ pub mod net {
                 )
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(any(miri, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
         {
             let mut out = *b;
             for i in 0..I {
@@ -1126,15 +1452,17 @@ pub mod net {
         x: &[f32; I],
         can: [bool; K],
     ) -> usize {
-        const { assert!(K <= O) };
+        const { assert!(K > 0 && K <= O) };
         let z = logits::<I, H, O>(w, x);
         let mut best = usize::MAX;
         for k in 0..K {
-            if can[k] && (best == usize::MAX || z[k] > z[best]) {
+            if can[k]
+                && (best == usize::MAX || (z[best].is_nan() && !z[k].is_nan()) || z[k] > z[best])
+            {
                 best = k;
             }
         }
-        debug_assert!(best != usize::MAX, "no algorithm is allowed");
-        best.min(K - 1)
+        assert!(best != usize::MAX, "no algorithm is allowed");
+        best
     }
 }

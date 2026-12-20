@@ -1072,3 +1072,676 @@ mod poison {
         }
     }
 }
+
+// ─── sound MaybeUninit scratch, DynScratch pool & net::pick (Miri-clean) ────
+
+mod sound_scratch_and_net {
+    #[cfg(debug_assertions)]
+    use super::SCRATCH_POISON_LOCK;
+    #[cfg(debug_assertions)]
+    use crate::utils::static_scratch_poison;
+    use crate::utils::{
+        assume_init_mut, assume_init_ref, init_copy, init_fill, init_zero, net, split_uninit_off,
+        DynScratch, StaticScratch,
+    };
+    use core::mem::MaybeUninit;
+
+    #[cfg(debug_assertions)]
+    struct RestorePoison(u64);
+    #[cfg(debug_assertions)]
+    impl Drop for RestorePoison {
+        fn drop(&mut self) {
+            static_scratch_poison(self.0);
+        }
+    }
+
+    #[test]
+    fn test_static_scratch_uninit_layout_and_disjoint_splits() {
+        let mut g = StaticScratch::<5, 2, 3>::new();
+        let base = &g as *const _ as usize;
+        assert!(g.get_uninit(0).is_empty());
+        assert_eq!(g.get_uninit(13).as_ptr() as usize, base);
+
+        let [a, b, c] = g.get_splits_uninit([4, 0, 9]);
+        assert_eq!((a.len(), b.len(), c.len()), (4, 0, 9));
+        assert_eq!(a.as_ptr() as usize, base);
+        assert_eq!(c.as_ptr() as usize, base + 8 * 4);
+        let a = init_fill(a, 0xAAAA);
+        let b = init_zero(b);
+        let c = init_copy(c, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(a, &[0xAAAA; 4]);
+        assert!(b.is_empty());
+        assert_eq!(c, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        let rows = g.rows_uninit();
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(r.len(), 5);
+            assert_eq!(r.as_ptr() as usize, base + 8 * 5 * i);
+        }
+        let [r0, r1] = rows;
+        let r0 = init_fill(r0, 11);
+        let r1 = init_fill(r1, 22);
+        assert_eq!(r0, &[11; 5]);
+        assert_eq!(r1, &[22; 5]);
+
+        // Multi-copy (`C = 2`) layout stays contiguous across `body` and `tail`.
+        fn copies<const I: usize>() {
+            let mut g = StaticScratch::<5, I, 3, 2>::new();
+            let base = &g as *const _ as usize;
+            let [low, high, tail] = g.get_splits_uninit([5 * I, 5 * I, 3]);
+            assert_eq!(low.as_ptr() as usize, base);
+            assert_eq!(high.as_ptr() as usize, base + 8 * 5 * I);
+            assert_eq!(tail.as_ptr() as usize, base + 8 * 10 * I);
+            assert!(init_fill(low, 1).iter().all(|&v| v == 1));
+            assert!(init_fill(high, 2).iter().all(|&v| v == 2));
+            assert!(init_fill(tail, 3).iter().all(|&v| v == 3));
+            assert_eq!(g.get_uninit(7 * I).len(), 7 * I);
+        }
+        copies::<1>();
+        copies::<4>();
+
+        // Zero-sized scratch, empty split list (M = 0), and zero-body / nonzero-tail scratch.
+        let mut z = StaticScratch::<0, 0, 0, 0>::new();
+        assert!(z.get_uninit(0).is_empty());
+        let [z0, z1] = z.get_splits_uninit([0, 0]);
+        assert!(z0.is_empty() && z1.is_empty());
+        let []: [&mut [MaybeUninit<u64>]; 0] = z.get_splits_uninit([]);
+
+        let mut tail_only = StaticScratch::<7, 0, 3>::new();
+        assert_eq!(init_fill(tail_only.get_uninit(3), 99), &[99, 99, 99]);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds its 13 limbs")]
+    fn test_static_scratch_uninit_rejects_past_capacity() {
+        let mut g = StaticScratch::<5, 2, 3>::new();
+        let _ = g.get_uninit(14);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds its 13 limbs")]
+    fn test_static_scratch_splits_uninit_rejects_past_capacity() {
+        let mut g = StaticScratch::<5, 2, 3>::new();
+        let _ = g.get_splits_uninit([7, 7]);
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch split size overflow")]
+    fn test_static_scratch_splits_uninit_rejects_overflow() {
+        let mut g = StaticScratch::<5, 2, 3>::new();
+        let _ = g.get_splits_uninit([usize::MAX, 1]);
+    }
+
+    #[test]
+    fn test_uninit_helpers_init_zero_fill_copy_split_and_assume() {
+        let mut g = StaticScratch::<16>::new();
+
+        // Empty slices work for all helpers.
+        assert!(init_zero(g.get_uninit(0)).is_empty());
+        assert!(init_fill(g.get_uninit(0), 42).is_empty());
+        assert!(init_copy(g.get_uninit(0), &[]).is_empty());
+
+        // `init_fill` then `init_zero` over the same storage.
+        let s = g.get_uninit(6);
+        assert_eq!(init_fill(s, u64::MAX), &[u64::MAX; 6]);
+        assert_eq!(init_zero(s), &[0; 6]);
+
+        // `init_copy` returns a borrow tied to `dst`, not `src`.
+        let copied = {
+            let local = [10u64, 20, 30, 40];
+            init_copy(g.get_uninit(4), &local)
+        };
+        assert_eq!(copied, &[10, 20, 30, 40]);
+
+        // `split_uninit_off` yields disjoint non-overlapping slices that can be mutated together.
+        let mut rest = g.get_uninit(9);
+        let p0 = split_uninit_off(&mut rest, 3);
+        let p1 = split_uninit_off(&mut rest, 0);
+        let p2 = split_uninit_off(&mut rest, 2);
+        let p3 = split_uninit_off(&mut rest, 4);
+        assert!(rest.is_empty());
+
+        let i0 = init_copy(p0, &[1, 2, 3]);
+        let i1 = init_zero(p1);
+        let i2 = init_fill(p2, 77);
+        for (idx, slot) in p3.iter_mut().enumerate() {
+            slot.write(100 + idx as u64);
+        }
+        // SAFETY: every element of `p3` was just initialized via `MaybeUninit::write`.
+        let r3 = unsafe { assume_init_ref(p3) };
+        assert_eq!(r3, &[100, 101, 102, 103]);
+        // SAFETY: every element of `p3` is initialized.
+        let m3 = unsafe { assume_init_mut(p3) };
+        m3[2] = 999;
+
+        assert_eq!(i0, &[1, 2, 3]);
+        assert!(i1.is_empty());
+        assert_eq!(i2, &[77, 77]);
+        assert_eq!(m3, &[100, 101, 999, 103]);
+    }
+
+    #[test]
+    #[should_panic(expected = "init_copy length mismatch")]
+    fn test_init_copy_length_mismatch_panics() {
+        let mut g = StaticScratch::<4>::new();
+        let _ = init_copy(g.get_uninit(3), &[1, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "split_uninit_off request of 4 limbs exceeds remaining 3 limbs")]
+    fn test_split_uninit_off_past_len_panics() {
+        let mut g = StaticScratch::<4>::new();
+        let mut rest = g.get_uninit(3);
+        let _ = split_uninit_off(&mut rest, 4);
+    }
+
+    #[test]
+    fn test_split_uninit_off_preserves_rest_on_panic() {
+        let mut g = StaticScratch::<4>::new();
+        let mut rest = g.get_uninit(3);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = split_uninit_off(&mut rest, 4);
+        }));
+        assert!(res.is_err());
+        assert_eq!(
+            rest.len(),
+            3,
+            "rest must stay intact after out-of-bounds panic"
+        );
+        assert_eq!(init_fill(rest, 55), &[55, 55, 55]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_static_scratch_uninit_debug_poison() {
+        let _lock = SCRATCH_POISON_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let p1 = 0x1234_5678_9ABC_DEF0u64;
+        let p2 = !p1;
+        let _restore = RestorePoison(static_scratch_poison(p1));
+
+        let mut g = StaticScratch::<4, 2, 2>::new();
+        let s = g.get_uninit(10);
+        // SAFETY: `get_uninit` fills with poison under `debug_assertions`.
+        assert_eq!(unsafe { assume_init_ref(s) }, &[p1; 10]);
+        init_zero(s);
+
+        static_scratch_poison(p2);
+        let [a, b] = g.get_splits_uninit([3, 5]);
+        // SAFETY: `get_splits_uninit` fills with poison under `debug_assertions`.
+        assert_eq!(unsafe { assume_init_ref(a) }, &[p2; 3]);
+        assert_eq!(unsafe { assume_init_ref(b) }, &[p2; 5]);
+
+        let [r0, r1] = g.rows_uninit();
+        // SAFETY: `rows_uninit` fills with poison under `debug_assertions`.
+        assert_eq!(unsafe { assume_init_ref(r0) }, &[p2; 4]);
+        assert_eq!(unsafe { assume_init_ref(r1) }, &[p2; 4]);
+    }
+
+    #[test]
+    fn test_dyn_scratch_acquire_get_uninit_and_drop_reuse() {
+        std::thread::spawn(|| {
+            // Zero-length requests do not allocate or pollute the pool.
+            {
+                let mut s = DynScratch::acquire();
+                assert!(s.get_uninit(0).is_empty());
+            }
+
+            // First allocation of 64 limbs is returned to the pool on Drop and reused on next acquire.
+            let p64 = {
+                let mut s = DynScratch::acquire();
+                let buf = s.get_uninit(64);
+                let ptr = buf.as_ptr() as usize;
+                init_fill(buf, 0xBEEF);
+                ptr
+            };
+
+            let mut s = DynScratch::acquire();
+            let buf = s.get_uninit(32);
+            assert_eq!(buf.as_ptr() as usize, p64, "pooled buffer should be reused");
+            assert_eq!(init_fill(buf, 0xCAFE), &[0xCAFE; 32]);
+
+            // Disjoint splits from the same reused buffer.
+            let [a, b, c] = s.get_splits_uninit([10, 0, 22]);
+            assert_eq!(a.as_ptr() as usize, p64);
+            assert_eq!(c.as_ptr() as usize, p64 + 8 * 10);
+            let a = init_fill(a, 1);
+            let b = init_zero(b);
+            let c = init_fill(c, 2);
+            assert_eq!(a, &[1; 10]);
+            assert!(b.is_empty());
+            assert_eq!(c, &[2; 22]);
+
+            // Dynamic-count uninit splits.
+            let mut vec_splits = s.get_split_vec_uninit([5, 7, 0, 4].into_iter());
+            assert_eq!(vec_splits.len(), 4);
+            assert_eq!(vec_splits[0].as_ptr() as usize, p64);
+            assert_eq!(vec_splits[1].as_ptr() as usize, p64 + 8 * 5);
+            assert_eq!(vec_splits[3].as_ptr() as usize, p64 + 8 * 12);
+            assert_eq!(init_fill(vec_splits[0], 3), &[3; 5]);
+            assert_eq!(init_fill(vec_splits[1], 4), &[4; 7]);
+            assert!(init_zero(vec_splits[2]).is_empty());
+            assert_eq!(init_fill(vec_splits[3], 5), &[5; 4]);
+
+            // Transitional `get`, `get_splits`, `get_split_vec`: after `get_uninit` (len == 0),
+            // `get` zero-initializes; while held, `get` preserves written prefix and zeroes growth
+            // (as `sqrt::DynWrap` expects); calling `get_uninit` again resets len to 0 safely.
+            let g = s.get(4);
+            assert_eq!(g, &[0; 4]);
+            g.copy_from_slice(&[10, 20, 30, 40]);
+            let [g0, g1] = s.get_splits([4, 6]);
+            assert_eq!(g0, &[10, 20, 30, 40]);
+            assert_eq!(g1, &[0; 6]);
+            // Growing past current capacity while `len > 0` preserves initialized prefix and zeroes tail.
+            let big = s.get(128);
+            assert_eq!(&big[..4], &[10, 20, 30, 40]);
+            assert!(big[4..].iter().all(|&v| v == 0));
+            // Calling `get_uninit` resets `len` so a subsequent `get` re-initializes cleanly.
+            let _ = s.get_uninit(8);
+            let gv = s.get_split_vec([3, 5].into_iter());
+            assert_eq!(gv[0], &[0; 3]);
+            assert_eq!(gv[1], &[0; 5]);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_dyn_scratch_acquire_for_and_best_fit_swap() {
+        std::thread::spawn(|| {
+            // Seed the thread's pool with three distinct capacities: 16, 256, 64.
+            let (p16, p256, p64) = {
+                let mut s16 = DynScratch::acquire_for(16);
+                let mut s256 = DynScratch::acquire_for(256);
+                let mut s64 = DynScratch::acquire_for(64);
+                let p16 = s16.get_uninit(16).as_ptr() as usize;
+                let p256 = s256.get_uninit(256).as_ptr() as usize;
+                let p64 = s64.get_uninit(64).as_ptr() as usize;
+                assert!(p16 != p256 && p256 != p64 && p16 != p64);
+                // Drop in order s16, s256, s64 -> pool holds [16, 256, 64].
+                drop(s16);
+                drop(s256);
+                drop(s64);
+                (p16, p256, p64)
+            };
+
+            // `acquire_for(40)` picks best-fit (64, smallest >= 40), not 256 or 16.
+            let mut a = DynScratch::acquire_for(40);
+            assert_eq!(a.get_uninit(40).as_ptr() as usize, p64);
+
+            // Pool now holds [16, 256]. `acquire_for(10)` picks best-fit (16).
+            let mut b = DynScratch::acquire_for(10);
+            assert_eq!(b.get_uninit(10).as_ptr() as usize, p16);
+
+            // Pool now holds [256]. Growing `b` to 200 swaps `p16` back into the pool and takes `p256`.
+            let b_big = b.get_uninit(200);
+            assert_eq!(b_big.as_ptr() as usize, p256);
+            init_fill(b_big, 7);
+
+            // Confirm `p16` was swapped back into the pool rather than discarded.
+            let mut c = DynScratch::acquire_for(16);
+            assert_eq!(c.get_uninit(16).as_ptr() as usize, p16);
+
+            // Pool is now empty; `acquire_for(128)` allocates fresh.
+            let mut d = DynScratch::acquire_for(128);
+            assert_eq!(init_fill(d.get_uninit(128), 9), &[9; 128]);
+
+            // Drop `c` (cap 16) back to pool, then ask `acquire_for(512)` (no pooled buffer fits):
+            // reuses/reserves cleanly to >= 512.
+            drop(c);
+            let mut e = DynScratch::acquire_for(512);
+            assert_eq!(init_zero(e.get_uninit(512)), &[0; 512]);
+
+            // Pool is now empty; acquire a 0-cap `DynScratch`, then drop `a` (`p64`) into the pool.
+            // Growing the 0-cap scratch to 40 must swap_remove `p64` without leaving a 0-cap Vec in pool.
+            let mut empty = DynScratch::acquire();
+            assert!(empty.get_uninit(0).is_empty());
+            drop(a);
+            assert_eq!(empty.get_uninit(40).as_ptr() as usize, p64);
+            // Pool should be empty again; dropping `empty` returns `p64` to the pool.
+            drop(empty);
+            drop(b);
+            drop(d);
+            drop(e);
+            let mut f = DynScratch::acquire_for(40);
+            assert_eq!(f.get_uninit(40).as_ptr() as usize, p64);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_dyn_scratch_uninit_debug_poison() {
+        let _lock = SCRATCH_POISON_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let p1 = 0x0102_0304_0506_0708u64;
+        let p2 = !p1;
+        let _restore = RestorePoison(static_scratch_poison(p1));
+
+        let mut s = DynScratch::acquire_for(16);
+        let b = s.get_uninit(16);
+        // SAFETY: `DynScratch::get_uninit` fills with poison under `debug_assertions`.
+        assert_eq!(unsafe { assume_init_ref(b) }, &[p1; 16]);
+        init_zero(b);
+
+        static_scratch_poison(p2);
+        let [x, y] = s.get_splits_uninit([6, 10]);
+        // SAFETY: `get_splits_uninit` fills with poison under `debug_assertions`.
+        assert_eq!(unsafe { assume_init_ref(x) }, &[p2; 6]);
+        assert_eq!(unsafe { assume_init_ref(y) }, &[p2; 10]);
+    }
+
+    #[test]
+    #[should_panic(expected = "scratch split size overflow")]
+    fn test_dyn_scratch_splits_uninit_rejects_overflow() {
+        let mut s = DynScratch::acquire();
+        let _ = s.get_splits_uninit([usize::MAX, 1]);
+    }
+
+    #[test]
+    fn test_dyn_scratch_drop_during_tls_teardown_no_panic() {
+        use std::cell::RefCell;
+
+        struct HoldScratch {
+            guard: Option<DynScratch>,
+            touch_on_drop: bool,
+        }
+
+        impl Drop for HoldScratch {
+            fn drop(&mut self) {
+                drop(self.guard.take());
+                if self.touch_on_drop {
+                    let mut a = DynScratch::acquire();
+                    let _ = init_zero(a.get_uninit(8));
+                    let mut b = DynScratch::acquire_for(12);
+                    let _ = init_fill(b.get_uninit(12), 5);
+                }
+            }
+        }
+
+        thread_local! {
+            static BEFORE_POOL: RefCell<Option<HoldScratch>> = const { RefCell::new(None) };
+            static AFTER_POOL: RefCell<Option<HoldScratch>> = const { RefCell::new(None) };
+        }
+
+        std::thread::spawn(|| {
+            // Register BEFORE_POOL first so its destructor runs in reverse TLS order (after SCRATCH_POOL
+            // on platforms using LIFO TLS destruction), and AFTER_POOL after SCRATCH_POOL so one of
+            // the two runs after SCRATCH_POOL teardown regardless of platform TLS order.
+            BEFORE_POOL.with(|slot| {
+                *slot.borrow_mut() = Some(HoldScratch {
+                    guard: None,
+                    touch_on_drop: true,
+                });
+            });
+            let mut g1 = DynScratch::acquire_for(32);
+            let _ = init_zero(g1.get_uninit(32));
+            let mut g2 = DynScratch::acquire_for(32);
+            let _ = init_zero(g2.get_uninit(32));
+            BEFORE_POOL.with(|slot| {
+                slot.borrow_mut().as_mut().unwrap().guard = Some(g1);
+            });
+            AFTER_POOL.with(|slot| {
+                *slot.borrow_mut() = Some(HoldScratch {
+                    guard: Some(g2),
+                    touch_on_drop: true,
+                });
+            });
+        })
+        .join()
+        .expect("DynScratch must not panic during thread-local teardown");
+    }
+
+    // Builds flat weights for a 1-4-4 network whose output logits equal `b2` exactly.
+    fn bias_net(b2: [f32; 4]) -> Vec<f32> {
+        let mut w = vec![0.0f32; net::len(1, 4, 4)];
+        let off = 1 * 4 + 4 + 4 * 4;
+        w[off..off + 4].copy_from_slice(&b2);
+        w
+    }
+
+    #[test]
+    fn test_net_pick_k_eq_1() {
+        for val in [
+            -10.0f32,
+            0.0,
+            42.5,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            let w = bias_net([val, 100.0, 200.0, 300.0]);
+            assert_eq!(net::pick::<1, 4, 4, 1>(&w, &[1.0], [true]), 0);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "no algorithm is allowed")]
+    fn test_net_pick_all_false_panics() {
+        let w = bias_net([1.0, 2.0, 3.0, 4.0]);
+        let _ = net::pick::<1, 4, 4, 3>(&w, &[1.0], [false, false, false]);
+    }
+
+    #[test]
+    #[should_panic(expected = "no algorithm is allowed")]
+    fn test_net_pick_k1_false_panics() {
+        let w = bias_net([1.0, 2.0, 3.0, 4.0]);
+        let _ = net::pick::<1, 4, 4, 1>(&w, &[1.0], [false]);
+    }
+
+    #[test]
+    fn test_net_pick_nan_and_inf_handling() {
+        // Leading allowed NaN must lose to any non-NaN allowed logit (even very negative or -inf).
+        let w = bias_net([f32::NAN, -1e30, 0.0, 0.0]);
+        assert_eq!(net::pick::<1, 4, 4, 2>(&w, &[1.0], [true, true]), 1);
+
+        let w = bias_net([f32::NAN, f32::NEG_INFINITY, f32::NAN, 0.0]);
+        assert_eq!(net::pick::<1, 4, 4, 3>(&w, &[1.0], [true, true, true]), 1);
+
+        // Multiple leading NaNs followed by finite; disallowed larger finite is ignored.
+        let w = bias_net([f32::NAN, f32::NAN, -5.0, 100.0]);
+        assert_eq!(
+            net::pick::<1, 4, 4, 4>(&w, &[1.0], [true, true, true, false]),
+            2
+        );
+
+        // Non-leading NaN never beats a finite or -inf logit.
+        let w = bias_net([f32::NEG_INFINITY, f32::NAN, 10.0, 0.0]);
+        assert_eq!(net::pick::<1, 4, 4, 2>(&w, &[1.0], [true, true]), 0);
+
+        // All allowed entries NaN: deterministically picks the first allowed index.
+        let w = bias_net([99.0, f32::NAN, f32::NAN, 50.0]);
+        assert_eq!(
+            net::pick::<1, 4, 4, 4>(&w, &[1.0], [false, true, true, false]),
+            1
+        );
+
+        // -inf only allowed: picks the first allowed -inf.
+        let w = bias_net([10.0, f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0]);
+        assert_eq!(
+            net::pick::<1, 4, 4, 4>(&w, &[1.0], [false, true, true, false]),
+            1
+        );
+
+        // -inf vs finite vs +inf (and tie between +infs keeps first index).
+        let w = bias_net([f32::NEG_INFINITY, 1.0, f32::INFINITY, f32::INFINITY]);
+        assert_eq!(
+            net::pick::<1, 4, 4, 4>(&w, &[1.0], [true, true, true, true]),
+            2
+        );
+        // Disallowed +inf leaves finite max.
+        let w = bias_net([f32::NEG_INFINITY, -100.0, f32::INFINITY, 0.5]);
+        assert_eq!(
+            net::pick::<1, 4, 4, 4>(&w, &[1.0], [true, true, false, true]),
+            3
+        );
+    }
+
+    #[test]
+    fn test_net_logits_and_pick_nontrivial_relu() {
+        // I = 5 exercises both the 4-unrolled main loop and the 1-input tail in `net::layer`.
+        const I: usize = 5;
+        const H: usize = 4;
+        const O: usize = 4;
+        let w1: [[f32; H]; I] = [
+            [1.0, -2.0, 0.5, 0.25],
+            [-0.5, 1.0, 1.5, -1.0],
+            [2.0, 0.5, -1.0, 0.75],
+            [-1.25, 0.25, 0.5, 1.0],
+            [0.5, -0.75, 2.0, -0.5],
+        ];
+        let b1: [f32; H] = [0.25, -0.5, 0.125, 0.0];
+        let w2: [[f32; O]; H] = [
+            [1.0, -1.0, 0.5, 0.0],
+            [0.5, 2.0, -0.5, 1.0],
+            [-0.25, 0.75, 1.5, -1.0],
+            [0.25, 0.0, -1.0, 2.0],
+        ];
+        let b2: [f32; O] = [-0.1, 0.2, 0.3, -0.4];
+        let x: [f32; I] = [1.5, -0.5, 2.0, 0.75, -1.0];
+
+        let mut flat = Vec::with_capacity(net::len(I, H, O));
+        for row in &w1 {
+            flat.extend_from_slice(row);
+        }
+        flat.extend_from_slice(&b1);
+        for row in &w2 {
+            flat.extend_from_slice(row);
+        }
+        flat.extend_from_slice(&b2);
+
+        let mut hidden = b1;
+        for i in 0..I {
+            for h in 0..H {
+                hidden[h] += w1[i][h] * x[i];
+            }
+        }
+        for v in &mut hidden {
+            *v = v.max(0.0);
+        }
+        let mut want = b2;
+        for h in 0..H {
+            for o in 0..O {
+                want[o] += w2[h][o] * hidden[h];
+            }
+        }
+
+        let got = net::logits::<I, H, O>(&flat, &x);
+        for o in 0..O {
+            assert!(
+                (got[o] - want[o]).abs() <= 1e-5,
+                "logit[{o}]: got {} want {}",
+                got[o],
+                want[o]
+            );
+        }
+        let expected_best = (0..O).max_by(|&a, &b| want[a].total_cmp(&want[b])).unwrap();
+        assert_eq!(net::pick::<I, H, O, O>(&flat, &x, [true; O]), expected_best);
+
+        // Sanity-check `octave` and `plog2` on boundary values under Miri as well.
+        assert_eq!(net::octave(0), 0.0);
+        assert_eq!(net::octave(1), 0.0);
+        assert_eq!(net::plog2(0), 0.0);
+        assert_eq!(net::plog2(1), 0.0);
+        assert_eq!(net::plog2(8), 3.0);
+        assert!((net::plog2(u64::MAX) - 64.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_maybe_uninit_raw_write_assume_init() {
+        // Ensures `assume_init_mut`/`assume_init_ref` work on raw `MaybeUninit<u64>` buffers too.
+        let mut raw = [MaybeUninit::<u64>::uninit(); 4];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            slot.write((i as u64 + 1) * 11);
+        }
+        // SAFETY: all 4 elements were written above.
+        assert_eq!(unsafe { assume_init_ref(&raw) }, &[11, 22, 33, 44]);
+        // SAFETY: all 4 elements were written above.
+        let slice = unsafe { assume_init_mut(&mut raw) };
+        slice[1] = 222;
+        assert_eq!(slice, &[11, 222, 33, 44]);
+    }
+
+    #[test]
+    fn test_dyn_scratch_acquire_for_zero_and_largest_replacement() {
+        std::thread::spawn(|| {
+            // Seed pool with [256, 16] (16 last in Vec).
+            let (p256, p16) = {
+                let mut s256 = DynScratch::acquire_for(256);
+                let mut s16 = DynScratch::acquire_for(16);
+                let p256 = s256.get_uninit(256).as_ptr() as usize;
+                let p16 = s16.get_uninit(16).as_ptr() as usize;
+                drop(s256);
+                drop(s16);
+                (p256, p16)
+            };
+
+            // `acquire_for(0)` must NOT steal a pooled buffer; `acquire_for(16)` still gets `p16`.
+            let mut z = DynScratch::acquire_for(0);
+            assert!(z.get_uninit(0).is_empty());
+            let mut small = DynScratch::acquire_for(16);
+            assert_eq!(small.get_uninit(16).as_ptr() as usize, p16);
+
+            // If `z` later grows via `get_uninit(200)`, it still grabs the pooled `p256`.
+            assert_eq!(z.get_uninit(200).as_ptr() as usize, p256);
+            drop(z);
+            drop(small);
+            // Pool now holds [p256, p16] again.
+
+            // On miss (`512 > 256`), `acquire_for(512)` must replace the largest under-sized
+            // buffer (`p256`) rather than popping `p16` from the tail.
+            let mut big = DynScratch::acquire_for(512);
+            assert_eq!(init_fill(big.get_uninit(512), 0xAB), &[0xAB; 512]);
+            let mut check_small = DynScratch::acquire_for(16);
+            assert_eq!(
+                check_small.get_uninit(16).as_ptr() as usize,
+                p16,
+                "small pooled buffer must be preserved when a miss upgrades the largest buffer"
+            );
+
+            // Growing an empty non-zero-capacity buffer incrementally (`reserve_empty` doubling).
+            let mut growing = DynScratch::acquire_for(16);
+            for len in [16usize, 17, 32, 33, 65, 200] {
+                let buf = growing.get_uninit(len);
+                assert_eq!(init_fill(buf, len as u64).len(), len);
+            }
+            drop(growing);
+            drop(check_small);
+            drop(big);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_dyn_scratch_reserve_empty_overflow_panics_cleanly() {
+        std::thread::spawn(|| {
+            let mut s = DynScratch::acquire_for(16);
+            assert_eq!(init_zero(s.get_uninit(16)), &[0; 16]);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = s.get_uninit(usize::MAX);
+            }));
+            assert!(res.is_err());
+            // Guard remains usable and drops cleanly after a capacity-overflow panic.
+            assert_eq!(init_fill(s.get_uninit(8), 42), &[42; 8]);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(all(target_arch = "x86_64", miri))]
+    #[test]
+    fn test_x86_features_disabled_under_miri() {
+        use crate::utils::{
+            adx_available, avx2_available, avx2_fma_available, cpu_features, x86_features_on_cpu,
+        };
+        assert_eq!(x86_features_on_cpu(), 0);
+        assert_eq!(cpu_features(), 0);
+        assert!(!adx_available());
+        assert!(!avx2_available());
+        assert!(!avx2_fma_available());
+    }
+}
