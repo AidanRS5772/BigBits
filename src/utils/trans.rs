@@ -2871,8 +2871,10 @@ fn select_theta_plan<const T: usize>(
 }
 
 // Dynamic theta's plan of T for g-limb frames, and its workers when threaded (at least 2 when
-// forced): the gate takes the parallel plan from cutoff limbs if it fits, threaded on two or more
-// workers. `cpus` is queried only when a thread count is actually needed.
+// forced): under `Auto`, takes `PARALLEL` from cutoff limbs only when it fits, has `width > 1`,
+// and `cpus() > 1`; on 1 thread (or width-1 plans), falls back to the least-work `SERIAL` plan.
+// `Parallel { threads: false }` keeps `PARALLEL` so bit-identity tests remain exact. `cpus` is
+// queried only when a thread count is actually needed.
 #[cfg(feature = "std")]
 pub(crate) fn theta_plan<const T: usize>(
     mode: ThetaMode,
@@ -2881,18 +2883,23 @@ pub(crate) fn theta_plan<const T: usize>(
     fits: bool,
     cpus: impl FnOnce() -> usize,
 ) -> (&'static ThetaPlan, Option<usize>) {
-    let (p, par) = select_theta_plan::<T>(mode, g >= cutoff, fits);
-    if !par {
-        return (p, None);
+    if mode == ThetaMode::Auto {
+        let par_p = const { &ThetaPlans::<T>::PARALLEL };
+        if fits && g >= cutoff && par_p.width > 1 {
+            let w = cpus().min(par_p.width);
+            if w > 1 {
+                return (par_p, Some(w));
+            }
+        }
+        return (const { &ThetaPlans::<T>::SERIAL }, None);
     }
+    let (p, _) = select_theta_plan::<T>(mode, false, fits);
     let workers = match mode {
         ThetaMode::Parallel { threads: true } => Some(cpus().min(p.width).max(2)),
-        ThetaMode::Parallel { threads: false } | ThetaMode::Levels { .. } => None,
-        ThetaMode::Auto => {
-            let w = if p.width > 1 { cpus().min(p.width) } else { 1 };
-            (w > 1).then_some(w)
+        ThetaMode::Parallel { threads: false } | ThetaMode::Levels { .. } | ThetaMode::Serial => {
+            None
         }
-        ThetaMode::Serial => unreachable!(),
+        ThetaMode::Auto => unreachable!(),
     };
     (p, workers)
 }
@@ -3528,13 +3535,13 @@ pub fn theta_dyn<const T: usize>(x: &[u64], shift: u64, th2: &mut [u64], th3: &m
 }
 
 #[cfg(feature = "std")]
-#[doc(hidden)]
-pub fn theta_dyn_at<const T: usize>(
+fn theta_dyn_core<const T: usize>(
     x: &[u64],
     shift: u64,
     th2: &mut [u64],
     th3: &mut [u64],
     mode: ThetaMode,
+    levels_limbs: usize,
 ) -> usize {
     let s = ThetaSchedule::new(x, shift, th2.len(), th3.len());
     let (g2, g3) = (s.g2, s.g3);
@@ -3547,11 +3554,11 @@ pub fn theta_dyn_at<const T: usize>(
     );
     let t = Theta::new(s, p, x);
     let wq = t.w[0];
-    // A level a batch: where the plan would run in order on a frame past the batch dispatcher's
-    // floor (a level's products that share an operand are sparse by its count), or forced.
+    // A level a batch: where the plan would run in order on a frame reaching `theta.dyn_levels_limbs`
+    // and past the batch dispatcher's floor, or forced.
     let by_levels = match mode {
         ThetaMode::Levels { .. } => true,
-        ThetaMode::Auto => workers.is_none() && !batch_floored(wq, 2, 5),
+        ThetaMode::Auto => workers.is_none() && wq >= levels_limbs && !batch_floored(wq, 2, 5),
         _ => false,
     };
     // θ2, θ3 and a temp, then the pool's slots of q's width, a buffer a value for the levels, or
@@ -3594,6 +3601,30 @@ pub fn theta_dyn_at<const T: usize>(
         }
         None => t.finish_serial::<Dyn>(rest, acc, th2, th3),
     }
+}
+
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn theta_dyn_at<const T: usize>(
+    x: &[u64],
+    shift: u64,
+    th2: &mut [u64],
+    th3: &mut [u64],
+    mode: ThetaMode,
+) -> usize {
+    theta_dyn_core::<T>(x, shift, th2, th3, mode, k::theta::dyn_levels_limbs())
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn theta_dyn_levels_for_test<const T: usize>(
+    x: &[u64],
+    shift: u64,
+    th2: &mut [u64],
+    th3: &mut [u64],
+    mode: ThetaMode,
+    levels_limbs: usize,
+) -> usize {
+    theta_dyn_core::<T>(x, shift, th2, th3, mode, levels_limbs)
 }
 
 // Needs N >= max(th2.len() + 2, th3.len() + 1), checked before any input, and T's least-work plan

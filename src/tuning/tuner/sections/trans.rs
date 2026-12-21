@@ -305,14 +305,13 @@ pub fn tune_ln(level: Level) -> Vec<Tuned> {
     out
 }
 
-/// Section `theta`: dynamic theta's plan gate, the serial plan against the threaded parallel
-/// one, swept over canonical AGM term counts `[4, 6]` without reading `ln.dyn_agm_par_terms`
-/// (which is downstream). The parallel plan runs from frame limbs >= knob, and the frame is the
-/// output and a guard limb: the knob is two past the last serial size. The sides are theta_dyn's
-/// own routes at the gate's two ends: under it the serial plan in order, a level a batch past the
-/// batch dispatcher's floor. Static theta has no gate: it runs its serial plan on the caller's
-/// thread.
+/// Section `theta`: dynamic theta's batched-levels cutoff (`theta.dyn_levels_limbs`) and parallel
+/// plan gate (`theta.dyn_par_limbs`), swept over canonical AGM term counts `[4, 6]` without
+/// reading `ln.dyn_agm_par_terms` (which is downstream). Static theta has no gate: it runs its
+/// serial plan on the caller's thread.
 pub fn tune_theta(level: Level) -> Vec<Tuned> {
+    let saved = crate::tuning::snapshot();
+    let mut out = Vec::new();
     // x of n limbs with its top bit set, and the shift that gives q the lead the AGM would.
     let input = |n: usize, t: u64, p: usize| {
         let mut x = pad(n, n as u64 * 13 + 7, p).to_vec();
@@ -333,28 +332,71 @@ pub fn tune_theta(level: Level) -> Vec<Tuned> {
         at!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
     }
     const TERMS: [usize; 2] = [4, 6];
+    // 1. Batched level evaluation cutoff (`theta.dyn_levels_limbs`), swept on one thread comparing
+    // serial op-by-op (`ThetaMode::Serial`) against batched levels (`ThetaMode::Levels`).
+    let levels_modes = [ThetaMode::Serial, ThetaMode::Levels { parallel: false }];
+    keep(
+        "theta",
+        &mut out,
+        cutoff_sweep_whole(
+            level,
+            "theta.dyn_levels_limbs",
+            &geo_to(96.0, 3.0, 2048),
+            2,
+            &|n, p| {
+                [0, 1].map(|side| {
+                    let mode = levels_modes[side];
+                    let mut cases: Vec<_> = TERMS
+                        .iter()
+                        .map(|&td| {
+                            (
+                                td,
+                                input(n, td as u64, p),
+                                pad(n, 3 + td as u64, p),
+                                pad(n + 1, 5 + td as u64, p),
+                            )
+                        })
+                        .collect();
+                    Probe::new("theta_levels", move || {
+                        on_one_thread(|| {
+                            for (td, (x, shift), th2, th3) in cases.iter_mut() {
+                                dynamic(*td, x, *shift, th2, th3, mode);
+                            }
+                        })
+                    })
+                })
+            },
+        ),
+    );
+    // 2. Parallel plan gate (`theta.dyn_par_limbs`), with the freshly tuned `dyn_levels_limbs`
+    // live on the serial side.
     let grid = |hi: usize| geo_to(32.0, 3.0, hi);
     let ends = ints(&[1 << 40, 0]);
-    let dyn_sweep = cutoff_sweep_whole(level, "theta.dyn_par_limbs", &grid(4096), 2, &|n, p| {
-        [0, 1].map(|side| {
-            let mut cases: Vec<_> = TERMS
-                .iter()
-                .map(|&td| {
-                    (
-                        td,
-                        input(n, td as u64, p),
-                        pad(n, 3 + td as u64, p),
-                        pad(n + 1, 5 + td as u64, p),
-                    )
-                })
-                .collect();
-            let probe = Probe::new("theta_dyn", move || {
-                for (td, (x, shift), th2, th3) in cases.iter_mut() {
-                    dynamic(*td, x, *shift, th2, th3, ThetaMode::Auto);
-                }
-            });
-            with_knob("theta.dyn_par_limbs", &ends[side], probe)
-        })
-    });
-    vec![dyn_sweep]
+    keep(
+        "theta",
+        &mut out,
+        cutoff_sweep_whole(level, "theta.dyn_par_limbs", &grid(4096), 2, &|n, p| {
+            [0, 1].map(|side| {
+                let mut cases: Vec<_> = TERMS
+                    .iter()
+                    .map(|&td| {
+                        (
+                            td,
+                            input(n, td as u64, p),
+                            pad(n, 3 + td as u64, p),
+                            pad(n + 1, 5 + td as u64, p),
+                        )
+                    })
+                    .collect();
+                let probe = Probe::new("theta_dyn", move || {
+                    for (td, (x, shift), th2, th3) in cases.iter_mut() {
+                        dynamic(*td, x, *shift, th2, th3, ThetaMode::Auto);
+                    }
+                });
+                with_knob("theta.dyn_par_limbs", &ends[side], probe)
+            })
+        }),
+    );
+    crate::tuning::restore(&saved);
+    out
 }

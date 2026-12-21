@@ -403,7 +403,10 @@ fn test_theta_plan_lazy_cpus() {
         called.set(true);
         4
     });
-    assert!(called.get(), "Auto at cutoff with width > 1 must query cpus()");
+    assert!(
+        called.get(),
+        "Auto at cutoff with width > 1 must query cpus()"
+    );
     assert_eq!(w, Some(4usize.min(p.width)));
 
     let called = Cell::new(false);
@@ -442,8 +445,14 @@ fn test_theta_slot_pool_miri_t0_t1_t4() {
             let (mut th2, mut th3) = (vec![0u64; w2], vec![0u64; w3]);
             let z = theta_dyn_flow_scoped::<T>(x, shift, &mut th2, &mut th3, workers);
             assert_eq!(z, wz);
-            assert_eq!(th2, par_f2, "T={T} l={l} w={workers}: scoped SlotPool vs serial parallel th2");
-            assert_eq!(th3, par_f3, "T={T} l={l} w={workers}: scoped SlotPool vs serial parallel th3");
+            assert_eq!(
+                th2, par_f2,
+                "T={T} l={l} w={workers}: scoped SlotPool vs serial parallel th2"
+            );
+            assert_eq!(
+                th3, par_f3,
+                "T={T} l={l} w={workers}: scoped SlotPool vs serial parallel th3"
+            );
             if exact {
                 assert_eq!(th2, want2, "T={T} l={l}: exact th2");
                 assert_eq!(th3, want3, "T={T} l={l}: exact th3");
@@ -475,7 +484,13 @@ fn test_theta_slot_pool_miri_t0_t1_t4() {
 
     let cases: [(&[u64], u64, usize, usize, bool); 3] = [
         (&[1u64 << 63], 2, 2, 2, true),
-        (&[0x9e37_79b9_7f4a_7c15, 0xd1b5_4a32_d192_ed03], 3, 3, 4, false),
+        (
+            &[0x9e37_79b9_7f4a_7c15, 0xd1b5_4a32_d192_ed03],
+            3,
+            3,
+            4,
+            false,
+        ),
         // High `l` prunes late terms (`t.w[v] == 0`), testing `Flow::dispatch`/`pop` skipping.
         (&[0xfeed_face_cafe_babe], 129, 2, 2, false),
     ];
@@ -513,8 +528,14 @@ fn test_theta_dyn_rayon_slot_pool_t0_t1_t4() {
         );
         assert_eq!(z_par_t, wz);
         assert_eq!(z_par_f, wz);
-        assert_eq!(par_t2, par_f2, "T={T} l={l}: threaded vs serial parallel plan th2");
-        assert_eq!(par_t3, par_f3, "T={T} l={l}: threaded vs serial parallel plan th3");
+        assert_eq!(
+            par_t2, par_f2,
+            "T={T} l={l}: threaded vs serial parallel plan th2"
+        );
+        assert_eq!(
+            par_t3, par_f3,
+            "T={T} l={l}: threaded vs serial parallel plan th3"
+        );
         if exact {
             assert_eq!(par_t2, want2, "T={T} l={l}: exact th2");
             assert_eq!(par_t3, want3, "T={T} l={l}: exact th3");
@@ -530,7 +551,13 @@ fn test_theta_dyn_rayon_slot_pool_t0_t1_t4() {
         .unwrap();
     let cases: [(&[u64], u64, usize, usize, bool); 3] = [
         (&[1u64 << 63], 2, 2, 2, true),
-        (&[0x9e37_79b9_7f4a_7c15, 0xd1b5_4a32_d192_ed03], 3, 3, 4, false),
+        (
+            &[0x9e37_79b9_7f4a_7c15, 0xd1b5_4a32_d192_ed03],
+            3,
+            3,
+            4,
+            false,
+        ),
         (&[0xfeed_face_cafe_babe], 129, 2, 2, false),
     ];
     pool2.install(|| {
@@ -594,8 +621,16 @@ fn test_theta_static_miri_small() {
             let (mut th2, mut th3) = (vec![0u64; w2], vec![0u64; w3]);
             let z = theta_static_at::<N, T>(x, shift, &mut th2, &mut th3, mode).unwrap();
             assert_eq!(z, wz);
-            assert_within_unit(&th2, &want2, &format!("static N={N} T={T} l={l} {mode:?} th2"));
-            assert_within_unit(&th3, &want3, &format!("static N={N} T={T} l={l} {mode:?} th3"));
+            assert_within_unit(
+                &th2,
+                &want2,
+                &format!("static N={N} T={T} l={l} {mode:?} th2"),
+            );
+            assert_within_unit(
+                &th3,
+                &want3,
+                &format!("static N={N} T={T} l={l} {mode:?} th3"),
+            );
         }
     }
 
@@ -611,4 +646,113 @@ fn test_theta_static_miri_small() {
         run_t::<4, 1>(&x, l, 1, 3);
         run_t::<4, 4>(&x, l, 2, 1);
     }
+}
+
+// Verifies `OPT-TRANS-14`:
+// 1. Under `ThetaMode::Auto`, 1-thread execution falls back to the least-work `SERIAL` plan
+//    (even when `g >= dyn_par_limbs`), while `ThetaMode::Parallel { threads: false }` keeps the
+//    `PARALLEL` plan so bit-identity tests remain exact.
+// 2. `theta.dyn_levels_limbs` gates `Theta::levels` under `ThetaMode::Auto`: below the cutoff it
+//    matches `ThetaMode::Serial` bit-for-bit, above the cutoff (and past `batch_floored`) it
+//    matches `ThetaMode::Levels { parallel: false }` bit-for-bit, and every cutoff agrees within
+//    1 unit across `{0, 128, 480, usize::MAX}`.
+#[test]
+fn test_theta_auto_one_thread_serial_and_levels_cutoff() {
+    use crate::utils::mul::batch_floored;
+    use crate::utils::trans::theta_dyn_levels_for_test;
+
+    // Plan selection checks for T = 6 and T = 10 (where SERIAL and PARALLEL are distinct plans).
+    fn check_plans<const T: usize>() {
+        let (ser_p, ser_w) = theta_plan::<T>(ThetaMode::Serial, 1024, 64, true, || {
+            panic!("Serial must not query cpus()")
+        });
+        let (par_f_p, par_f_w) = theta_plan::<T>(
+            ThetaMode::Parallel { threads: false },
+            1024,
+            64,
+            true,
+            || panic!("Parallel(threads=false) must not query cpus()"),
+        );
+        assert_eq!(ser_w, None);
+        assert_eq!(par_f_w, None);
+        assert!(
+            !core::ptr::eq(ser_p, par_f_p),
+            "T={T}: expected distinct SERIAL and PARALLEL plans"
+        );
+
+        let (auto_1_p, auto_1_w) = theta_plan::<T>(ThetaMode::Auto, 1024, 64, true, || 1);
+        assert_eq!(auto_1_w, None);
+        assert!(
+            core::ptr::eq(auto_1_p, ser_p),
+            "T={T}: Auto on 1 thread must select SERIAL plan"
+        );
+
+        let (auto_4_p, auto_4_w) = theta_plan::<T>(ThetaMode::Auto, 1024, 64, true, || 4);
+        assert_eq!(auto_4_w, Some(4usize.min(par_f_p.width)));
+        assert!(
+            core::ptr::eq(auto_4_p, par_f_p),
+            "T={T}: Auto on 4 threads above cutoff must select PARALLEL plan"
+        );
+    }
+    check_plans::<6>();
+    check_plans::<10>();
+
+    // End-to-end `dyn_levels_limbs` checks on a 1-thread pool across `{0, 128, 480, usize::MAX}`.
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool1.install(|| {
+        fn check_cutoffs<const T: usize>(w: usize, seed: u64) {
+            let x = rand_nonzero_vec(w, seed);
+            let lead = (64 * w as u64 / (4 * (T as u64 + 1) * (T as u64 + 1))).max(2);
+            let shift = bits(&x) + lead;
+            let (mut ser2, mut ser3) = (vec![0u64; w], vec![0u64; w + 1]);
+            let z_ser = theta_dyn_at::<T>(&x, shift, &mut ser2, &mut ser3, ThetaMode::Serial);
+            let (mut lvl2, mut lvl3) = (vec![0u64; w], vec![0u64; w + 1]);
+            let z_lvl = theta_dyn_at::<T>(
+                &x,
+                shift,
+                &mut lvl2,
+                &mut lvl3,
+                ThetaMode::Levels { parallel: false },
+            );
+            assert_eq!(z_ser, z_lvl);
+            assert_within_unit(&lvl2, &ser2, &format!("T={T} w={w} levels vs serial th2"));
+            assert_within_unit(&lvl3, &ser3, &format!("T={T} w={w} levels vs serial th3"));
+
+            // `wq` for `term 1` is `w + 2` (or `w + 1` when `(lead - 1) % 64 == 63`).
+            let z_q = ((lead - 2) / 64) as usize;
+            let zn1 = ((lead as u128 - 1 - 64 * z_q as u128) / 64) as usize;
+            let wq = (w + 1) - zn1 + 1;
+
+            for &cutoff in &[0usize, 128, 480, usize::MAX] {
+                let (mut g2, mut g3) = (vec![0u64; w], vec![0u64; w + 1]);
+                let z = theta_dyn_levels_for_test::<T>(
+                    &x,
+                    shift,
+                    &mut g2,
+                    &mut g3,
+                    ThetaMode::Auto,
+                    cutoff,
+                );
+                assert_eq!(z, z_ser);
+                let expect_levels = wq >= cutoff && !batch_floored(wq, 2, 5);
+                if expect_levels {
+                    assert_eq!(g2, lvl2, "T={T} w={w} cut={cutoff}: expected levels th2");
+                    assert_eq!(g3, lvl3, "T={T} w={w} cut={cutoff}: expected levels th3");
+                } else {
+                    assert_eq!(g2, ser2, "T={T} w={w} cut={cutoff}: expected serial th2");
+                    assert_eq!(g3, ser3, "T={T} w={w} cut={cutoff}: expected serial th3");
+                }
+            }
+        }
+
+        for (i, w) in [40usize, 160, 300, 512].into_iter().enumerate() {
+            check_cutoffs::<6>(w, 0x14_0000 + i as u64);
+            if w <= 300 {
+                check_cutoffs::<10>(w, 0x14_1000 + i as u64);
+            }
+        }
+    });
 }
