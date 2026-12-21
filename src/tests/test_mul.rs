@@ -8134,3 +8134,476 @@ fn test_find_toom_3_scratch_at_and_fft_plan_reuse() {
         assert!(got_sq_pad[2 * n..].iter().all(|&x| x == 0));
     }
 }
+
+#[test]
+fn test_lo_mul_buf_dyn_static() {
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(0x10_10_400D);
+    // Edge cases: w = 0, empty operands, zero operands
+    lo_mul_buf(&[1, 2], &[3, 4], &mut []);
+    lo_mul_dyn(&[1, 2], &[3, 4], &mut []);
+    lo_mul_static::<8>(&[1, 2], &[3, 4], &mut []);
+    let mut z = [0xDEAD_BEEFu64; 4];
+    lo_mul_buf(&[], &[1, 2], &mut z);
+    assert_eq!(z, [0; 4]);
+    z.fill(0xDEAD_BEEF);
+    lo_mul_dyn(&[0, 0, 0], &[1, 2], &mut z);
+    assert_eq!(z, [0; 4]);
+    z.fill(0xDEAD_BEEF);
+    lo_mul_static::<8>(&[1, 2], &[0, 0], &mut z);
+    assert_eq!(z, [0; 4]);
+
+    let shapes: &[(usize, usize, usize)] = &[
+        (1, 1, 1),
+        (1, 1, 2),
+        (2, 2, 2),
+        (2, 2, 3),
+        (2, 2, 5),
+        (5, 3, 4),
+        (8, 8, 8),
+        (15, 16, 16),
+        (32, 32, 33),
+        (64, 48, 65),
+        (120, 120, 121),
+        (180, 180, 181),
+        (260, 260, 261),
+        (600, 600, 601),
+    ];
+    for &(la, lb, w) in shapes {
+        let cases = [
+            (vec![u64::MAX; la], vec![u64::MAX; lb]),
+            (
+                super::structured_vec(la, &mut rng),
+                super::structured_vec(lb, &mut rng),
+            ),
+            (
+                rand_nonzero_vec(la, (la * 17 + w) as u64),
+                rand_nonzero_vec(lb, (lb * 31 + w) as u64),
+            ),
+        ];
+        for (a, b) in cases {
+            let full_len = (la + lb).max(w);
+            let mut full = vec![0u64; full_len];
+            mul_dyn(&a, &b, &mut full);
+            let want = &full[..w];
+
+            if la <= 120 {
+                let mut got_buf = vec![0xDEAD_BEEF; w];
+                lo_mul_buf(&a, &b, &mut got_buf);
+                assert_eq!(
+                    got_buf.as_slice(),
+                    want,
+                    "lo_mul_buf mismatch ({la}, {lb}, w={w})"
+                );
+            }
+
+            let mut got_dyn = vec![0xCAFE_BABE; w];
+            lo_mul_dyn(&a, &b, &mut got_dyn);
+            assert_eq!(
+                got_dyn.as_slice(),
+                want,
+                "lo_mul_dyn mismatch ({la}, {lb}, w={w})"
+            );
+
+            if w <= 256 {
+                let mut got_st = vec![0x5CA7_C4ED; w];
+                lo_mul_static::<256>(&a, &b, &mut got_st);
+                assert_eq!(
+                    got_st.as_slice(),
+                    want,
+                    "lo_mul_static::<256> mismatch ({la}, {lb}, w={w})"
+                );
+            }
+            // Exercise `w <= N` with `la + lb - 1 > N` split path (N = 128 at la=lb=120, w=121)
+            if w <= 128 {
+                let mut got_st = vec![0x5CA7_C4ED; w];
+                lo_mul_static::<128>(&a, &b, &mut got_st);
+                assert_eq!(
+                    got_st.as_slice(),
+                    want,
+                    "lo_mul_static::<128> mismatch ({la}, {lb}, w={w})"
+                );
+            }
+            // Exercise `w > N` fallback path (N = 32)
+            if la <= 64 {
+                let mut got_fb = vec![0x1234_5678; w];
+                lo_mul_static::<32>(&a, &b, &mut got_fb);
+                assert_eq!(
+                    got_fb.as_slice(),
+                    want,
+                    "lo_mul_static::<32> fallback mismatch ({la}, {lb}, w={w})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_mul_mod_bnm1_dyn_static() {
+    use crate::utils::utils::fold_mod_bnm1;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(0xB111_B111_0001);
+    // m = 1, empty, zero, and canonical B^m - 1 -> 0
+    for &m in &[1usize, 2, 5, 16, 17, 64] {
+        let max_v = vec![u64::MAX; m];
+        let one = vec![1u64];
+        let x = rand_nonzero_vec(m, m as u64 * 13 + 7);
+        // (B^m - 1) * x ≡ 0 mod (B^m - 1)
+        let mut out_d = vec![0xDEAD_BEEF; m];
+        let mut out_s = vec![0xCAFE_BABE; m];
+        mul_mod_bnm1_dyn(&max_v, &x, &mut out_d);
+        mul_mod_bnm1_static::<128>(&max_v, &x, &mut out_s);
+        assert_eq!(out_d, vec![0; m], "canonical zero failed dyn m={m}");
+        assert_eq!(out_s, vec![0; m], "canonical zero failed static m={m}");
+
+        // (B^m - 1) * 1 ≡ 0 mod (B^m - 1) (fits in m limbs: a.len() + b.len() <= m+1)
+        out_d.fill(0xDEAD_BEEF);
+        out_s.fill(0xCAFE_BABE);
+        mul_mod_bnm1_dyn(&max_v, &one, &mut out_d);
+        mul_mod_bnm1_static::<128>(&max_v, &one, &mut out_s);
+        assert_eq!(out_d, vec![0; m]);
+        assert_eq!(out_s, vec![0; m]);
+
+        // Empty / zero operands
+        out_d.fill(0xDEAD_BEEF);
+        mul_mod_bnm1_dyn(&[], &x, &mut out_d);
+        assert_eq!(out_d, vec![0; m]);
+        out_s.fill(0xCAFE_BABE);
+        mul_mod_bnm1_static::<128>(&[0; 3], &x, &mut out_s);
+        assert_eq!(out_s, vec![0; m]);
+    }
+
+    // Small, non-smooth, smooth cyclic FFT, and smooth cyclic NTT sizes
+    let smooth_fft = bnm1_size(500);
+    let smooth_large = bnm1_size(1200);
+    let cases: &[(usize, usize, usize)] = &[
+        (1, 1, 1),
+        (2, 2, 3),
+        (5, 3, 5),
+        (17, 17, 17), // non-smooth
+        (60, 60, 64),
+        (120, 110, 128), // fits N=256 and wide on N=128
+        (250, 200, 257), // non-smooth prime m
+        (smooth_fft, smooth_fft - 1, smooth_fft),
+        (smooth_fft, 12, smooth_fft), // thin short operand
+        (smooth_large, smooth_large, smooth_large),
+    ];
+    for &(la, lb, m) in cases {
+        for (a, b) in [
+            (vec![u64::MAX; la], vec![u64::MAX; lb]),
+            (
+                super::structured_vec(la, &mut rng),
+                super::structured_vec(lb, &mut rng),
+            ),
+            (
+                rand_nonzero_vec(la, (la * 19 + m) as u64),
+                rand_nonzero_vec(lb, (lb * 37 + m) as u64),
+            ),
+        ] {
+            let mut full = vec![0u64; la + lb];
+            mul_dyn(&a, &b, &mut full);
+            let mut want = vec![0u64; m];
+            fold_mod_bnm1(&full, &mut want);
+
+            let mut got_d = vec![0xDEAD_BEEF; m];
+            mul_mod_bnm1_dyn(&a, &b, &mut got_d);
+            assert_eq!(got_d, want, "mul_mod_bnm1_dyn mismatch ({la},{lb},m={m})");
+
+            if m == smooth_fft || m == smooth_large {
+                let mut got_fft = vec![0xDEAD_BEEF; m];
+                fft_mul_mod_bnm1_dyn(&a, &b, &mut got_fft);
+                assert_eq!(got_fft, want, "fft_mul_mod_bnm1_dyn mismatch m={m}");
+
+                let mut got_ntt = vec![0xDEAD_BEEF; m];
+                ntt_mul_mod_bnm1_dyn(&a, &b, &mut got_ntt);
+                assert_eq!(got_ntt, want, "ntt_mul_mod_bnm1_dyn mismatch m={m}");
+            }
+
+            if m <= 600 {
+                let mut got_s = vec![0xCAFE_BABE; m];
+                mul_mod_bnm1_static::<600>(&a, &b, &mut got_s);
+                assert_eq!(
+                    got_s, want,
+                    "mul_mod_bnm1_static::<600> mismatch ({la},{lb},m={m})"
+                );
+            }
+            if m <= 128 {
+                let mut got_s128 = vec![0x5CA7_C4ED; m];
+                mul_mod_bnm1_static::<128>(&a, &b, &mut got_s128);
+                assert_eq!(
+                    got_s128, want,
+                    "mul_mod_bnm1_static::<128> mismatch ({la},{lb},m={m})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_nr_shared_spectrum_providers() {
+    use crate::utils::utils::{buf_len, cmp_buf};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(0x0D10_0404_5EC0);
+
+    let check_hi_exact_or_1ulp =
+        |a: &[u64], b: &[u64], got: &[u64], got_top: u64, exact_only: bool, label: &str| {
+            let w = got.len();
+            let mut full = vec![0u64; a.len() + b.len()];
+            mul_dyn(a, b, &mut full);
+            let n = full.len();
+            let mut ref_w = full[n - 1 - w..n].to_vec();
+            let mut got_w = got.to_vec();
+            got_w.push(got_top);
+            if exact_only {
+                assert_eq!(got_w, ref_w, "{label} not exact");
+            } else {
+                assert!(
+                    cmp_buf(&ref_w, &got_w) != core::cmp::Ordering::Less,
+                    "{label} exceeded exact"
+                );
+                let mut diff = vec![0u64; w + 1];
+                sub_into(&mut diff, &ref_w, &got_w);
+                assert!(
+                    buf_len(&diff) <= 1 && diff[0] <= 1,
+                    "{label} > 1 ulp: diff={diff:?}"
+                );
+            }
+            let _ = &mut ref_w;
+        };
+
+    // 1. `nr_rcp_shared_dyn`, `nr_rcp_shared_fft`, `nr_rcp_shared_ntt`
+    for &s in &[4usize, 16, 64, 256, 600] {
+        let d_cases = [
+            (vec![u64::MAX; 2 * s - 1], vec![u64::MAX; s]),
+            (
+                super::structured_vec(2 * s - 1, &mut rng),
+                super::structured_vec(s, &mut rng),
+            ),
+            (
+                rand_nonzero_vec(2 * s - 1, s as u64 * 11 + 1),
+                rand_nonzero_vec(s, s as u64 * 23 + 3),
+            ),
+        ];
+        for (d, x) in d_cases {
+            let mut ref_err = vec![0u64; s];
+            let ref_carry = mid_mul_dyn(&d, &x, &mut ref_err);
+
+            // Test e_len = s, s + 1, s + 2 (fallback on FFT, still exact on NTT!), and e_len = 0
+            for &extra in &[0usize, 1, 2] {
+                let e_len = s + extra;
+                let out_len = e_len - 1;
+                let ext_limbs: Vec<u64> = (0..extra)
+                    .map(|i| 0xABCD_0001u64.wrapping_mul(i as u64 + 7))
+                    .collect();
+
+                // a) Live dispatcher `nr_rcp_shared_dyn`
+                let mut err = vec![0xDEAD_BEEF; e_len + 2];
+                let mut cor = vec![0xCAFE_BABE; out_len + 1];
+                let (top, tag) = nr_rcp_shared_dyn(&d, &x, &mut err, &mut cor, |e, carry| {
+                    assert_eq!(&e[..s], ref_err.as_slice());
+                    assert_eq!(carry, ref_carry);
+                    e[s..e_len].copy_from_slice(&ext_limbs);
+                    Some((e_len, out_len, 42u32))
+                })
+                .expect("should not bail");
+                assert_eq!(tag, 42u32);
+                check_hi_exact_or_1ulp(
+                    &x,
+                    &err[..e_len],
+                    &cor[..out_len],
+                    top,
+                    false,
+                    &format!("nr_rcp_shared_dyn s={s} extra={extra}"),
+                );
+
+                // b) Explicit FFT shared path (must match `fft_mid_mul_dyn` bit-identically and be
+                // 0-ulp exact on `cor` when extra <= 1)
+                if s >= 16 {
+                    let mut ref_err_f = vec![0u64; s];
+                    let ref_carry_f = fft_mid_mul_dyn_at(&d, &x, &mut ref_err_f, &FFT_ONE);
+                    let mut err_f = vec![0xDEAD_BEEF; e_len + 2];
+                    let mut cor_f = vec![0xCAFE_BABE; out_len + 1];
+                    let (top_f, _) =
+                        nr_rcp_shared_fft(&d, &x, &mut err_f, &mut cor_f, &FFT_ONE, |e, carry| {
+                            assert_eq!(&e[..s], ref_err_f.as_slice());
+                            assert_eq!(carry, ref_carry_f);
+                            e[s..e_len].copy_from_slice(&ext_limbs);
+                            Some((e_len, out_len, ()))
+                        })
+                        .ok()
+                        .flatten()
+                        .expect("FFT shared should succeed");
+                    check_hi_exact_or_1ulp(
+                        &x,
+                        &err_f[..e_len],
+                        &cor_f[..out_len],
+                        top_f,
+                        extra <= 1,
+                        &format!("nr_rcp_shared_fft s={s} extra={extra}"),
+                    );
+
+                    // c) Explicit NTT shared path (must match `ntt_mid_mul_dyn` bit-identically
+                    // and be 0-ulp exact on `cor` for extra <= 2!)
+                    let mut ref_err_n = vec![0u64; s];
+                    let ref_carry_n = ntt_mid_mul_dyn_at(&d, &x, &mut ref_err_n, &NTT_ONE);
+                    let mut err_n = vec![0xDEAD_BEEF; e_len + 2];
+                    let mut cor_n = vec![0xCAFE_BABE; out_len + 1];
+                    let (top_n, _) =
+                        nr_rcp_shared_ntt(&d, &x, &mut err_n, &mut cor_n, &NTT_ONE, |e, carry| {
+                            assert_eq!(&e[..s], ref_err_n.as_slice());
+                            assert_eq!(carry, ref_carry_n);
+                            e[s..e_len].copy_from_slice(&ext_limbs);
+                            Some((e_len, out_len, ()))
+                        })
+                        .expect("NTT shared should succeed");
+                    check_hi_exact_or_1ulp(
+                        &x,
+                        &err_n[..e_len],
+                        &cor_n[..out_len],
+                        top_n,
+                        true,
+                        &format!("nr_rcp_shared_ntt s={s} extra={extra}"),
+                    );
+                }
+            }
+
+            // Bailout path (`finish_band` returns `None`)
+            let mut err_b = vec![0u64; s + 2];
+            let mut cor_b = vec![0u64; s + 2];
+            let res: Option<(u64, ())> =
+                nr_rcp_shared_dyn(&d, &x, &mut err_b, &mut cor_b, |_, _| None);
+            assert!(res.is_none());
+        }
+    }
+
+    // 2. `nr_quo_shared_dyn`, `nr_quo_shared_fft`, `nr_quo_shared_ntt` (including nested `mid_mul_dyn`!)
+    for &h in &[8usize, 64, 256, 600] {
+        let n_top = super::structured_vec(2 * h + 1, &mut rng);
+        let d_top = super::structured_vec(2 * h + 1, &mut rng);
+        let x_norm = rand_nonzero_vec(h + 3, h as u64 * 41 + 9);
+        let l = h - 1;
+        let e_len = h + 1;
+        let corr_lo_len = e_len + l - h + 1;
+
+        // Reference via separate `hi_mul_dyn` + `mid_mul_dyn` + `hi_mul_dyn`
+        let mut ref_hq = vec![0u64; h + 2];
+        let ref_hq_top = hi_mul_dyn(&n_top, &x_norm, &mut ref_hq);
+        let mut ref_err = vec![0u64; h + 4];
+        let _ = mid_mul_dyn(&d_top, &ref_hq[1..], &mut ref_err[..h + 1]);
+        let mut ref_corr = vec![0u64; corr_lo_len];
+        let ref_corr_top = hi_mul_dyn(&x_norm, &ref_err[..e_len], &mut ref_corr);
+
+        // a) Live `nr_quo_shared_dyn` with nested `mid_mul_dyn` inside `mid_step`
+        let mut hq = vec![0xDEAD_BEEF; h + 2];
+        let mut err = vec![0xDEAD_BEEF; h + 4];
+        let mut corr = vec![0xCAFE_BABE; corr_lo_len + 1];
+        let (hq_top, corr_top, _) = nr_quo_shared_dyn(
+            &n_top,
+            &x_norm,
+            &mut hq,
+            &mut err,
+            &mut corr,
+            |hq_lo, _ht, e| {
+                // Nested `mid_mul_dyn` while `sx_guard` is live in `nr_quo_shared_dyn`!
+                let _ = mid_mul_dyn(&d_top, &hq_lo[1..], &mut e[..h + 1]);
+                Some((e_len, corr_lo_len, ()))
+            },
+        )
+        .expect("nr_quo_shared_dyn should succeed");
+        check_hi_exact_or_1ulp(
+            &n_top,
+            &x_norm,
+            &hq,
+            hq_top,
+            false,
+            &format!("nr_quo_shared_dyn hq h={h}"),
+        );
+        check_hi_exact_or_1ulp(
+            &x_norm,
+            &err[..e_len],
+            &corr[..corr_lo_len],
+            corr_top,
+            false,
+            &format!("nr_quo_shared_dyn corr h={h}"),
+        );
+        let _ = (ref_hq_top, ref_corr_top);
+
+        // b) Explicit FFT and NTT shared paths
+        if h >= 64 {
+            let n_eff = &n_top[n_top.len().saturating_sub(h + 4)..];
+            let mut hq_f = vec![0xDEAD_BEEF; h + 2];
+            let mut err_f = vec![0xDEAD_BEEF; h + 4];
+            let mut corr_f = vec![0xCAFE_BABE; corr_lo_len + 1];
+            let (hq_tf, corr_tf, _) = nr_quo_shared_fft(
+                n_eff,
+                &x_norm,
+                &mut hq_f,
+                &mut err_f,
+                &mut corr_f,
+                &FFT_ONE,
+                |hq_lo, _, e| {
+                    let _ = mid_mul_dyn(&d_top, &hq_lo[1..], &mut e[..h + 1]);
+                    Some((e_len, corr_lo_len, ()))
+                },
+            )
+            .ok()
+            .flatten()
+            .expect("nr_quo_shared_fft should succeed");
+            check_hi_exact_or_1ulp(
+                n_eff,
+                &x_norm,
+                &hq_f,
+                hq_tf,
+                true,
+                &format!("nr_quo_shared_fft hq h={h}"),
+            );
+            check_hi_exact_or_1ulp(
+                &x_norm,
+                &err_f[..e_len],
+                &corr_f[..corr_lo_len],
+                corr_tf,
+                true,
+                &format!("nr_quo_shared_fft corr h={h}"),
+            );
+
+            let mut hq_n = vec![0xDEAD_BEEF; h + 2];
+            let mut err_n = vec![0xDEAD_BEEF; h + 4];
+            let mut corr_n = vec![0xCAFE_BABE; corr_lo_len + 1];
+            let (hq_tn, corr_tn, _) = nr_quo_shared_ntt(
+                n_eff,
+                &x_norm,
+                &mut hq_n,
+                &mut err_n,
+                &mut corr_n,
+                &NTT_ONE,
+                |hq_lo, _, e| {
+                    let _ = mid_mul_dyn(&d_top, &hq_lo[1..], &mut e[..h + 1]);
+                    Some((e_len, corr_lo_len, ()))
+                },
+            )
+            .expect("nr_quo_shared_ntt should succeed");
+            assert_eq!((hq_n.as_slice(), hq_tn), (hq_f.as_slice(), hq_tf));
+            assert_eq!(
+                (&corr_n[..corr_lo_len], corr_tn),
+                (&corr_f[..corr_lo_len], corr_tf)
+            );
+        }
+
+        // Bailout path
+        let mut hq_b = vec![0u64; h + 2];
+        let mut err_b = vec![0u64; h + 4];
+        let mut corr_b = vec![0u64; corr_lo_len + 1];
+        let res: Option<(u64, u64, ())> = nr_quo_shared_dyn(
+            &n_top,
+            &x_norm,
+            &mut hq_b,
+            &mut err_b,
+            &mut corr_b,
+            |_, _, _| None,
+        );
+        assert!(res.is_none());
+    }
+}

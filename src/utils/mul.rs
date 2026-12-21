@@ -5920,19 +5920,30 @@ pub fn ntt_sqr_mod_bnm1_dyn_at(a: &[u64], out: &mut [u64], t: &Tuning) {
 }
 
 #[cfg(feature = "std")]
-fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: bool) {
+fn ntt_bnm1_dyn_impl(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning, explicit: bool) {
     let a = &a[..buf_len(a)];
+    let b = b.map(|x| &x[..buf_len(x)]);
     let m = out.len();
-    assert!(a.len() <= m, "a must fit the modulus's m limbs");
-    if a.is_empty() {
+    assert!(
+        m > 0 && a.len() <= m && b.is_none_or(|x| x.len() <= m),
+        "operands must fit the modulus's m limbs"
+    );
+    if a.is_empty() || b.is_some_and(|x| x.is_empty()) {
         out.fill(0);
         return;
     }
     let run = |conv: Convolution, out: &mut [u64]| -> bool {
-        let work = conv.sqr_scratch_len();
+        let work = match b {
+            Some(_) => conv.scratch_len(),
+            None => conv.sqr_scratch_len(),
+        };
         let mut guard = DynScratch::acquire_for(3 * m + work);
         let [lo, mid, hi, scratch] = guard.get_splits_init([m, m, m, work]);
-        if conv.sqr(a, lo, mid, hi, scratch).is_err() {
+        let ok = match b {
+            Some(b) => conv.mul(a, b, lo, mid, hi, scratch).is_ok(),
+            None => conv.sqr(a, lo, mid, hi, scratch).is_ok(),
+        };
+        if !ok {
             return false;
         }
         ntt_cyclic_fold(lo, mid, hi, out);
@@ -5965,10 +5976,311 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
         assert!(run(conv, out), "a CPU convolution has no device to fault");
         return;
     }
-    let mut guard = DynScratch::acquire_for(2 * a.len());
-    let full = guard.get_init(2 * a.len());
-    ntt_sqr_entry_dyn_at(a, full, t);
+    let full_len = a.len() + b.map_or(a.len(), |x| x.len());
+    let mut guard = DynScratch::acquire_for(full_len);
+    let full = guard.get_init(full_len);
+    match b {
+        Some(b) => {
+            ntt_entry_dyn_at(a, b, full, t);
+        }
+        None => {
+            ntt_sqr_entry_dyn_at(a, full, t);
+        }
+    }
     fold_mod_bnm1(full, out);
+}
+
+#[cfg(feature = "std")]
+fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: bool) {
+    ntt_bnm1_dyn_impl(a, None, out, t, explicit);
+}
+
+// WRAPPED PRODUCT (mod B^m - 1) — Wave 3B `OPT-DIV-01` provider.
+
+#[inline(always)]
+fn fft_cyclic_mul_run(
+    plan: &fft_limb::SpectrumPlan<'_>,
+    a: &[u64],
+    b: &[u64],
+    s0: &mut [u64],
+    s1: &mut [u64],
+    out: &mut [u64],
+) -> Result<i64, FftError> {
+    let w = plan.spectrum_len();
+    let mut x = plan.forward(a, &mut s0[..w]);
+    let y = plan.forward(b, &mut s1[..w]);
+    x.mul_assign(&y);
+    plan.invert_carried(x, 0, out)
+}
+
+/// `a * b mod (B^m - 1)` (canonical, `m = out.len()`, trimmed lengths `<= m`) using
+/// `bigbits_fft::limb::SpectrumPlan::cyclic`, rerouting to [`ntt_mul_mod_bnm1_dyn`] if unproven
+/// or outside FFT cyclic reach.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn fft_mul_mod_bnm1_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let t = fft_tuning(2usize.saturating_mul(out.len()));
+    fft_mul_mod_bnm1_dyn_at(a, b, out, &t);
+}
+
+/// [`fft_mul_mod_bnm1_dyn`] under an explicit [`bigbits_fft::Tuning`].
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn fft_mul_mod_bnm1_dyn_at(a: &[u64], b: &[u64], out: &mut [u64], t: &FftTuning) {
+    let a = &a[..buf_len(a)];
+    let b = &b[..buf_len(b)];
+    let m = out.len();
+    assert!(
+        m > 0 && a.len() <= m && b.len() <= m,
+        "operands must fit the modulus's m limbs"
+    );
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    let terms = fft_limb::SpectrumPlan::term_weight(a.len(), b.len());
+    let res = fft_limb::SpectrumPlan::cyclic(m, terms, t).and_then(|plan| {
+        let spec_len = plan.spectrum_len();
+        let mut guard = DynScratch::acquire_for(2 * spec_len);
+        let [s0, s1] = guard.get_splits_init([spec_len, spec_len]);
+        fft_cyclic_mul_run(&plan, a, b, s0, s1, out)
+    });
+    match res {
+        Ok(carry) => fft_cyclic_wrap(out, carry),
+        Err(_) => {
+            note_reroute();
+            ntt_mul_mod_bnm1_dyn(a, b, out);
+        }
+    }
+}
+
+/// `a * b mod (B^m - 1)` (canonical, `m = out.len()`, trimmed lengths `<= m`) using
+/// `bigbits_ntt::Convolution` on `Shape::Cyclic { n: m }`, falling back to full NTT + fold if
+/// `m` is not a valid NTT cyclic size.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ntt_mul_mod_bnm1_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let t = ntt_tuning(out.len());
+    ntt_bnm1_dyn_impl(a, Some(b), out, &t, false);
+}
+
+/// [`ntt_mul_mod_bnm1_dyn`] under an explicit tuning of the NTT.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ntt_mul_mod_bnm1_dyn_at(a: &[u64], b: &[u64], out: &mut [u64], t: &Tuning) {
+    ntt_bnm1_dyn_impl(a, Some(b), out, t, true);
+}
+
+#[cfg(feature = "std")]
+#[inline(never)]
+fn mul_mod_bnm1_dyn_large(long: &[u64], short: &[u64], out: &mut [u64]) {
+    let m = out.len();
+    let can = bnm1_ways(m);
+    if can[1] || can[2] {
+        let fft_kn = FftKnobs::read();
+        let ntt_kn = NttKnobs::read();
+        let fft_calm = fft_kn.calm_points();
+        let ntt_calm = ntt_kn.calm();
+        let kn = Bnm1PickKnobs {
+            floor: 0,
+            fft_calm,
+            ntt_calm,
+            ntt_threads: ntt_kn.threads,
+            gpu_spec_from: ntt_kn.gpu_spec_from(),
+            net: k::bnm1_pick::net(),
+        };
+        let x = bnm1_net_inputs_for(short.len(), m, can[1], can[2], &kn, pool_width);
+        match BNM1_WAYS[crate::utils::net::pick::<BNM1_NET_IN, BNM1_NET_HIDDEN, BNM1_NET_OUT, 3>(
+            kn.net, &x, can,
+        )] {
+            Bnm1Pick::CyclicFft => {
+                let ft = fft_tuning_from(&fft_kn, fft_calm, 2usize.saturating_mul(m));
+                fft_mul_mod_bnm1_dyn_at(long, short, out, &ft);
+                return;
+            }
+            Bnm1Pick::CyclicNtt => {
+                let nt = ntt_tuning_from(&ntt_kn, ntt_calm, m);
+                ntt_bnm1_dyn_impl(long, Some(short), out, &nt, false);
+                return;
+            }
+            Bnm1Pick::SqrFold => {}
+        }
+    }
+    let full_len = long.len() + short.len();
+    let mut guard = DynScratch::acquire_for(full_len);
+    let full = guard.get_init(full_len);
+    mul_dyn(long, short, full);
+    fold_mod_bnm1(full, out);
+}
+
+/// Computes `a * b mod (B^m - 1)`, `m = out.len()`, `B = 2^64`, as the canonical residue in
+/// `[0, B^m - 1)`. Requires trimmed lengths of `a` and `b` to be at most `m`.
+///
+/// Uses cyclic FFT (`SpectrumPlan::cyclic`) or cyclic NTT (`Convolution` `Shape::Cyclic`) when
+/// `min(|a|, |b|)` reaches `mul_floors.bnm1_floor` and `m` is a cyclic transform size (e.g. from
+/// [`bnm1_size`]); otherwise multiplies via [`mul_dyn`] and folds with `fold_mod_bnm1`.
+#[cfg(feature = "std")]
+pub fn mul_mod_bnm1_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let a = &a[..buf_len(a)];
+    let b = &b[..buf_len(b)];
+    let m = out.len();
+    assert!(
+        m > 0 && a.len() <= m && b.len() <= m,
+        "operands must fit the modulus's m limbs"
+    );
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if a.len() + b.len() <= m {
+        mul_dyn(a, b, out);
+        canon_mod_bnm1(out);
+        return;
+    }
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.len() < k::mul_floors::bnm1_floor() {
+        let full_len = long.len() + short.len();
+        let mut guard = DynScratch::acquire_for(full_len);
+        let full = guard.get_init(full_len);
+        mul_dyn(long, short, full);
+        fold_mod_bnm1(full, out);
+        return;
+    }
+    mul_mod_bnm1_dyn_large(long, short, out);
+}
+
+// Static cyclic FFT product guard: tables + 2 spectra for modulus m <= N.
+const FFT_CYCLIC_MUL_ROWS: usize =
+    fft_limb::SpectrumPlan::TABLE_SLOPE / 2 + fft_limb::SpectrumPlan::SPECTRUM_SLOPE;
+const FFT_CYCLIC_MUL_EXTRA: usize =
+    fft_limb::SpectrumPlan::TABLE_EXTRA + 2 * fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
+type FftCyclicMulScratch<const N: usize> =
+    StaticScratch<N, FFT_CYCLIC_MUL_ROWS, FFT_CYCLIC_MUL_EXTRA>;
+
+#[inline(never)]
+fn fft_mul_mod_bnm1_static_try<const N: usize>(
+    a: &[u64],
+    b: &[u64],
+    out: &mut [u64],
+    t: &FftTuning,
+) -> bool {
+    let m = out.len();
+    let t = &fft_off_pool(t);
+    let terms = fft_limb::SpectrumPlan::term_weight(a.len(), b.len());
+    let Ok(table_len) = fft_limb::SpectrumPlan::cyclic_table_len(m, terms) else {
+        return false;
+    };
+    let spec_max =
+        fft_limb::SpectrumPlan::SPECTRUM_SLOPE / 2 * m + fft_limb::SpectrumPlan::SPECTRUM_EXTRA;
+    if table_len + 2 * spec_max > FftCyclicMulScratch::<N>::LEN {
+        return false;
+    }
+    let mut guard = FftCyclicMulScratch::<N>::new();
+    let [tables, s0, s1] = guard.get_splits_uninit([table_len, spec_max, spec_max]);
+    let Ok(plan) = fft_limb::SpectrumPlan::cyclic_in(m, terms, init_zero(tables), t) else {
+        return false;
+    };
+    let w = plan.spectrum_len();
+    match fft_cyclic_mul_run(
+        &plan,
+        a,
+        b,
+        init_zero(&mut s0[..w]),
+        init_zero(&mut s1[..w]),
+        out,
+    ) {
+        Ok(carry) => {
+            fft_cyclic_wrap(out, carry);
+            true
+        }
+        Err(_) => {
+            note_reroute();
+            false
+        }
+    }
+}
+
+#[inline(never)]
+fn mul_mod_bnm1_static_fold_fit<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let full_len = a.len() + b.len();
+    let mut guard = StaticScratch::<N, 1>::new();
+    let full = init_zero(guard.get_uninit(full_len));
+    mul_static::<N>(a, b, full);
+    fold_mod_bnm1(full, out);
+}
+
+// Fallback when `a.len() + b.len() > N` (`a.len() <= m <= N`, `b.len() <= m <= N`): splits each
+// operand in half so every sub-product has `<= N` limbs and runs through `mul_static::<N>`.
+#[inline(never)]
+fn mul_mod_bnm1_static_fold_wide<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let full_len = a.len() + b.len();
+    let h = a.len() / 2;
+    let k = b.len() / 2;
+    let (a0, a1) = a.split_at(h);
+    let (b0, b1) = b.split_at(k);
+    let mut guard = StaticScratch::<N, 3>::new();
+    let [full_u, tmp_u] = guard.get_splits_uninit([full_len, N]);
+    let full = init_zero(full_u);
+    if !a0.is_empty() && !b0.is_empty() {
+        let of = mul_static::<N>(a0, b0, &mut full[..h + k]);
+        debug_assert_eq!(of, 0);
+    }
+    if !a1.is_empty() && !b1.is_empty() {
+        let of = mul_static::<N>(a1, b1, &mut full[h + k..]);
+        debug_assert_eq!(of, 0);
+    }
+    if !a0.is_empty() && !b1.is_empty() {
+        let tlen = a0.len() + b1.len();
+        let tmp = init_zero(&mut tmp_u[..tlen]);
+        let of = mul_static::<N>(a0, b1, tmp);
+        debug_assert_eq!(of, 0);
+        let c = add_buf(&mut full[k..], tmp);
+        debug_assert!(!c);
+    }
+    if !a1.is_empty() && !b0.is_empty() {
+        let tlen = a1.len() + b0.len();
+        let tmp = init_zero(&mut tmp_u[..tlen]);
+        let of = mul_static::<N>(a1, b0, tmp);
+        debug_assert_eq!(of, 0);
+        let c = add_buf(&mut full[h..], tmp);
+        debug_assert!(!c);
+    }
+    fold_mod_bnm1(full, out);
+}
+
+/// Static (`#![no_std]`) counterpart of [`mul_mod_bnm1_dyn`]: computes canonical
+/// `a * b mod (B^m - 1)` in `[0, B^m - 1)` for `m = out.len() <= N` and trimmed `a, b` of at most
+/// `m` limbs. Uses cyclic FFT on stack scratch when `m` is cyclic-FFT smooth and `min(|a|, |b|)`
+/// reaches `mul_floors.bnm1_floor`; otherwise falls back to `mul_static` + `fold_mod_bnm1`.
+pub fn mul_mod_bnm1_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let a = &a[..buf_len(a)];
+    let b = &b[..buf_len(b)];
+    let m = out.len();
+    assert!(
+        m > 0 && m <= N && a.len() <= m && b.len() <= m,
+        "cyclic product exceeds static capacity"
+    );
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if a.len() + b.len() <= m {
+        mul_static::<N>(a, b, out);
+        canon_mod_bnm1(out);
+        return;
+    }
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.len() >= k::mul_floors::bnm1_floor()
+        && m <= FFT_BNM1_16BIT_CUTOFF
+        && fft_mul_mod_bnm1_static_try::<N>(long, short, out, &fft_tuning_static())
+    {
+        return;
+    }
+    if long.len() + short.len() <= N {
+        mul_mod_bnm1_static_fold_fit::<N>(long, short, out);
+    } else {
+        mul_mod_bnm1_static_fold_wide::<N>(long, short, out);
+    }
 }
 
 //END NTT SQUARE
@@ -6146,6 +6458,207 @@ pub fn sqr_arr<const N: usize>(buf: &[u64]) -> ([u64; N], u64) {
     let mut out = [0; N];
     let of = sqr_static::<N>(buf, &mut out);
     (out, of)
+}
+
+// LOW MULTIPLICATION — Wave 3B `OPT-DIV-01` provider.
+// Computes the low `out.len()` limbs of `a * b` (`a * b mod B^(out.len())`), discarding everything
+// at or above `B^(out.len())`.
+
+#[inline(always)]
+fn lo_mul_buf_rows<K: Rows>(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let w = out.len();
+    if w == 0 {
+        return;
+    }
+    let a = &a[..buf_len(&a[..a.len().min(w)])];
+    let b = &b[..buf_len(&b[..b.len().min(w)])];
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if a.len() + b.len() <= w {
+        mul_buf(a, b, out);
+        return;
+    }
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let r0 = long.len();
+    let top0 = unsafe { K::set(short[0], &long[..r0], &mut out[..r0]) };
+    if r0 < w {
+        out[r0] = top0;
+        out[r0 + 1..].fill(0);
+    }
+    for (i, &bi) in short.iter().enumerate().skip(1) {
+        let r = (w - i).min(long.len());
+        let top = unsafe { K::add(bi, &long[..r], &mut out[i..i + r]) };
+        if i + r < w {
+            out[i + r] = top;
+        }
+    }
+}
+
+rows_dispatch!(
+    /// Schoolbook low product: writes `(a * b) mod B^(out.len())` into `out` (pure `core`, zero scratch).
+    pub fn lo_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) = lo_mul_buf_rows
+);
+
+/// Computes the low `out.len()` limbs of `a * b` (`(a * b) mod B^(out.len())`).
+///
+/// Uses [`lo_mul_buf`] (zero scratch, ~50% fewer MACs) at schoolbook widths, a Mulders split
+/// (`k ≈ 0.70 w`) for Karatsuba/Toom-3 balanced shapes, and [`mul_dyn`] when the full product fits
+/// `out` or reaches SIMD-strip / transform sizes.
+#[cfg(feature = "std")]
+pub fn lo_mul_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let w = out.len();
+    if w == 0 {
+        return;
+    }
+    let a = &a[..buf_len(&a[..a.len().min(w)])];
+    let b = &b[..buf_len(&b[..b.len().min(w)])];
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    if a.len() + b.len() <= w {
+        mul_dyn(a, b, out);
+        return;
+    }
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let (l, s) = (long.len(), short.len());
+    if s <= 2 {
+        lo_mul_buf(long, short, out);
+        return;
+    }
+    let kara = k::mul::kara();
+    if school_at(kara, l, s) {
+        // Below SIMD strip activation (or wider than strip panel cap), triangular rows win cleanly.
+        #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let prefer_strips = {
+            let min = k::base::simd_mul_min();
+            min < BASE_NEVER && s >= min && s <= strips::STRIP28_MAX_S && l <= strips::STRIP28_MAX_S
+        };
+        #[cfg(not(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64"))))]
+        let prefer_strips = false;
+        if !prefer_strips {
+            lo_mul_buf(long, short, out);
+            return;
+        }
+    } else {
+        // Mulders short-product split (`k = 7w/10`, `r = w - k`): profitable in Karatsuba/Toom-3
+        // when both operands exceed `k` and the full product is not in the FFT/NTT regime.
+        let k = (w * 7) / 10;
+        let r = w - k;
+        if r >= 4
+            && 2 * k >= w
+            && l > k
+            && s > k
+            && matches!(
+                dyn_dispatch(l, s),
+                MulDynDispatch::Karatsuba | MulDynDispatch::Toom3
+            )
+        {
+            let a0 = &long[..k];
+            let a1 = &long[k..];
+            let b0 = &short[..k];
+            let b1 = &short[k..];
+            {
+                let full_len = 2 * k;
+                let mut guard = DynScratch::acquire_for(full_len);
+                let full = guard.get_init(full_len);
+                mul_dyn(a0, b0, full);
+                out.copy_from_slice(&full[..w]);
+            }
+            let mut guard = DynScratch::acquire_for(r);
+            let tmp = guard.get_init(r);
+            lo_mul_dyn(&a0[..r], b1, tmp);
+            add_buf(&mut out[k..], tmp);
+            lo_mul_dyn(a1, &b0[..r], tmp);
+            add_buf(&mut out[k..], tmp);
+            return;
+        }
+    }
+    let full_len = l + s - 1;
+    let mut guard = DynScratch::acquire_for(full_len);
+    let full = guard.get_init(full_len);
+    mul_dyn(long, short, full);
+    out.copy_from_slice(&full[..w]);
+}
+
+#[inline(never)]
+fn lo_mul_static_full<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) {
+    let full_len = long.len() + short.len() - 1;
+    let mut guard = StaticScratch::<N, 1>::new();
+    let full = init_zero(guard.get_uninit(full_len));
+    mul_static::<N>(long, short, full);
+    out.copy_from_slice(&full[..out.len()]);
+}
+
+#[inline(never)]
+fn lo_mul_static_split<const N: usize>(long: &[u64], short: &[u64], out: &mut [u64]) {
+    let w = out.len();
+    let k = w.div_ceil(2);
+    let r = w - k;
+    let a0 = &long[..long.len().min(k)];
+    let a1 = &long[a0.len()..];
+    let b0 = &short[..short.len().min(k)];
+    let b1 = &short[b0.len()..];
+    // `a0.len() + b0.len() - 1 <= 2k - 1 <= w <= N`: fits directly in `out` with zero scratch.
+    mul_static::<N>(a0, b0, out);
+    if r == 0 || (a1.is_empty() && b1.is_empty()) {
+        return;
+    }
+    let kara = k::mul::kara();
+    let mut guard = StaticScratch::<N, 1>::new();
+    let tmp = init_zero(guard.get_uninit((2 * r).min(N)));
+    let mut add_cross = |x: &[u64], y: &[u64]| {
+        if x.is_empty() || y.is_empty() {
+            return;
+        }
+        let (xl, xs) = if x.len() >= y.len() { (x, y) } else { (y, x) };
+        if xs.len() <= 2 || school_at(kara, xl.len(), xs.len()) {
+            lo_mul_buf(xl, xs, &mut tmp[..r]);
+        } else {
+            let need = (xl.len() + xs.len() - 1).max(r);
+            mul_static::<N>(xl, xs, &mut tmp[..need]);
+        }
+        add_buf(&mut out[k..], &tmp[..r]);
+    };
+    add_cross(&a0[..a0.len().min(r)], b1);
+    add_cross(a1, &b0[..b0.len().min(r)]);
+}
+
+/// Static (`#![no_std]`) counterpart of [`lo_mul_dyn`]: writes `(a * b) mod B^(out.len())` into
+/// `out` without heap allocation. Uses zero-scratch [`lo_mul_buf`] below Karatsuba and a single
+/// non-recursive `StaticScratch::<N, 1>` frame when `a.len() + b.len() > N` (`out.len() <= N`).
+pub fn lo_mul_static<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let w = out.len();
+    if w == 0 {
+        return;
+    }
+    let a = &a[..buf_len(&a[..a.len().min(w)])];
+    let b = &b[..buf_len(&b[..b.len().min(w)])];
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return;
+    }
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let (l, s) = (long.len(), short.len());
+    if w > N {
+        lo_mul_buf(long, short, out);
+        return;
+    }
+    if l + s <= w {
+        mul_static::<N>(long, short, out);
+        return;
+    }
+    if s <= 2 || school_at(k::mul::kara(), l, s) {
+        lo_mul_buf(long, short, out);
+        return;
+    }
+    if l + s - 1 <= N {
+        lo_mul_static_full::<N>(long, short, out);
+    } else {
+        lo_mul_static_split::<N>(long, short, out);
+    }
 }
 
 // HIGH MULTIPLICATION
@@ -7680,6 +8193,452 @@ pub fn mid_mul_static<const N: usize>(long: &[u64], short: &[u64], out: &mut [u6
         return mid_mul_buf(long, short, out);
     }
     mid_mul_static_large::<N>(long, short, out)
+}
+
+// PAIRED SHARED-SPECTRUM NEWTON-RAPHSON PROVIDERS — Wave 3B `OPT-DIV-04` (`std`-only).
+// Forward-transforms the shared reciprocal operand (`x` in `nr_refine_rcp`, `x_norm` in
+// `nr_refine_quo`) once per Newton step and reuses its spectrum for the second product, cutting
+// transform count from 6 -> 5 in `nr_refine_rcp` and 9 -> 8 in `nr_refine_quo`.
+
+// Exact unsigned 192-bit NTT polynomial coefficient carry-fold extracting limbs `d_start..n_coef`
+// into `out` and returning the top limb `n_coef`.
+#[cfg(feature = "std")]
+#[inline]
+fn ntt_carry_hi_window(
+    lo: &[u64],
+    mid: &[u64],
+    hi: &[u64],
+    d_start: usize,
+    out: &mut [u64],
+) -> u64 {
+    let n_coef = lo.len();
+    debug_assert_eq!(mid.len(), n_coef);
+    debug_assert_eq!(hi.len(), n_coef);
+    debug_assert_eq!(d_start + out.len(), n_coef);
+    let (mut c0, mut c1) = (0u128, 0u64);
+    for i in 0..d_start {
+        let t0 = c0 + lo[i] as u128;
+        c0 = (t0 >> 64) + c1 as u128 + mid[i] as u128;
+        c1 = hi[i];
+    }
+    for (dst, i) in out.iter_mut().zip(d_start..n_coef) {
+        let t0 = c0 + lo[i] as u128;
+        *dst = t0 as u64;
+        c0 = (t0 >> 64) + c1 as u128 + mid[i] as u128;
+        c1 = hi[i];
+    }
+    debug_assert!(c1 == 0 && (c0 >> 64) == 0);
+    c0 as u64
+}
+
+// Computes exact high window `(x * y)` into `out` (returning top limb) reusing `sx` on an FFT
+// linear `SpectrumPlan`. Returns `None` if `y` exceeds plan reach, full product fits `out`, or
+// the FFT error bound is unproven (caller falls back to `hi_mul_dyn`).
+#[cfg(feature = "std")]
+#[inline]
+fn fft_hi_from_spectrum(
+    plan: &fft_limb::SpectrumPlan<'_>,
+    sx: &fft_limb::Spectrum<'_>,
+    x_len: usize,
+    y: &[u64],
+    sy_buf: &mut [u64],
+    out: &mut [u64],
+) -> Option<u64> {
+    let y_len = y.len();
+    if y_len == 0 {
+        out.fill(0);
+        return Some(0);
+    }
+    let full_len = x_len + y_len;
+    let w = out.len();
+    if full_len - 1 <= w || y_len > plan.len() || full_len > plan.len() + 1 {
+        return None;
+    }
+    let mut prod = plan.forward(y, &mut sy_buf[..plan.spectrum_len()]);
+    prod.mul_assign(sx);
+    let mut guard = DynScratch::acquire_for(full_len);
+    let full = guard.get_init(full_len);
+    let carry = plan.invert_carried(prod, 0, full).ok()?;
+    debug_assert_eq!(carry, 0);
+    let d_start = full_len - 1 - w;
+    out.copy_from_slice(&full[d_start..full_len - 1]);
+    Some(full[full_len - 1])
+}
+
+// Exact high window `(x * y)` into `out` (returning top limb) reusing `sx` on an NTT `SpectrumPlan`.
+#[cfg(feature = "std")]
+#[inline]
+fn ntt_hi_from_spectrum(
+    plan: &SpectrumPlan<'_>,
+    sx: &Spectrum<'_>,
+    x_len: usize,
+    y: &[u64],
+    sy_buf: &mut [u64],
+    out: &mut [u64],
+) -> Option<u64> {
+    let y_len = y.len();
+    if y_len == 0 {
+        out.fill(0);
+        return Some(0);
+    }
+    let n_coef = x_len + y_len - 1;
+    let w = out.len();
+    if n_coef <= w || n_coef > plan.len() {
+        return None;
+    }
+    let mut prod = plan.forward(y, &mut sy_buf[..plan.spectrum_len()]);
+    prod.mul_assign(sx);
+    let mut guard = DynScratch::acquire_for(3 * n_coef);
+    let [lo, mid, hi] = guard.get_splits_init([n_coef, n_coef, n_coef]);
+    plan.invert(prod, lo, mid, hi).ok()?;
+    Some(ntt_carry_hi_window(lo, mid, hi, n_coef - w, out))
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn nr_rcp_shared_fft<T, F>(
+    d: &[u64],
+    x: &[u64],
+    err: &mut [u64],
+    cor: &mut [u64],
+    ft: &FftTuning,
+    finish_band: F,
+) -> Result<Option<(u64, T)>, F>
+where
+    F: FnOnce(&mut [u64], (u64, u64)) -> Option<(usize, usize, T)>,
+{
+    let s = x.len();
+    let terms = fft_limb::SpectrumPlan::term_weight(2 * s - 1, s);
+    let Ok(plan) = fft_limb::SpectrumPlan::new(2 * s, terms, ft) else {
+        return Err(finish_band);
+    };
+    let words = plan.spectrum_len();
+    let mut guard = DynScratch::acquire_for(2 * words + s + 2);
+    let [sx_buf, sy_buf, tmp] = guard.get_splits_init([words, words, s + 2]);
+    let sx = plan.forward(x, &mut *sx_buf);
+    let mut prod = plan.forward(d, &mut *sy_buf);
+    prod.mul_assign(&sx);
+    if plan.invert_carried(prod, s - 1, tmp).is_err() {
+        return Err(finish_band);
+    }
+    err[..s].copy_from_slice(&tmp[..s]);
+    let carry = fft_mid_tail(d, x, tmp);
+    let Some((e_len, out_len, meta)) = finish_band(err, carry) else {
+        return Ok(None);
+    };
+    let top = fft_hi_from_spectrum(&plan, &sx, s, &err[..e_len], sy_buf, &mut cor[..out_len])
+        .unwrap_or_else(|| {
+            note_reroute();
+            hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len])
+        });
+    Ok(Some((top, meta)))
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn nr_rcp_shared_ntt<T>(
+    d: &[u64],
+    x: &[u64],
+    err: &mut [u64],
+    cor: &mut [u64],
+    nt: &Tuning,
+    finish_band: impl FnOnce(&mut [u64], (u64, u64)) -> Option<(usize, usize, T)>,
+) -> Option<(u64, T)> {
+    let s = x.len();
+    if s < 3 {
+        let carry = mid_mul_buf(d, x, &mut err[..s]);
+        let (e_len, out_len, meta) = finish_band(err, carry)?;
+        let top = hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len]);
+        return Some((top, meta));
+    }
+    let len = mid_ntt_len(s);
+    #[cfg(feature = "gpu")]
+    if ntt_want_gpu_spec(len, nt, false) {
+        if let Some(plan) = ntt_gpu_spectrum_plan(len, Bound::Terms(s as u64), nt) {
+            if let (Ok(mut sx_dev), Ok(mut sy_dev)) = (plan.device_storage(), plan.device_storage())
+            {
+                let sx = plan.forward(x, &mut sx_dev);
+                let mut prod = plan.forward(d, &mut sy_dev);
+                prod.mul_assign(&sx);
+                let ok = {
+                    let mut guard = DynScratch::acquire_for(3 * (s + 2));
+                    let [lo, mid, hi] = guard.get_splits_init([s + 2, s + 2, s + 2]);
+                    plan.invert_band(prod, s - 3, lo, mid, hi)
+                        .ok()
+                        .map(|()| ntt_mid_finish(d, x, [lo, mid, hi], &mut err[..s]))
+                };
+                if let Some(carry) = ok {
+                    let (e_len, out_len, meta) = finish_band(err, carry)?;
+                    let top = (|| -> Option<u64> {
+                        if e_len == 0 {
+                            cor[..out_len].fill(0);
+                            return Some(0);
+                        }
+                        let n_coef = s + e_len - 1;
+                        if n_coef <= out_len || n_coef > plan.len() {
+                            return None;
+                        }
+                        let mut prod2 = plan.forward(&err[..e_len], &mut sy_dev);
+                        prod2.mul_assign(&sx);
+                        let mut guard = DynScratch::acquire_for(3 * n_coef);
+                        let [lo, mid, hi] = guard.get_splits_init([n_coef, n_coef, n_coef]);
+                        plan.invert(prod2, lo, mid, hi).ok()?;
+                        Some(ntt_carry_hi_window(
+                            lo,
+                            mid,
+                            hi,
+                            n_coef - out_len,
+                            &mut cor[..out_len],
+                        ))
+                    })()
+                    .unwrap_or_else(|| hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len]));
+                    return Some((top, meta));
+                }
+            }
+        }
+    }
+    let Ok(plan) = SpectrumPlan::cpu(len, Bound::Terms(s as u64), nt) else {
+        let carry = mid_mul_buf(d, x, &mut err[..s]);
+        let (e_len, out_len, meta) = finish_band(err, carry)?;
+        let top = hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len]);
+        return Some((top, meta));
+    };
+    let words = plan.spectrum_len();
+    let mut guard = DynScratch::acquire_for(2 * words + 3 * (s + 2));
+    let [sx_buf, sy_buf, lo, mid, hi] = guard.get_splits_init([words, words, s + 2, s + 2, s + 2]);
+    let sx = plan.forward(x, &mut *sx_buf);
+    let mut prod = plan.forward(d, &mut *sy_buf);
+    prod.mul_assign(&sx);
+    plan.invert_band(prod, s - 3, lo, mid, hi)
+        .expect("a CPU plan has no device to fault");
+    let carry = ntt_mid_finish(d, x, [lo, mid, hi], &mut err[..s]);
+    let (e_len, out_len, meta) = finish_band(err, carry)?;
+    let top = ntt_hi_from_spectrum(&plan, &sx, s, &err[..e_len], sy_buf, &mut cor[..out_len])
+        .unwrap_or_else(|| hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len]));
+    Some((top, meta))
+}
+
+/// Shared-spectrum Newton-Raphson reciprocal step helper (`OPT-DIV-04`, `std`-only).
+///
+/// For `d` (`2s - 1` limbs) and `x` (`s` limbs), when `dyn_mid_dispatch(s)` picks FFT or NTT,
+/// forward-transforms `x` **once**, computes `mid_mul(d, x, &mut err[..s]) -> (acc0, acc1)`,
+/// passes `(err, (acc0, acc1))` to `finish_band` (which extends `err[..e_len]` and returns
+/// `Some((e_len, out_len, meta))` or `None` to bail), and then reuses `x`'s spectrum to compute
+/// `hi_mul(x, &err[..e_len], &mut cor[..out_len]) -> top`.
+///
+/// Below `mul.mid_floor` (or on `MidPick::School`), runs `mid_mul_buf` + `hi_mul_dyn` directly.
+#[cfg(feature = "std")]
+pub fn nr_rcp_shared_dyn<T>(
+    d: &[u64],
+    x: &[u64],
+    err: &mut [u64],
+    cor: &mut [u64],
+    finish_band: impl FnOnce(&mut [u64], (u64, u64)) -> Option<(usize, usize, T)>,
+) -> Option<(u64, T)> {
+    assert!(!x.is_empty(), "x must not be empty");
+    let s = x.len();
+    assert_eq!(d.len(), 2 * s - 1, "d must have 2 * x.len() - 1 limbs");
+    assert!(err.len() >= s, "err must have at least x.len() limbs");
+    if s < k::mul::mid_floor() || s < 3 {
+        let carry = mid_mul_buf(d, x, &mut err[..s]);
+        let (e_len, out_len, meta) = finish_band(err, carry)?;
+        let top = hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len]);
+        return Some((top, meta));
+    }
+    let fft_kn = FftKnobs::read();
+    let ntt_kn = NttKnobs::read();
+    let fft_calm = fft_kn.calm_points();
+    let ntt_calm = ntt_kn.calm();
+    let kn = MidPickKnobs {
+        floor: 0,
+        fft_calm,
+        ntt_calm,
+        ntt_threads: ntt_kn.threads,
+        gpu_spec_from: ntt_kn.gpu_spec_from(),
+        net: k::mid_pick::net(),
+    };
+    let inp = mid_net_inputs(s, &kn, pool_width);
+    let can = mid_ways(s);
+    match MID_WAYS
+        [crate::utils::net::pick::<MID_NET_IN, MID_NET_HIDDEN, MID_NET_OUT, 3>(kn.net, &inp, can)]
+    {
+        MidPick::School => {
+            let carry = mid_mul_buf(d, x, &mut err[..s]);
+            let (e_len, out_len, meta) = finish_band(err, carry)?;
+            let top = hi_mul_dyn(x, &err[..e_len], &mut cor[..out_len]);
+            Some((top, meta))
+        }
+        MidPick::Fft => {
+            let ft = fft_tuning_from(&fft_kn, fft_calm, 4usize.saturating_mul(s));
+            match nr_rcp_shared_fft(d, x, err, cor, &ft, finish_band) {
+                Ok(res) => res,
+                Err(finish_band) => {
+                    note_reroute();
+                    let nt = ntt_tuning_from(&ntt_kn, ntt_calm, mid_ntt_len(s));
+                    nr_rcp_shared_ntt(d, x, err, cor, &nt, finish_band)
+                }
+            }
+        }
+        MidPick::Ntt => {
+            let nt = ntt_tuning_from(&ntt_kn, ntt_calm, mid_ntt_len(s));
+            nr_rcp_shared_ntt(d, x, err, cor, &nt, finish_band)
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn nr_quo_shared_fft<T, F>(
+    n_eff: &[u64],
+    x_norm: &[u64],
+    hq_lo: &mut [u64],
+    err: &mut [u64],
+    corr: &mut [u64],
+    ft: &FftTuning,
+    mid_step: F,
+) -> Result<Option<(u64, u64, T)>, F>
+where
+    F: FnOnce(&[u64], u64, &mut [u64]) -> Option<(usize, usize, T)>,
+{
+    let x_len = x_norm.len();
+    let p1_len = n_eff.len() + x_len;
+    let plan_len = p1_len.max(2 * x_len + 1);
+    let terms = fft_limb::SpectrumPlan::term_weight(n_eff.len().max(x_len + 1), x_len);
+    let Ok(plan) = fft_limb::SpectrumPlan::new(plan_len, terms, ft) else {
+        return Err(mid_step);
+    };
+    let words = plan.spectrum_len();
+    // Hold only `sx_guard` across `mid_step` so `mid_mul_dyn` inside `mid_step` can reuse the
+    // thread-local scratch pool for `sy_guard` and `full_guard`.
+    let mut sx_guard = DynScratch::acquire_for(words);
+    let sx = plan.forward(x_norm, sx_guard.get_init(words));
+    let hq_top = {
+        let mut sy_guard = DynScratch::acquire_for(words);
+        match fft_hi_from_spectrum(&plan, &sx, x_len, n_eff, sy_guard.get_init(words), hq_lo) {
+            Some(top) => top,
+            None => return Err(mid_step),
+        }
+    };
+    let Some((e_len, corr_lo_len, meta)) = mid_step(hq_lo, hq_top, err) else {
+        return Ok(None);
+    };
+    let corr_top = {
+        let mut sy_guard = DynScratch::acquire_for(words);
+        fft_hi_from_spectrum(
+            &plan,
+            &sx,
+            x_len,
+            &err[..e_len],
+            sy_guard.get_init(words),
+            &mut corr[..corr_lo_len],
+        )
+        .unwrap_or_else(|| {
+            note_reroute();
+            hi_mul_dyn(x_norm, &err[..e_len], &mut corr[..corr_lo_len])
+        })
+    };
+    Ok(Some((hq_top, corr_top, meta)))
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn nr_quo_shared_ntt<T>(
+    n_eff: &[u64],
+    x_norm: &[u64],
+    hq_lo: &mut [u64],
+    err: &mut [u64],
+    corr: &mut [u64],
+    nt: &Tuning,
+    mid_step: impl FnOnce(&[u64], u64, &mut [u64]) -> Option<(usize, usize, T)>,
+) -> Option<(u64, u64, T)> {
+    let x_len = x_norm.len();
+    let plan_len = (n_eff.len() + x_len).max(2 * x_len + 1);
+    let Ok(plan) = SpectrumPlan::cpu(plan_len, Bound::Terms(x_len as u64), nt) else {
+        let hq_top = hi_mul_dyn(n_eff, x_norm, hq_lo);
+        let (e_len, corr_lo_len, meta) = mid_step(hq_lo, hq_top, err)?;
+        let corr_top = hi_mul_dyn(x_norm, &err[..e_len], &mut corr[..corr_lo_len]);
+        return Some((hq_top, corr_top, meta));
+    };
+    let words = plan.spectrum_len();
+    let mut sx_guard = DynScratch::acquire_for(words);
+    let sx = plan.forward(x_norm, sx_guard.get_init(words));
+    let hq_top = {
+        let mut sy_guard = DynScratch::acquire_for(words);
+        ntt_hi_from_spectrum(&plan, &sx, x_len, n_eff, sy_guard.get_init(words), hq_lo)
+            .unwrap_or_else(|| hi_mul_dyn(n_eff, x_norm, hq_lo))
+    };
+    let (e_len, corr_lo_len, meta) = mid_step(hq_lo, hq_top, err)?;
+    let corr_top = {
+        let mut sy_guard = DynScratch::acquire_for(words);
+        ntt_hi_from_spectrum(
+            &plan,
+            &sx,
+            x_len,
+            &err[..e_len],
+            sy_guard.get_init(words),
+            &mut corr[..corr_lo_len],
+        )
+        .unwrap_or_else(|| hi_mul_dyn(x_norm, &err[..e_len], &mut corr[..corr_lo_len]))
+    };
+    Some((hq_top, corr_top, meta))
+}
+
+/// Shared-spectrum Newton-Raphson quotient refinement helper (`OPT-DIV-04`, `std`-only).
+///
+/// Forward-transforms `x_norm` **once** when the guarded `hi_mul(n_top, x_norm, hq_lo)` core is
+/// dispatched to FFT or NTT, computes `hq_top = hi_mul(n_top, x_norm, hq_lo)`, invokes
+/// `mid_step(hq_lo, hq_top, err)` so the caller computes the error band `err[..e_len]` and returns
+/// `Some((e_len, corr_lo_len, meta))` (or `None` to bail), and then reuses `x_norm`'s spectrum to
+/// compute `corr_top = hi_mul(x_norm, &err[..e_len], &mut corr[..corr_lo_len])`.
+///
+/// **Caller precondition (`OPT-DIV-04` Conflict B)**: `n_top` must represent the exact top of
+/// `n << sh` without truncating high bits — callers MUST gate this path on
+/// `n[n.len() - 1].leading_zeros() >= sh as u32` and use unshifted `(n, x)` otherwise.
+#[cfg(feature = "std")]
+pub fn nr_quo_shared_dyn<T>(
+    n_top: &[u64],
+    x_norm: &[u64],
+    hq_lo: &mut [u64],
+    err: &mut [u64],
+    corr: &mut [u64],
+    mid_step: impl FnOnce(&[u64], u64, &mut [u64]) -> Option<(usize, usize, T)>,
+) -> Option<(u64, u64, T)> {
+    let w1 = hq_lo.len();
+    let x_len = x_norm.len();
+    let n_eff = &n_top[n_top.len().saturating_sub(w1 + HI_MUL_GUARD_LIMBS)..];
+    let can_share = !n_eff.is_empty()
+        && x_len >= 3
+        && x_len <= w1 + HI_MUL_GUARD_LIMBS
+        && w1 > k::mul_floors::dyn_partial_mul()
+        && n_eff.len() + x_len - 1 > w1;
+    if !can_share {
+        let hq_top = hi_mul_dyn(n_top, x_norm, hq_lo);
+        let (e_len, corr_lo_len, meta) = mid_step(hq_lo, hq_top, err)?;
+        let corr_top = hi_mul_dyn(x_norm, &err[..e_len], &mut corr[..corr_lo_len]);
+        return Some((hq_top, corr_top, meta));
+    }
+    let (l, s) = (n_eff.len().max(x_len), n_eff.len().min(x_len));
+    match dyn_dispatch(l, s) {
+        MulDynDispatch::FFT => {
+            let plan_len = (n_eff.len() + x_len).max(2 * x_len + 1);
+            let ft = fft_tuning(2usize.saturating_mul(plan_len));
+            match nr_quo_shared_fft(n_eff, x_norm, hq_lo, err, corr, &ft, mid_step) {
+                Ok(res) => res,
+                Err(mid_step) => {
+                    note_reroute();
+                    let nt = ntt_tuning(plan_len);
+                    nr_quo_shared_ntt(n_eff, x_norm, hq_lo, err, corr, &nt, mid_step)
+                }
+            }
+        }
+        MulDynDispatch::NTT => {
+            let plan_len = (n_eff.len() + x_len).max(2 * x_len + 1);
+            let nt = ntt_tuning(plan_len);
+            nr_quo_shared_ntt(n_eff, x_norm, hq_lo, err, corr, &nt, mid_step)
+        }
+        _ => {
+            let hq_top = hi_mul_dyn(n_top, x_norm, hq_lo);
+            let (e_len, corr_lo_len, meta) = mid_step(hq_lo, hq_top, err)?;
+            let corr_top = hi_mul_dyn(x_norm, &err[..e_len], &mut corr[..corr_lo_len]);
+            Some((hq_top, corr_top, meta))
+        }
+    }
 }
 
 // FAST EXPONENTIATION: binary exponentiation by O(log pow) squarings.

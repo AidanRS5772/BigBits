@@ -1397,6 +1397,118 @@ fn bench_mul_opt_batch(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_div_providers(c: &mut Criterion) {
+    use big_bits::utils::mul::{
+        bnm1_size, hi_mul_dyn, lo_mul_buf, lo_mul_dyn, mid_mul_dyn, mul_dyn, mul_mod_bnm1_dyn,
+        nr_quo_shared_dyn, nr_rcp_shared_dyn,
+    };
+
+    let mut group = c.benchmark_group(format!("mul_opt_div_providers/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0xD100_9801);
+
+    for n in [32usize, 180, 1024] {
+        let mut a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        let mut b: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        a[n - 1] |= 1;
+        b[n - 1] |= 1;
+        let w = n + 1;
+        let mut lo_out = vec![0u64; w];
+        let mut full_out = vec![0u64; 2 * n];
+        if n <= 32 {
+            group.bench_with_input(BenchmarkId::new("lo_mul_buf", n), &n, |bench, _| {
+                bench.iter(|| lo_mul_buf(black_box(&a), black_box(&b), black_box(&mut lo_out)));
+            });
+        }
+        group.bench_with_input(BenchmarkId::new("lo_mul_dyn", n), &n, |bench, _| {
+            bench.iter(|| lo_mul_dyn(black_box(&a), black_box(&b), black_box(&mut lo_out)));
+        });
+        group.bench_with_input(BenchmarkId::new("full_mul_dyn", n), &n, |bench, _| {
+            bench.iter(|| mul_dyn(black_box(&a), black_box(&b), black_box(&mut full_out)));
+        });
+    }
+
+    for min_m in [1024usize, 2048] {
+        let m = bnm1_size(min_m);
+        let mut a: Vec<u64> = (0..m).map(|_| rng.gen()).collect();
+        let mut b: Vec<u64> = (0..m).map(|_| rng.gen()).collect();
+        a[m - 1] |= 1;
+        b[m - 1] |= 1;
+        let mut out = vec![0u64; m];
+        group.bench_with_input(BenchmarkId::new("mul_mod_bnm1_dyn", m), &m, |bench, _| {
+            bench.iter(|| mul_mod_bnm1_dyn(black_box(&a), black_box(&b), black_box(&mut out)));
+        });
+    }
+
+    // OPT-DIV-04 paired spectrum reuse vs separate mid_mul + hi_mul at s = 2048
+    let s = 2048usize;
+    let mut d: Vec<u64> = (0..2 * s - 1).map(|_| rng.gen()).collect();
+    let mut x: Vec<u64> = (0..s).map(|_| rng.gen()).collect();
+    d[2 * s - 2] |= 1;
+    x[s - 1] |= 1;
+    let mut err = vec![0u64; s + 2];
+    let mut cor = vec![0u64; s];
+    group.bench_function("nr_rcp_separate/2048", |bench| {
+        bench.iter(|| {
+            let c = mid_mul_dyn(black_box(&d), black_box(&x), black_box(&mut err[..s]));
+            let t = hi_mul_dyn(
+                black_box(&x),
+                black_box(&err[..s]),
+                black_box(&mut cor[..s - 1]),
+            );
+            black_box((c, t))
+        });
+    });
+    group.bench_function("nr_rcp_shared_dyn/2048", |bench| {
+        bench.iter(|| {
+            black_box(nr_rcp_shared_dyn(
+                black_box(&d),
+                black_box(&x),
+                black_box(&mut err),
+                black_box(&mut cor),
+                |_, _| Some((s, s - 1, ())),
+            ))
+        });
+    });
+
+    let h = 2048usize;
+    let mut n_top: Vec<u64> = (0..2 * h + 1).map(|_| rng.gen()).collect();
+    let mut x_norm: Vec<u64> = (0..h + 3).map(|_| rng.gen()).collect();
+    n_top[2 * h] |= 1;
+    x_norm[h + 2] |= 1;
+    let mut hq = vec![0u64; h + 2];
+    let mut q_err = vec![0u64; h + 4];
+    let mut q_corr = vec![0u64; h + 2];
+    for limb in &mut q_err[..h + 1] {
+        *limb = rng.gen();
+    }
+    group.bench_function("nr_quo_hi_pair_separate/2048", |bench| {
+        bench.iter(|| {
+            let t1 = hi_mul_dyn(black_box(&n_top), black_box(&x_norm), black_box(&mut hq));
+            let t2 = hi_mul_dyn(
+                black_box(&x_norm),
+                black_box(&q_err[..h + 1]),
+                black_box(&mut q_corr[..h + 1]),
+            );
+            black_box((t1, t2))
+        });
+    });
+    group.bench_function("nr_quo_shared_dyn/2048", |bench| {
+        bench.iter(|| {
+            black_box(nr_quo_shared_dyn(
+                black_box(&n_top),
+                black_box(&x_norm),
+                black_box(&mut hq),
+                black_box(&mut q_err),
+                black_box(&mut q_corr),
+                |_, _, _| Some((h + 1, h + 1, ())),
+            ))
+        });
+    });
+
+    group.finish();
+}
+
 #[path = "probes/division_flow.rs"]
 mod division_flow;
 
@@ -1414,7 +1526,8 @@ criterion_group!(
     bench_mod_rows_dispatch,
     bench_mul_opt_scratch,
     bench_mul_opt_dispatch,
-    bench_mul_opt_batch
+    bench_mul_opt_batch,
+    bench_div_providers
 );
 
 criterion_main!(benches);
