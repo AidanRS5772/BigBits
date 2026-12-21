@@ -3488,15 +3488,19 @@ fn test_batch_facts_are_the_pick() {
     assert!(ways.iter().all(|&w| w > 0), "{ways:?} of {seen}");
 }
 
-// ─── BUG-MUL-03 prep: document current `batch_net_pool` boundaries ──────────
+// ─── BUG-MUL-03: aligned `batch_net_pool` boundaries ────────────────────────
 
 #[test]
 fn test_batch_net_pool_current_boundaries() {
-    // Documents the current `batch_net_pool` proxy checks via `batch_facts_at`:
-    //   fft_par   : `fft.digits / 2 >= kn.par.0`
-    //   ntt_par   : `ntt.digits > kn.par.1`
-    //   apart_par : `apart.digits / 2 >= kn.par.0`
-    //   fallback  : `4 * longest >= kn.par.0 || 2 * longest > kn.par.1`
+    use crate::utils::mul::{batch_fft_points, batch_ntt_work, mul_fft_points, mul_ntt_coefs};
+
+    // Verifies the aligned `batch_net_pool` checks via `batch_facts_at`:
+    //   fft_par   : `batch_fft_points(fft.digits) >= kn.par.0`
+    //   ntt_par   : `batch_ntt_work(ntt.digits, used, outs) > kn.par.1`
+    //               `|| gpu_from (at work) || gpu_spec_from (at ntt.digits)`
+    //   apart_par : `batch_fft_points(apart.digits) >= kn.par.0`
+    //   terms     : `mul_fft_points(longest, longest) >= kn.par.0`
+    //               `|| mul_ntt_coefs(longest, longest) > kn.par.1 || gpu_from`
     let forms = [
         Form::<2>::zero()
             .with::<0, 0>(Coef::ONE)
@@ -3511,79 +3515,142 @@ fn test_batch_net_pool_current_boundaries() {
     let fft_shape = fft_batch_shape(&inputs, &forms);
     let ntt_shape = ntt_batch_shape(&inputs, &forms);
     assert!(fft_shape.sound && ntt_shape.sound);
-    let fft_half = (fft_shape.digits as usize) / 2;
+    let fft_pts = batch_fft_points(fft_shape.digits);
     let ntt_digs = ntt_shape.digits as usize;
-    // Because of the 128-bit shift, `fft_half > 4 * 100` and `ntt_digs > 2 * 100`.
-    assert!(fft_half > 4 * 100 && ntt_digs > 2 * 100);
+    // 2 inputs + 2 outputs -> `(used + outs).max(3) / 3 = 4 / 3`, matching `BatchShape::ntt_tuning`.
+    let ntt_work = batch_ntt_work(ntt_shape.digits, 2, 2);
+    assert_eq!(ntt_work, ntt_digs * 4 / 3);
+    assert!(
+        fft_pts > mul_fft_points(100, 100)
+            && ntt_work > ntt_digs
+            && ntt_digs > mul_ntt_coefs(100, 100)
+    );
 
     let base = BatchKnobs {
         terms_to: 0,
         sparse_to: 0,
         par: (usize::MAX, usize::MAX),
+        gpu_from: None,
+        gpu_spec_from: None,
         ..BatchKnobs::read()
     };
 
-    // Exact FFT pool boundary (`fft.digits / 2 >= kn.par.0`).
+    // Exact FFT pool boundary (`batch_fft_points(fft.digits) >= kn.par.0`).
     let below_fft = BatchKnobs {
-        par: (fft_half + 1, usize::MAX),
+        par: (fft_pts + 1, usize::MAX),
         ..base
     };
     let at_fft = BatchKnobs {
-        par: (fft_half, usize::MAX),
+        par: (fft_pts, usize::MAX),
         ..base
     };
     let f_below = &batch_facts_at(&inputs, &forms, &full, &below_fft)[0];
     let f_at = &batch_facts_at(&inputs, &forms, &full, &at_fft)[0];
     assert_eq!(f_below.longest, 100);
-    assert!(!f_below.pool, "fft_half < par.0 must not pool");
+    assert!(!f_below.pool, "fft_pts < par.0 must not pool");
     assert_eq!(*f_below.x.last().unwrap(), 0.0);
-    assert!(f_at.pool, "fft_half == par.0 must pool");
+    assert!(f_at.pool, "fft_pts == par.0 must pool");
 
-    // Exact NTT pool boundary (`ntt.digits > kn.par.1`).
+    // Exact NTT scaled-work pool boundary (`batch_ntt_work(ntt.digits, used, outs) > kn.par.1`).
     let at_ntt = BatchKnobs {
-        par: (usize::MAX, ntt_digs),
+        par: (usize::MAX, ntt_work),
         ..base
     };
     let above_ntt = BatchKnobs {
-        par: (usize::MAX, ntt_digs - 1),
+        par: (usize::MAX, ntt_work - 1),
         ..base
     };
     assert!(
         !batch_facts_at(&inputs, &forms, &full, &at_ntt)[0].pool,
-        "ntt.digits == par.1 must not pool"
+        "ntt_work == par.1 must not pool"
     );
     assert!(
         batch_facts_at(&inputs, &forms, &full, &above_ntt)[0].pool,
-        "ntt.digits > par.1 must pool"
+        "ntt_work > par.1 must pool"
+    );
+    // Unscaled `ntt_digs < ntt_work` MUST pool now (scaled work exceeds `ntt_digs`).
+    let at_unscaled = BatchKnobs {
+        par: (usize::MAX, ntt_digs),
+        ..base
+    };
+    assert!(
+        batch_facts_at(&inputs, &forms, &full, &at_unscaled)[0].pool,
+        "scaled ntt_work ({ntt_work}) > ntt_digs ({ntt_digs}) must pool"
     );
 
-    // Fallback `4 * longest >= par.0` and `2 * longest > par.1` boundaries on unshifted forms
-    // (where `fft_shape.digits / 2 < 4 * longest` and `ntt_shape.digits == 2 * longest - 1`).
-    let plain = [
-        Form::<2>::zero().with::<0, 1>(Coef::ONE),
-        Form::<2>::zero().with::<0, 0>(Coef::ONE),
-    ];
+    // Exact NTT GPU product boundary (`batch_ntt_work >= gpu_from`, matching `ntt_tuning(work)`).
+    let below_gpu_prod = BatchKnobs {
+        gpu_from: Some(ntt_work + 1),
+        ..base
+    };
+    let at_gpu_prod = BatchKnobs {
+        gpu_from: Some(ntt_work),
+        ..base
+    };
+    assert!(!batch_facts_at(&inputs, &forms, &full, &below_gpu_prod)[0].pool);
+    assert!(batch_facts_at(&inputs, &forms, &full, &at_gpu_prod)[0].pool);
+
+    // Exact NTT GPU spectrum boundary (`ntt.digits >= gpu_spec_from`, matching `ntt_batch_dyn`).
+    let below_gpu_spec = BatchKnobs {
+        gpu_spec_from: Some(ntt_digs + 1),
+        ..base
+    };
+    let at_gpu_spec = BatchKnobs {
+        gpu_spec_from: Some(ntt_digs),
+        ..base
+    };
+    assert!(!batch_facts_at(&inputs, &forms, &full, &below_gpu_spec)[0].pool);
+    assert!(batch_facts_at(&inputs, &forms, &full, &at_gpu_spec)[0].pool);
+
+    // Term-by-term fallback `mul_fft_points(longest, longest) >= par.0`,
+    // `mul_ntt_coefs(longest, longest) > par.1`, and `gpu_from` on an unshifted 2-input/1-output
+    // component (`used + outs = 3`) with low top limbs so `fft_pts < 4 * longest` and
+    // `batch_ntt_work == ntt.digits < 2 * longest`.
+    let mut p0 = rand_nonzero_vec(100, 0xB003);
+    let mut p1 = rand_nonzero_vec(100, 0xB004);
+    p0[99] = 1;
+    p1[99] = 1;
+    let p_inputs = [&p0[..], &p1[..]];
+    let plain = [Form::<2>::zero()
+        .with::<0, 1>(Coef::ONE)
+        .with::<0, 0>(Coef::ONE)];
+    let plain_full = [usize::MAX];
+    let p_fft = fft_batch_shape(&p_inputs, &plain);
+    let p_ntt = ntt_batch_shape(&p_inputs, &plain);
+    assert!(batch_fft_points(p_fft.digits) < mul_fft_points(100, 100));
+    assert!(batch_ntt_work(p_ntt.digits, 2, 1) < mul_ntt_coefs(100, 100));
     let below_4l = BatchKnobs {
-        par: (4 * 100 + 1, usize::MAX),
+        par: (mul_fft_points(100, 100) + 1, usize::MAX),
         ..base
     };
     let at_4l = BatchKnobs {
-        par: (4 * 100, usize::MAX),
+        par: (mul_fft_points(100, 100), usize::MAX),
         ..base
     };
-    assert!(!batch_facts_at(&inputs, &plain, &full, &below_4l)[0].pool);
-    assert!(batch_facts_at(&inputs, &plain, &full, &at_4l)[0].pool);
+    assert!(!batch_facts_at(&p_inputs, &plain, &plain_full, &below_4l)[0].pool);
+    assert!(batch_facts_at(&p_inputs, &plain, &plain_full, &at_4l)[0].pool);
 
     let at_2l = BatchKnobs {
-        par: (usize::MAX, 2 * 100),
+        par: (usize::MAX, mul_ntt_coefs(100, 100)),
         ..base
     };
     let above_2l = BatchKnobs {
-        par: (usize::MAX, 2 * 100 - 1),
+        par: (usize::MAX, mul_ntt_coefs(100, 100) - 1),
         ..base
     };
-    assert!(!batch_facts_at(&inputs, &plain, &full, &at_2l)[0].pool);
-    assert!(batch_facts_at(&inputs, &plain, &full, &above_2l)[0].pool);
+    assert!(!batch_facts_at(&p_inputs, &plain, &plain_full, &at_2l)[0].pool);
+    assert!(batch_facts_at(&p_inputs, &plain, &plain_full, &above_2l)[0].pool);
+
+    let below_term_gpu = BatchKnobs {
+        gpu_from: Some(mul_ntt_coefs(100, 100) + 1),
+        ..base
+    };
+    let at_term_gpu = BatchKnobs {
+        gpu_from: Some(mul_ntt_coefs(100, 100)),
+        ..base
+    };
+    assert!(!batch_facts_at(&p_inputs, &plain, &plain_full, &below_term_gpu)[0].pool);
+    assert!(batch_facts_at(&p_inputs, &plain, &plain_full, &at_term_gpu)[0].pool);
 }
 
 // ─── Sound MaybeUninit scratch coverage for batch paths (release Miri) ──────

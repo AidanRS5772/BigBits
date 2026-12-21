@@ -7259,12 +7259,16 @@ fn test_powi_sz_exact_limb_boundaries() {
     assert_eq!(sat_max, usize::MAX);
 }
 
-// ─── BUG-MUL-03 prep: document current *_net_pool boundaries ────────────────
+// ─── BUG-MUL-03: aligned *_net_pool engine-argument boundaries ───────────────
 
 #[test]
-fn test_mul_mid_bnm1_net_pool_current_boundaries() {
-    // Documents the current `mul_net_pool`, `mid_net_pool`, and `bnm1_net_pool` thresholds
-    // (kept aligned with the trained networks until Wave 4A/4C proxy alignment + retune).
+fn test_mul_mid_bnm1_net_pool_aligned_boundaries() {
+    use crate::utils::mul::{
+        bnm1_fft_points, mid_fft_points, mid_ntt_len, mul_fft_points, mul_ntt_coefs,
+    };
+
+    // `mul_net_pool`: exact match with `fft_tuning(mul_fft_points(l, s))` and
+    // `ntt_tuning(mul_ntt_coefs(l, s))` (where `mul_ntt_coefs(l, s) == l + s`).
     let mul_kn = MulPickKnobs {
         fft_calm: 16_384,
         ntt_calm: 30_000,
@@ -7272,34 +7276,50 @@ fn test_mul_mid_bnm1_net_pool_current_boundaries() {
         gpu_from: Some(25_000),
         ..MulPickKnobs::read()
     };
-    // `mul_net_pool` FFT threshold: `2 * (l + s) >= fft_calm`.
+    assert_eq!(mul_fft_points(4096, 4095), 16_382);
+    assert_eq!(mul_fft_points(4096, 4096), 16_384);
     assert!(!mul_net_pool(4096, 4095, &mul_kn));
     assert!(mul_net_pool(4096, 4096, &mul_kn));
-    // `mul_net_pool` NTT threshold: `(l + s - 1) > ntt_calm`.
+
+    // `mul_net_pool` NTT threshold: `mul_ntt_coefs(l, s) = l + s > ntt_calm`.
     let mul_ntt_only = MulPickKnobs {
         fft_calm: usize::MAX,
         ntt_calm: 1000,
         gpu_from: None,
         ..mul_kn
     };
-    assert!(!mul_net_pool(501, 500, &mul_ntt_only)); // coefs = 1000 == ntt_calm
-    assert!(mul_net_pool(501, 501, &mul_ntt_only)); // coefs = 1001 > ntt_calm
-                                                    // `mul_net_pool` GPU threshold: `(l + s - 1) >= gpu_from`.
+    assert_eq!(mul_ntt_coefs(500, 500), 1000);
+    assert_eq!(mul_ntt_coefs(501, 500), 1001);
+    assert!(!mul_net_pool(500, 500, &mul_ntt_only)); // l + s = 1000 == ntt_calm
+    assert!(mul_net_pool(501, 500, &mul_ntt_only)); // l + s = 1001 > ntt_calm
+
+    // `mul_net_pool` GPU pool-wakeup threshold: `l + s >= gpu_from` (matching `ntt_tuning(l + s)`),
+    // while `mul_net_inputs`'s `gpu_can` stays on `l + s - 1 >= gpu_from` (`bigbits-ntt::on_device`).
     let mul_gpu_only = MulPickKnobs {
         fft_calm: usize::MAX,
         ntt_calm: usize::MAX,
         gpu_from: Some(1000),
         ..mul_kn
     };
-    assert!(!mul_net_pool(500, 500, &mul_gpu_only)); // coefs = 999 < 1000
-    assert!(mul_net_pool(501, 500, &mul_gpu_only)); // coefs = 1000 >= 1000
-                                                    // Below pool threshold, `mul_net_inputs` never queries `threads`.
+    let gpu_i = MUL_NET_INPUTS.iter().position(|&n| n == "gpu_can").unwrap();
+    assert!(!mul_net_pool(500, 499, &mul_gpu_only)); // l + s = 999 < 1000
+    assert!(mul_net_pool(500, 500, &mul_gpu_only)); // l + s = 1000 >= 1000 (wakes `ntt_tuning`)
+    assert_eq!(
+        mul_net_inputs(500, 500, false, &mul_gpu_only, || 8)[gpu_i],
+        0.0
+    ); // l + s - 1 = 999
+    assert_eq!(
+        mul_net_inputs(501, 500, false, &mul_gpu_only, || 8)[gpu_i],
+        1.0
+    ); // l + s - 1 = 1000
+       // Below pool threshold, `mul_net_inputs` never queries `threads`.
     let x = mul_net_inputs(100, 100, false, &mul_kn, || {
         panic!("mul_net_inputs must not query threads when mul_net_pool is false")
     });
     assert_eq!(x[MUL_NET_INPUTS.len() - 1], 0.0);
 
-    // `mid_net_pool`: `8 * s >= fft_calm || (2 * s + 1) > ntt_calm || (2 * s + 1) >= gpu_spec_from`.
+    // `mid_net_pool`: exact match with `fft_mid_mul_dyn` (`mid_fft_points(s) = 4 * s >= fft_calm`)
+    // and `ntt_mid_mul_dyn` (`mid_ntt_len(s) = 2 * s + 1 > ntt_calm || >= gpu_spec_from`).
     let mid_fft_only = MidPickKnobs {
         fft_calm: 16_384,
         ntt_calm: usize::MAX,
@@ -7307,14 +7327,18 @@ fn test_mul_mid_bnm1_net_pool_current_boundaries() {
         gpu_spec_from: None,
         ..MidPickKnobs::read()
     };
-    assert!(!mid_net_pool(2047, &mid_fft_only)); // 8 * 2047 = 16376 < 16384
-    assert!(mid_net_pool(2048, &mid_fft_only)); // 8 * 2048 = 16384 >= 16384
+    assert_eq!(mid_fft_points(4095), 16_380);
+    assert_eq!(mid_fft_points(4096), 16_384);
+    assert!(!mid_net_pool(4095, &mid_fft_only)); // 4 * 4095 = 16380 < 16384
+    assert!(mid_net_pool(4096, &mid_fft_only)); // 4 * 4096 = 16384 >= 16384
     let mid_ntt_only = MidPickKnobs {
         fft_calm: usize::MAX,
         ntt_calm: 1001,
         gpu_spec_from: None,
         ..mid_fft_only
     };
+    assert_eq!(mid_ntt_len(500), 1001);
+    assert_eq!(mid_ntt_len(501), 1003);
     assert!(!mid_net_pool(500, &mid_ntt_only)); // 2*500 + 1 = 1001 == ntt_calm
     assert!(mid_net_pool(501, &mid_ntt_only)); // 2*501 + 1 = 1003 > ntt_calm
     let mid_gpu_only = MidPickKnobs {
@@ -7330,7 +7354,9 @@ fn test_mul_mid_bnm1_net_pool_current_boundaries() {
     });
     assert_eq!(mx[MID_NET_INPUTS.len() - 1], 0.0);
 
-    // `bnm1_net_pool`: `4 * m >= fft_calm || 2 * a_len > ntt_calm || (ntt_can && m >= gpu_spec_from)`.
+    // `bnm1_net_pool`: exact union of `CyclicFft` (`2 * m`), `SqrFold` (`sqr_dyn(a_len)` ->
+    // `4 * a_len` FFT pts, `2 * a_len` NTT coefs), and `CyclicNtt` (when `ntt_can`: `m` NTT coefs
+    // and `m >= gpu_spec_from`).
     let bnm1_fft_only = Bnm1PickKnobs {
         fft_calm: 16_384,
         ntt_calm: usize::MAX,
@@ -7338,16 +7364,27 @@ fn test_mul_mid_bnm1_net_pool_current_boundaries() {
         gpu_spec_from: None,
         ..Bnm1PickKnobs::read()
     };
-    assert!(!bnm1_net_pool(100, 4095, true, &bnm1_fft_only)); // 4 * 4095 = 16380
-    assert!(bnm1_net_pool(100, 4096, true, &bnm1_fft_only)); // 4 * 4096 = 16384
+    // Low fill (`a_len = 100`, `4 * a_len = 400 < 2 * m`): `CyclicFft`'s `2 * m` governs.
+    assert_eq!(bnm1_fft_points(8191), 16_382);
+    assert_eq!(bnm1_fft_points(8192), 16_384);
+    assert!(!bnm1_net_pool(100, 8191, true, &bnm1_fft_only)); // max(16382, 400) < 16384
+    assert!(bnm1_net_pool(100, 8192, true, &bnm1_fft_only)); // max(16384, 400) >= 16384
+                                                             // High fill (`a_len > m / 2`): `SqrFold`'s `sqr_dyn(a_len)` (`4 * a_len`) governs.
+    assert!(!bnm1_net_pool(4095, 6144, true, &bnm1_fft_only)); // max(12288, 16380) < 16384
+    assert!(bnm1_net_pool(4096, 6144, true, &bnm1_fft_only)); // max(12288, 16384) >= 16384
+
+    // Shape-aware NTT: `max(2 * a_len, m)` when `ntt_can`, `2 * a_len` when `!ntt_can`.
     let bnm1_ntt_only = Bnm1PickKnobs {
         fft_calm: usize::MAX,
         ntt_calm: 1000,
         gpu_spec_from: None,
         ..bnm1_fft_only
     };
-    assert!(!bnm1_net_pool(500, 1000, true, &bnm1_ntt_only)); // 2 * 500 == 1000
-    assert!(bnm1_net_pool(501, 1000, true, &bnm1_ntt_only)); // 2 * 501 = 1002 > 1000
+    assert!(!bnm1_net_pool(500, 1000, true, &bnm1_ntt_only)); // max(1000, 1000) == 1000
+    assert!(bnm1_net_pool(501, 1000, true, &bnm1_ntt_only)); // SqrFold: 2 * 501 = 1002 > 1000
+    assert!(bnm1_net_pool(100, 1001, true, &bnm1_ntt_only)); // CyclicNtt: m = 1001 > 1000
+    assert!(!bnm1_net_pool(100, 1001, false, &bnm1_ntt_only)); // !ntt_can: only 2 * 100 = 200 <= 1000
+
     let bnm1_gpu_only = Bnm1PickKnobs {
         fft_calm: usize::MAX,
         ntt_calm: usize::MAX,

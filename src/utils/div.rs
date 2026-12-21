@@ -198,26 +198,38 @@ pub struct BzTopKnobs<'a> {
     pub bz_leaf: usize,
     pub fft_calm: usize,
     pub ntt_calm: usize,
+    pub gpu_from: Option<usize>,
     pub net: &'a [f32],
 }
 
 #[cfg(feature = "std")]
 impl BzTopKnobs<'static> {
     pub fn read() -> Self {
+        let ntt = crate::utils::NttKnobs::read();
         BzTopKnobs {
             bz_leaf: k::div::bz(),
             fft_calm: crate::utils::fft_calm_points(),
-            ntt_calm: crate::utils::ntt_calm(),
+            ntt_calm: ntt.calm(),
+            gpu_from: ntt.gpu_product_from(),
             net: k::bz_top_pick::net(),
         }
     }
 }
 
+/// Whether dynamic BZ's padded 2/1 top block over a `d`-limb divisor can reach rayon's pool or
+/// GPU offload through its internal `div_3_2` `mul_dyn(ceil(d/2), floor(d/2))` calls (`2 * d` FFT
+/// points, `d` NTT coefficients). Only then is `pool_width()` queried.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
 pub fn bz_top_net_pool(d: usize, kn: &BzTopKnobs) -> bool {
-    4usize.saturating_mul(d) >= kn.fft_calm || d > kn.ntt_calm
+    let lo = d / 2;
+    let hi = d - lo;
+    let fft_pts = mul_fft_points(hi, lo);
+    let ntt_coefs = mul_ntt_coefs(hi, lo);
+    fft_pts >= kn.fft_calm
+        || ntt_coefs > kn.ntt_calm
+        || kn.gpu_from.is_some_and(|from| ntt_coefs >= from)
 }
 
 #[cfg(feature = "std")]
@@ -406,6 +418,8 @@ pub struct DivKnobs {
     pub partial_mul: usize,
     pub fft_calm: usize,
     pub ntt_calm: usize,
+    pub gpu_from: Option<usize>,
+    pub gpu_spec_from: Option<usize>,
 }
 
 #[cfg(feature = "std")]
@@ -416,26 +430,95 @@ impl DivKnobs {
 
     #[inline]
     fn read_with_leaf(bz_leaf: usize) -> Self {
+        let ntt = crate::utils::NttKnobs::read();
         DivKnobs {
             net: k::div_pick::net(),
             bz_leaf,
             mid_floor: k::mul::mid_floor(),
             partial_mul: k::mul_floors::dyn_partial_mul(),
             fft_calm: crate::utils::fft_calm_points(),
-            ntt_calm: crate::utils::ntt_calm(),
+            ntt_calm: ntt.calm(),
+            gpu_from: ntt.gpu_product_from(),
+            gpu_spec_from: ntt.gpu_spec_from(),
         }
     }
 }
 
+// Cyclic NTT modulus `m` that `div_rem_prepared` (`nr_rem_finish_bnm1` via `bnm1_rem_modulus`)
+// can hand to `ntt_spec_uses_gpu(m)`, or 0 when outside cyclic NTT range / `m >= d + q_low`.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn div_rem_bnm1_spec_len(q: usize, d: usize) -> usize {
+    let w = d.saturating_add(1);
+    let q_low = q.min(w);
+    if d == 0 || q_low == 0 || w > bigbits_ntt::SpectrumPlan::MAX_LEN64 {
+        return 0;
+    }
+    let m = bnm1_size(w);
+    if m <= bigbits_ntt::SpectrumPlan::MAX_LEN64 && m < d.saturating_add(q_low) {
+        m
+    } else {
+        0
+    }
+}
+
 /// Whether a dynamic division of logical quotient width `q` by `d` limbs can reach rayon's pool
-/// through its internal products (BZ blocks, NR reciprocal/middle/high products, remainder
-/// multiply). Only then is `pool_width()` queried, so small divisions never start rayon.
+/// or GPU offload through its internal products (BZ `div_2_1` blocks, NR middle/shared-spectrum
+/// quotient refinement, exact correction, or cyclic remainder multiply). Only then is
+/// `pool_width()` queried, so small divisions never start rayon.
 #[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
 pub fn div_net_pool(q: usize, d: usize, kn: &DivKnobs) -> bool {
-    let span = q.saturating_add(d).max(2usize.saturating_mul(q / 2 + 3));
-    2usize.saturating_mul(span) >= kn.fft_calm || span.saturating_sub(1) > kn.ntt_calm
+    if q <= 1 || d == 0 {
+        return false;
+    }
+    let bz_can = d > kn.bz_leaf;
+    let n_len = d.saturating_add(q).saturating_sub(1);
+    let nr = nr_split(n_len, q);
+    if !bz_can && nr.is_none() {
+        return false;
+    }
+    // BZ's largest internal product is `div_2_1`'s `ceil(d/2) x floor(d/2)`.
+    let (mut fft_pts, mut ntt_coefs, mut gpu_prod) = if bz_can {
+        let lo = d / 2;
+        let hi = d - lo;
+        let ntt = mul_ntt_coefs(hi, lo);
+        (mul_fft_points(hi, lo), ntt, ntt)
+    } else {
+        (0, 0, 0)
+    };
+    let mut mid_spec = 0usize;
+    if let Some((h, _)) = nr {
+        // NR exact correction / remainder multiply: up to `q x d`.
+        let mul_fft = mul_fft_points(q, d);
+        let mul_ntt = mul_ntt_coefs(q, d);
+        // NR quotient middle product: short operand `h + 1` (`mid_fft_points` / `mid_ntt_len`).
+        let mid_s = h.saturating_add(1);
+        let mid_fft = mid_fft_points(mid_s);
+        let mid_ntt = mid_ntt_len(mid_s);
+        // NR shared-spectrum / guarded high product: `n_eff` (`min(2h+1, h+2+HI_MUL_GUARD_LIMBS)`) x `x_norm` (`h+3`).
+        let w1 = h.saturating_add(2);
+        let x_len = h.saturating_add(3);
+        let n_eff_len = 2usize
+            .saturating_mul(h)
+            .saturating_add(1)
+            .min(w1.saturating_add(HI_MUL_GUARD_LIMBS));
+        let quo_plan = nr_quo_shared_plan_len(n_eff_len, x_len);
+        let quo_fft = nr_quo_shared_fft_points(quo_plan);
+
+        fft_pts = fft_pts.max(mul_fft).max(mid_fft).max(quo_fft);
+        ntt_coefs = ntt_coefs.max(mul_ntt).max(mid_ntt).max(quo_plan);
+        gpu_prod = gpu_prod.max(mul_ntt).max(quo_plan);
+        mid_spec = mid_ntt;
+    }
+    fft_pts >= kn.fft_calm
+        || ntt_coefs > kn.ntt_calm
+        || kn.gpu_from.is_some_and(|from| gpu_prod >= from)
+        || (nr.is_some()
+            && kn
+                .gpu_spec_from
+                .is_some_and(|from| mid_spec >= from || div_rem_bnm1_spec_len(q, d) >= from))
 }
 
 /// The network's inputs for a division of logical quotient width q by d limbs (DIV_NET_INPUTS):
@@ -2939,7 +3022,11 @@ fn nr_exact_correction(
 // leaves room for the guard limbs and the quotient's error band.
 fn nr_split(n_len: usize, q_len: usize) -> Option<(usize, usize)> {
     let h = q_len / 2 + 1;
-    (q_len >= 2 * GUARD + 2 && n_len >= 2 * h + 1).then(|| (h, q_len - h))
+    let fits = h
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .is_some_and(|min_n| n_len >= min_n);
+    (q_len >= 2 * GUARD + 2 && fits).then(|| (h, q_len - h))
 }
 
 // Resumes the chain from a carried reciprocal, at the widest step it reaches. A good one's first

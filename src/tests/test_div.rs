@@ -2766,6 +2766,7 @@ fn test_bz_top_pick_network() {
         bz_leaf: 100,
         fft_calm: 10_000,
         ntt_calm: 10_000,
+        gpu_from: None,
         net,
     };
     // Input vector by hand, with calm pool avoidance (threads closure must not be called for small d).
@@ -2776,8 +2777,13 @@ fn test_bz_top_pick_network() {
         x,
         [plog2(300), plog2(120), 120.0 / 300.0, 2.0, octave(300), 0.0,]
     );
-    // Above calm threshold, threads closure IS queried.
-    let x_big = bz_top_net_inputs(4000, 1200, &kn_with(make_net([0.0, 0.0])), || 8);
+    // Aligned `2 * d < fft_calm`: d = 4999 (`2 * d = 9998 < 10_000`) stays off-pool.
+    let x_calm = bz_top_net_inputs(4999, 1200, &kn_with(make_net([0.0, 0.0])), || {
+        panic!("calm d = 4999 must not query pool width")
+    });
+    assert_eq!(x_calm[5], 0.0);
+    // Above calm threshold (`2 * 5000 = 10_000 >= 10_000`), threads closure IS queried.
+    let x_big = bz_top_net_inputs(5000, 1200, &kn_with(make_net([0.0, 0.0])), || 8);
     assert_eq!(x_big[5], plog2(8));
 
     // Forced padded: pads past bz_leaf, never at or below bz_leaf or when top == 0.
@@ -2902,6 +2908,8 @@ fn test_dyn_div_pick_network() {
         partial_mul: 312,
         fft_calm: 16_384,
         ntt_calm: 16_384,
+        gpu_from: None,
+        gpu_spec_from: None,
     };
     // q 700 over d 300: 2 whole 2/1 blocks and a top block of 100 limbs, two levels to the leaf
     // (300, 150, 75); NR's reciprocal to h + 2 = 353 limbs. Small division never wakes rayon!
@@ -3000,10 +3008,16 @@ fn test_div_net_inputs_zero_guard() {
     }
 }
 
-// Documents the current `div_net_pool` and `bz_top_net_pool` formulas (BUG-DIV-01 / BUG-DIV-02
-// prep, before Wave 4A aligns pool proxies and GPU thresholds with a matched retune).
+// Verifies aligned `div_net_pool` and `bz_top_net_pool` formulas against the exact engine call
+// arguments (`BUG-DIV-01` / `BUG-DIV-02` + Conflict A).
 #[test]
-fn test_div_and_bz_top_net_pool_current_thresholds() {
+fn test_div_and_bz_top_net_pool_aligned_thresholds() {
+    use crate::utils::div::div_rem_bnm1_spec_len;
+    use crate::utils::mul::{
+        bnm1_size, mid_fft_points, mid_ntt_len, mul_fft_points, mul_net_pool, mul_ntt_coefs,
+        nr_quo_shared_fft_points, nr_quo_shared_plan_len, MulPickKnobs, HI_MUL_GUARD_LIMBS,
+    };
+
     // M1 thorough preset cutoffs (`fft.par_pair_from = 3457`, `ntt.pool_from = 69121` -> ntt_calm ~ 2046).
     let div_m1 = DivKnobs {
         net: k::div_pick::net(),
@@ -3012,15 +3026,18 @@ fn test_div_and_bz_top_net_pool_current_thresholds() {
         partial_mul: 312,
         fft_calm: 3457,
         ntt_calm: 2046,
+        gpu_from: None,
+        gpu_spec_from: None,
     };
-    // `span = (q + d).max(2 * (q / 2 + 3))`; `2 * span >= fft_calm || span - 1 > ntt_calm`.
-    // At q = 1000, d = 100: span = 1100 -> 2 * span = 2200 < 3457 and 1099 <= 2046 -> false.
+    // At q = 1000, d = 100: `mul_fft_points(1000, 100) = 2200`, `mid_fft_points(502) = 2008`,
+    // `nr_quo_shared_fft_points(1009) = 2018` — all < 3457, and `ntt_coefs = 1100 <= 2046`.
     assert!(!div_net_pool(1000, 100, &div_m1));
-    assert!(!div_net_pool(1000, 728, &div_m1)); // span = 1728, 2 * span = 3456 < 3457
-    assert!(div_net_pool(1000, 729, &div_m1)); // span = 1729, 2 * span = 3458 >= 3457
-    assert!(div_net_pool(1000, 1000, &div_m1)); // span = 2000, 2 * span = 4000 >= 3457
+    assert!(!div_net_pool(1000, 728, &div_m1)); // 2 * (1000 + 728) = 3456 < 3457
+    assert!(div_net_pool(1000, 729, &div_m1)); // 2 * (1000 + 729) = 3458 >= 3457
+    assert!(div_net_pool(1000, 1000, &div_m1)); // 2 * 2000 = 4000 >= 3457
 
-    // Smaller cutoffs: both FFT and NTT branches trigger at q = 1000, d = 100 (span = 1100).
+    // Smaller FFT cutoff: verify exact agreement on `mul_dyn(q, d)`, NR shared-spectrum
+    // quotient refinement (tiny `d = 4`), ineligible `d = 1`, and BZ-only (`q = 5`).
     let div_small_fft = DivKnobs {
         fft_calm: 2048,
         ntt_calm: usize::MAX,
@@ -3030,18 +3047,84 @@ fn test_div_and_bz_top_net_pool_current_thresholds() {
     assert!(!div_net_pool(900, 100, &div_small_fft)); // 2 * 1000 = 2000 < 2048
     assert!(div_net_pool(924, 100, &div_small_fft)); // 2 * 1024 = 2048 >= 2048
 
-    // Tiny `d` uses the `2 * (q / 2 + 3)` floor in `span`: q = 1000, d = 1 -> span = 1006.
-    assert!(!div_net_pool(1000, 1, &div_small_fft)); // 2 * 1006 = 2012 < 2048
-    assert!(div_net_pool(1036, 1, &div_small_fft)); // 2 * 1042 = 2084 >= 2048
+    // `d = 1`: neither BZ nor NR can run (`div_prim_into` always runs), so never wakes pool.
+    assert!(!div_net_pool(1000, 1, &div_small_fft));
+    assert!(!div_net_pool(10_000, 1, &div_small_fft));
 
+    // Tiny `d = 4` where NR CAN run: `nr_quo_shared_dyn` (`plan_len = 2*h + 7`) dominates
+    // `mul_dyn(q, 4)` (`q + 4`) and `mid_mul_dyn(h + 1)` (`4*(h + 1)`).
+    // At q = 1014, d = 4: h = 508, plan_len = 1023, quo_fft = 2046 < 2048.
+    // At q = 1016, d = 4: h = 509, plan_len = 1025, quo_fft = 2050 >= 2048.
+    let plan_1014 = nr_quo_shared_plan_len(508 + 2 + HI_MUL_GUARD_LIMBS, 508 + 3);
+    let plan_1016 = nr_quo_shared_plan_len(509 + 2 + HI_MUL_GUARD_LIMBS, 509 + 3);
+    assert_eq!(nr_quo_shared_fft_points(plan_1014), 2046);
+    assert_eq!(nr_quo_shared_fft_points(plan_1016), 2050);
+    assert!(!div_net_pool(1014, 4, &div_small_fft));
+    assert!(div_net_pool(1016, 4, &div_small_fft));
+
+    // BZ-only (`q = 5 < 8`, so NR is ineligible): governed solely by `2 * d >= fft_calm`.
+    assert!(!div_net_pool(5, 1023, &div_small_fft)); // 2 * 1023 = 2046 < 2048
+    assert!(div_net_pool(5, 1024, &div_small_fft)); // 2 * 1024 = 2048 >= 2048
+
+    // NTT cutoff: aligned with `mul_ntt_coefs(q, d) = q + d` (no off-by-one `- 1`).
     let div_small_ntt = DivKnobs {
         fft_calm: usize::MAX,
         ntt_calm: 1000,
         ..div_m1
     };
-    assert!(div_net_pool(1000, 100, &div_small_ntt)); // span - 1 = 1099 > 1000
-    assert!(!div_net_pool(901, 100, &div_small_ntt)); // span = 1001, span - 1 = 1000 <= 1000
-    assert!(div_net_pool(902, 100, &div_small_ntt)); // span = 1002, span - 1 = 1001 > 1000
+    assert!(!div_net_pool(900, 100, &div_small_ntt)); // q + d = 1000 <= 1000
+    assert!(div_net_pool(901, 100, &div_small_ntt)); // q + d = 1001 > 1000
+                                                     // Tiny `d = 4` NTT boundary: `plan_len = 2*h + 7` at q = 990 (h = 496 -> 999) vs q = 992 (h = 497 -> 1001).
+    assert!(!div_net_pool(990, 4, &div_small_ntt));
+    assert!(div_net_pool(992, 4, &div_small_ntt));
+    // BZ-only NTT boundary: `d > ntt_calm`.
+    assert!(!div_net_pool(5, 1000, &div_small_ntt));
+    assert!(div_net_pool(5, 1001, &div_small_ntt));
+
+    // GPU product threshold (`gpu_from`): BZ (`d`), NR `mul_dyn(q, d)` (`q + d`), and NR `nr_quo_shared` (`plan_len`).
+    let div_gpu_prod = DivKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_from: Some(10_000),
+        gpu_spec_from: None,
+        ..div_m1
+    };
+    assert!(!div_net_pool(5, 9_999, &div_gpu_prod));
+    assert!(div_net_pool(5, 10_000, &div_gpu_prod));
+    assert!(!div_net_pool(4999, 5000, &div_gpu_prod));
+    assert!(div_net_pool(5000, 5000, &div_gpu_prod));
+
+    // GPU spectrum threshold (`gpu_spec_from`): NR `mid_mul_dyn` (`2*(q/2 + 2) + 1`) AND
+    // NR `div_rem` `mul_mod_bnm1_dyn` (`bnm1_size(d + 1)` when `< d + q_low`).
+    let div_gpu_spec = DivKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_from: None,
+        gpu_spec_from: Some(10_005),
+        ..div_m1
+    };
+    // BZ-only never invokes spectrum/cyclic NTT.
+    assert!(!div_net_pool(5, 20_000, &div_gpu_spec));
+    // NR `mid_mul_dyn`: at q = 9998 -> h = 5000 -> mid_ntt_len(5001) = 10_003 < 10_005;
+    // at q = 10_000 -> h = 5001 -> mid_ntt_len(5002) = 10_005 >= 10_005.
+    assert_eq!(mid_ntt_len(5001), 10_003);
+    assert_eq!(mid_ntt_len(5002), 10_005);
+    assert!(!div_net_pool(9998, 100, &div_gpu_spec));
+    assert!(div_net_pool(10_000, 100, &div_gpu_spec));
+    // NR `div_rem` cyclic remainder: q = 2000, d = 12_000 -> mid_ntt_len = 2005, but
+    // `bnm1_size(12_001) = 12_288 < 14_000`.
+    let m_rem = bnm1_size(12_001);
+    assert_eq!(div_rem_bnm1_spec_len(2000, 12_000), m_rem);
+    let div_gpu_rem = DivKnobs {
+        gpu_spec_from: Some(m_rem),
+        ..div_gpu_spec
+    };
+    let div_gpu_rem_above = DivKnobs {
+        gpu_spec_from: Some(m_rem + 1),
+        ..div_gpu_spec
+    };
+    assert!(div_net_pool(2000, 12_000, &div_gpu_rem));
+    assert!(!div_net_pool(2000, 12_000, &div_gpu_rem_above));
 
     // `div_net_inputs` only calls `threads` when `div_net_pool` is true.
     let calm_x = div_net_inputs(1000, 100, false, &div_m1, || {
@@ -3051,25 +3134,26 @@ fn test_div_and_bz_top_net_pool_current_thresholds() {
     let hot_x = div_net_inputs(1000, 100, false, &div_small_fft, || 8);
     assert_eq!(hot_x[DIV_NET_INPUTS.len() - 1], crate::utils::net::plog2(8));
 
-    // `bz_top_net_pool`: `4 * d >= fft_calm || d > ntt_calm`.
+    // `bz_top_net_pool`: exact match with `div_2_1`'s `mul_dyn(ceil(d/2), floor(d/2))`, i.e.,
+    // `2 * d >= fft_calm || d > ntt_calm || d >= gpu_from` == `mul_net_pool(d - d/2, d/2, ...)`.
     let bz_m1 = BzTopKnobs {
         bz_leaf: 91,
         fft_calm: 3457,
         ntt_calm: 2046,
+        gpu_from: None,
         net: k::bz_top_pick::net(),
     };
-    assert!(!bz_top_net_pool(864, &bz_m1)); // 4 * 864 = 3456 < 3457
-    assert!(bz_top_net_pool(865, &bz_m1)); // 4 * 865 = 3460 >= 3457
-    assert!(bz_top_net_pool(1000, &bz_m1)); // 4 * 1000 = 4000 >= 3457
+    assert!(!bz_top_net_pool(1728, &bz_m1)); // 2 * 1728 = 3456 < 3457
+    assert!(bz_top_net_pool(1729, &bz_m1)); // 2 * 1729 = 3458 >= 3457
 
-    // Smaller cutoffs around d = 1000 (FFT branch and NTT branch separately).
+    // Smaller cutoffs (FFT, NTT, GPU branches separately).
     let bz_small_fft = BzTopKnobs {
         fft_calm: 4000,
         ntt_calm: usize::MAX,
         ..bz_m1
     };
-    assert!(!bz_top_net_pool(999, &bz_small_fft));
-    assert!(bz_top_net_pool(1000, &bz_small_fft));
+    assert!(!bz_top_net_pool(1999, &bz_small_fft)); // 2 * 1999 = 3998 < 4000
+    assert!(bz_top_net_pool(2000, &bz_small_fft)); // 2 * 2000 = 4000 >= 4000
 
     let bz_small_ntt = BzTopKnobs {
         fft_calm: usize::MAX,
@@ -3079,29 +3163,61 @@ fn test_div_and_bz_top_net_pool_current_thresholds() {
     assert!(!bz_top_net_pool(1000, &bz_small_ntt));
     assert!(bz_top_net_pool(1001, &bz_small_ntt));
 
+    let bz_gpu_only = BzTopKnobs {
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_from: Some(10_000),
+        ..bz_m1
+    };
+    assert!(!bz_top_net_pool(9_999, &bz_gpu_only));
+    assert!(bz_top_net_pool(10_000, &bz_gpu_only));
+
+    // Direct alignment: `bz_top_net_pool(d)` MUST agree identically with `mul_net_pool(ceil(d/2), floor(d/2))`!
+    let live_bz = BzTopKnobs::read();
+    let live_mul = MulPickKnobs {
+        fft_calm: live_bz.fft_calm,
+        ntt_calm: live_bz.ntt_calm,
+        gpu_from: live_bz.gpu_from,
+        ..MulPickKnobs::read()
+    };
+    for d in [1usize, 100, 864, 865, 1000, 1728, 1729, 2046, 2047, 10_000] {
+        let (lo, hi) = (d / 2, d - d / 2);
+        assert_eq!(
+            bz_top_net_pool(d, &live_bz),
+            mul_net_pool(hi, lo, &live_mul),
+            "bz_top_net_pool({d}) drifted from mul_net_pool({hi}, {lo})"
+        );
+    }
+
     // `bz_top_net_inputs` only calls `threads` when `bz_top_net_pool` is true.
-    let bz_calm = bz_top_net_inputs(864, 400, &bz_m1, || {
+    let bz_calm = bz_top_net_inputs(1728, 400, &bz_m1, || {
         panic!("calm bz_top_net_inputs must not query pool")
     });
     assert_eq!(bz_calm[BZ_TOP_NET_INPUTS.len() - 1], 0.0);
-    let bz_hot = bz_top_net_inputs(1000, 400, &bz_m1, || 8);
+    let bz_hot = bz_top_net_inputs(1729, 400, &bz_m1, || 8);
     assert_eq!(
         bz_hot[BZ_TOP_NET_INPUTS.len() - 1],
         crate::utils::net::plog2(8)
     );
 
-    // Consistency with live knobs on whichever target/preset is active.
+    // Consistency with live knobs across representative shapes.
     let live_div = DivKnobs::read();
     for (q, d) in [(1000usize, 100usize), (1000, 1000), (10_000, 5_000)] {
-        let span = q.saturating_add(d).max(2usize.saturating_mul(q / 2 + 3));
-        let want = 2usize.saturating_mul(span) >= live_div.fft_calm
-            || span.saturating_sub(1) > live_div.ntt_calm;
+        let h = q / 2 + 1;
+        let mid_s = h + 1;
+        let quo_plan = nr_quo_shared_plan_len((2 * h + 1).min(h + 2 + HI_MUL_GUARD_LIMBS), h + 3);
+        let fft_pts = mul_fft_points(q, d)
+            .max(mid_fft_points(mid_s))
+            .max(nr_quo_shared_fft_points(quo_plan));
+        let ntt_coefs = mul_ntt_coefs(q, d).max(mid_ntt_len(mid_s)).max(quo_plan);
+        let gpu_prod = mul_ntt_coefs(q, d).max(quo_plan);
+        let want = fft_pts >= live_div.fft_calm
+            || ntt_coefs > live_div.ntt_calm
+            || live_div.gpu_from.is_some_and(|from| gpu_prod >= from)
+            || live_div.gpu_spec_from.is_some_and(|from| {
+                mid_ntt_len(mid_s) >= from || div_rem_bnm1_spec_len(q, d) >= from
+            });
         assert_eq!(div_net_pool(q, d, &live_div), want);
-    }
-    let live_bz = BzTopKnobs::read();
-    for d in [100usize, 1000, 10_000] {
-        let want = 4usize.saturating_mul(d) >= live_bz.fft_calm || d > live_bz.ntt_calm;
-        assert_eq!(bz_top_net_pool(d, &live_bz), want);
     }
 }
 

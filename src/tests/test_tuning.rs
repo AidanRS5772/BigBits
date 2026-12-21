@@ -4314,6 +4314,466 @@ fn test_gpu_can_zeroed_on_one_thread_and_mul_net_pool_aligned() {
     assert!(big_div[12] > 0.0);
 }
 
+#[test]
+fn test_all_net_pool_helpers_match_engine_arguments() {
+    use crate::utils::div::{
+        bz_top_net_pool, div_net_pool, div_rem_bnm1_spec_len, BzTopKnobs, DivKnobs,
+    };
+    use crate::utils::mul::{
+        batch_facts_at, batch_fft_points, batch_ntt_work, bnm1_fft_points, bnm1_net_pool,
+        fft_batch_shape, mid_fft_points, mid_net_pool, mid_ntt_len, mul_fft_points, mul_net_pool,
+        mul_ntt_coefs, nr_quo_shared_fft_points, nr_quo_shared_plan_len, ntt_batch_shape,
+        BatchKnobs, Bnm1PickKnobs, Coef, Form, MidPickKnobs, MulPickKnobs, HI_MUL_GUARD_LIMBS,
+    };
+
+    // 1. `mul_net_pool` agrees with `fft_tuning(mul_fft_points(l, s))` and `ntt_tuning(mul_ntt_coefs(l, s))`.
+    for &(l, s) in &[(64usize, 64usize), (500, 500), (4096, 4095), (5001, 5000)] {
+        let fft_pts = mul_fft_points(l, s);
+        let ntt_coefs = mul_ntt_coefs(l, s);
+        let base = MulPickKnobs {
+            fft_calm: usize::MAX,
+            ntt_calm: usize::MAX,
+            gpu_from: None,
+            ..MulPickKnobs::read()
+        };
+        assert!(!mul_net_pool(
+            l,
+            s,
+            &MulPickKnobs {
+                fft_calm: fft_pts + 1,
+                ..base
+            }
+        ));
+        assert!(mul_net_pool(
+            l,
+            s,
+            &MulPickKnobs {
+                fft_calm: fft_pts,
+                ..base
+            }
+        ));
+        assert!(!mul_net_pool(
+            l,
+            s,
+            &MulPickKnobs {
+                ntt_calm: ntt_coefs,
+                ..base
+            }
+        ));
+        assert!(mul_net_pool(
+            l,
+            s,
+            &MulPickKnobs {
+                ntt_calm: ntt_coefs - 1,
+                ..base
+            }
+        ));
+        assert!(!mul_net_pool(
+            l,
+            s,
+            &MulPickKnobs {
+                gpu_from: Some(ntt_coefs + 1),
+                ..base
+            }
+        ));
+        assert!(mul_net_pool(
+            l,
+            s,
+            &MulPickKnobs {
+                gpu_from: Some(ntt_coefs),
+                ..base
+            }
+        ));
+    }
+
+    // 2. `mid_net_pool` agrees with `fft_mid_mul_dyn` (`4*s`) and `ntt_mid_mul_dyn` (`2*s + 1`).
+    for &s in &[64usize, 500, 4096] {
+        let fft_pts = mid_fft_points(s);
+        let ntt_coefs = mid_ntt_len(s);
+        let base = MidPickKnobs {
+            fft_calm: usize::MAX,
+            ntt_calm: usize::MAX,
+            gpu_spec_from: None,
+            ..MidPickKnobs::read()
+        };
+        assert!(!mid_net_pool(
+            s,
+            &MidPickKnobs {
+                fft_calm: fft_pts + 1,
+                ..base
+            }
+        ));
+        assert!(mid_net_pool(
+            s,
+            &MidPickKnobs {
+                fft_calm: fft_pts,
+                ..base
+            }
+        ));
+        assert!(!mid_net_pool(
+            s,
+            &MidPickKnobs {
+                ntt_calm: ntt_coefs,
+                ..base
+            }
+        ));
+        assert!(mid_net_pool(
+            s,
+            &MidPickKnobs {
+                ntt_calm: ntt_coefs - 1,
+                ..base
+            }
+        ));
+        assert!(!mid_net_pool(
+            s,
+            &MidPickKnobs {
+                gpu_spec_from: Some(ntt_coefs + 1),
+                ..base
+            }
+        ));
+        assert!(mid_net_pool(
+            s,
+            &MidPickKnobs {
+                gpu_spec_from: Some(ntt_coefs),
+                ..base
+            }
+        ));
+    }
+
+    // 3. `bnm1_net_pool` agrees with `CyclicFft` (`2*m`), `SqrFold` (`4*a_len` / `2*a_len`),
+    // and `CyclicNtt` (`m` / `gpu_spec_from` when `ntt_can`).
+    for &(a_len, m, ntt_can) in &[
+        (100usize, 8192usize, true),
+        (4096, 6144, true),
+        (100, 8192, false),
+    ] {
+        let fft_pts = bnm1_fft_points(m).max(mul_fft_points(a_len, a_len));
+        let ntt_coefs = if ntt_can {
+            mul_ntt_coefs(a_len, a_len).max(m)
+        } else {
+            mul_ntt_coefs(a_len, a_len)
+        };
+        let base = Bnm1PickKnobs {
+            fft_calm: usize::MAX,
+            ntt_calm: usize::MAX,
+            gpu_spec_from: None,
+            ..Bnm1PickKnobs::read()
+        };
+        assert!(!bnm1_net_pool(
+            a_len,
+            m,
+            ntt_can,
+            &Bnm1PickKnobs {
+                fft_calm: fft_pts + 1,
+                ..base
+            }
+        ));
+        assert!(bnm1_net_pool(
+            a_len,
+            m,
+            ntt_can,
+            &Bnm1PickKnobs {
+                fft_calm: fft_pts,
+                ..base
+            }
+        ));
+        assert!(!bnm1_net_pool(
+            a_len,
+            m,
+            ntt_can,
+            &Bnm1PickKnobs {
+                ntt_calm: ntt_coefs,
+                ..base
+            }
+        ));
+        assert!(bnm1_net_pool(
+            a_len,
+            m,
+            ntt_can,
+            &Bnm1PickKnobs {
+                ntt_calm: ntt_coefs - 1,
+                ..base
+            }
+        ));
+        assert_eq!(
+            bnm1_net_pool(
+                a_len,
+                m,
+                ntt_can,
+                &Bnm1PickKnobs {
+                    gpu_spec_from: Some(m),
+                    ..base
+                }
+            ),
+            ntt_can
+        );
+    }
+
+    // 4. `batch_net_pool` agrees with `fft_tuning(batch_fft_points)`, `ntt_tuning(batch_ntt_work)`,
+    // and `ntt_batch_dyn` (`gpu_spec_from` at `ntt.digits`).
+    let x0 = vec![u64::MAX; 128];
+    let x1 = vec![u64::MAX; 128];
+    let inputs = [&x0[..], &x1[..]];
+    let forms = [
+        Form::<2>::zero()
+            .with::<0, 0>(Coef::ONE)
+            .with::<0, 1>(Coef {
+                sh: 128,
+                neg: false,
+            }),
+        Form::<2>::zero().with::<1, 1>(Coef::ONE),
+    ];
+    let full = [usize::MAX; 2];
+    let fft_s = fft_batch_shape(&inputs, &forms);
+    let ntt_s = ntt_batch_shape(&inputs, &forms);
+    let b_fft_pts = batch_fft_points(fft_s.digits).max(mul_fft_points(128, 128));
+    let b_ntt_work = batch_ntt_work(ntt_s.digits, 2, 2).max(mul_ntt_coefs(128, 128));
+    let b_base = BatchKnobs {
+        terms_to: 0,
+        sparse_to: 0,
+        par: (usize::MAX, usize::MAX),
+        gpu_from: None,
+        gpu_spec_from: None,
+        ..BatchKnobs::read()
+    };
+    assert!(
+        !batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                par: (b_fft_pts + 1, usize::MAX),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                par: (b_fft_pts, usize::MAX),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        !batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                par: (usize::MAX, b_ntt_work),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                par: (usize::MAX, b_ntt_work - 1),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        !batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                gpu_from: Some(b_ntt_work + 1),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                gpu_from: Some(b_ntt_work),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        !batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                gpu_spec_from: Some(ntt_s.digits as usize + 1),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+    assert!(
+        batch_facts_at(
+            &inputs,
+            &forms,
+            &full,
+            &BatchKnobs {
+                gpu_spec_from: Some(ntt_s.digits as usize),
+                ..b_base
+            }
+        )[0]
+        .pool
+    );
+
+    // 5. `bz_top_net_pool` agrees with `mul_net_pool(ceil(d/2), floor(d/2))`.
+    for &d in &[200usize, 1729, 5000] {
+        let (lo, hi) = (d / 2, d - d / 2);
+        let fft_pts = mul_fft_points(hi, lo);
+        let ntt_coefs = mul_ntt_coefs(hi, lo);
+        let bz_base = BzTopKnobs {
+            fft_calm: usize::MAX,
+            ntt_calm: usize::MAX,
+            gpu_from: None,
+            ..BzTopKnobs::read()
+        };
+        assert!(!bz_top_net_pool(
+            d,
+            &BzTopKnobs {
+                fft_calm: fft_pts + 1,
+                ..bz_base
+            }
+        ));
+        assert!(bz_top_net_pool(
+            d,
+            &BzTopKnobs {
+                fft_calm: fft_pts,
+                ..bz_base
+            }
+        ));
+        assert!(!bz_top_net_pool(
+            d,
+            &BzTopKnobs {
+                ntt_calm: ntt_coefs,
+                ..bz_base
+            }
+        ));
+        assert!(bz_top_net_pool(
+            d,
+            &BzTopKnobs {
+                ntt_calm: ntt_coefs - 1,
+                ..bz_base
+            }
+        ));
+        assert!(!bz_top_net_pool(
+            d,
+            &BzTopKnobs {
+                gpu_from: Some(ntt_coefs + 1),
+                ..bz_base
+            }
+        ));
+        assert!(bz_top_net_pool(
+            d,
+            &BzTopKnobs {
+                gpu_from: Some(ntt_coefs),
+                ..bz_base
+            }
+        ));
+    }
+
+    // 6. `div_net_pool` agrees with the exact union of eligible BZ + NR engine arguments.
+    let d_base = DivKnobs {
+        bz_leaf: 91,
+        fft_calm: usize::MAX,
+        ntt_calm: usize::MAX,
+        gpu_from: None,
+        gpu_spec_from: None,
+        ..DivKnobs::read()
+    };
+    for &(q, d) in &[(1016usize, 4usize), (1000, 100), (2000, 12_000)] {
+        let h = q / 2 + 1;
+        let mid_s = h + 1;
+        let quo_plan = nr_quo_shared_plan_len((2 * h + 1).min(h + 2 + HI_MUL_GUARD_LIMBS), h + 3);
+        let fft_pts = mul_fft_points(q, d)
+            .max(mid_fft_points(mid_s))
+            .max(nr_quo_shared_fft_points(quo_plan));
+        let ntt_coefs = mul_ntt_coefs(q, d).max(mid_ntt_len(mid_s)).max(quo_plan);
+        let gpu_prod = mul_ntt_coefs(q, d).max(quo_plan);
+        let gpu_spec = mid_ntt_len(mid_s).max(div_rem_bnm1_spec_len(q, d));
+        assert!(!div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                fft_calm: fft_pts + 1,
+                ..d_base
+            }
+        ));
+        assert!(div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                fft_calm: fft_pts,
+                ..d_base
+            }
+        ));
+        assert!(!div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                ntt_calm: ntt_coefs,
+                ..d_base
+            }
+        ));
+        assert!(div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                ntt_calm: ntt_coefs - 1,
+                ..d_base
+            }
+        ));
+        assert!(!div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                gpu_from: Some(gpu_prod + 1),
+                ..d_base
+            }
+        ));
+        assert!(div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                gpu_from: Some(gpu_prod),
+                ..d_base
+            }
+        ));
+        assert!(!div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                gpu_spec_from: Some(gpu_spec + 1),
+                ..d_base
+            }
+        ));
+        assert!(div_net_pool(
+            q,
+            d,
+            &DivKnobs {
+                gpu_spec_from: Some(gpu_spec),
+                ..d_base
+            }
+        ));
+    }
+}
+
 #[cfg(feature = "tune")]
 #[test]
 fn test_schema_and_tuner_dag_acyclic_and_ordered() {

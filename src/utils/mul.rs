@@ -3741,6 +3741,18 @@ fn fft_product_run(
 
 #[cfg(feature = "std")]
 #[inline(always)]
+pub(crate) fn mul_fft_points(l: usize, s: usize) -> usize {
+    2usize.saturating_mul(l.saturating_add(s))
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn mul_ntt_coefs(l: usize, s: usize) -> usize {
+    l.saturating_add(s)
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
 fn fft_tuning_from(kn: &FftKnobs, calm: usize, points: usize) -> FftTuning {
     if points < calm {
         return FFT_ONE;
@@ -3796,9 +3808,10 @@ fn fft_dyn_with_plan(
         Ok(top) => top,
         Err(_) => {
             note_reroute();
+            let coefs = mul_ntt_coefs(la, lb);
             let nt = match ntt {
-                Some((kn, calm)) => ntt_tuning_from(kn, calm, la + lb),
-                None => ntt_tuning(la + lb),
+                Some((kn, calm)) => ntt_tuning_from(kn, calm, coefs),
+                None => ntt_tuning(coefs),
             };
             ntt_dyn(a, b, out, &nt)
         }
@@ -3814,7 +3827,7 @@ fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 
 /// policy, falling back transparently to [`ntt_entry_dyn`] when unproven or out of reach.
 #[cfg(feature = "std")]
 pub fn fft_entry_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> u64 {
-    let pts = 2usize.saturating_mul(long.len().saturating_add(short.len()));
+    let pts = mul_fft_points(long.len(), short.len());
     fft_entry_dyn_at(long, short, out, &fft_tuning(pts))
 }
 
@@ -3975,7 +3988,7 @@ const NTT_REACH: &str = "operands this long fit no address space";
 
 #[cfg(feature = "std")]
 pub fn ntt_entry_dyn(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    ntt_entry_dyn_at(a, b, out, &ntt_tuning(a.len() + b.len()))
+    ntt_entry_dyn_at(a, b, out, &ntt_tuning(mul_ntt_coefs(a.len(), b.len())))
 }
 
 /// [`ntt_entry_dyn`] under an explicit tuning of the NTT, for the tests and the tuner.
@@ -4287,11 +4300,11 @@ impl MulPickKnobs<'static> {
 #[doc(hidden)]
 #[inline]
 pub fn mul_net_pool(l: usize, s: usize, kn: &MulPickKnobs) -> bool {
-    let sum = l.saturating_add(s);
-    let coefs = sum.saturating_sub(1);
-    2usize.saturating_mul(sum) >= kn.fft_calm
-        || coefs > kn.ntt_calm
-        || kn.gpu_from.is_some_and(|from| coefs >= from)
+    let fft_pts = mul_fft_points(l, s);
+    let ntt_coefs = mul_ntt_coefs(l, s);
+    fft_pts >= kn.fft_calm
+        || ntt_coefs > kn.ntt_calm
+        || kn.gpu_from.is_some_and(|from| ntt_coefs >= from)
 }
 
 #[cfg(feature = "std")]
@@ -4337,11 +4350,21 @@ fn mul_net_inputs_with_plan(
     }
     .max(TOOM_3_MIN_LEAF);
     let pooled = mul_net_pool(l, s, kn);
-    let coefs = sum.saturating_sub(1).max(1);
-    let (gpu_can, log_t) = net_pool_gpu(pooled, true, kn.gpu_from, coefs, kn.ntt_threads, threads);
+    // `bigbits-ntt::Product` checks GPU offload (`on_device`) and smooth transform padding against
+    // the product's `l + s - 1` output coefficients (distinct from `mul_ntt_coefs(l, s) = l + s`
+    // passed to `ntt_tuning` for pool wakeup).
+    let prod_coefs = sum.saturating_sub(1).max(1);
+    let (gpu_can, log_t) = net_pool_gpu(
+        pooled,
+        true,
+        kn.gpu_from,
+        prod_coefs,
+        kn.ntt_threads,
+        threads,
+    );
     let (fft_pad, fft_odd, ntt_pad, ntt_has5) = if pooled {
         let (fp, fo) = if fft_can {
-            let base = 2usize.saturating_mul(sum).max(1);
+            let base = mul_fft_points(l, s).max(1);
             let fft_pts = match fft_plan_out {
                 Some((ft, slot)) => {
                     let plan = FftProduct::new(l, s, ft).ok();
@@ -4359,9 +4382,9 @@ fn mul_net_inputs_with_plan(
         } else {
             (0.0, 0.0)
         };
-        let ntt_len = next_smooth_ntt(coefs);
+        let ntt_len = next_smooth_ntt(prod_coefs);
         let ntt_odd = ntt_len >> ntt_len.trailing_zeros();
-        let np = (ntt_len as f32 / coefs as f32) - 1.0;
+        let np = (ntt_len as f32 / prod_coefs as f32) - 1.0;
         let nh5 = (ntt_odd % 5 == 0) as u8 as f32;
         (fp, fo, np, nh5)
     } else {
@@ -4476,7 +4499,7 @@ fn mul_dyn_large(
         gpu_from: ntt_kn.gpu_product_from(),
         net: k::mul_pick::net(),
     };
-    let pts = 2usize.saturating_mul(l.saturating_add(s));
+    let pts = mul_fft_points(l, s);
     let ft = fft_tuning_from(&fft_kn, fft_calm, pts);
     let mut fft_plan = None;
     let alg = dyn_mul_pick_with_plan(l, s, false, &kn, pool_width, Some((&ft, &mut fft_plan)));
@@ -4495,7 +4518,7 @@ fn mul_dyn_large(
             Some((&ntt_kn, ntt_calm)),
         ),
         MulDynDispatch::NTT => {
-            let nt = ntt_tuning_from(&ntt_kn, ntt_calm, l + s);
+            let nt = ntt_tuning_from(&ntt_kn, ntt_calm, mul_ntt_coefs(l, s));
             ntt_dyn(long, Some(short), out_core, &nt)
         }
     }
@@ -5425,7 +5448,7 @@ pub fn toom_3_sqr_entry_static_at<const N: usize>(
 /// transparently to [`ntt_sqr_entry_dyn`] when unproven or out of reach.
 #[cfg(feature = "std")]
 pub fn fft_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
-    let pts = 4usize.saturating_mul(buf.len());
+    let pts = mul_fft_points(buf.len(), buf.len());
     fft_sqr_entry_dyn_at(buf, out, &fft_tuning(pts))
 }
 
@@ -5546,11 +5569,23 @@ impl Bnm1PickKnobs<'static> {
 }
 
 #[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn bnm1_fft_points(m: usize) -> usize {
+    2usize.saturating_mul(m)
+}
+
+#[cfg(feature = "std")]
 #[doc(hidden)]
 #[inline]
 pub fn bnm1_net_pool(a_len: usize, m: usize, ntt_can: bool, kn: &Bnm1PickKnobs) -> bool {
-    4usize.saturating_mul(m) >= kn.fft_calm
-        || 2usize.saturating_mul(a_len) > kn.ntt_calm
+    let fft_pts = bnm1_fft_points(m).max(mul_fft_points(a_len, a_len));
+    let ntt_coefs = if ntt_can {
+        mul_ntt_coefs(a_len, a_len).max(m)
+    } else {
+        mul_ntt_coefs(a_len, a_len)
+    };
+    fft_pts >= kn.fft_calm
+        || ntt_coefs > kn.ntt_calm
         || (ntt_can && kn.gpu_spec_from.is_some_and(|from| m >= from))
 }
 
@@ -5663,7 +5698,7 @@ fn fft_cyclic_wrap(out: &mut [u64], carry: i64) {
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn fft_sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
-    let t = fft_tuning(2usize.saturating_mul(out.len()));
+    let t = fft_tuning(bnm1_fft_points(out.len()));
     fft_sqr_mod_bnm1_dyn_at(a, out, &t);
 }
 
@@ -5793,7 +5828,7 @@ fn sqr_mod_bnm1_dyn_large(a: &[u64], out: &mut [u64]) {
         )];
         match p {
             Bnm1Pick::CyclicFft => {
-                let ft = fft_tuning_from(&fft_kn, fft_calm, 2usize.saturating_mul(m));
+                let ft = fft_tuning_from(&fft_kn, fft_calm, bnm1_fft_points(m));
                 fft_sqr_mod_bnm1_dyn_at(a, out, &ft);
                 return;
             }
@@ -5838,7 +5873,7 @@ pub fn sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
 
 #[cfg(feature = "std")]
 pub fn ntt_sqr_entry_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
-    ntt_sqr_entry_dyn_at(buf, out, &ntt_tuning(2 * buf.len()))
+    ntt_sqr_entry_dyn_at(buf, out, &ntt_tuning(mul_ntt_coefs(buf.len(), buf.len())))
 }
 
 /// [`ntt_sqr_entry_dyn`] under an explicit tuning of the NTT, for the tests and the tuner.
@@ -6019,7 +6054,7 @@ fn fft_cyclic_mul_run(
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn fft_mul_mod_bnm1_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
-    let t = fft_tuning(2usize.saturating_mul(out.len()));
+    let t = fft_tuning(bnm1_fft_points(out.len()));
     fft_mul_mod_bnm1_dyn_at(a, b, out, &t);
 }
 
@@ -6094,7 +6129,7 @@ fn mul_mod_bnm1_dyn_large(long: &[u64], short: &[u64], out: &mut [u64]) {
             kn.net, &x, can,
         )] {
             Bnm1Pick::CyclicFft => {
-                let ft = fft_tuning_from(&fft_kn, fft_calm, 2usize.saturating_mul(m));
+                let ft = fft_tuning_from(&fft_kn, fft_calm, bnm1_fft_points(m));
                 fft_mul_mod_bnm1_dyn_at(long, short, out, &ft);
                 return;
             }
@@ -6321,7 +6356,7 @@ fn sqr_dyn_large(buf: &[u64], out_core: &mut [u64], sqr_small: &'static [u32]) -
         gpu_from: ntt_kn.gpu_product_from(),
         net: k::mul_pick::net(),
     };
-    let ft = fft_tuning_from(&fft_kn, fft_calm, 4usize.saturating_mul(n));
+    let ft = fft_tuning_from(&fft_kn, fft_calm, mul_fft_points(n, n));
     let mut fft_plan = None;
     match dyn_mul_pick_with_plan(n, n, true, &kn, pool_width, Some((&ft, &mut fft_plan))) {
         MulDynDispatch::Prim | MulDynDispatch::Prim2 | MulDynDispatch::School => {
@@ -6345,7 +6380,7 @@ fn sqr_dyn_large(buf: &[u64], out_core: &mut [u64], sqr_small: &'static [u32]) -
             Some((&ntt_kn, ntt_calm)),
         ),
         MulDynDispatch::NTT => {
-            let nt = ntt_tuning_from(&ntt_kn, ntt_calm, 2 * n);
+            let nt = ntt_tuning_from(&ntt_kn, ntt_calm, mul_ntt_coefs(n, n));
             ntt_dyn(buf, None, out_core, &nt)
         }
     }
@@ -7534,12 +7569,18 @@ fn fft_mid_tail(long: &[u64], short: &[u64], tmp: &[u64]) -> (u64, u64) {
     (lo, hi)
 }
 
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn mid_fft_points(s: usize) -> usize {
+    4usize.saturating_mul(s)
+}
+
 /// The middle product `long[2n-1] * short[n] -> out[n]` using `bigbits_fft::limb::SpectrumPlan`,
 /// rerouting to [`ntt_mid_mul_dyn`] if unproven or past [`FFT_MID_16BIT_CUTOFF`].
 #[cfg(feature = "std")]
 pub fn fft_mid_mul_dyn(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
     assert_mid_mul_shape(long, short, out);
-    let t = fft_tuning(4usize.saturating_mul(short.len()));
+    let t = fft_tuning(mid_fft_points(short.len()));
     fft_mid_mul_dyn_at(long, short, out, &t)
 }
 
@@ -7692,7 +7733,7 @@ fn fft_mid_static<const N: usize>(
 // land on the two coefficients the band reads below it (s - 3 and s - 2). The crate asserts the
 // same of the band it is asked for (`SpectrumPlan::invert_band`).
 pub(crate) fn mid_ntt_len(s: usize) -> usize {
-    2 * s + 1
+    2usize.saturating_mul(s).saturating_add(1)
 }
 
 // The band of a middle product on `plan` (mid_ntt_len coefficients, for s >= 3): long and short
@@ -7960,7 +8001,7 @@ impl MidPickKnobs<'static> {
 #[inline]
 pub fn mid_net_pool(s: usize, kn: &MidPickKnobs) -> bool {
     let ntt_coefs = mid_ntt_len(s);
-    8usize.saturating_mul(s) >= kn.fft_calm
+    mid_fft_points(s) >= kn.fft_calm
         || ntt_coefs > kn.ntt_calm
         || kn.gpu_spec_from.is_some_and(|from| ntt_coefs >= from)
 }
@@ -8061,7 +8102,7 @@ fn mid_mul_dyn_large(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64)
     {
         MidPick::School => mid_mul_buf(long, short, out),
         MidPick::Fft => {
-            let ft = fft_tuning_from(&fft_kn, fft_calm, 4usize.saturating_mul(s));
+            let ft = fft_tuning_from(&fft_kn, fft_calm, mid_fft_points(s));
             fft_mid_mul_dyn_at(long, short, out, &ft)
         }
         MidPick::Ntt => {
@@ -8467,7 +8508,7 @@ pub fn nr_rcp_shared_dyn<T>(
             Some((top, meta))
         }
         MidPick::Fft => {
-            let ft = fft_tuning_from(&fft_kn, fft_calm, 4usize.saturating_mul(s));
+            let ft = fft_tuning_from(&fft_kn, fft_calm, mid_fft_points(s));
             match nr_rcp_shared_fft(d, x, err, cor, &ft, finish_band) {
                 Ok(res) => res,
                 Err(finish_band) => {
@@ -8485,6 +8526,20 @@ pub fn nr_rcp_shared_dyn<T>(
 }
 
 #[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn nr_quo_shared_plan_len(n_eff_len: usize, x_len: usize) -> usize {
+    n_eff_len
+        .saturating_add(x_len)
+        .max(2usize.saturating_mul(x_len).saturating_add(1))
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn nr_quo_shared_fft_points(plan_len: usize) -> usize {
+    2usize.saturating_mul(plan_len)
+}
+
+#[cfg(feature = "std")]
 pub(crate) fn nr_quo_shared_fft<T, F>(
     n_eff: &[u64],
     x_norm: &[u64],
@@ -8498,8 +8553,7 @@ where
     F: FnOnce(&[u64], u64, &mut [u64]) -> Option<(usize, usize, T)>,
 {
     let x_len = x_norm.len();
-    let p1_len = n_eff.len() + x_len;
-    let plan_len = p1_len.max(2 * x_len + 1);
+    let plan_len = nr_quo_shared_plan_len(n_eff.len(), x_len);
     let terms = fft_limb::SpectrumPlan::term_weight(n_eff.len().max(x_len + 1), x_len);
     let Ok(plan) = fft_limb::SpectrumPlan::new(plan_len, terms, ft) else {
         return Err(mid_step);
@@ -8548,7 +8602,7 @@ pub(crate) fn nr_quo_shared_ntt<T>(
     mid_step: impl FnOnce(&[u64], u64, &mut [u64]) -> Option<(usize, usize, T)>,
 ) -> Option<(u64, u64, T)> {
     let x_len = x_norm.len();
-    let plan_len = (n_eff.len() + x_len).max(2 * x_len + 1);
+    let plan_len = nr_quo_shared_plan_len(n_eff.len(), x_len);
     let Ok(plan) = SpectrumPlan::cpu(plan_len, Bound::Terms(x_len as u64), nt) else {
         let hq_top = hi_mul_dyn(n_eff, x_norm, hq_lo);
         let (e_len, corr_lo_len, meta) = mid_step(hq_lo, hq_top, err)?;
@@ -8616,8 +8670,8 @@ pub fn nr_quo_shared_dyn<T>(
     let (l, s) = (n_eff.len().max(x_len), n_eff.len().min(x_len));
     match dyn_dispatch(l, s) {
         MulDynDispatch::FFT => {
-            let plan_len = (n_eff.len() + x_len).max(2 * x_len + 1);
-            let ft = fft_tuning(2usize.saturating_mul(plan_len));
+            let plan_len = nr_quo_shared_plan_len(n_eff.len(), x_len);
+            let ft = fft_tuning(nr_quo_shared_fft_points(plan_len));
             match nr_quo_shared_fft(n_eff, x_norm, hq_lo, err, corr, &ft, mid_step) {
                 Ok(res) => res,
                 Err(mid_step) => {
@@ -8628,7 +8682,7 @@ pub fn nr_quo_shared_dyn<T>(
             }
         }
         MulDynDispatch::NTT => {
-            let plan_len = (n_eff.len() + x_len).max(2 * x_len + 1);
+            let plan_len = nr_quo_shared_plan_len(n_eff.len(), x_len);
             let nt = ntt_tuning(plan_len);
             nr_quo_shared_ntt(n_eff, x_norm, hq_lo, err, corr, &nt, mid_step)
         }
@@ -9044,9 +9098,20 @@ impl<const I: usize, const O: usize> BatchShape<I, O> {
     #[cfg(feature = "std")]
     fn ntt_tuning(&self, live: &BatchLive<I, O>) -> Tuning {
         let (_, used) = batch_slots(live);
-        let work = (self.digits as usize).saturating_mul((used + self.outs()).max(3)) / 3;
-        ntt_tuning(work)
+        ntt_tuning(batch_ntt_work(self.digits, used, self.outs()))
     }
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn batch_fft_points(digits: u64) -> usize {
+    (digits as usize) / 2
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn batch_ntt_work(digits: u64, used: usize, outs: usize) -> usize {
+    (digits as usize).saturating_mul(used.saturating_add(outs).max(3)) / 3
 }
 
 // Output k's live terms as its transform fuses them: (a, b, negative, w d + rho).
@@ -10718,7 +10783,7 @@ fn batch_run<const I: usize, const O: usize>(
                     } else {
                         BatchRoute::Fft
                     };
-                    let t = fft_tuning(fft.digits as usize / 2);
+                    let t = fft_tuning(batch_fft_points(fft.digits));
                     fft_batch_checked(inputs, forms, part, outputs, &fft, route, &t, true)
                 }
             }
@@ -10878,7 +10943,7 @@ fn fft_batch_mul_at_mode<const I: usize, const O: usize>(
     batch_clear_empty(&mut outputs, &shape);
     let t = t
         .copied()
-        .unwrap_or_else(|| fft_tuning(shape.digits as usize / 2));
+        .unwrap_or_else(|| fft_tuning(batch_fft_points(shape.digits)));
     let route = if apart {
         BatchRoute::Apart
     } else {
@@ -11997,6 +12062,10 @@ pub struct BatchKnobs<'a> {
     /// The engines' calm ceilings: `fft_calm_points()` (complex points) and `ntt_calm()`
     /// (coefficients) below which neither engine reaches rayon's pool.
     pub par: (usize, usize),
+    /// `ntt.device_from` (product GPU threshold checked by `ntt_tuning` and term-by-term products).
+    pub gpu_from: Option<usize>,
+    /// `ntt.device_spec_from` (spectrum GPU threshold checked by `ntt_batch_dyn`).
+    pub gpu_spec_from: Option<usize>,
     /// `batch.terms_to`: the floor under which a component goes term by term undecided
     /// (batch_terms_at).
     pub terms_to: usize,
@@ -12053,12 +12122,15 @@ impl BatchCounts {
 #[cfg(feature = "std")]
 impl BatchKnobs<'static> {
     pub fn read() -> Self {
+        let ntt = NttKnobs::read();
         BatchKnobs {
             partial: (
                 k::mul_floors::dyn_partial_mul(),
                 k::mul_floors::dyn_partial_sqr(),
             ),
-            par: (fft_calm_points(), ntt_calm()),
+            par: (fft_calm_points(), ntt.calm()),
+            gpu_from: ntt.gpu_product_from(),
+            gpu_spec_from: ntt.gpu_spec_from(),
             terms_to: k::batch::terms_to(),
             sparse_to: k::batch::sparse_to(),
             net: k::batch_pick::net(),
@@ -12363,28 +12435,36 @@ const BATCH_NET_OUT: usize = dims::batch_pick::NET_OUT;
 #[cfg(feature = "std")]
 const _: () = assert!(BATCH_NET_INPUTS.len() == BATCH_NET_IN);
 
-// Whether any way of the component can reach rayon's pool: FFT complex points past
-// `fft_calm_points()`, or NTT coefficients or product span past `ntt_calm()`. Only then is the
-// pool width queried, so small batches never initialize rayon's global pool.
+// Whether any way of the component can reach rayon's pool or GPU offload: FFT complex points past
+// `fft_calm_points()`, NTT work (`digits * max(used + outs, 3) / 3`) past `ntt_calm()` or
+// `gpu_from`, NTT span (`digits`) past `gpu_spec_from`, or term-by-term products past `mul_net_pool`.
+// Only then is the pool width queried, so small batches never initialize rayon's global pool.
 #[cfg(feature = "std")]
 fn batch_net_pool<const I: usize, const O: usize>(ways: &BatchWays<I, O>, kn: &BatchKnobs) -> bool {
     let fft_par = ways
         .fft
         .as_ref()
-        .is_some_and(|(s, _)| (s.digits as usize / 2) >= kn.par.0);
-    let ntt_par = ways
-        .ntt
-        .as_ref()
-        .is_some_and(|(s, _)| s.digits as usize > kn.par.1);
+        .is_some_and(|(s, _)| batch_fft_points(s.digits) >= kn.par.0);
+    let ntt_par = ways.ntt.as_ref().is_some_and(|(s, c)| {
+        let work = batch_ntt_work(s.digits, c.used, c.outs);
+        work > kn.par.1
+            || kn.gpu_from.is_some_and(|from| work >= from)
+            || kn
+                .gpu_spec_from
+                .is_some_and(|from| (s.digits as usize) >= from)
+    });
     let apart_par = ways
         .apart
         .as_ref()
-        .is_some_and(|(s, _, _)| (s.digits as usize / 2) >= kn.par.0);
+        .is_some_and(|(s, _, _)| batch_fft_points(s.digits) >= kn.par.0);
+    let term_fft = mul_fft_points(ways.longest, ways.longest);
+    let term_ntt = mul_ntt_coefs(ways.longest, ways.longest);
     fft_par
         || ntt_par
         || apart_par
-        || 4usize.saturating_mul(ways.longest) >= kn.par.0
-        || 2usize.saturating_mul(ways.longest) > kn.par.1
+        || term_fft >= kn.par.0
+        || term_ntt > kn.par.1
+        || kn.gpu_from.is_some_and(|from| term_ntt >= from)
 }
 
 #[cfg(feature = "std")]
