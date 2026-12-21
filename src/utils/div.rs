@@ -1270,6 +1270,9 @@ fn div_prepared<B: DivBackend>(
     if d.len() == 1 {
         return absorb_div_overflow(q_tail, div_prim_into(n, d[0], q).0);
     }
+    if d.len() == 2 {
+        return absorb_div_overflow(q_tail, div_prim2_into(n, combine_u64(d[0], d[1]), q).0);
+    }
     let shift = request.normalization_shift;
     if shift == 0 {
         B::with_scratch::<1, 0, 1, _>([n.len()], |[n_work]| {
@@ -1351,6 +1354,13 @@ fn div_rem_prepared<B: DivBackend>(
         let (overflow, rem) = div_prim_into(n, d[0], q);
         n[0] = rem;
         n[1..].fill(0);
+        return absorb_div_overflow(q_tail, overflow);
+    }
+    if d.len() == 2 {
+        let (overflow, rem) = div_prim2_into(n, combine_u64(d[0], d[1]), q);
+        n[0] = rem as u64;
+        n[1] = (rem >> 64) as u64;
+        n[2..].fill(0);
         return absorb_div_overflow(q_tail, overflow);
     }
     let shift = request.normalization_shift;
@@ -1864,6 +1874,43 @@ fn div_prim_into(n: &[u64], d: u64, q: &mut [u64]) -> (u64, u64) {
         return (overflow, r);
     }
     (overflow, div_prim_norm(q, d, r))
+}
+
+// n / d for a two-limb d (> u64::MAX): the low n.len() - 2 quotient limbs into q, returning the
+// top quotient limb and the 128-bit remainder. Mirrors `div_prim_into` via `div_prim2_asm`.
+fn div_prim2_into(n: &[u64], d: u128, q: &mut [u64]) -> (u64, u128) {
+    debug_assert!(d > u64::MAX as u128);
+    debug_assert_eq!(q.len() + 2, n.len());
+    let (n_lo, n_hi) = (n[q.len()], n[q.len() + 1]);
+    let top = combine_u64(n_lo, n_hi);
+    q.copy_from_slice(&n[..q.len()]);
+    if q.is_empty() && top < d {
+        return (0, top);
+    }
+
+    let s = d.leading_zeros();
+    let dn = d << s;
+    let (d1, d0) = ((dn >> 64) as u64, dn as u64);
+    let v = reciprocal_3_2(d1, d0);
+
+    // Divide top * 2^s by dn = d * 2^s via a single 3/2 step (avoiding `__udivmodti4`).
+    // Since d >= B and top < B^2, top * 2^s < B * dn, so (u2, u1) < (d1, d0) always holds.
+    let (overflow, r1, rem0) = if top < d {
+        let top_s = top << s;
+        (0, (top_s >> 64) as u64, top_s as u64)
+    } else {
+        let ns = 63 - s;
+        let u2 = (n_hi >> 1) >> ns;
+        let u1 = (n_hi << s) | ((n_lo >> 1) >> ns);
+        let u0 = n_lo << s;
+        div_3_2_limb(u2, u1, u0, d1, d0, v)
+    };
+    if q.is_empty() {
+        return (overflow, combine_u64(rem0, r1) >> s);
+    }
+    let r0 = rem0 | ((q[q.len() - 1] >> 1) >> (63 - s));
+    let rem = unsafe { div_prim2_asm(q, d1, d0, v, s, r1, r0) >> s };
+    (overflow, rem)
 }
 pub fn div_3_2(
     n: &mut [u64],

@@ -233,6 +233,130 @@ fn test_div_prim2_asm_normalization_sweep() {
 }
 
 #[test]
+fn test_div_prim2_prepared_fast_path_edges_and_structured() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(0x0D10_0002);
+
+    // Sweep every shift 0..64, minimal/maximal effective 2-limb divisors, and low-zero padding.
+    let mut divisors: Vec<Vec<u64>> = vec![
+        vec![1, 1],
+        vec![u64::MAX, 1],
+        vec![1, u64::MAX],
+        vec![u64::MAX, u64::MAX],
+        vec![1, 1 << 63],
+        vec![u64::MAX, 1 << 63],
+        vec![0, 0, 1, 1],
+        vec![0, u64::MAX, (1 << 63) | 7],
+    ];
+    for shift in 0..64u32 {
+        let hi = 1u64 << (63 - shift);
+        divisors.push(vec![1, hi]);
+        divisors.push(vec![u64::MAX, hi | (hi - 1)]);
+        divisors.push(vec![
+            rng.gen::<u64>() | 1,
+            hi | (rng.gen::<u64>() & (hi - 1)),
+        ]);
+    }
+
+    for (idx, d) in divisors.iter().enumerate() {
+        let d_len = d.len();
+        for extra_n in [0usize, 1, 2, 3, 8, 63, 255] {
+            let n_len = d_len + extra_n;
+            let patterns: Vec<Vec<u64>> = if extra_n == 0 {
+                // Edge cases at equal length: n < d, n == d, n == d + 1, n == MAX.
+                let mut d_minus = d.clone();
+                dec_buf(&mut d_minus);
+                let mut d_plus = d.clone();
+                if inc_buf(&mut d_plus) {
+                    d_plus = vec![u64::MAX; n_len];
+                }
+                vec![d_minus, d.clone(), d_plus, vec![u64::MAX; n_len]]
+            } else {
+                vec![
+                    vec![u64::MAX; n_len],
+                    (0..n_len)
+                        .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                        .collect(),
+                    {
+                        let mut v = vec![0u64; n_len];
+                        v[n_len - 1] = 1;
+                        v
+                    },
+                    rand_nonzero_vec(n_len, 90_000 + (idx as u64) * 131 + extra_n as u64),
+                ]
+            };
+
+            for (pat_i, mut n) in patterns.into_iter().enumerate() {
+                trim_lz(&mut n);
+                if n.is_empty() {
+                    continue;
+                }
+                let body = div_quotient_len(n.len(), d_len);
+                let what = format!("d={d:x?} n_len={} pat={pat_i}", n.len());
+
+                for extra_q in [0usize, 1, 2] {
+                    let q_cap = body + extra_q;
+                    // Dynamic & static div
+                    let mut q_dyn = vec![0xDEAD_BEEFu64; q_cap];
+                    let of_dyn = div_dyn(&n, d, &mut q_dyn);
+                    let mut q_sta = vec![0xDEAD_BEEFu64; q_cap];
+                    let of_sta = div_static::<300>(&n, d, &mut q_sta);
+                    assert_eq!(
+                        (of_dyn, &q_dyn),
+                        (of_sta, &q_sta),
+                        "div {what} extra_q={extra_q}"
+                    );
+
+                    // Dynamic & static div_rem
+                    let mut r_dyn = n.clone();
+                    let mut qr_dyn = vec![0xDEAD_BEEFu64; q_cap];
+                    let ofr_dyn = div_rem_dyn(&mut r_dyn, d, &mut qr_dyn);
+                    let mut r_sta = n.clone();
+                    let mut qr_sta = vec![0xDEAD_BEEFu64; q_cap];
+                    let ofr_sta = div_rem_static::<300>(&mut r_sta, d, &mut qr_sta);
+                    assert_eq!(
+                        (ofr_dyn, &qr_dyn, &r_dyn),
+                        (ofr_sta, &qr_sta, &r_sta),
+                        "div_rem {what} extra_q={extra_q}"
+                    );
+                    assert_eq!(
+                        (of_dyn, &q_dyn),
+                        (ofr_dyn, &qr_dyn),
+                        "div vs div_rem {what}"
+                    );
+
+                    // Exact arithmetic identity: q_full * d + r == n && r < d
+                    let mut q_full = qr_dyn[..body].to_vec();
+                    let top_limb = if extra_q == 0 { ofr_dyn } else { qr_dyn[body] };
+                    if extra_q > 0 {
+                        assert_eq!(ofr_dyn, 0);
+                        assert!(qr_dyn[body + 1..].iter().all(|&x| x == 0));
+                    }
+                    q_full.push(top_limb);
+                    assert_divmod_algorithm(&what, &n, d, &q_full, &r_dyn);
+                }
+
+                // hi_div check when body >= 2
+                if body >= 2 {
+                    let req = body / 2;
+                    let mut full_q = vec![0u64; body + 1];
+                    div_dyn(&n, d, &mut full_q);
+                    let mut hq_d = vec![0xDEAD_BEEFu64; req];
+                    let hof_d = hi_div_dyn(&n, d, &mut hq_d);
+                    let mut hq_s = vec![0xDEAD_BEEFu64; req];
+                    let hof_s = hi_div_static::<300>(&n, d, &mut hq_s);
+                    assert_eq!((hof_d, &hq_d), (hof_s, &hq_s), "hi_div {what}");
+                    assert_eq!(
+                        (hof_d, &hq_d[..]),
+                        (full_q[body], &full_q[body - req..body])
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_knuth_est_asm_two_limb_boundaries() {
     use rand::{rngs::StdRng, Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(0x332f_3264);
