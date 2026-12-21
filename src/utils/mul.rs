@@ -141,7 +141,6 @@ pub fn mul_prim2(buf: &mut [u64], prim: u128) -> u128 {
 // Dual-chain ADX column dot product: accumulates even terms on CF (`adcx`) and odd terms on OF
 // (`adox`) in 8-limb (4-pair) blocks, merging once at exit before handling the `len % 8` tail.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
-#[cold]
 #[inline(never)]
 #[target_feature(enable = "bmi2,adx")]
 unsafe fn mul_col_adx(mut a: *const u64, mut b: *const u64, len: usize, acc: &mut [u64; 3]) {
@@ -244,7 +243,7 @@ unsafe fn mul_col<const ADX: bool>(
 ) {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
-        if ADX && len >= 24 && adx_available() {
+        if ADX && len >= 8 && adx_available() {
             let mut acc = [*acc0, *acc1, *acc2];
             mul_col_adx(a, b, len, &mut acc);
             (*acc0, *acc1, *acc2) = (acc[0], acc[1], acc[2]);
@@ -253,6 +252,9 @@ unsafe fn mul_col<const ADX: bool>(
         asm!(
             "test {n4}, {n4}",
             "jz 3f",
+            "xor {o0:e}, {o0:e}",
+            "xor {o1:e}, {o1:e}",
+            "xor {o2:e}, {o2:e}",
             "2:",
             "mov rax, [{a}]",
             "mul qword ptr [{b}]",
@@ -261,9 +263,9 @@ unsafe fn mul_col<const ADX: bool>(
             "adc {acc2}, 0",
             "mov rax, [{a} + 8]",
             "mul qword ptr [{b} - 8]",
-            "add {acc0}, rax",
-            "adc {acc1}, rdx",
-            "adc {acc2}, 0",
+            "add {o0}, rax",
+            "adc {o1}, rdx",
+            "adc {o2}, 0",
             "mov rax, [{a} + 16]",
             "mul qword ptr [{b} - 16]",
             "add {acc0}, rax",
@@ -271,13 +273,16 @@ unsafe fn mul_col<const ADX: bool>(
             "adc {acc2}, 0",
             "mov rax, [{a} + 24]",
             "mul qword ptr [{b} - 24]",
-            "add {acc0}, rax",
-            "adc {acc1}, rdx",
-            "adc {acc2}, 0",
+            "add {o0}, rax",
+            "adc {o1}, rdx",
+            "adc {o2}, 0",
             "add {a}, 32",
             "sub {b}, 32",
             "dec {n4}",
             "jnz 2b",
+            "add {acc0}, {o0}",
+            "adc {acc1}, {o1}",
+            "adc {acc2}, {o2}",
             "3:",
             "test {rem}, {rem}",
             "jz 5f",
@@ -308,6 +313,9 @@ unsafe fn mul_col<const ADX: bool>(
             acc0 = inout(reg) *acc0,
             acc1 = inout(reg) *acc1,
             acc2 = inout(reg) *acc2,
+            o0 = out(reg) _,
+            o1 = out(reg) _,
+            o2 = out(reg) _,
             out("rax") _,
             out("rdx") _,
             options(nostack, readonly),
@@ -479,27 +487,10 @@ fn mul_fixed_3_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     absorb_top(out, 5, top)
 }
 
-#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(never)]
-#[target_feature(enable = "bmi2,adx")]
-unsafe fn mul_fixed_4_adx(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    let top = mul_fixed_eq::<4>(a, b, out);
-    absorb_top(out, 7, top)
-}
-
-#[inline(never)]
-fn mul_fixed_4_base(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    let top = mul_fixed_eq::<4>(a, b, out);
-    absorb_top(out, 7, top)
-}
-
-#[inline(always)]
 fn mul_fixed_4_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
-    if adx_available() {
-        return unsafe { mul_fixed_4_adx(a, b, out) };
-    }
-    mul_fixed_4_base(a, b, out)
+    let top = mul_fixed_eq::<4>(a, b, out);
+    absorb_top(out, 7, top)
 }
 
 // Four-row schoolbook pass: `b.len() % 4` single rows (or write-only `K::set4` when `rem == 0`),
@@ -1295,7 +1286,8 @@ pub(crate) mod strips {
             )
         }
 
-        // s[0..2] = even columns, s[2..4] = odd columns; each `vmovdqu` feeds both via `vpmuludq`.
+        // s[0..2] = even columns, s[2..4] = odd columns; 2x unrolled over `b` so each `vmovdqu`
+        // feeds both halves via `vpmuludq` with halved loop overhead and zero spills (11 YMM live).
         #[inline]
         #[target_feature(enable = "avx2")]
         unsafe fn strip_add(
@@ -1307,19 +1299,39 @@ pub(crate) mod strips {
             if steps == 0 {
                 return;
             }
+            let [mut s0, mut s1, mut s2, mut s3] = *s;
             let mut d = _mm256_set1_epi32(*b as i32);
-            for _ in 0..steps {
+            let mut rem = steps;
+            while rem >= 2 {
+                let e = _mm256_set1_epi32(*b.add(1) as i32);
+                let f = _mm256_set1_epi32(*b.add(2) as i32);
+                let x0 = _mm256_loadu_si256(a as *const __m256i);
+                let y0 = _mm256_loadu_si256(a.add(8) as *const __m256i);
+                s0 = _mm256_add_epi64(s0, _mm256_mul_epu32(x0, d));
+                s1 = _mm256_add_epi64(s1, _mm256_mul_epu32(y0, d));
+                s2 = _mm256_add_epi64(s2, _mm256_mul_epu32(x0, e));
+                s3 = _mm256_add_epi64(s3, _mm256_mul_epu32(y0, e));
+                let x1 = _mm256_loadu_si256(a.sub(1) as *const __m256i);
+                let y1 = _mm256_loadu_si256(a.add(7) as *const __m256i);
+                s0 = _mm256_add_epi64(s0, _mm256_mul_epu32(x1, e));
+                s1 = _mm256_add_epi64(s1, _mm256_mul_epu32(y1, e));
+                s2 = _mm256_add_epi64(s2, _mm256_mul_epu32(x1, f));
+                s3 = _mm256_add_epi64(s3, _mm256_mul_epu32(y1, f));
+                a = a.sub(2);
+                b = b.add(2);
+                d = f;
+                rem -= 2;
+            }
+            if rem != 0 {
                 let e = _mm256_set1_epi32(*b.add(1) as i32);
                 let x = _mm256_loadu_si256(a as *const __m256i);
                 let y = _mm256_loadu_si256(a.add(8) as *const __m256i);
-                s[0] = _mm256_add_epi64(s[0], _mm256_mul_epu32(x, d));
-                s[1] = _mm256_add_epi64(s[1], _mm256_mul_epu32(y, d));
-                s[2] = _mm256_add_epi64(s[2], _mm256_mul_epu32(x, e));
-                s[3] = _mm256_add_epi64(s[3], _mm256_mul_epu32(y, e));
-                a = a.sub(1);
-                b = b.add(1);
-                d = e;
+                s0 = _mm256_add_epi64(s0, _mm256_mul_epu32(x, d));
+                s1 = _mm256_add_epi64(s1, _mm256_mul_epu32(y, d));
+                s2 = _mm256_add_epi64(s2, _mm256_mul_epu32(x, e));
+                s3 = _mm256_add_epi64(s3, _mm256_mul_epu32(y, e));
             }
+            *s = [s0, s1, s2, s3];
         }
 
         macro_rules! pack {
@@ -6394,7 +6406,7 @@ fn hi_mul_buf_cols_inner<const ADX: bool>(a: &[u64], b: &[u64], out: &mut [u64])
 cols_dispatch!(
     pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = hi_mul_buf_cols_inner,
     long = hi_mul_buf_cols_long,
-    if out.len() >= 22
+    if out.len() >= 8
 );
 
 pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -6647,7 +6659,7 @@ fn hi_sqr_buf_cols_inner<const ADX: bool>(buf: &[u64], out: &mut [u64]) -> u64 {
 cols_dispatch!(
     pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 = hi_sqr_buf_cols_inner,
     long = hi_sqr_buf_cols_long,
-    if out.len() >= 44
+    if out.len() >= 16
 );
 
 pub fn hi_sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
@@ -6967,7 +6979,7 @@ cols_dispatch!(
     pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64)
         = mid_mul_buf_cols_inner,
     long = mid_mul_buf_cols_long,
-    if short.len() >= 24;
+    if short.len() >= 8;
     pre = assert_mid_mul_shape(long, short, out)
 );
 
