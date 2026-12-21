@@ -749,13 +749,12 @@ fn exp_chunk_static<const N: usize>(
     s: u64,
     width: u64,
     w: usize,
-) -> Option<([u64; N], usize)> {
+    b: &mut [u64],
+) -> Option<usize> {
     let mut r = StaticScratch::<N>::new();
     let need = (width.div_ceil(64) as usize + 1).min(N);
     let (r, k) = chunk_bits(x, e, s, width, r.get_uninit(need))?;
-    let mut b = [0; N];
-    let bl = exp_series::<Static<N>>(r, k, w, &mut b);
-    Some((b, bl))
+    Some(exp_series::<Static<N>>(r, k, w, b))
 }
 
 // Each series needs a guard limb past out, and static finalize 2 more.
@@ -767,13 +766,13 @@ pub fn exp_static_entry<const N: usize>(
     capacity::<N>(out.len() + 3)?;
     let (e, s, f, end) = exp_frame(x, m, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
-    let mut scratch = StaticScratch::<N, 2>::new();
-    let [a, c] = scratch.get_splits_uninit([v, v + 1]).map(init_zero);
+    let mut scratch = StaticScratch::<N, 3>::new();
+    let [a, b, c] = scratch.get_splits_uninit([v, v, v + 1]).map(init_zero);
     // The top bit's series, then each chunk's in turn.
     let top = exp_series::<Static<N>>(&[1], s + 1, w, a);
     a[top..].fill(0);
     for (s, width) in exp_chunks(s + 1, end, k::exp::static_chunk_min_bits()) {
-        if let Some((b, bl)) = exp_chunk_static::<N>(x, e, s, width, w) {
+        if let Some(bl) = exp_chunk_static::<N>(x, e, s, width, w, b) {
             exp_combine::<Static<N>>(a, &b[..bl], z, c);
         }
     }
@@ -1281,13 +1280,12 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
 }
 
 #[inline(never)]
-fn ln_chunk_static<const N: usize>(a: &[u64], k: u64, c: LnChunk, v: usize) -> ([u64; N], usize) {
-    let (mut scratch, mut t) = (StaticScratch::<N, 2>::new(), [0; N]);
+fn ln_chunk_static<const N: usize>(a: &[u64], k: u64, c: LnChunk, b: &mut [u64]) -> usize {
+    let mut scratch = StaticScratch::<N, 2>::new();
     let [sq, s] = scratch
         .get_splits_uninit([2 * a.len(), c.0 - c.1])
         .map(init_zero);
-    let l = ln_chunk_sum::<Static<N>>(a, k, c, [sq, s, &mut t[..v + 1]]);
-    (t, l)
+    ln_chunk_sum::<Static<N>>(a, k, c, [sq, s, b])
 }
 
 // Each series needs a guard limb past out, and static finalize 2 more.
@@ -1302,9 +1300,9 @@ pub fn ln_static_entry<const N: usize>(
     let (z, v, w) = (f.z, f.v, f.w);
     let cq = (2 * ((end + 64).div_ceil(64) as usize + 1) + 3).min(N);
     let q_side = cq.max(v + 1);
-    let mut scratch = StaticScratch::<N, 6>::new();
-    let [nb, db, acc, qn, qd, qq] = scratch
-        .get_splits_uninit([v, v, v, cq, q_side, q_side])
+    let mut scratch = StaticScratch::<N, 7>::new();
+    let [nb, db, acc, qn, qd, qq, b] = scratch
+        .get_splits_uninit([v, v, v, cq, q_side, q_side, v + 1])
         .map(init_zero);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
 
@@ -1314,7 +1312,7 @@ pub fn ln_static_entry<const N: usize>(
     let sl = ln_chain::<Static<N>>((&mut *nb, &mut *db), z, end, min, bufs, |a, k, a2| {
         carry |= add_buf(acc, a2);
         if let Some(c) = ln_chunk(a, k, w) {
-            let (b, bl) = ln_chunk_static::<N>(a, k, c, v);
+            let bl = ln_chunk_static::<N>(a, k, c, b);
             carry |= add_buf(acc, &b[..bl]);
         }
     });
