@@ -3349,12 +3349,77 @@ fn add_shifted(x: &mut [u64], n: u64, sh: i64) {
     debug_assert!(!c);
 }
 
+// acc += floor((p * n) >> sh), accurate to within 1 unit (exact when sh < 64).
+fn add_mul_shr_prim(acc: &mut [u64], p: &[u64], n: u64, sh: u64) {
+    let pl = p.len();
+    if pl == 0 || n == 0 {
+        return;
+    }
+    let (sl, sb) = split_sh(sh);
+    if sl > pl {
+        return;
+    }
+    let mut mul_c: u64 = if sl > 0 {
+        ((p[sl - 1] as u128 * n as u128) >> 64) as u64
+    } else {
+        0
+    };
+    let m = pl - sl;
+    let mut prev = if sl < pl {
+        let t = p[sl] as u128 * n as u128 + mul_c as u128;
+        mul_c = (t >> 64) as u64;
+        t as u64
+    } else {
+        let v = mul_c;
+        mul_c = 0;
+        v
+    };
+    let mut add_c: u64 = 0;
+    for k in 0..=m {
+        let next = if k < m {
+            if sl + k + 1 < pl {
+                let t = p[sl + k + 1] as u128 * n as u128 + mul_c as u128;
+                mul_c = (t >> 64) as u64;
+                t as u64
+            } else {
+                let v = mul_c;
+                mul_c = 0;
+                v
+            }
+        } else {
+            0
+        };
+        let limb = if sb == 0 {
+            prev
+        } else {
+            (prev >> sb) | (next << (64 - sb))
+        };
+        prev = next;
+        if limb != 0 || add_c != 0 {
+            let (s1, c1) = acc[k].overflowing_add(limb);
+            let (s2, c2) = s1.overflowing_add(add_c);
+            acc[k] = s2;
+            add_c = (c1 | c2) as u64;
+        }
+    }
+    if add_c != 0 {
+        let carry = add_prim(&mut acc[m + 1..], add_c);
+        debug_assert!(!carry);
+    }
+}
+
 // AGM(a, b) into out, from a in out and b in g (both nonzero), as m - C with
 // C = m u H(u) = D ε H(u), ε = D / m and H = Σ g_i u^(i - 1) in [1/4, 0.26). Returns its terms.
 // Each value is a floor at a frame one guard past what C needs, which shrinks by 2t bits a level
 // (u < 2^-2t): ε at f1 = 64 we fraction bits past 2^-t, u at f1, Horner's h_i at f1 - 2t (i - 1),
-// so only ε's division and the last product D (ε H) run at C's width. out is within 2 units.
-fn agm_tail<B: TransBackend>(out: &mut [u64], [g, d, e, u, h]: [&mut [u64]; 5]) -> usize {
+// so only ε's division and the last product D (ε H) run at C's width. When `terms >= 6` and
+// `ps_bufs` (`u^2, u^3` scratch, supplied by `agm_dyn` only) is `Some`, evaluates W = u H_2(u)
+// via Paterson–Stockmeyer (B = 3) in `ceil((terms - 1) / 3)` giant steps. out is within 2 units.
+fn agm_tail<B: TransBackend>(
+    out: &mut [u64],
+    [g, d, e, u, h]: [&mut [u64]; 5],
+    ps_bufs: Option<[&mut [u64]; 2]>,
+) -> usize {
     let l = out.len();
     // D = |a - b| / 2 and m = lo + D = (a + b) / 2, floored alike (a ± b share a parity).
     let (b, d) = (&g[..l], &mut d[..l]);
@@ -3395,27 +3460,66 @@ fn agm_tail<B: TransBackend>(out: &mut [u64], [g, d, e, u, h]: [&mut [u64]; 5]) 
         // U = u 2^f1 < 2^(f1 - 2t).
         sqr_shr::<B>(ev, f1 + 2 * t - 128 * ke as u64, &mut u[..we]);
         let ul = buf_len(&u[..we]);
-        // h_I = g_I, then h_i = g_i + u h_(i+1) at f_i = f1 - 2t (i - 1), ending at W.
-        let level = |i: usize| f1 - 2 * t * (i as u64 - 1);
-        let place = |x: &mut [u64], i: usize| {
-            let (n, ei) = AGM_TAIL[i - 1];
-            add_shifted(x, n, level(i) as i64 - ei as i64);
-        };
-        let top = level(terms).div_ceil(64) as usize;
-        cur[..top].fill(0);
-        place(&mut cur[..top], terms);
-        cl = buf_len(&cur[..top]);
-        for i in (1..terms).rev() {
-            // u's limbs below level i's frame cost under a unit there.
-            let ku = ((2 * t * (i as u64 - 1)) / 64) as usize;
-            let ol = level(i).div_ceil(64) as usize;
-            let sh = f1 - 2 * t - 64 * ku as u64;
-            mul_shr::<B>(&u[ku..ul], &cur[..cl], sh, &mut nxt[..ol]);
-            if i > 1 {
-                place(&mut nxt[..ol], i);
+        if terms >= 6 {
+            if let Some([u2, u3]) = ps_bufs {
+                // Paterson–Stockmeyer (B = 3): W = Σ_{b=0}^{K-1} Q_b(u) * (u^3)^b where
+                // Q_b(u) = g_{3b+2} u + g_{3b+3} u^2 + g_{3b+4} u^3, evaluated at shrinking
+                // frames f_b = f1 - 6 t b.
+                let ku2 = ((2 * t).saturating_sub(4) / 64) as usize;
+                let u2l = if 4 * t >= f1 || ku2 >= ul {
+                    0
+                } else {
+                    sqr_shr::<B>(&u[ku2..ul], f1 - 128 * ku2 as u64, &mut u2[..we])
+                };
+                let ku3 = ((4 * t).saturating_sub(4) / 64) as usize;
+                let ku2_3 = ku2;
+                let u3l = if 6 * t >= f1 || ku3 >= ul || ku2_3 >= u2l {
+                    0
+                } else {
+                    mul_shr::<B>(
+                        &u[ku3..ul],
+                        &u2[ku2_3..u2l],
+                        f1 - 64 * (ku3 + ku2_3) as u64,
+                        &mut u3[..we],
+                    )
+                };
+                let pows: [&[u64]; 3] = [&u[..ul], &u2[..u2l], &u3[..u3l]];
+                let add_block = |acc: &mut [u64], b: usize| {
+                    let base_sh = 6 * t * b as u64;
+                    for (r, &p) in pows.iter().enumerate() {
+                        let i = 3 * b + 2 + r;
+                        if i <= terms {
+                            let (ni, ei) = AGM_TAIL[i - 1];
+                            add_mul_shr_prim(acc, p, ni, base_sh + ei as u64);
+                        }
+                    }
+                };
+                let num_blocks = (terms - 1).div_ceil(3);
+                let top_b = num_blocks - 1;
+                let top_ol = (f1 - 6 * t * top_b as u64).div_ceil(64) as usize;
+                cur[..top_ol].fill(0);
+                add_block(&mut cur[..top_ol], top_b);
+                cl = buf_len(&cur[..top_ol]);
+                for b in (0..top_b).rev() {
+                    let fb = f1 - 6 * t * b as u64;
+                    let ol = fb.div_ceil(64) as usize;
+                    let ku = ((6 * t * b as u64) / 64) as usize;
+                    if ku >= u3l || cl == 0 {
+                        nxt[..ol].fill(0);
+                    } else {
+                        let sh = f1 - 6 * t - 64 * ku as u64;
+                        mul_shr::<B>(&u3[ku..u3l], &cur[..cl], sh, &mut nxt[..ol]);
+                    }
+                    add_block(&mut nxt[..ol], b);
+                    cl = buf_len(&nxt[..ol]);
+                    core::mem::swap(&mut cur, &mut nxt);
+                }
+            } else {
+                // Static / no-extra-scratch fallback: plain Horner.
+                cl = agm_tail_horner::<B>(terms, t, f1, &u[..ul], &mut cur, &mut nxt);
             }
-            cl = buf_len(&nxt[..ol]);
-            core::mem::swap(&mut cur, &mut nxt);
+        } else {
+            cl = agm_tail_horner::<B>(terms, t, f1, &u[..ul], &mut cur, &mut nxt);
         }
     }
     // V = ε H 2^(64 we + t) = ε / 4 + ε W, in u.
@@ -3435,6 +3539,40 @@ fn agm_tail<B: TransBackend>(out: &mut [u64], [g, d, e, u, h]: [&mut [u64]; 5]) 
     terms
 }
 
+fn agm_tail_horner<'a, B: TransBackend>(
+    terms: usize,
+    t: u64,
+    f1: u64,
+    u: &[u64],
+    cur: &mut &'a mut [u64],
+    nxt: &mut &'a mut [u64],
+) -> usize {
+    let ul = u.len();
+    // h_I = g_I, then h_i = g_i + u h_(i+1) at f_i = f1 - 2t (i - 1), ending at W.
+    let level = |i: usize| f1 - 2 * t * (i as u64 - 1);
+    let place = |x: &mut [u64], i: usize| {
+        let (n, ei) = AGM_TAIL[i - 1];
+        add_shifted(x, n, level(i) as i64 - ei as i64);
+    };
+    let top = level(terms).div_ceil(64) as usize;
+    cur[..top].fill(0);
+    place(&mut cur[..top], terms);
+    let mut cl = buf_len(&cur[..top]);
+    for i in (1..terms).rev() {
+        // u's limbs below level i's frame cost under a unit there.
+        let ku = ((2 * t * (i as u64 - 1)) / 64) as usize;
+        let ol = level(i).div_ceil(64) as usize;
+        let sh = f1 - 2 * t - 64 * ku as u64;
+        mul_shr::<B>(&u[ku..ul], &cur[..cl], sh, &mut nxt[..ol]);
+        if i > 1 {
+            place(&mut nxt[..ol], i);
+        }
+        cl = buf_len(&nxt[..ol]);
+        core::mem::swap(cur, nxt);
+    }
+    cl
+}
+
 // The limit of a and b's AGM at out's scale (zero-extended), within a few units: means until the
 // closed-form tail needs at most cap terms (or ε would pass ratio_max limbs), then the tail. Each
 // mean is within a unit, but a unit in b_k < a_k costs about a_k / b_k units of the result. After
@@ -3448,6 +3586,7 @@ fn agm_core<B: TransBackend>(
     cap: usize,
     out: &mut [u64],
     bufs: [&mut [u64]; 5],
+    ps_bufs: Option<[&mut [u64]; 2]>,
     ratio_max: usize,
 ) -> (usize, usize) {
     let l = out.len();
@@ -3624,7 +3763,10 @@ fn agm_core<B: TransBackend>(
     if drop > 0 {
         out[..drop].fill(0);
     }
-    (roots, agm_tail::<B>(&mut out[drop..l], [g, prod, e, u, h]))
+    (
+        roots,
+        agm_tail::<B>(&mut out[drop..l], [g, prod, e, u, h], ps_bufs),
+    )
 }
 
 // AGM(a, b) at out's scale: the tail from agm.dyn_tail_terms terms.
@@ -3639,9 +3781,23 @@ pub fn agm_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
 #[doc(hidden)]
 pub fn agm_dyn_at(a: &[u64], b: &[u64], max_terms: usize, out: &mut [u64]) -> (usize, usize) {
     let l = out.len();
-    let mut scratch = DynScratch::acquire_for(5 * (l + 2));
-    let bufs = scratch.get_splits_init([l + 2; 5]);
-    agm_core::<Dyn>(a, b, max_terms, out, bufs, usize::MAX)
+    if max_terms >= 6 {
+        let mut scratch = DynScratch::acquire_for(7 * (l + 2));
+        let [g, prod, e, u, h, u2, u3] = scratch.get_splits_init([l + 2; 7]);
+        agm_core::<Dyn>(
+            a,
+            b,
+            max_terms,
+            out,
+            [g, prod, e, u, h],
+            Some([u2, u3]),
+            usize::MAX,
+        )
+    } else {
+        let mut scratch = DynScratch::acquire_for(5 * (l + 2));
+        let bufs = scratch.get_splits_init([l + 2; 5]);
+        agm_core::<Dyn>(a, b, max_terms, out, bufs, None, usize::MAX)
+    }
 }
 
 // Needs N >= out.len() + 2, checked before any input.
@@ -3671,6 +3827,7 @@ pub fn agm_static_at<const N: usize>(
         max_terms,
         out,
         bufs.get_splits_uninit([l + 2; 5]).map(init_zero),
+        None,
         // ratio_to_fraction_static's out.len() + 2 <= N.
         N - 2,
     ))

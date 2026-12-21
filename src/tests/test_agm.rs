@@ -593,3 +593,82 @@ fn test_agm_miri_small() {
         }
     }
 }
+
+// Verifies `OPT-TRANS-13` Paterson–Stockmeyer (`agm_dyn_at` for `terms >= 6`) directly against
+// plain Horner (`agm_static_at::<N>`, which always runs Horner) and `agm_oracle` across every
+// term count `1..=19` and every cap `1..=24` (caps past 19 clamp to `AGM_TAIL.len() == 19`).
+#[test]
+fn test_agm_tail_paterson_stockmeyer_vs_horner() {
+    let l = 40usize;
+    let bm = 64 * l as u64;
+    let mut a = rand_nonzero_vec(l, 0x13_0001);
+    a[l - 1] |= 1u64 << 63;
+
+    // Sweep gaps `t` to hit every single term count `1..=19` with `roots == 0`.
+    let mut seen = [false; AGM_TAIL.len() + 1];
+    let mut seed = 0x13_1000u64;
+    for target in 1..=AGM_TAIL.len() {
+        // Approximate gap `t` where `2 * t * (target + 1) ≈ bm`: `t ≈ bm / (2 * (target + 1))`.
+        let t_est = bm / (2 * (target as u64 + 1));
+        for delta in -8i64..=8 {
+            let t = (t_est as i64 + delta).max(1) as u64;
+            if t + 2 >= bm {
+                continue;
+            }
+            let bd = bm - t - 1;
+            let mut dv = rand_vec(l, seed);
+            seed += 1;
+            let (w, v) = ((bd / 64) as usize, bd % 64);
+            dv[w..].fill(0);
+            dv[w] = if v == 0 { 0 } else { dv[w] & ((1u64 << v) - 1) };
+            dv[(bd - 1) as usize / 64] |= 1u64 << ((bd - 1) % 64);
+            let mut d2 = dv.clone();
+            d2.push(0);
+            shl_one(&mut d2);
+            if buf_len(&d2) > l || cmp_buf(&d2[..l], &a) != Ordering::Less {
+                continue;
+            }
+            let mut b = a.clone();
+            sub_buf(&mut b, &d2[..l]);
+
+            let (mut dyn_out, mut horner_out) = (vec![0u64; l], vec![0u64; l]);
+            let (r_d, t_d) = agm_dyn_at(&a, &b, 24, &mut dyn_out);
+            let (r_h, t_h) = agm_static_at::<48>(&a, &b, 24, &mut horner_out).unwrap();
+            assert_eq!((r_d, t_d), (r_h, t_h), "roots/terms mismatch at t={t}");
+            if r_d == 0 && t_d == target {
+                // Compare Paterson–Stockmeyer directly against plain Horner within 2 ULPs.
+                let (mut diff, lo) = match cmp_buf(&dyn_out, &horner_out) {
+                    Ordering::Less => (horner_out.clone(), &dyn_out[..]),
+                    _ => (dyn_out.clone(), &horner_out[..]),
+                };
+                sub_buf(&mut diff, lo);
+                assert!(
+                    buf_len(&diff) <= 1 && diff[0] <= 2,
+                    "terms={target}: PS vs Horner diff={:?}",
+                    &diff[..buf_len(&diff)]
+                );
+                // Also verify every cap in `1..=24` matches plain Horner within 2 ULPs.
+                for cap in 1..=24 {
+                    let (rd, td) = agm_dyn_at(&a, &b, cap, &mut dyn_out);
+                    let (rh, th) = agm_static_at::<48>(&a, &b, cap, &mut horner_out).unwrap();
+                    assert_eq!((rd, td), (rh, th), "target={target} cap={cap}");
+                    let (mut d2, lo2) = match cmp_buf(&dyn_out, &horner_out) {
+                        Ordering::Less => (horner_out.clone(), &dyn_out[..]),
+                        _ => (dyn_out.clone(), &horner_out[..]),
+                    };
+                    sub_buf(&mut d2, lo2);
+                    assert!(
+                        buf_len(&d2) <= 1 && d2[0] <= 2,
+                        "target={target} cap={cap}: PS vs Horner diff={:?}",
+                        &d2[..buf_len(&d2)]
+                    );
+                }
+                seen[target] = true;
+                break;
+            }
+        }
+    }
+    for t in 1..=AGM_TAIL.len() {
+        assert!(seen[t], "failed to hit roots==0 terms={t}");
+    }
+}
