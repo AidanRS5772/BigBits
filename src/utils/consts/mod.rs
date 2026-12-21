@@ -427,15 +427,13 @@ ln2_weights!(
     (1, 1) => (3, 7),
 );
 
-// The four series' terms [0, n) for len limbs: the most any of their tail bounds needs to
-// reach a limb past len, which covers the shares' weights (at most 2^7 / 3 on a node's S).
+// The four series' terms [0, n) for len limbs: `Ln2S<1, 1>` has the smallest denominator (n + 1)
+// and therefore the smallest `tail_bits` at every n, so its range bounds all four shares (and a
+// limb past len covers the shares' weights, at most 2^7 / 3 on a node's S).
 pub(crate) fn ln2_end(len: usize) -> u64 {
-    fn end<const A: u64, const B: u64>(bits: u64) -> u64 {
-        Bbp::<Ln2S<A, B>>::new(LN2_CTX.0).range(bits).1
-    }
-    let bits = 64 * (len as u64 + 1);
-    let ends = [end::<6, 1>, end::<6, 5>, end::<2, 1>, end::<1, 1>];
-    ends.into_iter().map(|end| end(bits)).max().unwrap()
+    Bbp::<Ln2S<1, 1>>::new(LN2_CTX.0)
+        .range(64 * (len as u64 + 1))
+        .1
 }
 
 // t <- w S for a series' S = P / (Q 2^sh) and weight w = 2^-k / d: d scales Q's top
@@ -619,7 +617,7 @@ const PI_SHIFT: u64 = 15;
 const PI_MAX_TERM: u128 = 9_649_386;
 // Largest `len` accepted by `pi_build` (`f = len - 1`, `pi_end(f) <= PI_MAX_TERM + 1`).
 #[cfg(feature = "std")]
-const PI_MAX_CACHE_LEN: usize = 7_101_344;
+const PI_MAX_CACHE_LEN: usize = 7_102_912;
 #[cfg(feature = "std")]
 const PI_CTX: DynHyperCtx = DynHyperCtx::new_shift(PI_SHIFT);
 
@@ -629,13 +627,13 @@ impl WideHyperSeries for Pi {
     const SIGNED: bool = true;
     const START: u64 = 1;
     // |term n| = (13591409 + 545140134 n) prod r(i) / (q(i) 2^s), and each r(i) / q(i) <
-    // 72 / PI_POW < 2^-32.11, so the terms fall far faster than by half and the tail from n
+    // 72 / PI_POW < 2^-32.110413, so the terms fall far faster than by half and the tail from n
     // is under twice term n.
     fn tail_bits(n: u64, s: i64) -> u64 {
         let s = s.max(0) as u64;
         let lead = 128 - (13591409 + 545140134 * n as u128).leading_zeros() as u64;
         n.saturating_mul(s + 32)
-            .saturating_add(n / 10)
+            .saturating_add(n.saturating_mul(1104) / 10000)
             .saturating_sub(lead + 1)
     }
     fn p(n: u128) -> u128 {
@@ -1165,8 +1163,8 @@ mod tests {
 
     #[test]
     fn test_pi_end_and_p_max_valid() {
-        let end = pi_end(7_101_343);
-        assert!(end <= 9_649_387, "pi_end(7_101_343) = {end} exceeded bound");
+        let end = pi_end(7_102_911);
+        assert!(end <= 9_649_387, "pi_end(7_102_911) = {end} exceeded bound");
         let p = Pi::p(9_649_386);
         assert!(p > 0);
         // Check exact polynomial value against u128::MAX margin.
@@ -1176,7 +1174,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "9,649,386")]
     fn test_pi_end_overflow_panics() {
-        let _ = pi_end(7_101_344);
+        let _ = pi_end(7_102_912);
     }
 
     #[test]
@@ -1655,6 +1653,93 @@ mod tests {
         {
             check_n::<64>(&[1, 4, 16, 32]);
             check_n::<256>(&[1, 8, 32, 64, 128]);
+        }
+    }
+
+    // ─── OPT-CONSTS-07: tightened Pi::tail_bits & single-search ln2_end ──────
+
+    #[test]
+    fn test_ln2_end_matches_max_of_all_four_shares() {
+        fn end<const A: u64, const B: u64>(bits: u64) -> u64 {
+            Bbp::<Ln2S<A, B>>::new(LN2_CTX.0).range(bits).1
+        }
+        for len in (0..=256usize).chain([512, 1024, 1025, 2048, 4096, 100_000, 1_000_000]) {
+            let bits = 64 * (len as u64 + 1);
+            let want = [end::<6, 1>, end::<6, 5>, end::<2, 1>, end::<1, 1>]
+                .into_iter()
+                .map(|f| f(bits))
+                .max()
+                .unwrap();
+            assert_eq!(ln2_end(len), want, "ln2_end mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn test_pi_tail_bits_bound_and_past_table_accuracy() {
+        // Strict lower bound on `n * (15 + log2(PI_POW / 72)) - lead - 1`.
+        let exact_per_term = PI_SHIFT as f64 + ((PI_POW as f64) / 72.0).log2();
+        assert!(exact_per_term > 47.110413);
+        for n in [1u64, 2, 10, 100, 1_000, 10_000, 100_000, PI_MAX_TERM as u64] {
+            let lead = 128 - (13591409 + 545140134 * n as u128).leading_zeros() as u64;
+            let got = Pi::tail_bits(n, PI_SHIFT as i64);
+            let exact = ((n as f64) * exact_per_term).floor() as u64;
+            assert!(
+                got <= exact.saturating_sub(lead + 1),
+                "Pi::tail_bits({n}) = {got} exceeded exact bound"
+            );
+        }
+
+        #[cfg(not(miri))]
+        {
+            // Full-table (1024 limbs) and past-table (1040 limbs) agreement against a higher-precision
+            // 1060-limb build and against the static series entries.
+            let mut pi_ref = Vec::new();
+            pi_build(&mut None, &mut pi_ref, 1061);
+            assert_eq!(&pi_ref[pi_ref.len() - PI_LIMBS..], &PI_TABLE[..]);
+
+            let mut pi_1040 = Vec::new();
+            pi_build(&mut None, &mut pi_1040, 1041);
+            assert_eq!(
+                &pi_1040[1..],
+                &pi_ref[pi_ref.len() - 1040..],
+                "pi_build past-table 1040 limbs"
+            );
+
+            let (pi_st, ln2_st) = thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(|| {
+                    let mut pi_st = vec![0u64; 1040];
+                    pi_static::<1050>(&mut pi_st).unwrap();
+                    let mut ln2_st = vec![0u64; 1040];
+                    ln2_static::<1050>(&mut ln2_st).unwrap();
+                    (pi_st, ln2_st)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(
+                pi_st.as_slice(),
+                &pi_ref[pi_ref.len() - 1040..],
+                "pi_static past-table 1040 limbs"
+            );
+
+            let mut ln2_ref = Vec::new();
+            ln2_build(&mut (None, None, None, None), &mut ln2_ref, 1061);
+            assert_eq!(&ln2_ref[ln2_ref.len() - LN2_LIMBS..], &LN2_TABLE[..]);
+
+            let mut ln2_1040 = Vec::new();
+            ln2_build(&mut (None, None, None, None), &mut ln2_1040, 1041);
+            assert_eq!(
+                &ln2_1040[1..],
+                &ln2_ref[ln2_ref.len() - 1040..],
+                "ln2_build past-table 1040 limbs"
+            );
+
+            assert_eq!(
+                ln2_st.as_slice(),
+                &ln2_ref[ln2_ref.len() - 1040..],
+                "ln2_static past-table 1040 limbs"
+            );
         }
     }
 }
