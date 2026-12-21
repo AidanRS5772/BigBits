@@ -913,8 +913,8 @@ trait DivBackend {
         )
     }
 
-    // Karp-Markstein refinement from x_norm, the reciprocal of d 2^sh (x, shifted down here, is
-    // d's): the guarded high product hq (its top h + 1 limbs anchored at digit l - 1), the band
+    // Karp-Markstein refinement from x_norm, the reciprocal of d 2^sh (x = x_norm << sh is d's):
+    // the guarded high product hq (its top h + 1 limbs anchored at digit l - 1), the band
     // err = d q_hi - n, and q from the correction x_norm err. The band uses normalized windows
     // d_top and n_top so dropped lower-column carries stay below the guard. Failed on a rejected
     // band or a wrapped quotient; otherwise the top guard limb says whether exact correction runs.
@@ -922,12 +922,11 @@ trait DivBackend {
     fn nr_refine_quo(
         &self,
         n: &[u64],
-        d: &[u64],
-        sh: u8,
-        x: &mut [u64],
+        d_top: &[u64],
+        n_top: &[u64],
+        _sh: u8,
+        x: &[u64],
         x_norm: &[u64],
-        d_top: &mut [MaybeUninit<u64>],
-        n_top: &mut [MaybeUninit<u64>],
         hq: &mut [u64],
         err: &mut [u64],
         corr: &mut [u64],
@@ -935,11 +934,6 @@ trait DivBackend {
         h: usize,
         l: usize,
     ) -> NrEstimate {
-        if shl_buf(x, sh) != 0 {
-            return NrEstimate::Failed;
-        }
-        let d_top = init_shl_top_copy(d, d_top, sh);
-        let n_top = init_shl_top_copy(n, n_top, sh);
         let hq = &mut hq[..h + 3];
         hq[h + 2] = self.hi_mul(n, x, &mut hq[..h + 2]);
         let y = end_ref(hq, h + 1);
@@ -2576,23 +2570,37 @@ fn nr_quo_est<B: DivBackend>(backend: &mut B, n: &[u64], d: &[u64], q: &mut [u64
     let Some((h, l)) = nr_split(n.len(), q.len()) else {
         return NrEstimate::Failed;
     };
+    let top_len = 2 * h + 1;
     if let Some(cap) = B::CAP {
         // n.len() <= N by the prepared capacity check and 2h + 1 <= n.len(), so every window fits.
-        debug_assert!(2 * h + 1 <= cap);
+        debug_assert!(top_len <= cap);
     }
+    let sh = d[d.len() - 1].leading_zeros() as u8;
     let x_len = h + 3;
     let plan = nr_rcp_plan(x_len - 1);
     let d_len = plan.d_len;
-    let uninit_sizes = [x_len, x_len, 4, d_len, 2 * h + 1, 2 * h + 1];
+    debug_assert!(d_len <= top_len);
+    let x_shifted_alloc = if sh == 0 { 0 } else { x_len };
+    let d_top_alloc = if sh == 0 && d.len() >= top_len {
+        0
+    } else {
+        top_len
+    };
+    let n_top_alloc = if sh == 0 { 0 } else { top_len };
+    let uninit_sizes = [x_len, x_shifted_alloc, 4, d_top_alloc, n_top_alloc];
     let init_sizes = [h + 3, h + 4, l + 5, d_len + 1, d_len + 1];
-    // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 12h + 38 limbs at most.
-    B::with_scratch_mixed::<6, 64, 6, 5, _>(
+    // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 11h + 34 limbs at most.
+    B::with_scratch_mixed::<6, 64, 5, 5, _>(
         uninit_sizes,
         init_sizes,
-        |[x, x_norm, seed_n, d_work, d_top, n_top], [hq, err, corr, rcp_err, rcp_cor]| {
-            let sh = d[d.len() - 1].leading_zeros() as u8;
+        |[x, x_shifted_buf, seed_n, d_top_buf, n_top_buf], [hq, err, corr, rcp_err, rcp_cor]| {
             let x = init_zero(x);
-            let d_work = init_shl_top_copy(d, d_work, sh);
+            let d_top: &[u64] = if d_top_alloc == 0 {
+                &d[d.len() - top_len..]
+            } else {
+                init_shl_top_copy(d, d_top_buf, sh)
+            };
+            let d_work = &d_top[top_len - d_len..];
             let resumed = backend.resume_rcp(d_work, x, rcp_err, rcp_cor, plan.sizes());
             if !resumed
                 && !nr_rcp_chain(backend, d_work, x, rcp_err, rcp_cor, seed_n, plan.sizes())
@@ -2600,10 +2608,24 @@ fn nr_quo_est<B: DivBackend>(backend: &mut B, n: &[u64], d: &[u64], q: &mut [u64
             {
                 return NrEstimate::Failed;
             }
-            let x_norm = init_copy(x_norm, x);
+            let n_top: &[u64] = if n_top_alloc == 0 {
+                &n[n.len() - top_len..]
+            } else {
+                init_shl_top_copy(n, n_top_buf, sh)
+            };
+            let x_unnorm: &[u64] = if sh == 0 {
+                x
+            } else {
+                let (xs, of) = init_shl_copy(x, x_shifted_buf, sh);
+                if of != 0 {
+                    backend.keep_rcp(x, false);
+                    return NrEstimate::Failed;
+                }
+                xs
+            };
             let estimate =
-                backend.nr_refine_quo(n, d, sh, x, x_norm, d_top, n_top, hq, err, corr, q, h, l);
-            backend.keep_rcp(x_norm, estimate != NrEstimate::Failed);
+                backend.nr_refine_quo(n, d_top, n_top, sh, x_unnorm, x, hq, err, corr, q, h, l);
+            backend.keep_rcp(x, estimate != NrEstimate::Failed);
             estimate
         },
     )
@@ -2700,20 +2722,41 @@ fn nr_rcp_attempt<B: DivBackend>(backend: &B, d: &[u64], rcp: &mut [u64]) -> boo
         }
         None => plan.d_len + 1,
     };
-    let uninit_sizes = [work_len, work_len.min(2) + 2, plan.d_len];
+    let d_work_alloc = if sh == 0 && d.len() >= plan.d_len {
+        0
+    } else {
+        plan.d_len
+    };
+    let uninit_sizes = [work_len, work_len.min(2) + 2, d_work_alloc];
     let init_sizes = [err_len, err_len];
     B::with_scratch_mixed::<4, 16, 3, 2, _>(
         uninit_sizes,
         init_sizes,
-        |[work, seed_n, d_work], [err, cor]| {
+        |[work, seed_n, d_work_buf], [err, cor]| {
             let work = init_zero(work);
-            let d_work = init_shl_top_copy(d, d_work, sh);
-            if !nr_rcp_chain(backend, d_work, work, err, cor, seed_n, plan.sizes())
-                || shl_buf(work, sh) != 0
-            {
+            let d_work: &[u64] = if d_work_alloc == 0 {
+                &d[d.len() - plan.d_len..]
+            } else {
+                init_shl_top_copy(d, d_work_buf, sh)
+            };
+            if !nr_rcp_chain(backend, d_work, work, err, cor, seed_n, plan.sizes()) {
                 return false;
             }
-            rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
+            if sh == 0 {
+                rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
+            } else {
+                let (l, r) = (sh as u32, 64 - sh as u32);
+                if (work[work_len - 1] >> r) != 0 {
+                    return false;
+                }
+                for ((dst, &cur), &prev) in rcp
+                    .iter_mut()
+                    .zip(&work[NR_RCP_GUARD_LIMBS..])
+                    .zip(&work[NR_RCP_GUARD_LIMBS - 1..])
+                {
+                    *dst = (cur << l) | (prev >> r);
+                }
+            }
             true
         },
     )
