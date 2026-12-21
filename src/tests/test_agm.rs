@@ -1,10 +1,10 @@
 use super::{mul_ref, rand_nonzero_vec, rand_vec};
+use crate::tuning::k;
 use crate::utils::consts::{ln2_dyn, pi_dyn};
 use crate::utils::sqrt::sqrt_only_dyn;
 use crate::utils::trans::{agm_dyn, agm_dyn_at, agm_static, agm_static_at, theta_dyn, AGM_TAIL};
 use crate::utils::utils::{add_buf, buf_len, cmp_buf, inc_buf, shr_buf, sub_buf};
 use crate::utils::CapacityError;
-use crate::tuning::k;
 use std::cmp::Ordering;
 use std::f64::consts::LN_2;
 
@@ -19,7 +19,9 @@ fn bits(x: &[u64]) -> u64 {
 
 // The n-limb window of v from limb lo, zero past its end.
 fn window(v: &[u64], lo: usize, n: usize) -> Vec<u64> {
-    (0..n).map(|i| v.get(lo + i).copied().unwrap_or(0)).collect()
+    (0..n)
+        .map(|i| v.get(lo + i).copied().unwrap_or(0))
+        .collect()
 }
 
 // x + 2^e, x long enough.
@@ -239,7 +241,14 @@ fn test_agm_product_parity() {
 // frames.
 #[test]
 fn test_agm_one_limb_product() {
-    for (a, b) in [(3, 5), (1, 1), (1, 2), (7, 9), (1 << 20, 1 << 30), (u32::MAX as u64, 3)] {
+    for (a, b) in [
+        (3, 5),
+        (1, 1),
+        (1, 2),
+        (7, 9),
+        (1 << 20, 1 << 30),
+        (u32::MAX as u64, 3),
+    ] {
         for l in [1, 2, 3] {
             check(&agm_dyn_at, &[a], &[b], l);
             check(&agm_static_fn::<6>, &[a], &[b], l);
@@ -550,5 +559,37 @@ fn test_agm_miri_small() {
         };
         sub_buf(&mut diff, lo);
         assert_ne!(cmp_buf(&diff, &tol), Ordering::Greater);
+    }
+
+    // Exercise carried-squares path (`cur_la >= 6`, `d_bits <= 1`) at exact `N = l + 2 = 8`.
+    let a6 = [
+        0x1111_2222_3333_4444u64,
+        0x5555_6666_7777_8888,
+        0x9999_aaaa_bbbb_cccc,
+        0xdddd_eeee_ffff_0001,
+        0x1234_5678_9abc_def0,
+        0xd1b5_4a32_d192_ed03,
+    ];
+    let b6 = [
+        0xfedc_ba98_7654_3210u64,
+        0x0123_4567_89ab_cdef,
+        0xaaaa_5555_cccc_3333,
+        0x7777_8888_9999_aaaa,
+        0x2468_ace0_1357_9bdf,
+        0x7fed_cba9_8765_4321,
+    ];
+    let (want6, tol6) = agm_oracle(&a6, &b6, 6);
+    for cap in [0usize, 3, 10] {
+        let (mut gs, mut gd) = ([0u64; 6], [0u64; 6]);
+        agm_static_at::<8>(&a6, &b6, cap, &mut gs).unwrap();
+        agm_dyn_at(&a6, &b6, cap, &mut gd);
+        for got in [&gs[..], &gd[..]] {
+            let (mut diff, lo) = match cmp_buf(got, &want6) {
+                Ordering::Less => (want6.clone(), got),
+                _ => (got.to_vec(), &want6[..]),
+            };
+            sub_buf(&mut diff, lo);
+            assert_ne!(cmp_buf(&diff, &tol6), Ordering::Greater);
+        }
     }
 }

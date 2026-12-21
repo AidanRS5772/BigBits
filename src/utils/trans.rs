@@ -3437,9 +3437,11 @@ fn agm_tail<B: TransBackend>(out: &mut [u64], [g, d, e, u, h]: [&mut [u64]; 5]) 
 
 // The limit of a and b's AGM at out's scale (zero-extended), within a few units: means until the
 // closed-form tail needs at most cap terms (or ε would pass ratio_max limbs), then the tail. Each
-// mean is within a unit, but a unit in b_k < a_k costs about a_k / b_k units of the result. Each
-// root reads its t-limb product's top ⌈t/2⌉ + 2 limbs (in prod) as padded by zeros, which moves it
-// by under 2^-60 units. Returns (roots, tail terms).
+// mean is within a unit, but a unit in b_k < a_k costs about a_k / b_k units of the result. After
+// the first root, the working frame narrows as a_k / b_k shrinks (keeping >= 128 bits of margin
+// below step 1's sensitivity). Once a_k / b_k < 4 (on frames >= 6 limbs), carried squares keep
+// A_k = (a_k B)^2 and B_k = (b_k B)^2 in idle [e, u] buffers with 1 guard limb on (a_k, b_k),
+// replacing each hi_mul(a_k, b_k) with a single hi_sqr(a_{k+1}). Returns (roots, tail terms).
 fn agm_core<B: TransBackend>(
     a: &[u64],
     b: &[u64],
@@ -3466,13 +3468,125 @@ fn agm_core<B: TransBackend>(
     // Halving log2(a / b), then doubling the gap.
     let most = 2 * bit_len(64 * l as u64) as usize + 16;
     let mut roots = 0;
-    while !agm_tail_ready(out, &g[..l], cap, ratio_max) {
+    let mut drop = 0usize;
+    let mut earned_bits = 0u64;
+    let mut carried_la = 0usize;
+
+    while !agm_tail_ready(&out[drop..l], &g[drop..l], cap, ratio_max) {
         debug_assert!(roots < most, "the AGM takes O(log P) steps");
+        let (mut la, mut lg) = (buf_len(&out[drop..l]), buf_len(&g[drop..l]));
+        // Narrow frame using sensitivity drop ALREADY earned by earlier steps (1..roots-1),
+        // keeping >= 128 bits of margin below step 1's sensitivity before truncating (a_k, b_k).
+        let target_drop = (earned_bits.saturating_sub(128) / 64) as usize;
+        if target_drop > drop {
+            let delta = (target_drop - drop)
+                .min(lg.saturating_sub(3))
+                .min(l.saturating_sub(drop + 4));
+            if delta > 0 {
+                drop += delta;
+                (la, lg) = (buf_len(&out[drop..l]), buf_len(&g[drop..l]));
+            }
+        }
+        let (ba, bg) = (bits(&out[drop..drop + la]), bits(&g[drop..drop + lg]));
+        let d_bits = ba.abs_diff(bg);
+        let cur_la = la.max(lg);
+        // Once a_k / b_k < 4 (|bits(a) - bits(b)| <= 1) on >= 6 limbs, switch to carried squares
+        // with 1 guard limb (a_k * B in h[..w], b_k * B in g[..w], A_k in e[..h0], B_k in u[..h0]).
+        if d_bits <= 1 && cur_la >= 6 {
+            let w = cur_la + 1;
+            let h0 = w + 1;
+            let sq_drop = cur_la;
+            let sh_bits = 64 * sq_drop as u64;
+            let sqrt_carried = |prod: &mut [u64], g: &mut [u64]| {
+                let hl = buf_len(&prod[..h0]);
+                let t = sq_drop + hl;
+                let sl = t.div_ceil(2);
+                // sqrt_approx requires x.len() > sl; zero-pad low limbs when hl <= sl (exact,
+                // since padding by `pad` cancels in `2 * sl - (hl + pad)`).
+                let x_len = if hl <= sl {
+                    let pad = sl + 1 - hl;
+                    debug_assert!(sl + 1 <= h0);
+                    prod.copy_within(0..hl, pad);
+                    prod[..pad].fill(0);
+                    sl + 1
+                } else {
+                    hl
+                };
+                B::sqrt(&mut prod[..x_len], &mut g[..sl]);
+                if t % 2 == 1 {
+                    shr_buf(&mut g[..sl], 32);
+                }
+                g[sl..w].fill(0);
+            };
+            // Transition step: m = (a + b) / 2, d = |a - b| / 2 (both exact with 1 guard limb),
+            // A_1 = m^2, B_1 = m^2 - d^2 = a * b. Symmetric in (a, b).
+            h[0] = 0;
+            h[1..w].copy_from_slice(&out[drop..drop + cur_la]);
+            e[0] = 0;
+            e[1..w].copy_from_slice(&g[drop..drop + cur_la]);
+            g[..w].copy_from_slice(&h[..w]);
+            if sub_buf(&mut g[..w], &e[..w]) {
+                twos_comp(&mut g[..w]);
+            }
+            shr_buf(&mut g[..w], 1);
+            let carry = add_buf(&mut h[..w], &e[..w]);
+            shr_buf(&mut h[..w], 1);
+            if carry {
+                h[w - 1] |= 1 << 63;
+            }
+            let mh = buf_len(&h[..w]);
+            sqr_shr::<B>(&h[..mh], sh_bits, &mut prod[..h0]);
+            let dl = buf_len(&g[..w]);
+            if dl == 0 {
+                u[..h0].fill(0);
+            } else {
+                sqr_shr::<B>(&g[..dl], sh_bits, &mut u[..h0]);
+            }
+            e[..h0].copy_from_slice(&prod[..h0]);
+            let borrow = sub_buf(&mut prod[..h0], &u[..h0]);
+            debug_assert!(!borrow, "m >= d => m^2 >= d^2");
+            u[..h0].copy_from_slice(&prod[..h0]);
+            sqrt_carried(prod, g);
+            roots += 1;
+
+            // Steady-state carried-squares loop: 1 hi_sqr(a_{k+1}) per iteration.
+            while !agm_tail_ready(&h[1..w], &g[1..w], cap, ratio_max) {
+                debug_assert!(roots < most, "the AGM takes O(log P) steps");
+                roots += 1;
+                let carry = add_buf(&mut h[..w], &g[..w]);
+                shr_buf(&mut h[..w], 1);
+                if carry {
+                    h[w - 1] |= 1 << 63;
+                }
+                let mh = buf_len(&h[..w]);
+                sqr_shr::<B>(&h[..mh], sh_bits, &mut prod[..h0]);
+                // avg = (A_k + B_k) / 2 in u[..h0]
+                let c = add_buf(&mut u[..h0], &e[..h0]);
+                shr_buf(&mut u[..h0], 1);
+                if c {
+                    u[h0 - 1] |= 1 << 63;
+                }
+                // A_{k+1} = M_k in e[..h0], B_{k+1} = 2 M_k - avg in prod[..h0] and u[..h0]
+                e[..h0].copy_from_slice(&prod[..h0]);
+                let m_carry = shl_buf(&mut prod[..h0], 1);
+                let borrow = sub_buf(&mut prod[..h0], &u[..h0]);
+                debug_assert_eq!(m_carry, borrow as u64);
+                u[..h0].copy_from_slice(&prod[..h0]);
+                sqrt_carried(prod, g);
+            }
+            carried_la = cur_la;
+            break;
+        }
+
+        // Record step j >= 1's sensitivity drop for the NEXT pair (a_{j+1}, b_{j+1}) produced below.
+        if roots >= 1 && d_bits >= 3 {
+            earned_bits = earned_bits.saturating_add((d_bits - 3) / 2);
+        }
         roots += 1;
-        // (t, hl): the product's length and its top limbs in prod. Neither operand is ever 0.
-        let (la, lg) = (buf_len(out), buf_len(&g[..l]));
+        let cur_l = l - drop;
+        let (a_s, g_s) = (&mut out[drop..l], &mut g[drop..l]);
         // The larger operand first, so swapped inputs make the same products.
-        let (x, y) = (&out[..la], &g[..lg]);
+        let (x, y) = (&a_s[..la], &g_s[..lg]);
         let (x, y) = if cmp_buf(x, y) == Ordering::Less {
             (y, x)
         } else {
@@ -3483,21 +3597,34 @@ fn agm_core<B: TransBackend>(
         prod[h0 - 1] = B::hi_mul(x, y, &mut prod[..h0 - 1]);
         let hl = buf_len(&prod[..h0]);
         let t = t0 - h0 + hl;
-        let carry = add_buf(out, &g[..l]);
-        shr_buf(out, 1);
+        let carry = add_buf(a_s, g_s);
+        shr_buf(a_s, 1);
         if carry {
-            out[l - 1] |= 1 << 63;
+            a_s[cur_l - 1] |= 1 << 63;
         }
         // x B^(2 sl - hl): the dropped limbs, and for an odd t one more, whose 2^32 the shift
         // removes exactly, as ⌊⌊√(p B)⌋ / 2^32⌋ = ⌊√p⌋.
         let sl = t.div_ceil(2);
-        B::sqrt(&mut prod[..hl], &mut g[..sl]);
+        B::sqrt(&mut prod[..hl], &mut g_s[..sl]);
         if t % 2 == 1 {
-            shr_buf(&mut g[..sl], 32);
+            shr_buf(&mut g_s[..sl], 32);
         }
-        g[sl..l].fill(0);
+        g_s[sl..cur_l].fill(0);
     }
-    (roots, agm_tail::<B>(out, [g, prod, e, u, h]))
+
+    let cur_l = l - drop;
+    if carried_la > 0 {
+        out[drop..drop + carried_la].copy_from_slice(&h[1..=carried_la]);
+        out[drop + carried_la..l].fill(0);
+        g.copy_within(1..=carried_la, 0);
+        g[carried_la..cur_l].fill(0);
+    } else if drop > 0 {
+        g.copy_within(drop..l, 0);
+    }
+    if drop > 0 {
+        out[..drop].fill(0);
+    }
+    (roots, agm_tail::<B>(&mut out[drop..l], [g, prod, e, u, h]))
 }
 
 // AGM(a, b) at out's scale: the tail from agm.dyn_tail_terms terms.
