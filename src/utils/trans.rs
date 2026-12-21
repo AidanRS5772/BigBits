@@ -1692,9 +1692,42 @@ fn ln_sqrt(o: usize, sqrt_a: f64, e0: bool, lead: u64) -> (u64, usize) {
     (j, fl)
 }
 
+// Pure-`core` 52-bit approximation to `-ln(u)` for `u ∈ [0.5, 1.0)`: two hardware-rounded
+// square roots move `u` to `r = u^(1/4) ∈ [0.8409, 1.0)`, where `s = (1 - r) / (1 + r) < 0.087`,
+// `s^2 < 0.0075`, and 8 terms of `8 * s * sum s^(2k) / (2k + 1)` reach full f64 accuracy.
+fn neg_ln_half_to_one(u: f64) -> f64 {
+    debug_assert!((0.5..1.0).contains(&u));
+    let r = fmath::sqrt(fmath::sqrt(u));
+    let s = (1.0 - r) / (1.0 + r);
+    let s2 = s * s;
+    let poly = (((((((1.0 / 15.0) * s2 + 1.0 / 13.0) * s2 + 1.0 / 11.0) * s2 + 1.0 / 9.0) * s2
+        + 1.0 / 7.0)
+        * s2
+        + 1.0 / 5.0)
+        * s2
+        + 1.0 / 3.0)
+        * s2
+        + 1.0;
+    8.0 * s * poly
+}
+
+// Thresholds for stronger `ln` argument reduction via `u' * exp(z) = 1 ± delta'` (`|delta'| < 2^-49`):
+// used from 16 output limbs when `sqrt_a > 0` and `u` is not already within `2^-20` of `1`.
+const LN_EXP_RED_MIN_O: usize = 16;
+const LN_EXP_RED_MAX_LEAD: u64 = 20;
+
+#[inline]
+fn ln_use_exp_red(o: usize, sqrt_a: f64, top: Option<(usize, u64)>) -> bool {
+    o >= LN_EXP_RED_MIN_O && sqrt_a > 0.0 && top.is_some_and(|(_, lead)| lead < LN_EXP_RED_MAX_LEAD)
+}
+
 // |ln X| = |e ln 2 + 2^j L|, L = |ln y| from the entry, y = (X 2^-e)^(1 / 2^j), taking
-// precomputed `(nx, top)` to avoid rescanning `x`. ys, sq and ent hold o + 4, o + 3 and o + 2
-// limbs; the roots run only when sq holds fl + 2, ys fl + 1 and ent o + 2 + ⌈j / 64⌉.
+// precomputed `(nx, top)` to avoid rescanning `x`. When `o >= 16`, `sqrt_a > 0`, and `lead < 20`,
+// replaces the square-root chain with `u' * exp(z) = 1 ± delta'` (`u' ∈ [1/2, 1)`, `z ∈ (0, ln 2)`
+// a 1-limb 52-bit approximation to `-ln(u')`), giving `|delta'| < 2^-49` with zero division.
+// ys, sq and ent hold o + 4, o + 3 and o + 2 limbs; the roots run only when sq holds fl + 2,
+// ys fl + 1 and ent o + 2 + ⌈j / 64⌉.
+#[allow(clippy::too_many_arguments)]
 fn ln_reduced_norm(
     nx: &LnNorm,
     top: Option<(usize, u64)>,
@@ -1704,6 +1737,8 @@ fn ln_reduced_norm(
     ln2: fn(&mut [u64]),
     sqrt: SqrtOp,
     entry: fn(&[u64], u64, bool, &mut [u64]) -> u64,
+    exp_entry: fn(&[u64], u64, &mut [u64]) -> u64,
+    hi_mul: fn(&[u64], &[u64], &mut [u64]) -> u64,
 ) -> (i64, bool) {
     let o = out.len();
     if o == 0 {
@@ -1711,8 +1746,59 @@ fn ln_reduced_norm(
     }
     let (x, below, sh) = (nx.x, nx.below, nx.sh);
     let len = x.len();
-    let e = if below { 0 } else { nx.e };
     let f = o + 1;
+    if ln_use_exp_red(o, sqrt_a, top) {
+        // Normalize X to `u' ∈ [1/2, 1)` with `ln X = c_ln2 * ln 2 + ln(u')`:
+        // for `below` (`X ∈ [1/2, 1)`), `u' = X`, `c_ln2 = 0`; otherwise `u' = u / 2`, `c_ln2 = e + 1`.
+        let lz = x[len - 1].leading_zeros();
+        let c_ln2 = if below { 0 } else { nx.e + 1 };
+        shifted(x, 64 * (f as i64 - len as i64) + lz as i64, &mut ent[..f]);
+        debug_assert!(ent[f - 1] >= 1u64 << 63);
+        let (z_limb, neg_d) = if !ent[f - 1] < (1u64 << 44) {
+            // `u'` is already within `2^-20` of `1` (`u` near `2`): skip `exp` and reduce directly.
+            ys[..f].copy_from_slice(&ent[..f]);
+            twos_comp(&mut ys[..f]);
+            (0u64, true)
+        } else {
+            let u_f64 = (ent[f - 1] >> 11) as f64 * f64::from_bits((1023 - 53) << 52);
+            let z_f64 = neg_ln_half_to_one(u_f64);
+            let z_limb =
+                ((z_f64 * f64::from_bits((1023 + 64) << 52)) as u64).clamp(1, LN2_TOP_LIMB);
+            // `E = e^z - 1` at `f` fraction limbs in `sq[..f]` (disjoint call before `ln_entry`).
+            let ez = exp_entry(&[z_limb], 0, &mut sq[..f]);
+            debug_assert_eq!(ez, 0);
+            // `P = u' * (1 + E) = u' + u' * E = 1 ± delta'`, `|delta'| < 2^-49`.
+            ys[f - 1] = hi_mul(&ent[..f], &sq[..f], &mut ys[..f - 1]);
+            let carry = add_buf(&mut ys[..f], &ent[..f]);
+            if !carry {
+                twos_comp(&mut ys[..f]);
+            }
+            (z_limb, !carry)
+        };
+        sq[..f + 2].fill(0);
+        sq[f - 1] = z_limb;
+        let dl = buf_len(&ys[..f]);
+        if dl != 0 {
+            let md = (f - dl) as u64;
+            let lead_d = 64 * md + ys[dl - 1].leading_zeros() as u64;
+            let z_l = (lead_d.saturating_sub(neg_d as u64) / 64) as usize;
+            if let Some(pe) = f.checked_sub(z_l).filter(|&pe| pe != 0) {
+                let zl = entry(&ys[..dl], md, neg_d, &mut ent[..pe]) as usize;
+                let off = (zl + pe).saturating_sub(f);
+                debug_assert!(zl + pe >= f && off <= 1);
+                let l_slice = &ent[off..pe];
+                if neg_d {
+                    let c = add_buf(&mut sq[..f], l_slice);
+                    debug_assert!(!c, "-ln(u') < ln 2 < 1");
+                } else {
+                    let b = sub_buf(&mut sq[..f], l_slice);
+                    debug_assert!(!b, "z > ln(1 + delta') >= 0");
+                }
+            }
+        }
+        return ln2_combine(c_ln2, false, &mut sq[..f + 2], ys, ln2, out);
+    }
+    let e = if below { 0 } else { nx.e };
     let mut j = 0;
     // (pe, zl) with L = ent 2^-64(zl + pe), or None when L is 0 or below the frame.
     let l = 'l: {
@@ -2172,13 +2258,17 @@ fn ln_dyn_at_norm(
     sqrt_a: f64,
 ) -> (i64, bool) {
     let o = out.len();
-    // ln_sqrt's widest frame.
-    let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
-    let sizes = [
-        (o + 4).max(fl + 1),
-        (o + 3).max(fl + 2),
-        o + 2 + t.div_ceil(64) as usize,
-    ];
+    let sizes = if ln_use_exp_red(o, sqrt_a, top) {
+        [o + 4, o + 3, o + 2]
+    } else {
+        // ln_sqrt's widest frame.
+        let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
+        [
+            (o + 4).max(fl + 1),
+            (o + 3).max(fl + 2),
+            o + 2 + t.div_ceil(64) as usize,
+        ]
+    };
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
     let bufs = scratch.get_splits_init(sizes);
     ln_reduced_norm(
@@ -2190,6 +2280,8 @@ fn ln_dyn_at_norm(
         ln2_dyn,
         sqrt_approx_dyn,
         ln_dyn_entry,
+        exp_dyn_entry,
+        hi_mul_dyn,
     )
 }
 
@@ -2230,6 +2322,16 @@ pub fn ln_static<const N: usize>(
 }
 
 #[inline(never)]
+fn exp_static_entry_for_ln<const N: usize>(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
+    exp_static_entry::<N>(x, m, out).expect("ln_static checks N >= o + 4")
+}
+
+#[inline(never)]
+fn ln_static_entry_for_ln<const N: usize>(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
+    ln_static_entry::<N>(x, m, neg, out).expect("ln_static checks N >= o + 4")
+}
+
+#[inline(never)]
 fn ln_static_at_norm<const N: usize>(
     nx: &LnNorm,
     top: Option<(usize, u64)>,
@@ -2237,15 +2339,18 @@ fn ln_static_at_norm<const N: usize>(
     sqrt_a: f64,
 ) -> (i64, bool) {
     let o = out.len();
-    let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
-    let mut scratch = StaticScratch::<N, 3>::new();
-    let bufs = scratch
-        .get_splits_uninit([
+    let sizes = if ln_use_exp_red(o, sqrt_a, top) {
+        [o + 4, o + 3, o + 2]
+    } else {
+        let (t, fl) = ln_sqrt(o, sqrt_a, true, 0);
+        [
             (o + 4).max(fl + 1).min(N),
             (o + 3).max(fl + 2).min(N),
             (o + 2 + t.div_ceil(64) as usize).min(N),
-        ])
-        .map(init_zero);
+        ]
+    };
+    let mut scratch = StaticScratch::<N, 3>::new();
+    let bufs = scratch.get_splits_uninit(sizes).map(init_zero);
     ln_reduced_norm(
         nx,
         top,
@@ -2254,7 +2359,9 @@ fn ln_static_at_norm<const N: usize>(
         sqrt_a,
         |l2| ln2_static_unguarded::<N>(l2).expect("ln_static checks N"),
         sqrt_approx_static::<N>,
-        |x, m, neg, out| ln_static_entry::<N>(x, m, neg, out).expect("ln_static checks N"),
+        ln_static_entry_for_ln::<N>,
+        exp_static_entry_for_ln::<N>,
+        hi_mul_static::<N>,
     )
 }
 

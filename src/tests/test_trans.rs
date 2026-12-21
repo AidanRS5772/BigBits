@@ -2607,3 +2607,160 @@ fn test_exp_dyn_chunk_par_min_bits_and_calm() {
         );
     }
 }
+
+// Thorough accuracy, boundary, and tight-static-capacity tests for `OPT-TRANS-09`
+// (`u' * exp(z) = 1 ± delta'` argument reduction in `ln_reduced_norm`):
+// covers `o ∈ {1, 4, 15, 16, 32, 64, 128, 256, 512}`, near-1 (`1 ± 2^-k` for `k = 1..=30`),
+// near-2 (`2 - 2^-k`), near-0.5 (`0.5`, `0.5 ± 2^-k`), large/negative `m`, `ln_dyn`,
+// `ln_dyn_at`, and `ln_static` at exact tight capacity `N == o + 4`.
+#[test]
+fn test_ln_exp_reduction_accuracy_and_boundaries() {
+    // 1. Exact oracle checks at o ∈ {1, 4, 15, 16, 17, 32, 64} across random & extreme inputs.
+    for &o in &[1usize, 4, 15, 16, 17, 32, 64] {
+        for (i, m) in [-3i64, -2, -1, 0, 1, 2].into_iter().enumerate() {
+            let x = rand_vec(o + 2, 0x09_0000 + o as u64 * 16 + i as u64);
+            check_ln_full(&x, m, o, &|x, m, out| ln_dyn_at(x, m, out, 0.25));
+            check_ln_full(&x, m, o, &ln_dyn);
+            check_ln_full(&x, m, o, &|x, m, out| ln_static::<80>(x, m, out));
+        }
+    }
+
+    // 2. Near-1 (`1 ± 2^-k` for k = 1..=30, straddling lead = 20), near-2 (`2 - 2^-k`),
+    // and near-0.5 (`0.5`, `0.5 ± 2^-k`) at o = 16 (and tight static N = 20 == o + 4).
+    let o = 16usize;
+    let check_all = |x: &[u64], m: i64, label: &str| {
+        let (want, kw, nw) = ln_full_oracle(x, m, o);
+        for (name, res) in [
+            ("ln_dyn_at(0.25)", {
+                let mut g = vec![0u64; o];
+                let (k, n) = ln_dyn_at(x, m, &mut g, 0.25).unwrap();
+                (g, k, n)
+            }),
+            ("ln_dyn_at(0.0)", {
+                let mut g = vec![0u64; o];
+                let (k, n) = ln_dyn_at(x, m, &mut g, 0.0).unwrap();
+                (g, k, n)
+            }),
+            ("ln_static<20>", {
+                let mut g = vec![0u64; o];
+                let (k, n) = ln_static::<20>(x, m, &mut g).unwrap();
+                (g, k, n)
+            }),
+            ("ln_static_at<20>(0.25)", {
+                let mut g = vec![0u64; o];
+                let (k, n) = ln_static_at::<20>(x, m, &mut g, 0.25).unwrap();
+                (g, k, n)
+            }),
+        ] {
+            assert_ln_close(
+                (&res.0, res.1, res.2),
+                (&want, kw, nw),
+                &format!("{label} {name}"),
+            );
+        }
+    };
+
+    // 1 + 2^-k and 1 - 2^-k for k = 1..=30 (both exact and with random lower limbs).
+    for k in 1u32..=30 {
+        let mut x_above = vec![0u64; o + 2];
+        x_above[o + 1] = 1;
+        x_above[o] = 1u64 << (64 - k);
+        check_all(&x_above, 0, &format!("1 + 2^-{k} exact"));
+        x_above[0] = 0xdead_beef_cafe_babe;
+        x_above[o - 1] = 0x1234_5678_9abc_def1;
+        check_all(&x_above, 0, &format!("1 + 2^-{k} perturbed"));
+
+        let mut x_below = vec![0u64; o + 1];
+        x_below[o] = u64::MAX - (1u64 << (64 - k)) + 1;
+        check_all(&x_below, -1, &format!("1 - 2^-{k} exact"));
+        let mut x_below_p = vec![u64::MAX; o + 1];
+        x_below_p[o] = u64::MAX - (1u64 << (64 - k));
+        check_all(&x_below_p, -1, &format!("1 - 2^-{k} perturbed"));
+    }
+
+    // Near-2 (`2 - 2^-k`): exercises Sub-case 1 (`!u_hi < 1 << 44`) and Sub-case 2 boundary.
+    for k in [1usize, 10, 18, 19, 20, 21, 30, 64, 128] {
+        let mut x = vec![u64::MAX; o + 3];
+        x[o + 2] = 1;
+        if k < 64 {
+            x[o + 1] = u64::MAX - (1u64 << (64 - k));
+        } else if k == 64 {
+            x[o + 1] = u64::MAX;
+            x[o] = u64::MAX - 1;
+        } else {
+            x[o + 1] = u64::MAX;
+            x[o] = u64::MAX;
+            x[o - 1] = u64::MAX - 1;
+        }
+        check_all(&x, 0, &format!("2 - 2^-{k} m=0"));
+        check_all(&x, 2, &format!("2 - 2^-{k} m=2"));
+        check_all(&x, -2, &format!("2 - 2^-{k} m=-2"));
+    }
+
+    // Near-0.5: exact 0.5, 0.5 + 2^-k, and 0.5 - 2^-k (`e = -2`, `c_ln2 = -1`).
+    check_all(&[1u64 << 63], -1, "0.5 exact");
+    for k in [2u32, 20, 50, 62] {
+        let mut xp = vec![0u64; o + 1];
+        xp[o] = (1u64 << 63) | (1u64 << (64 - k));
+        check_all(&xp, -1, &format!("0.5 + 2^-{k}"));
+        let mut xm = vec![u64::MAX; o + 1];
+        xm[o] = (1u64 << 63) - (1u64 << (64 - k));
+        check_all(&xm, -1, &format!("0.5 - 2^-{k}"));
+    }
+
+    // Extreme exponents m = ±2^60.
+    let xe = rand_vec(o + 1, 0x09_eeee);
+    check_all(&xe, 1 << 60, "m=+2^60");
+    check_all(&xe, -(1 << 60), "m=-2^60");
+
+    // 3. Large sizes o ∈ {64, 128, 256, 512}: series (`ln_dyn_at(0.25)`) and static (`ln_static`
+    // at tight N == o + 4) match `ln_agm_dyn_at::<5>` within 1 ULP.
+    for &lo in &[64usize, 128, 256, 512] {
+        for (tag, m, set_top) in [
+            ("approx_1.5", 0i64, 1u64),
+            ("below_0.75", -1i64, 0xc000_0000_0000_0000u64),
+            ("generic_big", 3i64, 17u64),
+            ("generic_small", -3i64, 17u64),
+        ] {
+            let mut x = rand_vec(lo + 1, 0x09_1000 + lo as u64 + set_top);
+            x[lo] = set_top;
+            if tag == "approx_1.5" {
+                x[lo - 1] = (x[lo - 1] & 0x1fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+            }
+            let (mut want, mut got_dyn) = (vec![0u64; lo], vec![0u64; lo]);
+            let (kw, nw) = ln_agm_dyn_at::<5>(&x, m, &mut want).unwrap();
+            let (kd, nd) = ln_dyn_at(&x, m, &mut got_dyn, 0.25).unwrap();
+            assert_ln_close(
+                (&got_dyn, kd, nd),
+                (&want, kw, nw),
+                &format!("ln_dyn_at(0.25) vs AGM o={lo} {tag}"),
+            );
+            if lo == 64 {
+                let mut got_st = vec![0u64; lo];
+                let (ks, ns) = ln_static::<68>(&x, m, &mut got_st).unwrap();
+                assert_ln_close(
+                    (&got_st, ks, ns),
+                    (&want, kw, nw),
+                    &format!("ln_static<68> vs AGM o={lo} {tag}"),
+                );
+            } else if lo == 256 {
+                let mut got_st = vec![0u64; lo];
+                let (ks, ns) = ln_static::<260>(&x, m, &mut got_st).unwrap();
+                assert_ln_close(
+                    (&got_st, ks, ns),
+                    (&want, kw, nw),
+                    &format!("ln_static<260> vs AGM o={lo} {tag}"),
+                );
+            }
+        }
+    }
+
+    // 4. Tight capacity error contract (`N == o + 3` returns `CapacityError { min_n: o + 4 }`).
+    let mut out16 = [0xAAu64; 16];
+    let x16 = rand_vec(17, 0x09_cafe);
+    assert_eq!(
+        ln_static::<19>(&x16, 0, &mut out16),
+        Err(LnError::Capacity(CapacityError { min_n: 20 }))
+    );
+    assert!(out16.iter().all(|&l| l == 0xAA));
+}
