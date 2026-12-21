@@ -8,7 +8,7 @@ use crate::utils::utils::{fold_mod_bnm1, sub_mod_bnm1};
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 use crate::utils::{
-    div::{div_3_2_limb, div_rem_static, div_static, reciprocal_3_2},
+    div::{div_3_2_limb, div_rem_static, div_static, reciprocal_2_1, reciprocal_3_2_from_2_1},
     init_zero,
     mul::sqr_static,
     rows_dispatch,
@@ -54,40 +54,70 @@ pub fn binom_sqrt_core(x: &mut [u64], s: &mut [u64]) {
     }
 
     // The second root limb from the next two x limbs (the lower one zero if x has only three).
+    let s_hi_u64 = s_hi as u64;
+    let v1 = reciprocal_2_1(s_hi_u64);
     let a1 = x[x_len - 3];
     let (mut s_lo, u) = if rem == 2 * s_hi {
-        (u64::MAX as u128, 2 * s_hi + a1 as u128)
+        (u64::MAX, 2 * s_hi + a1 as u128)
     } else {
         let half = (rem << 63) | (a1 as u128 >> 1);
-        let q = half / s_hi;
-        (q, ((half - q * s_hi) << 1) | (a1 & 1) as u128)
+        let (q, r) = div_2_1_limb(half, s_hi_u64, v1);
+        (q, ((r as u128) << 1) | (a1 & 1) as u128)
     };
-    let s_lo_sqr = s_lo * s_lo;
-    let mut seed_rem = [
-        if x_len > 3 { x[x_len - 4] } else { 0 },
-        u as u64,
-        (u >> 64) as u64,
-    ];
-    if correct_sqrt(
-        &mut seed_rem,
-        &[s_lo as u64, s_hi as u64],
-        &[s_lo_sqr as u64, (s_lo_sqr >> 64) as u64],
-    ) {
+    let a0 = if x_len > 3 { x[x_len - 4] } else { 0 };
+    let s_lo_sqr = s_lo as u128 * s_lo as u128;
+    let low = combine_u64(a0, u as u64);
+    let (mut low, borrow) = low.overflowing_sub(s_lo_sqr);
+    let (mut high, negative) = ((u >> 64) as u64).overflowing_sub(borrow as u64);
+    if negative {
         s_lo -= 1;
+        // Move remainder from (s_hi, s_lo_old) to (s_hi, s_lo_new): rem += 2 * new_root + 1.
+        let root = combine_u64(s_lo, s_hi_u64);
+        let correction = (root << 1) | 1;
+        let (next, carry) = low.overflowing_add(correction);
+        low = next;
+        high = high
+            .wrapping_add((root >> 127) as u64)
+            .wrapping_add(carry as u64);
     }
-    let (s_lo, s_hi) = (s_lo as u64, s_hi as u64);
     s[s_len - 2] = s_lo;
-    s[s_len - 1] = s_hi;
+    s[s_len - 1] = s_hi_u64;
     let x_start = x_len.saturating_sub(4);
     x[x_len - 1] = 0;
-    x[x_start..x_start + 3].copy_from_slice(&seed_rem);
+    x[x_start] = low as u64;
+    x[x_start + 1] = (low >> 64) as u64;
+    x[x_start + 2] = high;
     if s_len == 2 {
         return;
     }
 
     // The same for every root limb, as s's top two limbs don't change.
-    let v = reciprocal_3_2(s_hi, s_lo);
-    binom_sqrt_loop(x, s, x_start, s_hi, s_lo, v);
+    let v = reciprocal_3_2_from_2_1(s_hi_u64, s_lo, v1);
+    binom_sqrt_loop(x, s, x_start, s_hi_u64, s_lo, v);
+}
+
+// Möller & Granlund algorithm 4: `(u / d, u % d)` for normalized `d >= 2^63`,
+// `v = reciprocal_2_1(d)`, and `(u >> 64) < d`.
+#[inline(always)]
+fn div_2_1_limb(u: u128, d: u64, v: u64) -> (u64, u64) {
+    let u1 = (u >> 64) as u64;
+    let u0 = u as u64;
+    debug_assert!(d >> 63 == 1 && u1 < d);
+    let qq0 = (v as u128 * u1 as u128).wrapping_add(u);
+    let mut q = ((qq0 >> 64) as u64).wrapping_add(1);
+    let q0 = qq0 as u64;
+    let mut r = u0.wrapping_sub(q.wrapping_mul(d));
+    if r > q0 {
+        q = q.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q = q.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    debug_assert!(r < d);
+    debug_assert_eq!(q as u128 * d as u128 + r as u128, u);
+    (q, r)
 }
 
 // Compares `rem` (length `root.len() + 1`) >= `root` (whose top limb is `s_hi`).

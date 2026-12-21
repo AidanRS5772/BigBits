@@ -1076,6 +1076,85 @@ fn test_sqrt_carried_reciprocal_structured_roots() {
 }
 
 #[test]
+fn test_binom_sqrt_reciprocal_seed_and_192bit_correction() {
+    // Exhaustive 2-limb square boundaries around every critical `s_hi` and `s_lo`, forcing
+    // `div_2_1_limb` quotient/remainder extremes (q = 0, 1, 2^63, u64::MAX; r = 0, d - 1),
+    // downward 192-bit correction (`negative == true`, both carry=0 and carry=1 into `high`),
+    // and `rem == 2 * s_hi` saturation, on both 3-limb and 4-limb inputs.
+    for s_hi in [
+        1u64 << 63,
+        (1u64 << 63) + 1,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0xFFFF_FFFF_0000_0000,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        for s_lo in [
+            0u64,
+            1,
+            2,
+            (1 << 63) - 1,
+            1 << 63,
+            (1 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let root = [s_lo, s_hi];
+            let sq = mul_ref(&root, &root);
+            let mut below = sq.clone();
+            if !dec_buf(&mut below) && below[3] >= (1 << 62) {
+                assert_sqrt_contract(&below, 2);
+            }
+            assert_sqrt_contract(&sq, 2);
+            let mut above = sq.clone();
+            if !inc_buf(&mut above) {
+                assert_sqrt_contract(&above, 2);
+            }
+            let mut max_rem = sq.clone();
+            if !add_buf(&mut max_rem, &root) && !add_buf(&mut max_rem, &root) {
+                assert_sqrt_contract(&max_rem, 2);
+            }
+            // Three-limb padded variant when low limb is zero.
+            if sq[0] == 0 {
+                assert_sqrt_contract(&sq[1..], 2);
+                let mut pad_below = sq[1..].to_vec();
+                if !dec_buf(&mut pad_below) && pad_below[2] >= (1 << 62) {
+                    assert_sqrt_contract(&pad_below, 2);
+                }
+            }
+        }
+    }
+
+    // 3..=12 limb roots reusing `v1` in `reciprocal_3_2_from_2_1`, across near-squares,
+    // saturated top limbs (`rem == 2 * s_hi`), and randomized normalized/unnormalized inputs.
+    for s_len in 3usize..=12 {
+        for s_hi in [1u64 << 63, 0xC000_0000_0000_0001, u64::MAX] {
+            for s_lo in [0u64, 1, u64::MAX - 1, u64::MAX] {
+                let mut root = rand_vec(s_len, 0x8_0000 + 32 * s_len as u64 ^ s_hi ^ s_lo);
+                root[s_len - 1] = s_hi;
+                root[s_len - 2] = s_lo;
+                let sq = mul_ref(&root, &root);
+                let mut below = sq.clone();
+                if !dec_buf(&mut below) && below[2 * s_len - 1] >= (1 << 62) {
+                    assert_sqrt_contract(&below, s_len);
+                }
+                assert_sqrt_contract(&sq, s_len);
+            }
+        }
+        // Saturated seed (`top = s_hi^2 + 2*s_hi`) extended to 3..=12 limbs.
+        for s_hi in [1u64 << 63, u64::MAX - 1, u64::MAX] {
+            let hi = (s_hi as u128) * (s_hi as u128) + 2 * (s_hi as u128);
+            for x_len in [s_len + 1, 2 * s_len - 1, 2 * s_len] {
+                let mut x = rand_vec(x_len, 0x8_1000 + 32 * s_len as u64 + x_len as u64);
+                x[x_len - 2] = hi as u64;
+                x[x_len - 1] = (hi >> 64) as u64;
+                assert_sqrt_contract(&x, s_len);
+            }
+        }
+    }
+}
+
+#[test]
 fn test_binom_sqrt_even_step_adversarial_edges() {
     // Helper: builds `x = (s_top * B)^2 + delta_lo_shifted`, where `delta` is added starting at
     // limb offset `offset` (0, 1, or 2), and checks `binom_sqrt` against the schoolbook contract.
