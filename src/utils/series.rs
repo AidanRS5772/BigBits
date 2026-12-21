@@ -2689,11 +2689,29 @@ fn horner_run(
     signed && neg && len != 0
 }
 
-// acc[..len] <- about acc[..len] x / 2^(64 x.len()): hi_mul's window one limb lower in tmp,
-// and its top limb. Returns the new length.
+// acc[..len] <- about acc[..len] x / 2^(64 x.len()): fast in-place scalar pass for 1- and
+// 2-limb x (exact floor), else hi_mul's window one limb lower in tmp plus its top limb.
 fn mul_frac(acc: &mut [u64], len: usize, x: &[u64], tmp: &mut [u64], hi_mul: HiMul) -> usize {
     if len == 0 {
         return 0;
+    }
+    if x.len() == 1 {
+        let top = mul_prim(&mut acc[..len], x[0]);
+        acc.copy_within(1..len, 0);
+        acc[len - 1] = top;
+        return buf_len(&acc[..len]);
+    }
+    if x.len() == 2 {
+        let x01 = x[0] as u128 | ((x[1] as u128) << 64);
+        let c = mul_prim2(&mut acc[..len], x01);
+        if len == 1 {
+            acc[0] = (c >> 64) as u64;
+            return usize::from(acc[0] != 0);
+        }
+        acc.copy_within(2..len, 0);
+        acc[len - 2] = c as u64;
+        acc[len - 1] = (c >> 64) as u64;
+        return buf_len(&acc[..len]);
     }
     let top = hi_mul(&acc[..len], x, &mut tmp[..len]);
     acc[..len - 1].copy_from_slice(&tmp[1..len]);
@@ -2916,9 +2934,36 @@ fn horner_hyper<S: WideHyperSeries>(
                     let i = j as u128;
                     debug_assert!(S::SIGNED || !S::neg(i), "negative terms need SIGNED");
                     let sub = S::SIGNED && S::neg(i);
-                    mul_acc(acc, st.0, r);
                     let w = S::p(i) * pre;
-                    add_term_wide(acc, (st.0, st.1, st.2), (ONE, bit(j)), w, sub, S::SIGNED);
+                    let d = bit(j);
+                    // Fuse `mul_acc(r)` + `mul_frac(x0)` into `((r*x0)*acc ± (w*x0)*2^d) >> 64`
+                    // when `xn` is 1 limb, `r > 1`, `d >= 0`, both products fit u128, and `acc`
+                    // has room for the shifted 2-limb carry out.
+                    if xn.len() == 1 && r > 1 && d >= 0 && *st.0 < acc.len() {
+                        let x0 = xn[0] as u128;
+                        if let (Some(rx), Some(wx)) = (r.checked_mul(x0), w.checked_mul(x0)) {
+                            let cur = *st.0;
+                            if cur != 0 {
+                                let c = mul_prim2(&mut acc[..cur], rx);
+                                acc.copy_within(1..cur, 0);
+                                acc[cur - 1] = c as u64;
+                                acc[cur] = (c >> 64) as u64;
+                                *st.0 = buf_len(&acc[..=cur]);
+                            }
+                            add_term_wide(
+                                acc,
+                                (st.0, st.1, st.2),
+                                (ONE, d - 64),
+                                wx,
+                                sub,
+                                S::SIGNED,
+                            );
+                            pre *= S::q(i);
+                            continue;
+                        }
+                    }
+                    mul_acc(acc, st.0, r);
+                    add_term_wide(acc, (st.0, st.1, st.2), (ONE, d), w, sub, S::SIGNED);
                     *st.0 = mul_frac(acc, *st.0, xn, tmp, *hi_mul);
                     pre *= S::q(i);
                 }

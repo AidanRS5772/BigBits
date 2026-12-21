@@ -2452,6 +2452,96 @@ fn test_opt_series_02_shape_bit_exact_log2_and_eval_counts() {
     );
 }
 
+#[test]
+fn test_opt_series_03_mul_frac_and_fused_horner_hyper() {
+    // Exercises 1-limb and 2-limb mul_frac fast paths (including len == 1, 2, 8, 32) and
+    // fused horner_hyper (r > 1, 1-limb x, unsigned/signed, d < 0 / 0 <= d < 64 / d >= 64,
+    // and fallback when r*x0 or w*x0 overflows u128).
+    struct BigRHyp;
+    impl WideHyperSeries for BigRHyp {
+        no_tail!(0);
+        const SIGNED: bool = true;
+        fn p(n: u128) -> u128 {
+            match n % 4 {
+                0 => 1,
+                1 => (1u128 << 63) + n,
+                2 => (1u128 << 80) + 7,
+                _ => n + 5,
+            }
+        }
+        fn q(n: u128) -> u128 {
+            match n % 4 {
+                0 => 3,
+                1 => (1u128 << 63) + 10 + n,
+                2 => (1u128 << 82) + 19,
+                _ => (1u128 << 40) + 3 * n + 7,
+            }
+        }
+        fn r(n: u128) -> u128 {
+            match n % 4 {
+                0 => 2,
+                1 => (1u128 << 63) + 1 + n,
+                2 => (1u128 << 81) + 11,
+                _ => (1u128 << 39) + 2 * n + 3,
+            }
+        }
+        fn neg(n: u128) -> bool {
+            n & 1 == 1
+        }
+    }
+
+    let xs: &[&[u64]] = &[
+        &[3],
+        &[1u64 << 63],
+        &[u64::MAX],
+        &[0x9e37_79b9_7f4a_7c15],
+        &[1, 1],
+        &[u64::MAX, u64::MAX],
+        &[0x9e37_79b9_7f4a_7c15, 0x8000_0000_0000_0001],
+    ];
+    for &x in xs {
+        let xb = 64 * (x.len() as u64 - 1) + (64 - x.last().unwrap().leading_zeros()) as u64;
+        for extra in [1u64, 4, 32, 64, 129] {
+            let k = xb + extra;
+            let dctx = DynHyperCtx::new(x, k);
+            let sctx = StaticHyperCtx::<40>::new(x, k);
+            for len in [1usize, 2, 5, 16] {
+                for t in [1u64, 2, 8, 35] {
+                    let what = format!("x={x:x?} extra={extra} len={len} t={t}");
+                    let want_h = want_hyper::<Hyp>(&dctx, 0, t, 0, len);
+                    check_algs::<DynNodeHyper<Hyp>>(&dctx, (0, t), 0, &want_h, &what);
+                    check_algs::<StaticNodeHyper<40, Hyp>>(&sctx, (0, t), 0, &want_h, &what);
+
+                    let want_sg = want_hyper::<SgHyp>(&dctx, 0, t, 0, len);
+                    check_algs::<DynNodeHyper<SgHyp>>(&dctx, (0, t), 0, &want_sg, &what);
+                    check_algs::<StaticNodeHyper<40, SgHyp>>(&sctx, (0, t), 0, &want_sg, &what);
+
+                    let want_big = want_hyper::<BigRHyp>(&dctx, 0, t, 0, len);
+                    let mut out = vec![0u64; len];
+                    let neg = series_eval_at::<DynNodeHyper<BigRHyp>>(
+                        &dctx,
+                        0,
+                        t,
+                        0,
+                        &mut out,
+                        SeriesAlg::Horner,
+                    );
+                    assert_close(&out, neg, &want_big, &format!("BigRHyp dyn {what}"));
+                    let neg_s = series_eval_at::<StaticNodeHyper<40, BigRHyp>>(
+                        &sctx,
+                        0,
+                        t,
+                        0,
+                        &mut out,
+                        SeriesAlg::Horner,
+                    );
+                    assert_close(&out, neg_s, &want_big, &format!("BigRHyp static {what}"));
+                }
+            }
+        }
+    }
+}
+
 // The series section's random-knob check (test_tuning.rs): series_eval_range's own pick under the
 // live cost model and Horner cutoffs, and every forced algorithm, against the exact sum, for BBP,
 // Engel and Hyper ranges (x of 1 to 256 bits), dynamic and static.
