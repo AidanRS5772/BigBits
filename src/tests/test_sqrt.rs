@@ -1076,6 +1076,89 @@ fn test_sqrt_carried_reciprocal_structured_roots() {
 }
 
 #[test]
+fn test_sqrt_denormalization_and_direct_rotated_fold_edges() {
+    // 1. `sqrt_denormalization` with `d == 0`, `d == 1`, and max `d = (1 << (sh / 2)) - 1`
+    // (including `sh == 62`, `d == (1 << 31) - 1`), across binomial and Zimmermann (`dyn`,
+    // `static`, and wrapped) on both full and padded shapes.
+    for root_len in [2usize, 5, 16, 42, 64] {
+        for sh in [2u8, 4, 30, 60, 62] {
+            let half = sh / 2;
+            let mask = (1u64 << half) - 1;
+            // Construct `s_true` whose normalized square `X << sh` has root `(s_true << half) | d`
+            // for `d in {0, 1, mask}`, by setting `X = ((s_true << half | d)^2 + delta) >> sh`.
+            let mut s_true = rand_vec(root_len, 0xA_0000 + 64 * root_len as u64 + sh as u64);
+            s_true[root_len - 1] = 1u64 << (63 - half);
+            for d in [0u64, 1, mask] {
+                let mut s_norm = s_true.clone();
+                crate::utils::utils::shl_buf(&mut s_norm, half);
+                s_norm[0] |= d;
+                let sq = mul_ref(&s_norm, &s_norm);
+                // Add `(2 * s_norm)` or `0` to test both zero and maximal normalized remainders.
+                for max_rem in [false, true] {
+                    let mut x = sq.clone();
+                    if max_rem {
+                        add_buf(&mut x, &s_norm);
+                        add_buf(&mut x, &s_norm);
+                    }
+                    crate::utils::utils::shr_buf(&mut x, sh);
+                    assert_ne!(x[2 * root_len - 1], 0);
+                    assert_eq!(x[2 * root_len - 1].leading_zeros() as u8 & !1_u8, sh);
+                    assert_sqrt_contract(&x, root_len);
+                    assert_zimmerman_contract(&x, root_len);
+                    if root_len >= 42 {
+                        let mut wrapped_x = x.clone();
+                        let mut wrapped_s = vec![0u64; root_len];
+                        sqrt_dyn_at(&mut wrapped_x, &mut wrapped_s, 1);
+                        let mut classic_x = x.clone();
+                        let mut classic_s = vec![0u64; root_len];
+                        sqrt_dyn_at(&mut classic_x, &mut classic_s, usize::MAX);
+                        assert_eq!(wrapped_s, classic_s);
+                        assert_eq!(wrapped_x, classic_x);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Direct rotated `DynBackend::fold` across every branch: `p == 0`, `hi_len < p`,
+    // `hi_len == p` (including all-ones canonicalization), and `hi_len > p` (including wrap
+    // carries into `inc_buf` when `x_hat[..p]` is all `u64::MAX`).
+    for root_len in [24usize, 50, 128, 160, 256] {
+        let m = crate::utils::mul::bnm1_size(root_len + 1);
+        let hi_len_eq = 2 * root_len - m; // `p == hi_len` boundary when `hi_len_eq < root_len`
+        let mut ps = vec![0usize, 1, 2, root_len / 2, root_len - 1];
+        if hi_len_eq > 0 && hi_len_eq < root_len {
+            ps.extend([hi_len_eq.saturating_sub(1), hi_len_eq, hi_len_eq + 1]);
+        }
+        ps.retain(|&p| p < root_len);
+        ps.sort_unstable();
+        ps.dedup();
+        for p in ps {
+            let x_len = 2 * root_len - p;
+            // Random, all-ones, and high-carry-into-prefix patterns.
+            let mut rnd = rand_vec(x_len, 0xA_5000 + 512 * root_len as u64 + p as u64);
+            rnd[x_len - 1] |= 1 << 63;
+            let ones = vec![u64::MAX; x_len];
+            let mut carry_wrap = vec![u64::MAX; x_len];
+            carry_wrap[0] = u64::MAX - 3;
+            if x_len > 2 {
+                carry_wrap[x_len / 2] = 1 << 62;
+            }
+            for x in [rnd, ones, carry_wrap] {
+                let mut wrapped_x = x.clone();
+                let mut wrapped_s = vec![0u64; root_len];
+                sqrt_dyn_at(&mut wrapped_x, &mut wrapped_s, 1);
+                let mut classic_x = x.clone();
+                let mut classic_s = vec![0u64; root_len];
+                sqrt_dyn_at(&mut classic_x, &mut classic_s, usize::MAX);
+                assert_eq!(wrapped_s, classic_s, "root_len={root_len} p={p} m={m}");
+                assert_eq!(wrapped_x, classic_x, "root_len={root_len} p={p} m={m}");
+            }
+        }
+    }
+}
+
+#[test]
 fn test_zimmermann_saturated_low_square_edges() {
     // 1. Direct `lo == 1` (`s_len = 3, 4`) and `lo == 2` (`s_len = 4` padded `x_len = 5`,
     // `s_len = 5, 6`) saturated stages via classic Zimmermann at `leaf = 3`.

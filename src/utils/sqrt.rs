@@ -4,7 +4,7 @@ use crate::utils::div::{div_carry_dyn, div_dyn, div_rem_carry_dyn, div_rem_dyn, 
 #[cfg(feature = "std")]
 use crate::utils::mul::{bnm1_size, sqr_dyn, sqr_mod_bnm1_dyn};
 #[cfg(feature = "std")]
-use crate::utils::utils::{fold_mod_bnm1, sub_mod_bnm1};
+use crate::utils::utils::{canon_mod_bnm1, fold_mod_bnm1, inc_buf, sub_mod_bnm1};
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 use crate::utils::{
@@ -13,8 +13,8 @@ use crate::utils::{
     mul::sqr_static,
     rows_dispatch,
     utils::{
-        add_buf, add_mul, add_prim, buf_len, cmp_buf, combine_u64, dec_buf, mul_u64, shl_buf,
-        shr_buf, sub_buf,
+        add_buf, add_mul, add_prim, buf_len, cmp_buf, combine_u64, dec_buf, shl_buf, shr_buf,
+        sub_buf, sub_prim,
     },
     Rows, StaticScratch,
 };
@@ -286,11 +286,17 @@ fn sqrt_denormalization(x: &mut [u64], s: &mut [u64], sh: u8) {
     if sh == 0 {
         return;
     }
-    let d = s[0] & ((1 << sh / 2) - 1);
-    add_mul(x, s, 2 * d);
-    let d_sqr = mul_u64(d, d);
-    sub_buf(x, &[d_sqr.1, d_sqr.0]);
-    shr_buf(x, sh);
+    debug_assert!(x[s.len() + 1..].iter().all(|&limb| limb == 0));
+    let rem = &mut x[..s.len() + 1];
+    let d = s[0] & ((1u64 << (sh / 2)) - 1);
+    if d != 0 {
+        // `sh <= 62`, so `d < 2^31`, `2 * d < 2^32`, `d * d < 2^62`, and `rem + 2*d*s < B^(s.len() + 1)`.
+        let overflow = add_mul(rem, s, 2 * d);
+        debug_assert_eq!(overflow, 0);
+        let borrow = sub_prim(rem, d * d);
+        debug_assert!(!borrow);
+    }
+    shr_buf(rem, sh);
     shr_buf(s, sh / 2);
 }
 
@@ -469,11 +475,37 @@ impl DynBackend<'_> {
         }
     }
 
-    // Folds X = x * B^(2 * s_len - x.len()) mod B^m - 1 into `x_hat`.
+    // Folds X = x * B^(2 * s_len - x.len()) mod B^m - 1 directly at offset `p = 2 * s_len - x.len()`
+    // into `x_hat`, avoiding a separate `rotate_right(p)`.
     fn fold(output: SqrtOutput, x: &[u64], s_len: usize, x_hat: &mut [u64]) {
         debug_assert!(output != SqrtOutput::ApproxRoot);
-        fold_mod_bnm1(x, x_hat);
-        x_hat.rotate_right(2 * s_len - x.len());
+        let m = x_hat.len();
+        let p = 2 * s_len - x.len();
+        debug_assert!(p < m && p + x.len() < 2 * m);
+        if p == 0 {
+            fold_mod_bnm1(x, x_hat);
+            return;
+        }
+        let split = m - p;
+        if x.len() <= split {
+            x_hat[..p].fill(0);
+            x_hat[p..p + x.len()].copy_from_slice(x);
+            x_hat[p + x.len()..].fill(0);
+            return;
+        }
+        let (x_lo, x_hi) = x.split_at(split);
+        let hi_len = x_hi.len();
+        x_hat[p..m].copy_from_slice(x_lo);
+        if hi_len <= p {
+            x_hat[..hi_len].copy_from_slice(x_hi);
+            x_hat[hi_len..p].fill(0);
+        } else {
+            x_hat[..p].copy_from_slice(&x_hi[..p]);
+            if add_buf(&mut x_hat[p..m], &x_hi[p..]) {
+                inc_buf(x_hat);
+            }
+        }
+        canon_mod_bnm1(x_hat);
     }
 
     // Finishes R = X - s^2 mod B^m - 1 into `x[..=s.len()]` (or only decrements `s` for
