@@ -992,3 +992,173 @@ fn test_nr_rcp_zero_lo_miri_and_parity() {
         }
     }
 }
+
+// OPT-DIV-01: direct unit tests of `nr_rem_finish_bnm1` across exact-multiple (`B^m - 1 -> 0`
+// canonicalization), ±1 / ±2 quotient perturbation, `q.len() > m` (folded `q`), and distant
+// bad estimates, plus end-to-end `div_rem` checks across schoolbook `lo_mul`, Karatsuba `lo_mul`,
+// thin `q_low << d`, and transform-size cyclic `mul_mod_bnm1` (both dynamic and static).
+#[test]
+fn test_nr_rem_finish_lo_mul_and_bnm1_exact_and_structured() {
+    // 1. Direct `nr_rem_finish_bnm1` boundary matrix (including exact multiple r = 0 with q = exact + 1 -> B^m - 1 -> 0).
+    for &(d_len, q_body, m_extra) in &[(4usize, 10usize, 0usize), (4, 16, 2), (16, 16, 4)] {
+        let mut d = rand_nonzero_vec(d_len, 99_000 + d_len as u64);
+        d[d_len - 1] |= 1 << 63;
+        let q_exact = rand_nonzero_vec(q_body, 99_100 + q_body as u64);
+        let mut d_minus_1 = d.clone();
+        assert!(!dec_buf(&mut d_minus_1));
+
+        for (r_label, r_want) in [
+            ("zero", vec![0u64; d_len]),
+            ("one", {
+                let mut v = vec![0u64; d_len];
+                v[0] = 1;
+                v
+            }),
+            ("d-1", d_minus_1.clone()),
+        ] {
+            let mut n = vec![0u64; d_len + q_body];
+            mul_dyn(&d, &q_exact, &mut n);
+            assert!(!add_buf(&mut n, &r_want));
+            trim_lz(&mut n);
+            let q_full_len = n.len() - d_len + 1;
+            let mut q_ref = vec![0u64; q_full_len];
+            q_ref[..q_body].copy_from_slice(&q_exact);
+
+            let m = d_len + 1 + m_extra;
+            for delta in [-1i64, 0, 1] {
+                let mut q = q_ref.clone();
+                if delta > 0 {
+                    assert!(!add_prim(&mut q, delta as u64));
+                } else if delta < 0 {
+                    assert!(!sub_prim(&mut q, (-delta) as u64));
+                }
+                let mut rem = vec![0xDEAD_BEEFu64; m];
+                let mut prod = vec![0xDEAD_BEEFu64; m];
+                let mut q_fold = vec![0xDEAD_BEEFu64; if q.len() > m { m } else { 0 }];
+                let got_rem = nr_rem_finish_bnm1(
+                    &n,
+                    &d,
+                    &mut q,
+                    &mut rem,
+                    &mut prod,
+                    &mut q_fold,
+                    &mut |a, b, o| mul_mod_bnm1_dyn(a, b, o),
+                )
+                .expect("±1 estimate must recover");
+                assert_eq!(
+                    q, q_ref,
+                    "d={d_len} q={q_body} m={m} {r_label} delta={delta}: q"
+                );
+                assert_eq!(
+                    &got_rem[..d_len],
+                    &r_want[..],
+                    "d={d_len} q={q_body} m={m} {r_label} delta={delta}: rem"
+                );
+                assert_eq!(got_rem[d_len], 0);
+            }
+
+            // Distant estimate must fail cleanly.
+            for excessive in [false, true] {
+                let mut q = q_ref.clone();
+                if excessive {
+                    add_prim(&mut q, 100);
+                } else {
+                    sub_prim(&mut q, 100);
+                }
+                let mut rem = vec![0u64; m];
+                let mut prod = vec![0u64; m];
+                let mut q_fold = vec![0u64; if q.len() > m { m } else { 0 }];
+                assert!(nr_rem_finish_bnm1(
+                    &n,
+                    &d,
+                    &mut q,
+                    &mut rem,
+                    &mut prod,
+                    &mut q_fold,
+                    &mut |a, b, o| mul_mod_bnm1_dyn(a, b, o),
+                )
+                .is_none());
+            }
+        }
+    }
+
+    // 2. End-to-end `div_rem` across schoolbook `lo_mul`, Karatsuba `lo_mul`, thin `q_low << d`,
+    // and transform-size cyclic `mul_mod_bnm1` (exact multiples, r = 1, r = d - 1, and random).
+    let shapes: &[(usize, usize, bool)] = &[
+        (32, 32, true),      // schoolbook lo_mul (dyn + static)
+        (120, 120, true),    // Karatsuba Mulders lo_mul (dyn + static)
+        (600, 80, true),     // thin q_low << d past kara (dyn + static)
+        (1024, 1024, true),  // transform cyclic mul_mod_bnm1 (dyn + static)
+        (1024, 1400, true),  // transform cyclic with q.len() > m (folded q, dyn + static)
+        (2048, 2048, false), // larger FFT cyclic mul_mod_bnm1 (dyn)
+    ];
+    for &(d_len, q_body, check_static) in shapes {
+        for pat in 0..3u64 {
+            let mut d = rand_nonzero_vec(d_len, 99_200 + (d_len as u64) * 17 + pat);
+            if pat == 0 {
+                d[d_len - 1] |= 1 << 63;
+            } else if pat == 1 {
+                d[d_len - 1] = 1; // sh = 63
+            } else {
+                d.fill(u64::MAX);
+                d[0] = 1;
+            }
+            let q_want = rand_nonzero_vec(q_body, 99_300 + (q_body as u64) * 13 + pat);
+            let mut r_want = vec![0u64; d_len];
+            match pat {
+                0 => {} // exact multiple (r == 0)
+                1 => r_want[0] = 1,
+                _ => {
+                    r_want.copy_from_slice(&d);
+                    assert!(!dec_buf(&mut r_want)); // r == d - 1
+                }
+            }
+            let mut n = vec![0u64; d_len + q_body];
+            mul_dyn(&d, &q_want, &mut n);
+            assert!(!add_buf(&mut n, &r_want));
+            trim_lz(&mut n);
+            let body = div_quotient_len(n.len(), d_len);
+            let mut want_q = vec![0u64; body + 1];
+            want_q[..q_body].copy_from_slice(&q_want);
+
+            // Forced NR dyn
+            let mut rem_d = n.clone();
+            let mut q_d = vec![0xDEAD_BEEFu64; body + 1];
+            let req = division_preflight(&rem_d, &d, &mut q_d).unwrap();
+            assert_eq!(
+                div_rem_prepared_dyn(&mut rem_d, &d, &mut q_d, req, DivAlg::NR),
+                0
+            );
+            assert_eq!(
+                q_d, want_q,
+                "dyn NR div_rem q d={d_len} q={q_body} pat={pat}"
+            );
+            assert_eq!(
+                &rem_d[..d_len],
+                &r_want[..],
+                "dyn NR div_rem r d={d_len} q={q_body} pat={pat}"
+            );
+            assert!(rem_d[d_len..].iter().all(|&x| x == 0));
+
+            if check_static {
+                let mut rem_s = n.clone();
+                let mut q_s = vec![0xDEAD_BEEFu64; body + 1];
+                let req = division_preflight(&rem_s, &d, &mut q_s).unwrap();
+                assert_eq!(
+                    div_rem_prepared_static::<4096>(&mut rem_s, &d, &mut q_s, req, DivAlg::NR),
+                    0
+                );
+                assert_eq!(
+                    q_s, want_q,
+                    "static NR div_rem q d={d_len} q={q_body} pat={pat}"
+                );
+                assert_eq!(
+                    &rem_s[..d_len],
+                    &r_want[..],
+                    "static NR div_rem r d={d_len} q={q_body} pat={pat}"
+                );
+                assert!(rem_s[d_len..].iter().all(|&x| x == 0));
+            }
+        }
+    }
+}

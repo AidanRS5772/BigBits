@@ -851,6 +851,9 @@ trait DivBackend {
 
     // Full product returning the overflow limb (required by BUG-DIV-03 / nr_exact_correction).
     fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64;
+    fn lo_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]);
+    fn mul_mod_bnm1(&self, a: &[u64], b: &[u64], out: &mut [u64]);
+    fn bnm1_rem_modulus(&self, d_len: usize, q_low_len: usize, q_len: usize) -> Option<usize>;
     fn mid_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> (u64, u64);
     fn hi_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64;
 
@@ -1010,6 +1013,38 @@ impl<const N: usize> DivBackend for StaticBackend<N> {
     }
 
     #[inline]
+    fn lo_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) {
+        lo_mul_static::<N>(a, b, out);
+    }
+
+    #[inline]
+    fn mul_mod_bnm1(&self, a: &[u64], b: &[u64], out: &mut [u64]) {
+        mul_mod_bnm1_static::<N>(a, b, out);
+    }
+
+    #[inline]
+    fn bnm1_rem_modulus(&self, d_len: usize, q_low_len: usize, q_len: usize) -> Option<usize> {
+        let min_len = d_len.min(q_low_len);
+        if min_len < k::mul_floors::bnm1_floor() {
+            return None;
+        }
+        let m = bnm1_size(d_len + 1);
+        let q_fold_len = if q_len > m { m } else { 0 };
+        if m > N
+            || m > crate::utils::FFT_BNM1_16BIT_CUTOFF
+            || m >= d_len + q_low_len
+            || 2 * m + q_fold_len > 2 * N
+        {
+            return None;
+        }
+        matches!(
+            static_dispatch(d_len.max(q_low_len), min_len),
+            StaticDispatch::FFT | StaticDispatch::NTT
+        )
+        .then_some(m)
+    }
+
+    #[inline]
     fn mid_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> (u64, u64) {
         mid_mul_static::<N>(a, b, out)
     }
@@ -1096,6 +1131,33 @@ impl DivBackend for DynBackend<'_, '_> {
     #[inline]
     fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
         mul_dyn(a, b, out)
+    }
+
+    #[inline]
+    fn lo_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) {
+        lo_mul_dyn(a, b, out);
+    }
+
+    #[inline]
+    fn mul_mod_bnm1(&self, a: &[u64], b: &[u64], out: &mut [u64]) {
+        mul_mod_bnm1_dyn(a, b, out);
+    }
+
+    #[inline]
+    fn bnm1_rem_modulus(&self, d_len: usize, q_low_len: usize, _q_len: usize) -> Option<usize> {
+        let min_len = d_len.min(q_low_len);
+        if min_len < k::mul_floors::bnm1_floor() {
+            return None;
+        }
+        let m = bnm1_size(d_len + 1);
+        if m > bigbits_ntt::SpectrumPlan::MAX_LEN64 || m >= d_len + q_low_len {
+            return None;
+        }
+        matches!(
+            dyn_dispatch(d_len.max(q_low_len), min_len),
+            MulDynDispatch::FFT | MulDynDispatch::NTT
+        )
+        .then_some(m)
     }
 
     #[inline]
@@ -1346,18 +1408,54 @@ fn div_rem_prepared<B: DivBackend>(
                 return false;
             }
             // Even a proven quotient needs the windowed product for the remainder.
+            // Use cyclic `mul_mod_bnm1` at transform sizes when both `d` and `q_low` are wide,
+            // full `mul` for thin `q_low << d` past schoolbook, and `lo_mul` (shrunk `w`-limb
+            // scratch) below transform cutoffs.
             let w = d.len() + 1;
-            let prod_len = d.len() + q.len().min(w) - 1;
-            B::with_scratch_mixed::<2, 0, 1, 1, _>([w], [prod_len], |[rem], [prod]| {
-                let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
-                    backend.mul(a, b, o);
-                }) else {
-                    return false;
-                };
-                n[..w].copy_from_slice(rem);
-                n[w..].fill(0);
-                true
-            })
+            let q_low_len = q.len().min(w);
+            if let Some(m) = backend.bnm1_rem_modulus(d.len(), q_low_len, q.len()) {
+                let q_fold_len = if q.len() > m { m } else { 0 };
+                B::with_scratch_init::<2, 0, 3, _>([m, m, q_fold_len], |[rem, prod, q_fold]| {
+                    let Some(rem) =
+                        nr_rem_finish_bnm1(n, d, q, rem, prod, q_fold, &mut |a, b, o| {
+                            backend.mul_mod_bnm1(a, b, o);
+                        })
+                    else {
+                        return false;
+                    };
+                    n[..w].copy_from_slice(rem);
+                    n[w..].fill(0);
+                    true
+                })
+            } else if !school_at(
+                k::mul::kara(),
+                d.len().max(q_low_len),
+                d.len().min(q_low_len),
+            ) && q_low_len <= (w * 7) / 10
+            {
+                let prod_len = d.len() + q_low_len - 1;
+                B::with_scratch_mixed::<2, 0, 1, 1, _>([w], [prod_len], |[rem], [prod]| {
+                    let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
+                        backend.mul(a, b, o);
+                    }) else {
+                        return false;
+                    };
+                    n[..w].copy_from_slice(rem);
+                    n[w..].fill(0);
+                    true
+                })
+            } else {
+                B::with_scratch_mixed::<2, 0, 1, 1, _>([w], [w], |[rem], [prod]| {
+                    let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
+                        backend.lo_mul(a, b, o);
+                    }) else {
+                        return false;
+                    };
+                    n[..w].copy_from_slice(rem);
+                    n[w..].fill(0);
+                    true
+                })
+            }
         };
         if let Some(overflow) = nr_first::<B>(q, request.q_len, attempt) {
             return overflow;
@@ -2803,7 +2901,7 @@ fn nr_rem_finish<'a>(
     let rem = init_copy(rem, &n[..w]);
 
     let q_low = &q[..q.len().min(w)];
-    debug_assert_eq!(prod.len(), d_len + q_low.len() - 1);
+    debug_assert!(prod.len() >= w);
     mul(d, q_low, prod);
     sub_buf(rem, &prod[..w]);
 
@@ -2825,6 +2923,60 @@ fn nr_rem_finish<'a>(
         corrections += 1;
     }
     Some(rem)
+}
+
+// Cyclic `mod (B^m - 1)` counterpart of `nr_rem_finish` for transform-sized `(d, q)`:
+// `m >= w = d.len() + 1`, so `r = n - d * q ∈ (-d, 2d)` fits uniquely in `[0, B^m - 1)` with
+// negative residues at `(B^m - 1) + r` (`rem[m - 1] == u64::MAX`). Canonicalizes `B^m - 1 -> 0`.
+fn nr_rem_finish_bnm1<'a>(
+    n: &[u64],
+    d: &[u64],
+    q: &mut [u64],
+    rem: &'a mut [u64],
+    prod: &mut [u64],
+    q_fold: &mut [u64],
+    mul_bnm1: &mut dyn FnMut(&[u64], &[u64], &mut [u64]),
+) -> Option<&'a mut [u64]> {
+    let d_len = d.len();
+    let w = d_len + 1;
+    let m = rem.len();
+    debug_assert!(m >= w && prod.len() == m && n.len() >= w);
+
+    fold_mod_bnm1(n, rem);
+    let q_mod: &[u64] = if q.len() <= m {
+        q
+    } else {
+        debug_assert_eq!(q_fold.len(), m);
+        fold_mod_bnm1(q, q_fold);
+        q_fold
+    };
+    mul_bnm1(d, q_mod, prod);
+    if sub_buf(rem, prod) {
+        dec_buf(rem);
+    }
+    canon_mod_bnm1(rem);
+
+    let mut corrections = 0;
+    while rem[m - 1] == u64::MAX {
+        // Negative residue `(B^m - 1) + r`: q is one too big; add d mod (B^m - 1).
+        if corrections == NR_DIV_MAX_CORRECTIONS || dec_buf(q) {
+            return None;
+        }
+        if add_buf(rem, d) {
+            inc_buf(rem);
+        }
+        canon_mod_bnm1(rem);
+        corrections += 1;
+    }
+    while rem[d_len..].iter().any(|&limb| limb != 0) || cmp_buf(&rem[..d_len], d).is_ge() {
+        // Residue holds r + d: q is one too small.
+        if corrections == NR_DIV_MAX_CORRECTIONS || inc_buf(q) {
+            return None;
+        }
+        sub_buf(rem, d);
+        corrections += 1;
+    }
+    Some(&mut rem[..w])
 }
 // floor(B^R / d) for a one-limb d, R = rcp.len(): div_prim's loop over R zero limbs from remainder
 // 1. d = 1 saturates to B^R - 1.
