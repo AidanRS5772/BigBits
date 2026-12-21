@@ -8042,3 +8042,95 @@ fn test_kara_toom_trim_large_sparse() {
         );
     }
 }
+
+#[test]
+fn test_find_toom_3_scratch_at_and_fft_plan_reuse() {
+    // 1. `find_toom_3_scratch_at` is bounded by `find_toom_3_scratch`, shrinks when leaf is large,
+    // and suffices across balanced, unbalanced, and sparse/trimmed operands at every tested leaf.
+    for &(l, s) in &[
+        (60usize, 60usize),
+        (150, 150),
+        (240, 150),
+        (300, 110),
+        (420, 420),
+    ] {
+        let general = find_toom_3_scratch(l, s);
+        for &leaf in &[TOOM_3_MIN_LEAF, 16, 64, 140, 300] {
+            let at = find_toom_3_scratch_at(l, s, leaf);
+            assert!(
+                at <= general,
+                "find_toom_3_scratch_at({l}, {s}, {leaf}) = {at} > {general}"
+            );
+            // Run `toom_3_entry_dyn_at` and `toom_3_entry_static_at` with both dense and sparse operands
+            let a_dense = rand_nonzero_vec(l, (l * 13 + leaf) as u64);
+            let b_dense = rand_nonzero_vec(s, (s * 29 + leaf) as u64);
+            let mut want = vec![0u64; l + s - 1];
+            let want_of = mul_buf(&a_dense, &b_dense, &mut want);
+            let mut got = vec![0xDEAD_BEEF; l + s - 1];
+            let got_of = toom_3_entry_dyn_at(&a_dense, &b_dense, &mut got, leaf);
+            assert_eq!((got.as_slice(), got_of), (want.as_slice(), want_of));
+
+            if l + s - 1 <= 512 {
+                let mut got_s = vec![0xCAFE_BABE; l + s - 1];
+                let got_s_of = toom_3_entry_static_at::<512>(&a_dense, &b_dense, &mut got_s, leaf);
+                assert_eq!((got_s.as_slice(), got_s_of), (want.as_slice(), want_of));
+            }
+        }
+        // Higher leaf must not exceed general bound; at 420x420 with leaf=140, should be strictly tighter.
+        assert!(find_toom_3_scratch_at(420, 420, 140) < find_toom_3_scratch(420, 420));
+    }
+
+    // 2. `find_toom_3_sqr_scratch_at` bounded by `find_toom_3_sqr_scratch` and works on dyn + static.
+    for &n in &[40usize, 120, 260] {
+        let general = find_toom_3_sqr_scratch(n);
+        let x = rand_nonzero_vec(n, n as u64 * 41 + 7);
+        let mut want = vec![0u64; 2 * n - 1];
+        let want_of = sqr_buf(&x, &mut want);
+        for &leaf in &[TOOM_3_MIN_LEAF, 32, 120, 300] {
+            let at = find_toom_3_sqr_scratch_at(n, leaf);
+            assert!(at <= general);
+            let mut got = vec![0xDEAD_BEEF; 2 * n - 1];
+            let got_of = toom_3_sqr_entry_dyn_at(&x, &mut got, leaf);
+            assert_eq!((got.as_slice(), got_of), (want.as_slice(), want_of));
+            if 2 * n - 1 <= 512 {
+                let mut got_s = vec![0xCAFE_BABE; 2 * n - 1];
+                let got_s_of = toom_3_sqr_entry_static_at::<512>(&x, &mut got_s, leaf);
+                assert_eq!((got_s.as_slice(), got_s_of), (want.as_slice(), want_of));
+            }
+        }
+    }
+
+    // 3. `mul_dyn` / `sqr_dyn` FFT plan reuse with both normalized and leading-zero-padded operands
+    // well above `fft_calm` (pooled == true).
+    for &n in &[1024usize, 1536] {
+        let a = rand_nonzero_vec(n, n as u64 + 101);
+        let b = rand_nonzero_vec(n, n as u64 + 202);
+        let mut want = vec![0u64; 2 * n - 1];
+        let want_of = fft_entry_dyn(&a, &b, &mut want);
+        let mut got = vec![0xDEAD_BEEF; 2 * n - 1];
+        let got_of = mul_dyn(&a, &b, &mut got);
+        assert_eq!((got.as_slice(), got_of), (want.as_slice(), want_of));
+
+        // Leading-zero-padded inputs (orig_la != buf_len(a)) must NOT reuse mismatched plan.
+        let mut a_pad = a.clone();
+        a_pad.extend_from_slice(&[0; 37]);
+        let mut b_pad = b.clone();
+        b_pad.extend_from_slice(&[0; 19]);
+        let mut got_pad = vec![0xDEAD_BEEF; a_pad.len() + b_pad.len() - 1];
+        let got_pad_of = mul_dyn(&a_pad, &b_pad, &mut got_pad);
+        assert_eq!(got_pad_of, 0);
+        assert_eq!(&got_pad[..2 * n - 1], want.as_slice());
+        assert_eq!(got_pad[2 * n - 1], want_of);
+        assert!(got_pad[2 * n..].iter().all(|&x| x == 0));
+
+        // Squaring normalized + leading-zero-padded
+        let mut want_sq = vec![0u64; 2 * n - 1];
+        let want_sq_of = sqr_dyn(&a, &mut want_sq);
+        let mut got_sq_pad = vec![0xDEAD_BEEF; 2 * a_pad.len() - 1];
+        let got_sq_pad_of = sqr_dyn(&a_pad, &mut got_sq_pad);
+        assert_eq!(got_sq_pad_of, 0);
+        assert_eq!(&got_sq_pad[..2 * n - 1], want_sq.as_slice());
+        assert_eq!(got_sq_pad[2 * n - 1], want_sq_of);
+        assert!(got_sq_pad[2 * n..].iter().all(|&x| x == 0));
+    }
+}

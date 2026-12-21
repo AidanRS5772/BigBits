@@ -3534,6 +3534,90 @@ pub fn find_toom_3_scratch(l: usize, s: usize) -> usize {
     go(l, s, &mut [(0, 0, 0); 128])
 }
 
+fn find_toom_3_scratch_with(
+    l: usize,
+    s: usize,
+    leaf: usize,
+    kara: &crate::tuning::table::Table2,
+) -> usize {
+    fn go(
+        l: usize,
+        s: usize,
+        leaf: usize,
+        kara: &crate::tuning::table::Table2,
+        cache: &mut [(usize, usize, usize); 128],
+    ) -> usize {
+        let (l, s) = (l.max(s), l.min(s));
+        if s < leaf {
+            let k = find_karatsuba_scratch_with(l, s, kara);
+            if k != 0 || s <= 3 {
+                return k;
+            }
+            // Guard against a non-monotone `mul.kara` table when trimmed sub-products shrink below (l, s).
+            if kara
+                .t
+                .chunks_exact(3)
+                .any(|c| c[2] != 0 && (c[0] as usize) <= s && (c[1] as usize) <= l)
+            {
+                return karatsuba_level_scratch(l, s);
+            }
+            return 0;
+        }
+        let h = (l.wrapping_mul(0x9e37_79b9) ^ s) & 127;
+        for d in 0..4 {
+            let (cl, cs, cv) = cache[(h + d) & 127];
+            if cl == l && cs == s {
+                return cv;
+            }
+            if cl == 0 {
+                break;
+            }
+        }
+        let res = if s <= l / 2 {
+            let half = l / 2;
+            let lo = go(half, s, leaf, kara, cache);
+            let hi = if l - half == half {
+                lo
+            } else {
+                go(l - half, s, leaf, kara, cache)
+            };
+            s + lo.max(hi)
+        } else {
+            let k = l.div_ceil(3);
+            let la2 = l - 2 * k;
+            let (level, t) = if s > 2 * k {
+                (5 * k + 4, s - 2 * k)
+            } else {
+                (4 * k + 2, s - k)
+            };
+            let mut sub = go(k, k, leaf, kara, cache)
+                .max(go(k + 1, k, leaf, kara, cache))
+                .max(go(k + 1, k + 1, leaf, kara, cache));
+            if la2 != k || t != k {
+                sub = sub.max(go(la2, t, leaf, kara, cache));
+            }
+            level + sub
+        };
+        let slot = (0..4)
+            .map(|d| (h + d) & 127)
+            .find(|&i| cache[i].0 == 0)
+            .unwrap_or(h);
+        cache[slot] = (l, s, res);
+        res
+    }
+    let leaf = leaf.max(TOOM_3_MIN_LEAF);
+    if l.min(s) < leaf {
+        return find_karatsuba_scratch_with(l, s, kara);
+    }
+    go(l, s, leaf, kara, &mut [(0, 0, 0); 128])
+}
+
+/// Scratch required by `toom_3_mul_at` for an `l x s` product stopping Toom-3 recursion at
+/// `leaf.max(TOOM_3_MIN_LEAF)` (pure `core`, table-independent Karatsuba leaves).
+pub fn find_toom_3_scratch_at(l: usize, s: usize, leaf: usize) -> usize {
+    find_toom_3_scratch_with(l, s, leaf, k::mul::kara())
+}
+
 #[cfg(feature = "std")]
 #[inline]
 fn toom_3_entry_dyn_with(
@@ -3550,7 +3634,7 @@ fn toom_3_entry_dyn_with(
         out.len() >= long.len() + short.len() - 1,
         "out is not large enough for multiplication"
     );
-    let n = find_toom_3_scratch(long.len(), short.len());
+    let n = find_toom_3_scratch_with(long.len(), short.len(), leaf, kara);
     let mut scratch = DynScratch::acquire_for(n);
     toom_3_mul_at(long, short, out, scratch.get_uninit(n), leaf, kara)
 }
@@ -3581,7 +3665,7 @@ fn toom_3_entry_static_with<const N: usize>(
         out.len() >= long.len() + short.len() - 1,
         "out is not large enough for multiplication"
     );
-    let n = find_toom_3_scratch(long.len(), short.len());
+    let n = find_toom_3_scratch_with(long.len(), short.len(), leaf, kara);
     if n > StaticScratch::<N, 2>::LEN {
         return karatsuba_entry_static_with::<N>(long, short, out, kara);
     }
@@ -3665,13 +3749,15 @@ fn ntt_tuning_from(kn: &NttKnobs, calm: usize, coefs: usize) -> Tuning {
 }
 
 #[cfg(feature = "std")]
-fn fft_dyn_with_ntt(
+fn fft_dyn_with_plan(
     a: &[u64],
     b: Option<&[u64]>,
     out: &mut [u64],
     t: &FftTuning,
+    preplanned: Option<FftProduct<'static>>,
     ntt: Option<(&NttKnobs, usize)>,
 ) -> u64 {
+    let (orig_la, orig_lb) = (a.len(), b.map_or(a.len(), |x| x.len()));
     let la = buf_len(a);
     let lb = b.map_or(la, buf_len);
     if la == 0 || lb == 0 {
@@ -3684,7 +3770,11 @@ fn fft_dyn_with_ntt(
         out.len() >= la + lb - 1,
         "out is not large enough for multiplication"
     );
-    let res = FftProduct::new(la, lb, t).and_then(|plan| {
+    let plan_res = match preplanned {
+        Some(plan) if la == orig_la && lb == orig_lb => Ok(plan),
+        _ => FftProduct::new(la, lb, t),
+    };
+    let res = plan_res.and_then(|plan| {
         let plan = plan.with_verification(FFT_VERIFICATION);
         let need = plan.scratch_len();
         let mut guard = DynScratch::acquire_for(need);
@@ -3705,7 +3795,7 @@ fn fft_dyn_with_ntt(
 
 #[cfg(feature = "std")]
 fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 {
-    fft_dyn_with_ntt(a, b, out, t, None)
+    fft_dyn_with_plan(a, b, out, t, None, None)
 }
 
 /// `long * short` into `out` via `bigbits_fft::Product` under this build's [`FFT_VERIFICATION`]
@@ -4215,17 +4305,15 @@ pub fn mul_ways(l: usize, s: usize, is_sqr: bool, kn: &MulPickKnobs) -> [bool; 5
     mul_ways_core(l, s, is_sqr, kn.toom3_leaf, kn.toom3_sqr_leaf)
 }
 
-/// Input feature vector for `mul_pick.net` (`MUL_NET_INPUTS`). `threads` and smooth-transform
-/// features are computed only when `mul_net_pool(l, s, kn)` is true.
 #[cfg(feature = "std")]
-#[doc(hidden)]
-#[inline]
-pub fn mul_net_inputs(
+#[inline(always)]
+fn mul_net_inputs_with_plan(
     l: usize,
     s: usize,
     is_sqr: bool,
     kn: &MulPickKnobs,
     threads: impl FnOnce() -> usize,
+    fft_plan_out: Option<(&FftTuning, &mut Option<FftProduct<'static>>)>,
 ) -> [f32; MUL_NET_IN] {
     use crate::utils::net::{octave, plog2};
     let sum = l.saturating_add(s);
@@ -4242,10 +4330,18 @@ pub fn mul_net_inputs(
     let (fft_pad, fft_odd, ntt_pad, ntt_has5) = if pooled {
         let (fp, fo) = if fft_can {
             let base = 2usize.saturating_mul(sum).max(1);
-            let fft_pts = FftProduct::new(l, s, &FFT_ONE)
-                .ok()
-                .map(|p| p.transform_len())
-                .unwrap_or_else(|| base.next_power_of_two());
+            let fft_pts = match fft_plan_out {
+                Some((ft, slot)) => {
+                    let plan = FftProduct::new(l, s, ft).ok();
+                    let pts = plan.as_ref().map(|p| p.transform_len());
+                    *slot = plan;
+                    pts
+                }
+                None => FftProduct::new(l, s, &FFT_ONE)
+                    .ok()
+                    .map(|p| p.transform_len()),
+            }
+            .unwrap_or_else(|| base.next_power_of_two());
             let odd = fft_pts >> fft_pts.trailing_zeros();
             ((fft_pts as f32 / base as f32) - 1.0, plog2(odd as u64))
         } else {
@@ -4278,6 +4374,36 @@ pub fn mul_net_inputs(
     ]
 }
 
+/// Input feature vector for `mul_pick.net` (`MUL_NET_INPUTS`). `threads` and smooth-transform
+/// features are computed only when `mul_net_pool(l, s, kn)` is true.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+#[inline]
+pub fn mul_net_inputs(
+    l: usize,
+    s: usize,
+    is_sqr: bool,
+    kn: &MulPickKnobs,
+    threads: impl FnOnce() -> usize,
+) -> [f32; MUL_NET_IN] {
+    mul_net_inputs_with_plan(l, s, is_sqr, kn, threads, None)
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn dyn_mul_pick_with_plan(
+    l: usize,
+    s: usize,
+    is_sqr: bool,
+    kn: &MulPickKnobs,
+    threads: impl FnOnce() -> usize,
+    fft_plan_out: Option<(&FftTuning, &mut Option<FftProduct<'static>>)>,
+) -> MulDynDispatch {
+    let x = mul_net_inputs_with_plan(l, s, is_sqr, kn, threads, fft_plan_out);
+    let can = mul_ways(l, s, is_sqr, kn);
+    MUL_WAYS[crate::utils::net::pick::<MUL_NET_IN, MUL_NET_HIDDEN, MUL_NET_OUT, 5>(kn.net, &x, can)]
+}
+
 /// `mul_pick.net`'s pick for `(l, s)` past the pre-NN floor, at explicit knobs and thread query.
 #[cfg(feature = "std")]
 #[doc(hidden)]
@@ -4289,9 +4415,7 @@ pub fn dyn_mul_pick_at(
     kn: &MulPickKnobs,
     threads: impl FnOnce() -> usize,
 ) -> MulDynDispatch {
-    let x = mul_net_inputs(l, s, is_sqr, kn, threads);
-    let can = mul_ways(l, s, is_sqr, kn);
-    MUL_WAYS[crate::utils::net::pick::<MUL_NET_IN, MUL_NET_HIDDEN, MUL_NET_OUT, 5>(kn.net, &x, can)]
+    dyn_mul_pick_with_plan(l, s, is_sqr, kn, threads, None)
 }
 
 #[cfg(feature = "std")]
@@ -4340,18 +4464,24 @@ fn mul_dyn_large(
         gpu_from: ntt_kn.gpu_product_from(),
         net: k::mul_pick::net(),
     };
-    let alg = dyn_mul_pick_at(l, s, false, &kn, pool_width);
+    let pts = 2usize.saturating_mul(l.saturating_add(s));
+    let ft = fft_tuning_from(&fft_kn, fft_calm, pts);
+    let mut fft_plan = None;
+    let alg = dyn_mul_pick_with_plan(l, s, false, &kn, pool_width, Some((&ft, &mut fft_plan)));
     match alg {
         MulDynDispatch::Prim => mul_set1_buf(long, short[0], out_core),
         MulDynDispatch::Prim2 => mul_set2_buf(long, short[0], short[1], out_core),
         MulDynDispatch::School => mul_buf(long, short, out_core),
         MulDynDispatch::Karatsuba => karatsuba_entry_dyn_with(long, short, out_core, kara),
         MulDynDispatch::Toom3 => toom_3_entry_dyn_with(long, short, out_core, kn.toom3_leaf, kara),
-        MulDynDispatch::FFT => {
-            let pts = 2usize.saturating_mul(l.saturating_add(s));
-            let ft = fft_tuning_from(&fft_kn, fft_calm, pts);
-            fft_dyn_with_ntt(long, Some(short), out_core, &ft, Some((&ntt_kn, ntt_calm)))
-        }
+        MulDynDispatch::FFT => fft_dyn_with_plan(
+            long,
+            Some(short),
+            out_core,
+            &ft,
+            fft_plan,
+            Some((&ntt_kn, ntt_calm)),
+        ),
         MulDynDispatch::NTT => {
             let nt = ntt_tuning_from(&ntt_kn, ntt_calm, l + s);
             ntt_dyn(long, Some(short), out_core, &nt)
@@ -5176,6 +5306,18 @@ pub fn find_toom_3_sqr_scratch(n: usize) -> usize {
     kara.max(4 * k + 2 + find_toom_3_sqr_scratch(k + 1))
 }
 
+/// Scratch required by `toom_3_sqr_at` stopping Toom-3 recursion at `leaf.max(TOOM_3_MIN_LEAF)`
+/// (pure `core`).
+pub fn find_toom_3_sqr_scratch_at(n: usize, leaf: usize) -> usize {
+    let leaf = leaf.max(TOOM_3_MIN_LEAF);
+    let kara = karatsuba_sqr_bound(n);
+    if n < leaf {
+        return kara;
+    }
+    let k = n.div_ceil(3);
+    kara.max(4 * k + 2 + find_toom_3_sqr_scratch_at(k + 1, leaf))
+}
+
 #[cfg(feature = "std")]
 #[inline(always)]
 fn toom_3_sqr_dyn_with<const TABLE: bool>(buf: &[u64], out: &mut [u64], cuts: SqrCuts<'_>) -> u64 {
@@ -5190,7 +5332,11 @@ fn toom_3_sqr_dyn_with<const TABLE: bool>(buf: &[u64], out: &mut [u64], cuts: Sq
     if TABLE && n < TOOM_3_MIN_LEAF {
         return sqr_buf(buf, out);
     }
-    let need = find_toom_3_sqr_scratch(n);
+    let need = if TABLE {
+        find_toom_3_sqr_scratch(n)
+    } else {
+        find_toom_3_sqr_scratch_at(n, cuts.toom3_sqr_leaf)
+    };
     let mut scratch = DynScratch::acquire_for(need);
     if TABLE {
         toom_3_sqr_core::<true>(buf, n.div_ceil(3), out, scratch.get_uninit(need), cuts)
@@ -5229,7 +5375,11 @@ fn toom_3_sqr_static_with<const N: usize, const TABLE: bool>(
     if TABLE && n < TOOM_3_MIN_LEAF {
         return sqr_buf(buf, out);
     }
-    let need = find_toom_3_sqr_scratch(n);
+    let need = if TABLE {
+        find_toom_3_sqr_scratch(n)
+    } else {
+        find_toom_3_sqr_scratch_at(n, cuts.toom3_sqr_leaf)
+    };
     if need > StaticScratch::<N, 2>::LEN {
         return karatsuba_sqr_entry_static::<N>(buf, out);
     }
@@ -5847,7 +5997,9 @@ fn sqr_dyn_large(buf: &[u64], out_core: &mut [u64], sqr_small: &'static [u32]) -
         gpu_from: ntt_kn.gpu_product_from(),
         net: k::mul_pick::net(),
     };
-    match dyn_mul_pick_at(n, n, true, &kn, pool_width) {
+    let ft = fft_tuning_from(&fft_kn, fft_calm, 4usize.saturating_mul(n));
+    let mut fft_plan = None;
+    match dyn_mul_pick_with_plan(n, n, true, &kn, pool_width, Some((&ft, &mut fft_plan))) {
         MulDynDispatch::Prim | MulDynDispatch::Prim2 | MulDynDispatch::School => {
             sqr_buf(buf, out_core)
         }
@@ -5860,10 +6012,14 @@ fn sqr_dyn_large(buf: &[u64], out_core: &mut [u64], sqr_small: &'static [u32]) -
             };
             toom_3_sqr_dyn_with::<true>(buf, out_core, cuts)
         }
-        MulDynDispatch::FFT => {
-            let ft = fft_tuning_from(&fft_kn, fft_calm, 4usize.saturating_mul(n));
-            fft_dyn_with_ntt(buf, None, out_core, &ft, Some((&ntt_kn, ntt_calm)))
-        }
+        MulDynDispatch::FFT => fft_dyn_with_plan(
+            buf,
+            None,
+            out_core,
+            &ft,
+            fft_plan,
+            Some((&ntt_kn, ntt_calm)),
+        ),
         MulDynDispatch::NTT => {
             let nt = ntt_tuning_from(&ntt_kn, ntt_calm, 2 * n);
             ntt_dyn(buf, None, out_core, &nt)
