@@ -1,4 +1,5 @@
 use super::rand_vec;
+use crate::tuning::{k, resolved};
 use crate::utils::consts::ln2_dyn;
 use crate::utils::div::div_prim;
 use crate::utils::mul::{mul_buf, mul_prim};
@@ -9,10 +10,9 @@ use crate::utils::trans::{
     ln_norm_lead_cancels, ln_static, ln_static_at, ln_static_entry, ln_ways, ExpError, LnAlg,
     LnError, LnPickKnobs, LN_NET_INPUTS, LOG2_PI,
 };
-use crate::utils::CapacityError;
-use crate::tuning::{k, resolved};
-use std::cell::Cell;
 use crate::utils::utils::{buf_len, cmp_buf, shl_buf, shr_buf, split_sh, sub_buf, trim_lz};
+use crate::utils::CapacityError;
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 #[test]
@@ -218,7 +218,11 @@ fn exp_overflow(exp: ExpFn, ls: &[usize]) {
             (&[u64::MAX, u64::MAX, 22], 1),
             (&[5, 1], 2),
         ] {
-            assert_eq!(exp(x, m, &mut out), Err(ExpError::Overflow), "x={x:?} m={m}");
+            assert_eq!(
+                exp(x, m, &mut out),
+                Err(ExpError::Overflow),
+                "x={x:?} m={m}"
+            );
         }
         // 2^69 times ln(2) truncated to two limbs, just under the bound: n = 2^69 - 1.
         let mut ln2 = [0; 2];
@@ -267,11 +271,17 @@ fn test_exp_scale_is_the_top_limbs() {
         x[n - 1] |= 1 << 63;
         let mut out = vec![0; n];
         assert_eq!(exp_dyn(&x, -(n as i64), &mut out).unwrap(), 0);
-        assert!(out[n - 1] == 1 && out[..n - 1].iter().all(|&l| l == 0), "X sits below the frame at n = {n}");
+        assert!(
+            out[n - 1] == 1 && out[..n - 1].iter().all(|&l| l == 0),
+            "X sits below the frame at n = {n}"
+        );
         // X >= 1/2, and e^X >= 1 + X: the first fraction limb is at least x's top limb, or the
         // integer part has passed 1.
         assert_eq!(exp_dyn(&x, -1, &mut out).unwrap(), 0);
-        assert!(out[n - 1] == 2 || (out[n - 1] == 1 && out[n - 2] >= x[n - 1]), "a full-precision X at n = {n}");
+        assert!(
+            out[n - 1] == 2 || (out[n - 1] == 1 && out[n - 2] >= x[n - 1]),
+            "a full-precision X at n = {n}"
+        );
     }
 }
 
@@ -314,10 +324,15 @@ fn test_exp_dyn_sqr_counts() {
 fn test_exp_dyn_sqr_threads() {
     let l = 150;
     for threads in [1, 2] {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
         for seed in [9900, 9901] {
             let x = rand_vec(l + 1, seed);
-            check_full(&x, 0, l, &|x, m, out| pool.install(|| exp_dyn_at(x, m, out, 24)));
+            check_full(&x, 0, l, &|x, m, out| {
+                pool.install(|| exp_dyn_at(x, m, out, 24))
+            });
         }
     }
 }
@@ -410,7 +425,10 @@ fn test_exp_dyn_entry_large() {
 // agree bit for bit. A one-thread pool always takes the serial path.
 #[test]
 fn test_exp_dyn_entry_parallel_matches_serial() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
     let check_par_matches_serial = |x: &[u64], m: u64, l: usize| {
         let (mut par, mut ser) = (vec![0; l], vec![0; l]);
         let zp = exp_dyn_entry(x, m, &mut par);
@@ -497,7 +515,9 @@ fn test_exp_static_entry_several_chunks() {
         if m == 0 {
             *x.last_mut().unwrap() >>= 1;
         }
-        check(&x, m, 297, |x, m, out| exp_static_entry::<300>(x, m, out).unwrap());
+        check(&x, m, 297, |x, m, out| {
+            exp_static_entry::<300>(x, m, out).unwrap()
+        });
     }
 }
 
@@ -725,7 +745,9 @@ fn ln_full_oracle(x: &[u64], m: i64, l: usize) -> (Vec<u64>, i64, bool) {
     let mut y = x.clone();
     *y.last_mut().unwrap() &= !(1 << ((bl - 1) % 64));
     trim_lz(&mut y);
-    let ybits = y.last().map_or(0, |&t| 64 * y.len() as i128 - t.leading_zeros() as i128);
+    let ybits = y
+        .last()
+        .map_or(0, |&t| 64 * y.len() as i128 - t.leading_zeros() as i128);
     let mut p = l + 7 + ((bl - 1 - ybits) / 64) as usize;
     loop {
         // u B^p and its neighbors u B^p -+ B^p
@@ -785,7 +807,11 @@ fn check_ln_full(x: &[u64], m: i64, l: usize, ln: LnFn) {
 
 // Two (o, k, neg) results of an l-limb ln within 1 ulp, allowing either exponent next to a power
 // of 2^64.
-fn assert_ln_close((got, k, neg): (&[u64], i64, bool), (want, kw, nw): (&[u64], i64, bool), what: &str) {
+fn assert_ln_close(
+    (got, k, neg): (&[u64], i64, bool),
+    (want, kw, nw): (&[u64], i64, bool),
+    what: &str,
+) {
     let l = got.len();
     let what = format!("{what} k={k} kw={kw} neg={neg}");
     if want.iter().all(|&d| d == 0) {
@@ -867,7 +893,9 @@ fn test_ln_dyn_special() {
 #[test]
 fn test_ln_dyn_large() {
     for (l, m) in [(40, 0), (40, -1), (64, 3)] {
-        check_ln_full(&rand_vec(l + 1, l as u64 + 300), m, l, &|x, m, out| ln_dyn(x, m, out));
+        check_ln_full(&rand_vec(l + 1, l as u64 + 300), m, l, &|x, m, out| {
+            ln_dyn(x, m, out)
+        });
     }
 }
 
@@ -975,7 +1003,11 @@ fn test_ln_pair_is_two_floored_products() {
     let check = |a: &[u64], b: [&[u64]; 2], sh: [u64; 2], what: &str| {
         let want = [exact(a, b[0], sh[0]), exact(a, b[1], sh[1])];
         // Each output holds the product's limbs from its shift's whole limbs up.
-        let kept = |i: usize| (a.len() + b[i].len()).saturating_sub(split_sh(sh[i]).0).max(1);
+        let kept = |i: usize| {
+            (a.len() + b[i].len())
+                .saturating_sub(split_sh(sh[i]).0)
+                .max(1)
+        };
         let (mut o0, mut o1) = (vec![u64::MAX; kept(0)], vec![u64::MAX; kept(1)]);
         let lens = pair_shr_dyn(a, b, sh, [&mut o0, &mut o1]);
         for (i, (got, want)) in [o0, o1].iter().zip(&want).enumerate() {
@@ -984,7 +1016,10 @@ fn test_ln_pair_is_two_floored_products() {
             under.resize(got.len().max(want.len()), 0);
             let borrow = sub_buf(&mut under, got);
             assert!(!borrow, "{what}: product {i} is above the exact one");
-            assert!(buf_len(&under) <= 1 && under.first().map_or(0, |&u| u) <= 4, "{what}: product {i} is {under:?} under");
+            assert!(
+                buf_len(&under) <= 1 && under.first().map_or(0, |&u| u) <= 4,
+                "{what}: product {i} is {under:?} under"
+            );
         }
     };
     // The first length past the floor, where the pair is one batch (none under a huge floor).
@@ -996,16 +1031,34 @@ fn test_ln_pair_is_two_floored_products() {
     let mut seed = 77_000;
     for &l in &sizes {
         for la in [1, 2, 9, l / 3 + 1, l] {
-            for (i, sh) in [0, 1, 64 * la as u64, 64 * la as u64 + 63, 128 * la as u64 + 13].into_iter().enumerate() {
+            for (i, sh) in [
+                0,
+                1,
+                64 * la as u64,
+                64 * la as u64 + 63,
+                128 * la as u64 + 13,
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 seed += 3;
-                let (a, n, d) = (rand_vec(la, seed), rand_vec(l, seed + 1), rand_vec(l - l / 5, seed + 2));
+                let (a, n, d) = (
+                    rand_vec(la, seed),
+                    rand_vec(l, seed + 1),
+                    rand_vec(l - l / 5, seed + 2),
+                );
                 let what = format!("l {l}, chunk {la}, shift {sh}");
                 // The chain's own pair: the same chunk at two shifts, a zone apart.
                 check(&a, [&d, &n], [sh, sh + 64 * (i as u64 % 2)], &what);
             }
         }
         let (ones, a) = (vec![u64::MAX; l], vec![u64::MAX; l / 2 + 1]);
-        check(&a, [&ones, &ones[..l - 1]], [64 * a.len() as u64 - 1, 7], &format!("all ones, l {l}"));
+        check(
+            &a,
+            [&ones, &ones[..l - 1]],
+            [64 * a.len() as u64 - 1, 7],
+            &format!("all ones, l {l}"),
+        );
     }
 }
 
@@ -1023,7 +1076,10 @@ fn test_ln_dyn_entry_large() {
 // one-thread pool always takes the serial path.
 #[test]
 fn test_ln_dyn_entry_parallel_matches_serial() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
     let check = |x: &[u64], m: u64, neg: bool, l: usize| {
         let (mut par, mut ser) = (vec![0; l], vec![0; l]);
         let zp = ln_dyn_entry(x, m, neg, &mut par);
@@ -1125,7 +1181,11 @@ fn ln_static_cases<const N: usize>() {
     ls.retain(|&l| l + 4 <= N);
     ls.sort();
     ls.dedup();
-    ln_random(&|x, m, out| ln_static::<N>(x, m, out), &ls, 15_000 + N as u64);
+    ln_random(
+        &|x, m, out| ln_static::<N>(x, m, out),
+        &ls,
+        15_000 + N as u64,
+    );
     // The oracle's cancellation near 1 grows with l, so wide l stop at the random cases.
     ls.retain(|&l| l <= 12);
     ln_special(&|x, m, out| ln_static::<N>(x, m, out), &ls);
@@ -1223,13 +1283,17 @@ fn test_agm_first_step_is_two_floored_outputs() {
         let mut a1 = q2.split_off(g);
         shr_buf(&mut a1, 1);
         trim_lz(&mut a1);
-        let (mut got_b, mut got_a, mut scratch) = (vec![u64::MAX; g], vec![u64::MAX; g + 1], th3.to_vec());
+        let (mut got_b, mut got_a, mut scratch) =
+            (vec![u64::MAX; g], vec![u64::MAX; g + 1], th3.to_vec());
         agm_first_dyn(th2, &mut scratch, &mut got_b, &mut got_a);
         let batched = !th2.is_empty() && !batch_floored(g + 1, 3, 4);
         for (name, exact, got) in [("b1", &b1, &got_b), ("a1", &a1, &got_a)] {
             let (by, above) = gap(exact, &got[..buf_len(got)]);
             match batched {
-                true => assert!(!above && by <= 1, "{what}: {name} is {by} off, above: {above}"),
+                true => assert!(
+                    !above && by <= 1,
+                    "{what}: {name} is {by} off, above: {above}"
+                ),
                 false => assert!(by <= 4, "{what}: {name} is {by} off"),
             }
         }
@@ -1266,7 +1330,9 @@ fn test_ln_agm_dyn_random() {
     let lns: [(u64, LnFn); 5] = [
         (0, &|x, m, out| ln_agm_dyn_at::<0>(x, m, out)),
         (1, &|x, m, out| ln_agm_dyn_at::<1>(x, m, out)),
-        ({ resolved::ln::DYN_AGM_TERMS } as u64, &|x, m, out| ln_agm_dyn_at::<{ resolved::ln::DYN_AGM_TERMS }>(x, m, out)),
+        ({ resolved::ln::DYN_AGM_TERMS } as u64, &|x, m, out| {
+            ln_agm_dyn_at::<{ resolved::ln::DYN_AGM_TERMS }>(x, m, out)
+        }),
         (8, &|x, m, out| ln_agm_dyn_at::<8>(x, m, out)),
         (16, &|x, m, out| ln_agm_dyn_at::<16>(x, m, out)),
     ];
@@ -1399,7 +1465,10 @@ fn test_ln_agm_static_capacity() {
     let kw = ln_agm_dyn_at::<3>(&x, 2, &mut want).unwrap();
     assert_ln_close((&out, k.0, k.1), (&want, kw.0, kw.1), "N = 10");
     // X = 0 is an error before any capacity, X = 2^e needs only ln 2's frame.
-    assert_eq!(ln_agm_static_at::<4, 3>(&[], 0, &mut out), Err(LnError::Zero));
+    assert_eq!(
+        ln_agm_static_at::<4, 3>(&[], 0, &mut out),
+        Err(LnError::Zero)
+    );
     assert!(ln_agm_static_at::<8, 3>(&[1 << 5], 2, &mut out).is_ok());
 }
 
@@ -1414,9 +1483,19 @@ fn test_agm_wins_shape() {
         }
     }
     // A generic X (λ below the square roots' reach, no cancellation) from the cutoff on.
-    for (o, sa) in [(1024, a), (1025, a), (4096, a), (1 << 20, a), (1024, 0.0), (5000, 0.0)] {
+    for (o, sa) in [
+        (1024, a),
+        (1025, a),
+        (4096, a),
+        (1 << 20, a),
+        (1024, 0.0),
+        (5000, 0.0),
+    ] {
         for lead in [0, 1] {
-            assert!(agm_wins(o, Some(lead), false, sa, c), "o={o} lead={lead} A={sa}");
+            assert!(
+                agm_wins(o, Some(lead), false, sa, c),
+                "o={o} lead={lead} A={sa}"
+            );
         }
     }
     // X = 2^e needs no series, and from P / 3 the series is only its tail.
@@ -1430,8 +1509,14 @@ fn test_agm_wins_shape() {
     let leads: Vec<u64> = (0..64).chain((6..40).map(|i| 1 << i)).collect();
     for o in [1024, 2048, 1 << 14, 1 << 20, 1 << 26] {
         for cancels in [false, true] {
-            let wins: Vec<bool> = leads.iter().map(|&l| agm_wins(o, Some(l), cancels, a, c)).collect();
-            assert!(wins.windows(2).all(|w| w[0] || !w[1]), "o={o} cancels={cancels}");
+            let wins: Vec<bool> = leads
+                .iter()
+                .map(|&l| agm_wins(o, Some(l), cancels, a, c))
+                .collect();
+            assert!(
+                wins.windows(2).all(|w| w[0] || !w[1]),
+                "o={o} cancels={cancels}"
+            );
         }
         for &l in &leads {
             assert!(!agm_wins(o, Some(l), true, a, c) || agm_wins(o, Some(l), false, a, c));
@@ -1458,7 +1543,11 @@ fn test_ln_pick_dispatch_and_invariants() {
     let a = k::ln::static_sqrt_a();
     let (o, x) = (200, rand_vec(201, 27_090));
     for cut in [64, 200, 201] {
-        assert_eq!(ln_agm_serial(&x, 2, o, (a, cut)), o >= cut, "cut {cut}, static rule");
+        assert_eq!(
+            ln_agm_serial(&x, 2, o, (a, cut)),
+            o >= cut,
+            "cut {cut}, static rule"
+        );
     }
 
     // Hard eligibility: exact powers of two and `lead >= P / 3` stay on Series whatever the net.
@@ -1479,13 +1568,22 @@ fn test_ln_pick_dispatch_and_invariants() {
         assert_eq!(ln_ways(o, Some(0)), [true, true]);
         assert_eq!(ln_ways(o, Some(third - 1)), [true, true]);
         assert_eq!(dyn_ln_pick_at(o, None, false, &kn_agm, || 4), LnAlg::Series);
-        assert_eq!(dyn_ln_pick_at(o, Some(third), true, &kn_agm, || 4), LnAlg::Series);
-        assert_eq!(dyn_ln_pick_at(o, Some(0), false, &kn_series, || 4), LnAlg::Series);
+        assert_eq!(
+            dyn_ln_pick_at(o, Some(third), true, &kn_agm, || 4),
+            LnAlg::Series
+        );
+        assert_eq!(
+            dyn_ln_pick_at(o, Some(0), false, &kn_series, || 4),
+            LnAlg::Series
+        );
         assert_eq!(dyn_ln_pick_at(o, Some(0), false, &kn_agm, || 4), LnAlg::Agm);
     }
 
     // Exact power of two through `dyn_ln_dispatch_at` stays on Series even under an AGM-biased net.
-    assert_eq!(dyn_ln_dispatch_at(&[1], 2, 128, &kn_agm, || 4), LnAlg::Series);
+    assert_eq!(
+        dyn_ln_dispatch_at(&[1], 2, 128, &kn_agm, || 4),
+        LnAlg::Series
+    );
     assert_eq!(ln_norm_lead_cancels(&[1], 2), Some((None, false)));
     // X = 1 + 2^-100: cancels = true, lead = 100.
     let mut near = vec![0u64; 4];
@@ -1540,9 +1638,17 @@ fn test_ln_dyn_dispatch_by_threads() {
     // ln_static's rule reads no thread count: the AGM from its cutoff.
     let so = k::ln::static_agm_limbs() + 8;
     let sx = rand_vec(so + 1, 27_101);
-    assert!(ln_agm_serial(&sx, 2, so, (k::ln::static_sqrt_a(), k::ln::static_agm_limbs())));
+    assert!(ln_agm_serial(
+        &sx,
+        2,
+        so,
+        (k::ln::static_sqrt_a(), k::ln::static_agm_limbs())
+    ));
     let run = |threads: usize| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
         pool.install(|| {
             assert_eq!(rayon::current_num_threads(), threads);
             let mut out = vec![0; o];
@@ -1551,7 +1657,11 @@ fn test_ln_dyn_dispatch_by_threads() {
         })
     };
     let (one, two) = (run(1), run(2));
-    assert_ln_close((&one.0, one.1, one.2), (&two.0, two.1, two.2), "1 thread vs 2");
+    assert_ln_close(
+        (&one.0, one.1, one.2),
+        (&two.0, two.1, two.2),
+        "1 thread vs 2",
+    );
     check_ln_vs_series(&x, 2, o, &|x, m, out| ln_dyn(x, m, out));
     check_ln_vs_agm(&x, 2, o, &|x, m, out| ln_dyn(x, m, out));
 }
@@ -1574,8 +1684,20 @@ fn test_ln_dispatch_past_agm_cutoff() {
     let x = rand_vec(o + 1, 27_000);
     let mut near = rand_vec(o + 1, 27_001);
     (near[o], near[o - 1]) = (1, near[o - 1] >> 36);
-    assert!(agm_wins(o, Some(0), false, k::ln::static_sqrt_a(), k::ln::static_agm_limbs()));
-    assert!(!agm_wins(o, Some(100), true, k::ln::static_sqrt_a(), k::ln::static_agm_limbs()));
+    assert!(agm_wins(
+        o,
+        Some(0),
+        false,
+        k::ln::static_sqrt_a(),
+        k::ln::static_agm_limbs()
+    ));
+    assert!(!agm_wins(
+        o,
+        Some(100),
+        true,
+        k::ln::static_sqrt_a(),
+        k::ln::static_agm_limbs()
+    ));
     let ln: LnFn = &|x, m, out| ln_dyn(x, m, out);
     check_ln_vs_series(&x, 2, o, ln);
     check_ln_vs_agm(&near, 0, o, ln);
@@ -1630,18 +1752,28 @@ pub(super) fn random_knob_check(rng: &mut rand::rngs::StdRng) {
 fn test_exp_tail_bound_is_under_the_factorial() {
     use crate::utils::series::EngelSeries;
     use crate::utils::trans::{exp_log2_fact, Exp, EXP_LOG2_FACTS};
-    assert!(EXP_LOG2_FACTS < 3000, "the loop below crosses the table's end");
+    assert!(
+        EXP_LOG2_FACTS < 3000,
+        "the loop below crosses the table's end"
+    );
     let (mut log2_fact, mut last) = (0.0f64, 0);
     for m in 1..300_000u64 {
         log2_fact += (m as f64).log2();
         let bound = exp_log2_fact(std::hint::black_box(m));
         let gap = log2_fact - bound as f64;
-        assert!(gap >= 0.0 && gap < 2.0 + (m as f64 + 0.5) * 1.6e-5, "m = {m}: {bound} for {log2_fact}");
+        assert!(
+            gap >= 0.0 && gap < 2.0 + (m as f64 + 0.5) * 1.6e-5,
+            "m = {m}: {bound} for {log2_fact}"
+        );
         assert!(bound >= last, "the bound falls at m = {m}");
         last = bound;
         if m < 3000 || m % 997 == 0 {
             for s in [0, 1, 16, 64, 1000] {
-                assert_eq!(<Exp as EngelSeries>::tail_bits(m + 1, s), m * s as u64 + bound, "m = {m}, s = {s}");
+                assert_eq!(
+                    <Exp as EngelSeries>::tail_bits(m + 1, s),
+                    m * s as u64 + bound,
+                    "m = {m}, s = {s}"
+                );
             }
         }
     }
@@ -1657,9 +1789,13 @@ fn test_exp_tail_bound_is_under_the_factorial() {
 fn test_exp_miri_small() {
     let x = [0x9e37_79b9_7f4a_7c15u64, 0x31b5_4a32_d192_ed03];
     // `exp_static_entry` & `exp_dyn_entry` directly (chunk_bits + init_copy + split_uninit_off).
-    check(&x, 0, 2, |x, m, out| exp_static_entry::<8>(x, m, out).unwrap());
+    check(&x, 0, 2, |x, m, out| {
+        exp_static_entry::<8>(x, m, out).unwrap()
+    });
     check(&x, 0, 2, exp_dyn_entry);
-    check(&[1 << 62], 1, 2, |x, m, out| exp_static_entry::<8>(x, m, out).unwrap());
+    check(&[1 << 62], 1, 2, |x, m, out| {
+        exp_static_entry::<8>(x, m, out).unwrap()
+    });
 
     // `exp_static_at` with squaring off (0) and on (8), plus `exp_static` and `exp_dyn`.
     check_full(&x, 0, 2, &|x, m, out| exp_static_at::<8>(x, m, out, 0));
@@ -1703,10 +1839,16 @@ fn test_trans_static_tight_bounds_miri() {
         &[0, 1, 24, 60, 61, 130, 200]
     };
     for &sqr_bits in sqr_vals {
-        check_full(&x, 0, 1, &|x, m, out| exp_static_at::<4>(x, m, out, sqr_bits));
-        check_full(&x, -1, 2, &|x, m, out| exp_static_at::<5>(x, m, out, sqr_bits));
+        check_full(&x, 0, 1, &|x, m, out| {
+            exp_static_at::<4>(x, m, out, sqr_bits)
+        });
+        check_full(&x, -1, 2, &|x, m, out| {
+            exp_static_at::<5>(x, m, out, sqr_bits)
+        });
         if !cfg!(miri) || sqr_bits == 1 {
-            check_full(&x, -1, 2, &|x, m, out| exp_static_at::<6>(x, m, out, sqr_bits));
+            check_full(&x, -1, 2, &|x, m, out| {
+                exp_static_at::<6>(x, m, out, sqr_bits)
+            });
         }
         let _ = exp_static_at::<3>(&x, 0, &mut [], sqr_bits).unwrap();
         let _ = exp_static_at::<4>(&x, 0, &mut [], sqr_bits).unwrap();
@@ -1727,14 +1869,22 @@ fn test_trans_static_tight_bounds_miri() {
             let mut want1 = [0u64; 1];
             let wz1 = ln_dyn_entry(&x, m, neg, &mut want1);
             assert_eq!(z1, wz1, "ln_static_entry<4> m={m} neg={neg}");
-            assert_within_ulp(&out1, &want1, &format!("ln_static_entry<4> m={m} neg={neg}"));
+            assert_within_ulp(
+                &out1,
+                &want1,
+                &format!("ln_static_entry<4> m={m} neg={neg}"),
+            );
 
             let mut out2 = [0u64; 2];
             let z2 = ln_static_entry::<5>(&x, m, neg, &mut out2).unwrap();
             let mut want2 = [0u64; 2];
             let wz2 = ln_dyn_entry(&x, m, neg, &mut want2);
             assert_eq!(z2, wz2, "ln_static_entry<5> m={m} neg={neg}");
-            assert_within_ulp(&out2, &want2, &format!("ln_static_entry<5> m={m} neg={neg}"));
+            assert_within_ulp(
+                &out2,
+                &want2,
+                &format!("ln_static_entry<5> m={m} neg={neg}"),
+            );
         }
     }
     // `extra == 1` at exact `N == o + 3`: `v = 3`, `q_side = v + 1 = 4 = N`.
@@ -1752,23 +1902,41 @@ fn test_trans_static_tight_bounds_miri() {
     let above_two = [3u64]; // `e == 1 != 0`
     if cfg!(miri) {
         // Under Miri, hit every tight-bounds branch without running 60+ sqrt iterations per case.
-        for &(val, m) in &[(&near_above[..], 0i64), (&near_below[..], -1), (&above_two[..], 0)] {
+        for &(val, m) in &[
+            (&near_above[..], 0i64),
+            (&near_below[..], -1),
+            (&above_two[..], 0),
+        ] {
             check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<5>(x, m, out, 0.0));
             check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<7>(x, m, out, 1.0));
         }
         // `lead == 63`, `sqrt_a == 11.0` -> `j = 66 - 63 = 3` sqrts at `fl == 7`, `N == 9`.
-        check_ln_full(&near_above, 0, 1, &|x, m, out| ln_static_at::<8>(x, m, out, 11.0));
-        check_ln_full(&near_above, 0, 1, &|x, m, out| ln_static_at::<9>(x, m, out, 11.0));
-        assert_eq!(ln_static_at::<4>(&above_two, 0, &mut [], 11.0).unwrap(), (0, false));
+        check_ln_full(&near_above, 0, 1, &|x, m, out| {
+            ln_static_at::<8>(x, m, out, 11.0)
+        });
+        check_ln_full(&near_above, 0, 1, &|x, m, out| {
+            ln_static_at::<9>(x, m, out, 11.0)
+        });
+        assert_eq!(
+            ln_static_at::<4>(&above_two, 0, &mut [], 11.0).unwrap(),
+            (0, false)
+        );
     } else {
         for sqrt_a in [0.0f64, 0.25, 1.0, 5.0, 10.0, 11.0] {
-            for &(val, m) in &[(&near_above[..], 0i64), (&near_below[..], -1), (&above_two[..], 0)] {
+            for &(val, m) in &[
+                (&near_above[..], 0i64),
+                (&near_below[..], -1),
+                (&above_two[..], 0),
+            ] {
                 check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<5>(x, m, out, sqrt_a));
                 check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<7>(x, m, out, sqrt_a));
                 check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<8>(x, m, out, sqrt_a));
                 check_ln_full(val, m, 1, &|x, m, out| ln_static_at::<9>(x, m, out, sqrt_a));
             }
-            assert_eq!(ln_static_at::<4>(&above_two, 0, &mut [], sqrt_a).unwrap(), (0, false));
+            assert_eq!(
+                ln_static_at::<4>(&above_two, 0, &mut [], sqrt_a).unwrap(),
+                (0, false)
+            );
         }
     }
 }
@@ -1891,4 +2059,68 @@ fn test_ln_static_empty_out_capacity_precedence() {
         Err(LnError::Zero)
     );
     assert_eq!(ln_static_at::<4>(&[1], 0, &mut [], 0.25), Ok((0, false)));
+}
+
+// Edge tests for `OPT-TRANS-01`: `exp_reduced` fast paths around `LN2_TOP_LIMB` (`-1`, `==`, `+1`)
+// for both `exp_dyn` and `exp_static`, including exact `ln2` neighbors, all-zeros/all-ones lower
+// limbs, leading zero limbs (`me == -1` via `m >= 0`), and `me < -1`.
+#[test]
+fn test_exp_ln2_top_limb_boundaries() {
+    use crate::utils::trans::LN2_TOP_LIMB;
+    let mut top = [0u64; 1];
+    ln2_dyn(&mut top);
+    assert_eq!(top[0], LN2_TOP_LIMB);
+
+    for l in [1usize, 2, 4, 16] {
+        let mut ln2_full = vec![0u64; l + 3];
+        ln2_dyn(&mut ln2_full);
+        let mut ln2_plus1 = ln2_full.clone();
+        assert!(!crate::utils::utils::inc_buf(&mut ln2_plus1));
+        let mut ln2_minus1 = ln2_full.clone();
+        assert!(!crate::utils::utils::dec_buf(&mut ln2_minus1));
+
+        let cases: Vec<(Vec<u64>, i64, &str)> = vec![
+            (vec![LN2_TOP_LIMB - 1], -1, "top-1 single"),
+            (
+                vec![u64::MAX, u64::MAX, LN2_TOP_LIMB - 1],
+                -1,
+                "top-1 max low",
+            ),
+            (vec![0, 0, LN2_TOP_LIMB - 1], -1, "top-1 zero low"),
+            (vec![LN2_TOP_LIMB], -1, "top== single"),
+            (vec![0, 0, LN2_TOP_LIMB], -1, "top== zero low"),
+            (vec![u64::MAX, u64::MAX, LN2_TOP_LIMB], -1, "top== max low"),
+            (ln2_minus1, -1, "ln2 - 1 ulp"),
+            (ln2_full, -1, "ln2 exact"),
+            (ln2_plus1, -1, "ln2 + 1 ulp"),
+            (vec![LN2_TOP_LIMB + 1], -1, "top+1 single"),
+            (vec![0, 0, LN2_TOP_LIMB + 1], -1, "top+1 zero low"),
+            (
+                vec![u64::MAX, u64::MAX, LN2_TOP_LIMB + 1],
+                -1,
+                "top+1 max low",
+            ),
+            (vec![u64::MAX; l + 2], -1, "just below 1"),
+            // Leading zero limbs shifting m=0/m=1 down to me=-1:
+            (vec![u64::MAX, LN2_TOP_LIMB - 1, 0], 0, "top-1 with lz"),
+            (vec![0, LN2_TOP_LIMB + 1, 0, 0], 1, "top+1 with 2 lz"),
+            (vec![u64::MAX, LN2_TOP_LIMB, 0], 0, "top== with lz"),
+            // me < -1 fast path:
+            (vec![u64::MAX, u64::MAX], -2, "me=-2 max"),
+            (vec![1], -3, "me=-3 tiny"),
+        ];
+
+        for (x, m, label) in &cases {
+            check_full(x, *m, l, &exp_dyn);
+            check_full(x, *m, l, &exp_static::<64>);
+            // Also verify with sqr_bits == 0 and sqr_bits == 24
+            check_full(x, *m, l, &|x, m, o| exp_dyn_at(x, m, o, 0));
+            check_full(x, *m, l, &|x, m, o| exp_static_at::<64>(x, m, o, 0));
+            let (mut gd, mut gs) = (vec![0u64; l], vec![0u64; l]);
+            let kd = exp_dyn(x, *m, &mut gd).unwrap();
+            let ks = exp_static::<64>(x, *m, &mut gs).unwrap();
+            assert_eq!(kd, ks, "{label} l={l}: k");
+            assert_within_ulp(&gd, &gs, &format!("{label} l={l}"));
+        }
+    }
 }

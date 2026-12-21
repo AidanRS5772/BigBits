@@ -61,6 +61,8 @@ use std::sync::{Mutex, PoisonError};
 
 const GUARD_LIMBS: usize = 1;
 const EXP_RED_GUARD_BITS: u8 = 58;
+// floor(ln 2 * 2^64): `0xb172_17f7_d1cf_79ab_c9e3_b398...`.
+pub(crate) const LN2_TOP_LIMB: u64 = 0xb172_17f7_d1cf_79ab;
 
 // Outer stage orchestrator fn pointer types (`exp_reduced`, `ln_reduced_norm`, `ln_agm_core`).
 type UnOp = fn(&[u64], &mut [u64]) -> u64;
@@ -586,25 +588,41 @@ fn exp_reduced(
     if me > 1 || (me == 1 && x[len - 1] > 22) {
         return Err(ExpError::Overflow);
     }
-    // floor(X B^f) 2^g over floor(ln 2 B^(o + 2) 2^(g - 64)): guard bits, not a guard limb,
-    // cover n < 2^69 times ln 2's truncation.
     let (f, g) = (o + 1, EXP_RED_GUARD_BITS);
     let lo = (f as i128 + me + 1 - len as i128).max(-(len as i128));
-    shifted(x, 64 * lo as i64, xr);
-    let carry = shl_buf(xr, g);
-    debug_assert_eq!(carry, 0, "X < 2^69");
-    let ln2b = &mut l2[..o + 2];
-    ln2(ln2b);
-    shr_buf(ln2b, 64 - g);
-    let mut q = [0; 3];
-    let xl = buf_len(xr);
-    div_rem(&mut xr[..xl], ln2b, &mut q);
-    if q[2] != 0 || q[1] >= 32 {
-        // n >= 2^69, so n / 64 > i64::MAX
-        return Err(ExpError::Overflow);
-    }
-    let (k, b) = ((q[1] << 58) | (q[0] >> 6), q[0] & 63);
-    shr_buf(&mut xr[..=f], g);
+    let (k, b) = if me < -1 || (me == -1 && x[len - 1] < LN2_TOP_LIMB) {
+        // 0 < X < ln 2: n = 0, r = X exactly (no ln2 fetch, 58-bit shifts, or div_rem).
+        shifted(x, 64 * lo as i64, &mut xr[..f]);
+        xr[f] = 0;
+        (0, 0)
+    } else if me == -1 && x[len - 1] > LN2_TOP_LIMB {
+        // ln 2 < X < 1 < 2 ln 2: n = 1 (k = 0, b = 1), r = X - ln 2 by one subtraction.
+        shifted(x, 64 * lo as i64, &mut xr[..f]);
+        xr[f] = 0;
+        let ln2b = &mut l2[..f];
+        ln2(ln2b);
+        let borrow = sub_buf(&mut xr[..f], ln2b);
+        debug_assert!(!borrow, "X > ln 2");
+        (0, 1)
+    } else {
+        // floor(X B^f) 2^g over floor(ln 2 B^(o + 2) 2^(g - 64)): guard bits, not a guard limb,
+        // cover n < 2^69 times ln 2's truncation.
+        shifted(x, 64 * lo as i64, xr);
+        let carry = shl_buf(xr, g);
+        debug_assert_eq!(carry, 0, "X < 2^69");
+        let ln2b = &mut l2[..o + 2];
+        ln2(ln2b);
+        shr_buf(ln2b, 64 - g);
+        let mut q = [0; 3];
+        let xl = buf_len(xr);
+        div_rem(&mut xr[..xl], ln2b, &mut q);
+        if q[2] != 0 || q[1] >= 32 {
+            // n >= 2^69, so n / 64 > i64::MAX
+            return Err(ExpError::Overflow);
+        }
+        shr_buf(&mut xr[..=f], g);
+        ((q[1] << 58) | (q[0] >> 6), q[0] & 63)
+    };
 
     let rl = buf_len(&xr[..f]);
     t[..=o].fill(0);
