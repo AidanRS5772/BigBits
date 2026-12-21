@@ -4678,10 +4678,10 @@ fn test_mul_stack_pick_networks() {
         net: default_net("mul_pick.net"),
         ..kn
     };
-    assert!(matches!(
-        dyn_dispatch_at(80, 80, &def_dyn),
-        MulDynDispatch::Karatsuba | MulDynDispatch::Toom3
-    ));
+    // Trained CPU default networks: Schoolbook when tiny, never NTT at 80x80 (SIMD strips or
+    // FFT can beat Karatsuba/Toom-3 directly on M1), FFT at 1000x1000, NTT past FFT reach.
+    assert_eq!(dyn_dispatch_at(20, 20, &def_dyn), MulDynDispatch::School);
+    assert_ne!(dyn_dispatch_at(80, 80, &def_dyn), MulDynDispatch::NTT);
     assert_eq!(dyn_dispatch_at(1000, 1000, &def_dyn), MulDynDispatch::FFT);
     assert_eq!(
         dyn_dispatch_at(past_fft, past_fft, &def_dyn),
@@ -4777,10 +4777,11 @@ fn test_mul_stack_pick_networks() {
         net: default_net("mul_static_pick.net"),
         ..skn
     };
-    assert!(matches!(
-        static_dispatch_at(80, 80, &def_static),
-        StaticDispatch::Karatsuba | StaticDispatch::Toom3
-    ));
+    assert_eq!(
+        static_dispatch_at(20, 20, &def_static),
+        StaticDispatch::School
+    );
+    assert_ne!(static_dispatch_at(80, 80, &def_static), StaticDispatch::NTT);
     assert_eq!(
         static_dispatch_at(1000, 1000, &def_static),
         StaticDispatch::FFT
@@ -7498,25 +7499,38 @@ fn test_sound_scratch_small_mul_sqr_hi_mid_powi_miri() {
         assert_eq_result(&o, c, &want, want_c, "karatsuba_core");
     }
 
-    // 1b. Force `karatsuba_core_uninit` (both balanced 65x65 and unbalanced split_mul 135x65)
-    // past `mul.kara`'s schoolbook ceiling so Miri actually exercises `karatsuba_core_uninit`.
+    // 1b. Force `karatsuba_core_uninit` (both balanced and unbalanced `split_mul`) past
+    // `mul.kara`'s schoolbook ceiling under any preset so Miri actually exercises
+    // `karatsuba_core_uninit`.
     {
-        let a65: Vec<u64> = (0..65)
-            .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xFFFF_0000_0000_0001)
-            .collect();
-        let b65: Vec<u64> = (0..65)
-            .map(|i| (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x8000_0000_FFFF_FFFF)
-            .collect();
-        let a135: Vec<u64> = (0..135)
-            .map(|i| (i as u64).wrapping_mul(0x94D0_49BB_1331_11EB) ^ 0xAAAA_5555_AAAA_5555)
-            .collect();
+        let n_bal = (65..=160)
+            .find(|&k| !is_school(k, k))
+            .expect("mul.kara must enter Karatsuba for squares by 160 limbs");
+        let n_unbal = (65..=160)
+            .find(|&k| !is_school(2 * k + 5, k))
+            .expect("mul.kara must enter Karatsuba for 2:1 unbalanced by 160 limbs");
+        let gen = |len: usize, mul: u64, xor: u64| -> Vec<u64> {
+            (0..len)
+                .map(|i| (i as u64).wrapping_mul(mul) ^ xor)
+                .collect()
+        };
+        let a_bal = gen(n_bal, 0x9E37_79B9_7F4A_7C15, 0xFFFF_0000_0000_0001);
+        let b_bal = gen(n_bal, 0xBF58_476D_1CE4_E5B9, 0x8000_0000_FFFF_FFFF);
+        let a_unbal = gen(
+            2 * n_unbal + 5,
+            0x94D0_49BB_1331_11EB,
+            0xAAAA_5555_AAAA_5555,
+        );
+        let b_unbal = gen(n_unbal, 0xBF58_476D_1CE4_E5B9, 0x8000_0000_FFFF_FFFF);
         for (a, b, tag) in [
-            (&a65[..], &b65[..], "kara_65x65"),
-            (&a135[..], &b65[..], "kara_135x65"),
+            (&a_bal[..], &b_bal[..], "kara_balanced"),
+            (&a_unbal[..], &b_unbal[..], "kara_unbalanced"),
         ] {
             assert!(
                 !is_school(a.len(), b.len()),
-                "{tag} must enter karatsuba_core_uninit"
+                "{tag} ({}x{}) must enter karatsuba_core_uninit",
+                a.len(),
+                b.len()
             );
             let len = a.len() + b.len() - 1;
             let mut want = vec![0u64; len];
@@ -7524,7 +7538,7 @@ fn test_sound_scratch_small_mul_sqr_hi_mid_powi_miri() {
             let mut od = vec![0u64; len];
             let cd = karatsuba_entry_dyn(a, b, &mut od);
             let mut os = vec![0u64; len];
-            let cs = karatsuba_entry_static::<256>(a, b, &mut os);
+            let cs = karatsuba_entry_static::<512>(a, b, &mut os);
             assert_eq_result(&od, cd, &want, want_c, tag);
             assert_eq_result(&os, cs, &want, want_c, tag);
         }

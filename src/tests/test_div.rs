@@ -2797,11 +2797,13 @@ fn test_bz_top_pick_network() {
     let always_knuth = kn_with(make_net([5.0, 0.0]));
     assert!(!bz_top_pick_at(1000, 900, &always_knuth, || 1));
 
-    // Default bootstrap network: tiny top uses Knuth, substantial top uses Padded.
+    // Default / tuned network: tiny top uses Knuth, substantial top uses Padded.
+    // (At d = 2000, OPT-DIV-07's `q_hi == 0` short-circuit makes Padded competitive down to ~50
+    // limbs, so probe a genuinely tiny top `top = 5`.)
     let def = BzTopKnobs::read();
     assert!(!bz_top_pick_at(300, 20, &def, || 1));
     assert!(bz_top_pick_at(300, 250, &def, || 1));
-    assert!(!bz_top_pick_at(2000, 50, &def, || 1));
+    assert!(!bz_top_pick_at(2000, 5, &def, || 1));
     assert!(bz_top_pick_at(2000, 1200, &def, || 1));
 }
 
