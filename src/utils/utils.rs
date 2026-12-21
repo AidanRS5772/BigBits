@@ -1087,6 +1087,8 @@ macro_rules! adx_row8_impl {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 impl Rows for Adx {
+    const PREFER_COMP: bool = true;
+
     #[inline(always)]
     unsafe fn add_c(s: u64, l: &[u64], out: &mut [u64], c: u64) -> u64 {
         adx_row8_impl!(add, s, l, out, c)

@@ -77,6 +77,9 @@ unsafe fn row4<const ADD: bool>(
 // set_c_in_place / set2_in_place (in-place variants), add4 (four fused rows), diag (square
 // diagonal pass). Impls live in utils.rs.
 pub(crate) trait Rows {
+    // True when `add` beats `sub` enough to pay for complementing Knuth's numerator buffer.
+    const PREFER_COMP: bool = false;
+
     unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64;
 
     #[inline(always)]

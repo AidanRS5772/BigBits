@@ -790,3 +790,103 @@ fn test_nr_carry_keep() {
     carry.keep(&[9, 9, 9], false);
     assert_eq!(carry.p, 0);
 }
+
+// OPT-DIV-06 parity: verify `knuth_loop_body::<Base, true>` (complemented / ADX path) and
+// `knuth_loop_body::<Base, false>` (uncomplemented / Base path) produce identical quotients and
+// remainders across `q_len = 0..64`, `d_len = 2..17`, `restore = true/false`, `of = None/Some`,
+// sparse `q == 0` runs, `q == u64::MAX` (`n2 == d1 && n1 == d0`), and `b1` add-backs.
+#[test]
+fn test_knuth_loop_comp_and_non_comp_parity() {
+    use crate::utils::Base;
+    for d_len in [2usize, 3, 4, 7, 17] {
+        for q_len in [0usize, 1, 2, 3, 5, 16, 40] {
+            for pat in 0..5u64 {
+                let mut d = rand_nonzero_vec(d_len, 95_000 + (d_len as u64) * 53 + pat);
+                d[d_len - 1] |= 1 << 63;
+                let n_len = d_len + q_len;
+                let mut n = rand_nonzero_vec(n_len, 96_000 + (q_len as u64) * 31 + pat);
+                let mut init_of = 0u64;
+                match pat {
+                    0 => {
+                        // Sparse q == 0 runs in the middle of the quotient.
+                        n.fill(0);
+                        n[0] = 7;
+                        n[n_len - 1] = d[d_len - 1] - 1;
+                    }
+                    1 => {
+                        // Force `n2 == d1 && n1 == d0` (`q == u64::MAX`) with `d = MAX` when d_len >= 3.
+                        d.fill(u64::MAX);
+                        n.fill(u64::MAX);
+                        init_of = if d_len >= 3 {
+                            d[d_len - 1]
+                        } else {
+                            d[d_len - 1] - 1
+                        };
+                        if n_len >= 2 {
+                            n[n_len - 1] = d[d_len - 2];
+                            n[n_len - 2] = 1;
+                        }
+                    }
+                    2 => {
+                        // Force `n2 == d1 && n1 == d0` with `d1 = 1<<63, d0 = 0`, low limbs MAX.
+                        d.fill(u64::MAX);
+                        d[d_len - 1] = 1 << 63;
+                        d[d_len - 2] = 0;
+                        n.fill(0);
+                        init_of = if d_len >= 3 { 1 << 63 } else { (1 << 63) - 1 };
+                    }
+                    3 => {
+                        // Force `b1` add-back (large low limbs in `d`, small low limbs in `n`).
+                        d.fill(u64::MAX);
+                        d[d_len - 1] = 1 << 63;
+                        d[d_len - 2] = 1;
+                        n.fill(0);
+                        n[n_len - 1] = (1 << 63) - 1;
+                        if n_len >= 2 {
+                            n[n_len - 2] = u64::MAX;
+                        }
+                    }
+                    _ => {
+                        init_of = d[d_len - 1] / 2;
+                    }
+                }
+                let v = reciprocal_3_2(d[d_len - 1], d[d_len - 2]);
+                let use_of = pat != 0 && (pat != 3 || q_len == 0);
+                for restore in [true, false] {
+                    let (mut n_f, mut n_t) = (n.clone(), n.clone());
+                    let (mut q_f, mut q_t) =
+                        (vec![0xDEAD_BEEFu64; q_len], vec![0xDEAD_BEEFu64; q_len]);
+                    let (mut of_f, mut of_t) = (init_of, init_of);
+                    let top_f = knuth_loop_body::<Base, false>(
+                        &mut n_f,
+                        use_of.then_some(&mut of_f),
+                        &d,
+                        &mut q_f,
+                        v,
+                        restore,
+                    );
+                    let top_t = knuth_loop_body::<Base, true>(
+                        &mut n_t,
+                        use_of.then_some(&mut of_t),
+                        &d,
+                        &mut q_t,
+                        v,
+                        restore,
+                    );
+                    assert_eq!(
+                        (top_f, &q_f),
+                        (top_t, &q_t),
+                        "quotient mismatch d={d_len} q={q_len} pat={pat} restore={restore}"
+                    );
+                    if use_of {
+                        assert_eq!((of_f, of_t), (0, 0));
+                    }
+                    if restore {
+                        assert_eq!(n_f, n_t, "remainder mismatch d={d_len} q={q_len} pat={pat}");
+                        assert!(n_f[d_len..].iter().all(|&x| x == 0));
+                    }
+                }
+            }
+        }
+    }
+}

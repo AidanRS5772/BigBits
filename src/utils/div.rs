@@ -1711,67 +1711,84 @@ fn knuth_est_rows<K: Rows>(
     d0: u64,
     v: u64,
 ) -> u64 {
-    knuth_step::<K, false>(win, of, d, d1, d0, v)
+    let n = d.len();
+    debug_assert_eq!(win.len(), n);
+    let (lo, top) = win.split_at_mut(n - 2);
+    let (q, r1, r0) = knuth_step_regs::<K, false>(lo, *of, top[1], top[0], d, d1, d0, v);
+    top[0] = r0;
+    top[1] = r1;
+    *of = 0;
+    q
 }
-// knuth_est's step; with COMP, of and win hold their complements: !x + q d = !(x - q d) over the
-// low limbs with the borrow as the row's top limb, so the multiply-subtract is the add row (the
-// ADX sub row complements every product limb). The division loops complement on the way in and
-// out.
+
+// One Knuth step with logical (uncomplemented) top limbs `(n2, n1, n0)` in registers and low
+// `d.len() - 2` window slice `lo` (complemented iff `COMP`, so `!x + q d = !(x - q d)` uses `K::add`
+// when `K::PREFER_COMP` is true). Returns `(q, r1, r0)` with uncomplemented remainder top limbs.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn knuth_step<K: Rows, const COMP: bool>(
-    win: &mut [u64],
-    of: &mut u64,
+fn knuth_step_regs<K: Rows, const COMP: bool>(
+    lo: &mut [u64],
+    n2: u64,
+    n1: u64,
+    n0: u64,
     d: &[u64],
     d1: u64,
     d0: u64,
     v: u64,
-) -> u64 {
-    let n = d.len();
-    debug_assert_eq!(win.len(), n);
-    let flip = |x: u64| if COMP { !x } else { x };
-    let (n2, n1, n0) = (flip(*of), flip(win[n - 1]), flip(win[n - 2]));
+) -> (u64, u64, u64) {
+    debug_assert_eq!(lo.len() + 2, d.len());
     debug_assert!(n2 < d1 || (n2 == d1 && n1 <= d0));
     if n2 == d1 && n1 == d0 {
-        let borrow = unsafe {
-            if COMP {
-                K::add(u64::MAX, d, win)
-            } else {
-                K::sub(u64::MAX, d, win)
+        let cy = if !lo.is_empty() {
+            unsafe {
+                if COMP {
+                    K::add(u64::MAX, &d[..lo.len()], lo)
+                } else {
+                    K::sub(u64::MAX, &d[..lo.len()], lo)
+                }
             }
+        } else {
+            0
         };
-        debug_assert_eq!(borrow, n2);
-        *of = flip(0);
-        return u64::MAX;
+        // (d1 B^2 + d0 B + n0) - (B - 1)(d1 B + d0) - cy = d1 B + d0 + n0 - cy (always in [0, B^2)).
+        let (t0, c0) = d0.overflowing_add(n0);
+        let (nr0, b0) = t0.overflowing_sub(cy);
+        let nr1 = d1.wrapping_add(c0 as u64).wrapping_sub(b0 as u64);
+        return (u64::MAX, nr1, nr0);
     }
 
     let (mut q, r1, r0) = div_3_2_limb(n2, n1, n0, d1, d0, v);
-    let (lo, top) = win.split_at_mut(n - 2);
-    let cy = unsafe {
-        if COMP {
-            K::add(q, &d[..n - 2], lo)
-        } else {
-            K::sub(q, &d[..n - 2], lo)
+    let cy = if q != 0 && !lo.is_empty() {
+        unsafe {
+            if COMP {
+                K::add(q, &d[..lo.len()], lo)
+            } else {
+                K::sub(q, &d[..lo.len()], lo)
+            }
         }
+    } else {
+        0
     };
     let (mut r0, b0) = r0.overflowing_sub(cy);
     let (mut r1, b1) = r1.overflowing_sub(b0 as u64);
     if b1 {
         // Add d back: on !x the low limbs take !x - d = !(x + d), whose borrow is x + d's carry.
         q -= 1;
-        let c = if COMP {
-            sub_buf(lo, &d[..n - 2])
+        let c = if !lo.is_empty() {
+            if COMP {
+                sub_buf(lo, &d[..lo.len()])
+            } else {
+                add_buf(lo, &d[..lo.len()])
+            }
         } else {
-            add_buf(lo, &d[..n - 2])
+            false
         };
         let (t, c1) = r0.overflowing_add(d0);
         let (t, c2) = t.overflowing_add(c as u64);
         r0 = t;
         r1 = r1.wrapping_add(d1).wrapping_add((c1 | c2) as u64);
     }
-    top[0] = flip(r0);
-    top[1] = flip(r1);
-    *of = flip(0);
-    q
+    (q, r1, r0)
 }
 /// Knuth division by a normalized multi-limb `d` with the numerator's overflow
 /// limb `of`. `out` needs at least `n.len() - d.len()` limbs; the possible
@@ -1781,7 +1798,7 @@ pub fn div_buf_of(n: &mut [u64], of: &mut u64, d: &[u64], out: &mut [u64]) -> u6
     debug_assert!(out.len() >= q_len, "out is not large enough for division");
     let (out_body, out_tail) = out.split_at_mut(q_len);
     let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
-    let overflow = knuth_loop(n, Some(of), d, out_body, v);
+    let overflow = knuth_loop(n, Some(of), d, out_body, v, true);
     absorb_div_overflow(out_tail, overflow)
 }
 
@@ -1790,16 +1807,78 @@ pub fn div_buf_of(n: &mut [u64], of: &mut u64, d: &[u64], out: &mut [u64]) -> u6
 pub fn div_buf_body(n: &mut [u64], d: &[u64], out: &mut [u64]) {
     if n.len() > d.len() {
         let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
-        knuth_loop(n, None, d, out, v);
+        knuth_loop(n, None, d, out, v, true);
     }
 }
 
-// Knuth's quotient limbs on a complemented n: (of n[q_len..]) first when of is given, then one per
-// limb below. The remainder ends in n[..d.len()] with zeros above it, and of zero.
+// Knuth's quotient limbs: `(of n[q_len..])` first when `of` is given, then one per limb below.
+// Keeps `(r1, r0)` in locals across steps, complements only when `K::PREFER_COMP && q_len > 2`,
+// and restores `n[..d.len()]` with `n[d.len()..]` zeroed only when `restore` is true.
 rows_dispatch!(
-    fn knuth_loop(n: &mut [u64], of: Option<&mut u64>, d: &[u64], out: &mut [u64], v: u64) -> u64
+    fn knuth_loop(
+        n: &mut [u64],
+        of: Option<&mut u64>,
+        d: &[u64],
+        out: &mut [u64],
+        v: u64,
+        restore: bool,
+    ) -> u64
     = knuth_loop_rows
 );
+
+#[inline(always)]
+fn knuth_loop_body<K: Rows, const COMP: bool>(
+    n: &mut [u64],
+    of: Option<&mut u64>,
+    d: &[u64],
+    out: &mut [u64],
+    v: u64,
+    restore: bool,
+) -> u64 {
+    let (dn, q_len) = (d.len(), n.len() - d.len());
+    debug_assert_eq!(out.len(), q_len);
+    let (d1, d0) = (d[dn - 1], d[dn - 2]);
+    let flip = |x: u64| if COMP { !x } else { x };
+    let n_len = n.len();
+    let mut r1 = n[n_len - 1];
+    let mut r0 = n[n_len - 2];
+    if COMP {
+        n[..n_len - 2].iter_mut().for_each(|x| *x = !*x);
+    }
+    let top = of.map_or(0, |of_ref| {
+        let (q, nr1, nr0) = knuth_step_regs::<K, COMP>(
+            &mut n[q_len..q_len + dn - 2],
+            *of_ref,
+            r1,
+            r0,
+            d,
+            d1,
+            d0,
+            v,
+        );
+        r1 = nr1;
+        r0 = nr0;
+        *of_ref = 0;
+        q
+    });
+    for i in (0..q_len).rev() {
+        let n0 = flip(n[i + dn - 2]);
+        let (q, nr1, nr0) =
+            knuth_step_regs::<K, COMP>(&mut n[i..i + dn - 2], r1, r0, n0, d, d1, d0, v);
+        out[i] = q;
+        r1 = nr1;
+        r0 = nr0;
+    }
+    if restore {
+        if COMP {
+            n[..dn - 2].iter_mut().for_each(|x| *x = !*x);
+        }
+        n[dn - 2] = r0;
+        n[dn - 1] = r1;
+        n[dn..].fill(0);
+    }
+    top
+}
 
 #[inline(always)]
 fn knuth_loop_rows<K: Rows>(
@@ -1808,24 +1887,14 @@ fn knuth_loop_rows<K: Rows>(
     d: &[u64],
     out: &mut [u64],
     v: u64,
+    restore: bool,
 ) -> u64 {
-    let (dn, q_len) = (d.len(), n.len() - d.len());
-    debug_assert_eq!(out.len(), q_len);
-    let (d1, d0) = (d[dn - 1], d[dn - 2]);
-    n.iter_mut().for_each(|x| *x = !*x);
-    let top = of.map_or(0, |of| {
-        *of = !*of;
-        let q = knuth_step::<K, true>(&mut n[q_len..], of, d, d1, d0, v);
-        *of = 0;
-        q
-    });
-    for i in (0..q_len).rev() {
-        let (win, of) = n[i..].split_at_mut(dn);
-        out[i] = knuth_step::<K, true>(win, &mut of[0], d, d1, d0, v);
+    let q_len = n.len() - d.len();
+    if K::PREFER_COMP && q_len > 2 {
+        knuth_loop_body::<K, true>(n, of, d, out, v, restore)
+    } else {
+        knuth_loop_body::<K, false>(n, of, d, out, v, restore)
     }
-    n[..dn].iter_mut().for_each(|x| *x = !*x);
-    n[dn..].fill(0);
-    top
 }
 
 fn knuth_div_rem_core(
@@ -1840,12 +1909,14 @@ fn knuth_div_rem_core(
     debug_assert!(d.len() >= 2);
     debug_assert_eq!(d[d.len() - 1].leading_zeros(), 0);
 
-    let quotient_overflow = div_buf_of(n, &mut overflow, d, q);
+    let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
+    let restore = remainder_mode == RemainderMode::Restore;
+    let quotient_overflow = knuth_loop(n, Some(&mut overflow), d, q, v, restore);
     debug_assert_eq!(
         overflow, 0,
         "Knuth division left an overflow remainder limb"
     );
-    if remainder_mode == RemainderMode::Restore {
+    if restore {
         debug_assert!(n[d.len()..].iter().all(|&limb| limb == 0));
         shr_buf(&mut n[..d.len()], normalization_shift);
     }
