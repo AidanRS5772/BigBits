@@ -2023,6 +2023,24 @@ pub fn div_2_1(
     mul_alg: &mut dyn FnMut(&mut [u64], &[u64], &mut [u64]),
 ) {
     let dlen = d.len();
+    let lo = dlen / 2;
+    let hi = dlen - lo;
+    // Fast filter for padded top blocks (`body < dlen / 2`) or sparse numerators where `q_hi == 0`.
+    if n[2 * dlen - 1] == 0 && cmp_buf(&n[lo..], d).is_lt() {
+        let (q_lo, q_hi) = q.split_at_mut(lo);
+        q_hi.fill(0);
+        if n[dlen + lo - 1] == 0 && cmp_buf(&n[..dlen + lo], d).is_lt() {
+            q_lo.fill(0);
+            return;
+        }
+        if dlen <= k::div::bz() {
+            div_buf_body(&mut n[..dlen + lo], d, q_lo);
+        } else {
+            div_3_2(&mut n[..dlen + lo], d, hi, q_lo, scratch, mul_alg);
+        }
+        return;
+    }
+
     if dlen <= k::div::bz() {
         // The 2/1 invariant already proves the structural top quotient limb is
         // zero, so do not pay for estimating it in every recursive base case.
@@ -2031,8 +2049,6 @@ pub fn div_2_1(
         return;
     }
 
-    let lo = dlen / 2;
-    let hi = dlen - lo;
     let (q_lo, q_hi) = q.split_at_mut(lo);
 
     div_3_2(&mut n[lo..], d, lo, q_hi, scratch, mul_alg);

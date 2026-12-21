@@ -2667,6 +2667,90 @@ fn test_div_2_1_short_quotients() {
     }
 }
 
+// OPT-DIV-07: exact boundary and sparse `q_hi == 0` checks for `div_2_1` both at/below `div.bz`
+// (leaf path) and across multi-level recursion: n = 0, d - 1, d, B^lo * d - 1 (max q_hi == 0),
+// B^lo * d (min q_hi == 1), and sparse-middle quotients triggering recursive skip_hi.
+#[test]
+fn test_div_2_1_padded_and_sparse_q_hi_zero_boundaries() {
+    use crate::utils::mul::mul_buf;
+    let leaf = k::div::bz();
+    for d_len in [4usize, 17, leaf, leaf + 1, 2 * leaf + 1, 4 * leaf + 3] {
+        let mut d = rand_nonzero_vec(d_len, 97_000 + d_len as u64);
+        d[d_len - 1] |= 1 << 63;
+        let lo = d_len / 2;
+
+        // Build exact (n, expected_q, expected_r) boundary cases.
+        let mut d_minus_1 = d.clone();
+        assert!(!dec_buf(&mut d_minus_1));
+
+        // 1. n = 0
+        let n_zero = vec![0u64; 2 * d_len];
+        let q_zero = vec![0u64; d_len];
+        let r_zero = vec![0u64; d_len];
+
+        // 2. n = d - 1 (max n with q == 0)
+        let mut n_dm1 = vec![0u64; 2 * d_len];
+        n_dm1[..d_len].copy_from_slice(&d_minus_1);
+
+        // 3. n = d (min n with q == 1)
+        let mut n_d = vec![0u64; 2 * d_len];
+        n_d[..d_len].copy_from_slice(&d);
+        let mut q_one = vec![0u64; d_len];
+        q_one[0] = 1;
+
+        // 4. n = B^lo * d - 1 = (B^lo - 1) * d + (d - 1) (exact upper boundary of skip_hi == true)
+        let mut n_max_skip = vec![0u64; 2 * d_len];
+        n_max_skip[lo..lo + d_len].copy_from_slice(&d);
+        assert!(!dec_buf(&mut n_max_skip));
+        let mut q_max_skip = vec![0u64; d_len];
+        q_max_skip[..lo].fill(u64::MAX);
+
+        // 5. n = B^lo * d (exact lower boundary of skip_hi == false: q_hi == 1)
+        let mut n_min_hi = vec![0u64; 2 * d_len];
+        n_min_hi[lo..lo + d_len].copy_from_slice(&d);
+        let mut q_min_hi = vec![0u64; d_len];
+        q_min_hi[lo] = 1;
+
+        // 6. Sparse quotient: only bottom quarter nonzero (cascades skip_hi across multiple levels)
+        let q_quarter_len = (lo / 2).max(1);
+        let mut q_sparse = vec![0u64; d_len];
+        let q_part = rand_nonzero_vec(q_quarter_len, 97_500 + d_len as u64);
+        q_sparse[..q_quarter_len].copy_from_slice(&q_part);
+        let mut n_sparse = vec![0u64; 2 * d_len];
+        let carry = mul_buf(&d, &q_part, &mut n_sparse[..d_len + q_quarter_len - 1]);
+        n_sparse[d_len + q_quarter_len - 1] = carry;
+        assert!(!add_buf(&mut n_sparse, &d_minus_1));
+
+        let cases: [(&str, Vec<u64>, Vec<u64>, Vec<u64>); 6] = [
+            ("zero", n_zero, q_zero.clone(), r_zero.clone()),
+            ("d-1", n_dm1, q_zero, d_minus_1.clone()),
+            ("d", n_d, q_one, r_zero.clone()),
+            ("B^lo*d-1", n_max_skip, q_max_skip, d_minus_1.clone()),
+            ("B^lo*d", n_min_hi, q_min_hi, r_zero),
+            ("sparse_quarter", n_sparse, q_sparse, d_minus_1),
+        ];
+
+        for (label, mut n, want_q, want_r) in cases {
+            let mut q = vec![0xDEAD_BEEFu64; d_len];
+            let mut scratch = vec![0xDEAD_BEEFu64; 2 * d_len];
+            let mut mul = |a: &mut [u64], b: &[u64], o: &mut [u64]| {
+                mul_dyn(a, b, o);
+            };
+            div_2_1(&mut n, &d, &mut q, &mut scratch, &mut mul);
+            assert_eq!(q, want_q, "div_2_1 {label} d_len={d_len}: quotient");
+            assert_eq!(
+                &n[..d_len],
+                &want_r[..],
+                "div_2_1 {label} d_len={d_len}: rem"
+            );
+            assert!(
+                n[d_len..].iter().all(|&x| x == 0),
+                "div_2_1 {label} d_len={d_len}: high limbs not zeroed"
+            );
+        }
+    }
+}
+
 // Dynamic BZ's top block picks between Knuth and a padded 2/1 block via `bz_top_pick.net`:
 // verify its input vector, calm pool avoidance, forced biases, leaf guard, and default bootstrap.
 #[test]
