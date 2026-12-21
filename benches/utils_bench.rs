@@ -1509,6 +1509,111 @@ fn bench_div_providers(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_consts_opt_build(c: &mut Criterion) {
+    use big_bits::utils::consts::pi_build;
+
+    let mut group = c.benchmark_group(format!("consts_opt_build/{ARCH}"));
+    group.sample_size(30);
+    group.warm_up_time(std::time::Duration::from_millis(500));
+    group.measurement_time(std::time::Duration::from_secs(2));
+
+    for len in [128usize, 512, 1040, 1280] {
+        group.throughput(Throughput::Elements(len as u64));
+        group.bench_with_input(BenchmarkId::new("pi_build", len), &len, |bench, &len| {
+            let mut buf = Vec::with_capacity(len + 1);
+            bench.iter(|| {
+                let mut node = None;
+                pi_build(black_box(&mut node), black_box(&mut buf), black_box(len));
+                black_box(buf[0])
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_consts_opt_static(c: &mut Criterion) {
+    use big_bits::utils::consts::{ln2_static, pi_static};
+
+    let mut group = c.benchmark_group(format!("consts_opt_static/{ARCH}"));
+    group.sample_size(20);
+    group.warm_up_time(std::time::Duration::from_millis(500));
+    group.measurement_time(std::time::Duration::from_secs(2));
+
+    group.bench_function("pi_static_n4096/1025", |bench| {
+        let mut out = vec![0u64; 1025];
+        bench.iter(|| {
+            pi_static::<4096>(black_box(&mut out)).unwrap();
+            black_box(out[0])
+        });
+    });
+    group.bench_function("pi_static_n2048/1040", |bench| {
+        let mut out = vec![0u64; 1040];
+        bench.iter(|| {
+            pi_static::<2048>(black_box(&mut out)).unwrap();
+            black_box(out[0])
+        });
+    });
+    group.bench_function("ln2_static_n4096/1025", |bench| {
+        let mut out = vec![0u64; 1025];
+        bench.iter(|| {
+            ln2_static::<4096>(black_box(&mut out)).unwrap();
+            black_box(out[0])
+        });
+    });
+    group.bench_function("ln2_static_n2048/1040", |bench| {
+        let mut out = vec![0u64; 1040];
+        bench.iter(|| {
+            ln2_static::<2048>(black_box(&mut out)).unwrap();
+            black_box(out[0])
+        });
+    });
+    group.finish();
+}
+
+fn bench_consts_opt_dyn_inc(c: &mut Criterion) {
+    use big_bits::utils::consts::{ln2_dyn, pi_dyn};
+
+    // Each iteration advances precision by 32 consecutive +1-limb extensions past the 1024-limb
+    // tables. 1ns warm-up/measurement with Flat mode pins Criterion to 1 iter/sample (1 warmup +
+    // 10 samples = 352 limbs walked, spanning 1025..=1376), exercising geometric cache growth
+    // without unbounded precision growth across samples.
+    let mut group = c.benchmark_group(format!("consts_opt_dyn_inc/{ARCH}"));
+    group.sample_size(10);
+    group.sampling_mode(criterion::SamplingMode::Flat);
+    group.warm_up_time(std::time::Duration::from_nanos(1));
+    group.measurement_time(std::time::Duration::from_nanos(1));
+
+    group.bench_function("pi_dyn_step32", |bench| {
+        let mut next_len = 1025usize;
+        let mut out = Vec::with_capacity(2048);
+        bench.iter(|| {
+            let mut acc = 0u64;
+            for _ in 0..32 {
+                out.resize(next_len, 0);
+                pi_dyn(black_box(&mut out));
+                acc ^= out[0];
+                next_len += 1;
+            }
+            black_box(acc)
+        });
+    });
+    group.bench_function("ln2_dyn_step32", |bench| {
+        let mut next_len = 1025usize;
+        let mut out = Vec::with_capacity(2048);
+        bench.iter(|| {
+            let mut acc = 0u64;
+            for _ in 0..32 {
+                out.resize(next_len, 0);
+                ln2_dyn(black_box(&mut out));
+                acc ^= out[0];
+                next_len += 1;
+            }
+            black_box(acc)
+        });
+    });
+    group.finish();
+}
+
 #[path = "probes/division_flow.rs"]
 mod division_flow;
 
@@ -1527,7 +1632,10 @@ criterion_group!(
     bench_mul_opt_scratch,
     bench_mul_opt_dispatch,
     bench_mul_opt_batch,
-    bench_div_providers
+    bench_div_providers,
+    bench_consts_opt_build,
+    bench_consts_opt_static,
+    bench_consts_opt_dyn_inc
 );
 
 criterion_main!(benches);

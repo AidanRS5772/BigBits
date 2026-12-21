@@ -443,7 +443,7 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
     fn share<'a, S: Ln2Weight>(
         node: &mut Option<DynNodeBBP<S>>,
         n: u64,
-        t: &'a mut [MaybeUninit<u64>],
+        t: &'a mut [u64],
     ) -> &'a mut [u64] {
         let s = match node {
             Some(old) if old.range() == (0, n) => &*old,
@@ -453,7 +453,6 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
         let dq_len = t.len().checked_add(3).expect("scratch split size overflow");
         let mut scratch = DynScratch::acquire_for(dq_len);
         let dq = scratch.get_uninit(dq_len);
-        let t = init_zero(t);
         ln2_share((&s.p, &s.q, sh), S::WEIGHT, dq, t, ratio_to_fraction_dyn);
         t
     }
@@ -494,7 +493,7 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
     );
     let mut scratch =
         DynScratch::acquire_for(len.checked_mul(4).expect("scratch split size overflow"));
-    let [t1, t2, t3, t4] = scratch.get_splits_uninit([len; 4]);
+    let [t1, t2, t3, t4] = scratch.get_splits_init([len; 4]);
     let guard = ConsistentGuard(nodes);
     let (s1, s2, s3, s4) = &mut *guard.0;
     let ((t1, t2), (t3, t4)) = join2(
@@ -643,31 +642,34 @@ pub(crate) fn pi_end(f: usize) -> u64 {
     n
 }
 
-// Expects `pt` to be zeroed by the caller (`pi_build` uses `init_zero`; `pi_ratio_static` uses `[0; N]`).
+// Expects `qt`, `pt`, and `t` to be zeroed by the caller.
 fn pi_denominator<'a>(
     (p, q, sh): (&[u64], &[u64], i64),
-    qt: &'a mut [MaybeUninit<u64>],
+    qt: &'a mut [u64],
     pt: &mut [u64],
-    t: &'a mut [MaybeUninit<u64>],
+    t: &'a mut [u64],
 ) -> (&'a [u64], &'a [u64]) {
     let q = &q[..buf_len(q)];
     let a = 64 * (qt.len() as i64 - q.len() as i64) + q[q.len() - 1].leading_zeros() as i64;
-    let qt = init_zero(qt);
+    debug_assert!(
+        qt.iter().all(|&l| l == 0),
+        "pi_denominator expects zeroed qt"
+    );
     shifted_zeroed(q, a, qt);
     debug_assert!(
         pt.iter().all(|&l| l == 0),
         "pi_denominator expects zeroed pt"
     );
     shifted_zeroed(p, a - sh, pt);
-    let t = init_zero(t);
+    debug_assert!(t.iter().all(|&l| l == 0), "pi_denominator expects zeroed t");
     let c = add_mul(t, qt, 13591409);
     let borrow = sub_buf(t, pt);
     debug_assert!(c == 0 && !borrow, "T is positive and fits its limbs");
     (&qt[..buf_len(qt)], &t[..buf_len(t)])
 }
 
-fn pi_root(x: &mut [MaybeUninit<u64>], root: &mut [u64], sqrt: fn(&mut [u64], &mut [u64])) {
-    let x = init_zero(x);
+fn pi_root(x: &mut [u64], root: &mut [u64], sqrt: fn(&mut [u64], &mut [u64])) {
+    debug_assert!(x.iter().all(|&l| l == 0), "pi_root expects zeroed x");
     x[root.len()] = 10005;
     sqrt(x, root);
     shr_buf(root, 32);
@@ -710,8 +712,7 @@ fn pi_build_with(
             .expect("scratch split size overflow"),
     );
     let [qt, pt, t, x, root, num] =
-        scratch.get_splits_uninit([len, len, len + 1, len + 1, len, 2 * len]);
-    let root = init_zero(root);
+        scratch.get_splits_init([len, len, len + 1, len + 1, len, 2 * len]);
     let mut den = None;
     let den_ref = &mut den;
     let series = move || {
@@ -721,7 +722,9 @@ fn pi_build_with(
             _ => bin_split_extend(&PI_CTX, node, 1, n),
         };
         debug_assert!(s.neg && !s.p.is_empty(), "S < 0");
-        let pt = init_zero(pt);
+        qt.fill(0);
+        pt.fill(0);
+        t.fill(0);
         *den_ref = Some(pi_denominator(
             (&s.p, &s.q, (PI_CTX.shift * (s.b - s.a)) as i64),
             qt,
@@ -734,14 +737,18 @@ fn pi_build_with(
     if par && crate::utils::pool_width() > 1 {
         rayon::in_place_scope(|sc| {
             sc.spawn(|_| section(series));
-            section(|| pi_root(x, root, sqrt));
+            section(|| {
+                x.fill(0);
+                pi_root(x, root, sqrt);
+            });
         });
     } else {
         series();
+        x.fill(0);
         pi_root(x, root, sqrt);
     }
     let (qt, t) = den.unwrap();
-    let num = init_zero(&mut num[..root.len() + qt.len()]);
+    let num = &mut num[..root.len() + qt.len()];
     let c = mul_dyn(root, qt, num);
     debug_assert_eq!(c, 0);
     buf.clear();
@@ -774,7 +781,7 @@ fn pi_ratio_static<const N: usize>(f: usize) -> [u64; N] {
     debug_assert!(s.is_neg(), "S < 0");
     let (mut scratch, mut v) = (StaticScratch::<N, 2>::new(), [0; N]);
     let [qt, t] = scratch.get_splits_uninit([f + 1, f + 2]);
-    let (qt, t) = pi_denominator(s.ratio(&ctx), qt, &mut v[..f + 1], t);
+    let (qt, t) = pi_denominator(s.ratio(&ctx), init_zero(qt), &mut v[..f + 1], init_zero(t));
     ratio_to_fraction_static::<N>(qt, t, 0, &mut v[..f + 1]);
     v
 }
@@ -784,7 +791,7 @@ fn pi_ratio_static<const N: usize>(f: usize) -> [u64; N] {
 fn pi_root_static<const N: usize>(f: usize) -> [u64; N] {
     let (mut x, mut root) = (StaticScratch::<N>::new(), [0; N]);
     pi_root(
-        x.get_uninit(f + 2),
+        init_zero(x.get_uninit(f + 2)),
         &mut root[..f + 1],
         sqrt_approx_static::<N>,
     );
