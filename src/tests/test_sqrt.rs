@@ -1075,6 +1075,49 @@ fn test_sqrt_carried_reciprocal_structured_roots() {
     }
 }
 
+#[test]
+fn test_zimmermann_balanced_padded_split_all_p() {
+    // Exercise every padding width `p = 2*s_len - x_len` across both even and odd Zimmermann
+    // widths, including `p > lo`, `p == lo`, `0 < p < lo`, and `p == 1` (even s_len takes the
+    // in-place square buffer; odd s_len uses `with_square_scratch`), on random, all-ones,
+    // unnormalized, and near-square (`Y^2 - B^p`) inputs.
+    for root_len in [42usize, 43, 64, 65] {
+        for x_len in root_len + 1..=2 * root_len {
+            let mut x = rand_vec(x_len, 0x6_1000 + 256 * root_len as u64 + x_len as u64);
+            x[x_len - 1] = match (root_len + x_len) % 4 {
+                0 => x[x_len - 1] | (1 << 63),
+                1 => 1,
+                2 => (x[x_len - 1] >> 7) | 1,
+                _ => u64::MAX,
+            };
+            assert_zimmerman_contract(&x, root_len);
+            assert_sqrt_only_contract::<256>(&x, root_len);
+        }
+
+        // Near-square `Y^2 - B^p` across the `p < lo`, `p == lo`, and `p > lo` regimes forces the
+        // downward correction path (`RootRem`, `Root`, `ApproxRoot`) on padded inputs.
+        let lo_full = (root_len - 1) / 2;
+        for p in [1usize, 2, lo_full - 1, lo_full, lo_full + 1, root_len - 1] {
+            let mut y = rand_vec(root_len, 0x6_2000 + 256 * root_len as u64 + p as u64);
+            y[..p.div_ceil(2)].fill(0);
+            y[root_len - 1] |= 1 << 63;
+            let sq = mul_ref(&y, &y);
+            assert!(sq[..p].iter().all(|&limb| limb == 0));
+            let mut less = sq[p..].to_vec();
+            assert!(!sub_buf(&mut less, &[1]));
+            assert_zimmerman_contract(&less, root_len);
+            assert_sqrt_only_contract::<256>(&less, root_len);
+        }
+
+        // Saturated all-ones across `p = 1`, `p = lo_full`, and `p = root_len - 1`.
+        for p in [1usize, lo_full, root_len - 1] {
+            let ones = vec![u64::MAX; 2 * root_len - p];
+            assert_zimmerman_contract(&ones, root_len);
+            assert_sqrt_only_contract::<256>(&ones, root_len);
+        }
+    }
+}
+
 // The sqrt section's random-knob check (test_tuning.rs): every output mode, dyn and static, at
 // roots from 1 to about 300 limbs and every top-level shape, against the schoolbook contracts.
 // The sizes reach the leaf, the top-level cutoffs, the wrapped remainder and the carried

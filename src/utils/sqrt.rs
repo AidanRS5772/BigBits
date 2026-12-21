@@ -466,12 +466,8 @@ fn zimmermann_sqrt_entry<B: SqrtBackend>(
     knobs: SqrtKnobs,
 ) {
     let (x_len, s_len) = (x.len(), s.len());
-    let padded = x_len < 2 * s_len;
-    let lo = if padded {
-        s_len - x_len / 2
-    } else {
-        (s_len - 1) / 2
-    };
+    let p = 2 * s_len - x_len;
+    let lo = ((s_len - 1) / 2).max(s_len - x_len / 2);
     let hi = s_len - lo;
     let x_lo = x_len - 2 * hi;
 
@@ -481,15 +477,17 @@ fn zimmermann_sqrt_entry<B: SqrtBackend>(
         let (s_lo, s_hi) = s.split_at_mut(lo);
         zimmermann_sqrt_core(backend, &mut x[x_lo..], s_hi, knobs);
         let (reduced, saturated) = reduce_sqrt_rem(&mut x[x_lo..x_lo + hi + 1], s_hi);
+        debug_assert_eq!(x[x_lo + hi], 0, "reduced sqrt remainder exceeded hi limbs");
 
-        // A padded x materializes its virtual low zeros, which a full x keeps below this window.
-        let numerator = if padded {
-            x.copy_within(..hi + x_lo + 1, lo - x_lo);
+        // `x_lo = 2 * lo - p`. When `p > lo` (`x_lo < lo`), materialize the `p - lo` virtual low
+        // zeros into the numerator window; otherwise (`p <= lo`, including unpadded `p == 0`), the
+        // numerator `r_hi' * B^lo + X_mid` already lies contiguously in `x[x_lo - lo..x_lo + hi]`.
+        let numerator = if p > lo {
+            x.copy_within(..hi + x_lo, lo - x_lo);
             x[..lo - x_lo].fill(0);
-            x[s_len + 1..].fill(0);
-            &mut x[..]
+            &mut x[..s_len]
         } else {
-            &mut x[lo..s_len + lo]
+            &mut x[x_lo - lo..x_lo + hi]
         };
 
         // floor(N / 2 s_hi), with the remainder if a later step reads it.
@@ -529,13 +527,18 @@ fn zimmermann_sqrt_entry<B: SqrtBackend>(
                     dec_buf(s);
                 }
             };
-            if padded {
-                x.copy_within(..x_len - lo, lo);
+            if p > lo {
+                x.copy_within(..hi + 1, lo);
                 x[..lo].fill(0);
-                B::with_square_scratch(2 * lo, |s_lo_sqr| finish(x, s_lo_sqr));
-            } else {
+            } else if p != 0 {
+                x.copy_within(..s_len + 1 - p, p);
+                x[..p].fill(0);
+            }
+            if x_len >= s_len + 2 * lo + 1 {
                 let (rem, s_lo_sqr) = x[..s_len + 2 * lo + 1].split_at_mut(s_len + 1);
                 finish(rem, s_lo_sqr);
+            } else {
+                B::with_square_scratch(2 * lo, |s_lo_sqr| finish(&mut x[..s_len + 1], s_lo_sqr));
             }
         }
     });
