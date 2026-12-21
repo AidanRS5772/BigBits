@@ -499,15 +499,46 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         rs_len += sl;
         r_max = r_max.max(sl);
     }
+    if count == 0 {
+        let mut scratch = DynScratch::acquire_for(v);
+        let a = scratch.get_init(v);
+        let top = exp_series::<Dyn>(&[1], s + 1, w, a);
+        a[top..].fill(0);
+        return f.out(a, false, out);
+    }
     let par_work = k::exp::dyn_chunk_par_work();
     if chunks_par(count, v, par_work) {
         let mut scratch = DynScratch::acquire_for(v + (v + 1) + rs_len);
         let [a, c, mut rs] = scratch.get_splits_init([v, v + 1, rs_len]);
-        let mut parts = Vec::new();
+        const INLINE_PARTS: usize = 64;
+        let mut inline_parts: [(&[u64], u64); INLINE_PARTS] = [(&[], 0); INLINE_PARTS];
+        let mut n_parts = 0usize;
+        let mut spilled: Vec<(&[u64], u64)> = Vec::new();
         for (cs, width) in chunks() {
             let (r, rest) = core::mem::take(&mut rs).split_at_mut(slot(width));
             rs = rest;
-            parts.extend(chunk_bits_init(x, e, cs, width, r));
+            if let Some(p) = chunk_bits_init(x, e, cs, width, r) {
+                if !spilled.is_empty() {
+                    spilled.push(p);
+                } else if n_parts < INLINE_PARTS {
+                    inline_parts[n_parts] = p;
+                    n_parts += 1;
+                } else {
+                    spilled.reserve(INLINE_PARTS + 8);
+                    spilled.extend_from_slice(&inline_parts);
+                    spilled.push(p);
+                }
+            }
+        }
+        let parts: &[(&[u64], u64)] = if spilled.is_empty() {
+            &inline_parts[..n_parts]
+        } else {
+            &spilled
+        };
+        if parts.is_empty() {
+            let top = exp_series::<Dyn>(&[1], s + 1, w, a);
+            a[top..].fill(0);
+            return f.out(a, false, out);
         }
         if chunks_par(parts.len(), v, par_work) {
             let bs_total: usize = parts.iter().map(|&(r, k)| w - exp_zeros(r, k)).sum();
@@ -518,7 +549,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
                 true,
                 || exp_series::<Dyn>(&[1], s + 1, w, a),
                 || {
-                    for_each_slot_par(&parts, bs, |&(r, k), b| {
+                    for_each_slot_par(parts, bs, |&(r, k), b| {
                         exp_series::<Dyn>(r, k, w, b);
                     })
                 },
@@ -534,7 +565,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         let b = b_sc.get_init(v);
         let top = exp_series::<Dyn>(&[1], s + 1, w, a);
         a[top..].fill(0);
-        for &(r, k) in &parts {
+        for &(r, k) in parts {
             let bl = exp_series::<Dyn>(r, k, w, b);
             exp_combine::<Dyn>(a, &b[..bl], z, c);
         }
@@ -1166,9 +1197,19 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let (f, sd, end) = ln_frame(x, m, neg, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let cq = 2 * ((end + 64).div_ceil(64) as usize + 1) + 3;
-    let sizes = [v, v, v, cq, cq.max(v + 1), cq.max(v + 1)];
+    let (min, par_work, mut carry) = (
+        k::ln::dyn_chunk_min_bits(),
+        k::ln::dyn_chunk_par_work(),
+        false,
+    );
+    // Airtight upper bound on chunks: when it cannot reach `par_work`, skip `Vec` allocations
+    // and evaluate chunks sequentially in-place into one reusable buffer inside the same scratch.
+    let max_chunks = ln_max_chunks(x, sd, neg, end, min);
+    let may_par = max_chunks >= 2 && max_chunks.saturating_mul(v) >= par_work;
+    let b_inline = if may_par { 0 } else { v + 1 };
+    let sizes = [v, v, v, cq, cq.max(v + 1), cq.max(v + 1), b_inline];
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
-    let [nb, db, acc, qn, qd, qq] = scratch.get_splits_init(sizes);
+    let [nb, db, acc, qn, qd, qq, b_buf] = scratch.get_splits_init(sizes);
     acc.fill(0);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
 
@@ -1179,24 +1220,13 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
         ln_chunk_sum::<Dyn>(a, k, c, [sq, s, b])
     };
 
-    let (min, par_work, mut carry) = (
-        k::ln::dyn_chunk_min_bits(),
-        k::ln::dyn_chunk_par_work(),
-        false,
-    );
     let bufs = [qn, qd, &mut *qq];
-    // Airtight upper bound on chunks: when it cannot reach `par_work`, skip `Vec` allocations
-    // and evaluate chunks sequentially in-place into one reusable buffer.
-    let max_chunks = ln_max_chunks(x, sd, neg, end, min);
-    let may_par = max_chunks >= 2 && max_chunks.saturating_mul(v) >= par_work;
     let sl = if !may_par {
-        let mut b_sc = DynScratch::acquire_for(v + 1);
-        let b = b_sc.get_init(v + 1);
         ln_chain::<Dyn>((nb, db), z, end, min, bufs, |a, k, a2| {
             carry |= add_buf(acc, a2);
             if let Some(c) = ln_chunk(a, k, w) {
-                let bl = eval_chunk(a, k, c, b);
-                carry |= add_buf(acc, &b[..bl]);
+                let bl = eval_chunk(a, k, c, b_buf);
+                carry |= add_buf(acc, &b_buf[..bl]);
             }
         })
     } else {
@@ -1214,8 +1244,10 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
             chunks.len()
         );
         if chunks_par(chunks.len(), v, par_work) {
-            let mut results = DynScratch::acquire_for(chunks.len() * (v + 1));
-            let bs = results.get_split_vec_init(chunks.iter().map(|_| v + 1));
+            let slot_len = |c: LnChunk| (w - c.1).min(v) + 1;
+            let bs_total: usize = chunks.iter().map(|&(_, _, _, c)| slot_len(c)).sum();
+            let mut results = DynScratch::acquire_for(bs_total);
+            let bs = results.get_split_vec_init(chunks.iter().map(|&(_, _, _, c)| slot_len(c)));
             let (nb, db) = (&*nb, &*db);
             // The tail reuses qq, which the chain is done with.
             let (bs, tl) = join2(
@@ -1233,11 +1265,13 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
             carry |= add_buf(acc, &qq[..tl]);
             return f.out(acc, carry, out);
         }
-        let mut b_sc = DynScratch::acquire_for(v + 1);
-        let b = b_sc.get_init(v + 1);
-        for &(i, l, k, c) in &chunks {
-            let bl = eval_chunk(&pool[i..i + l], k, c, b);
-            carry |= add_buf(acc, &b[..bl]);
+        if !chunks.is_empty() {
+            let mut b_sc = DynScratch::acquire_for(v + 1);
+            let b = b_sc.get_init(v + 1);
+            for &(i, l, k, c) in &chunks {
+                let bl = eval_chunk(&pool[i..i + l], k, c, b);
+                carry |= add_buf(acc, &b[..bl]);
+            }
         }
         sl
     };
