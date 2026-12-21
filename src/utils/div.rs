@@ -953,53 +953,84 @@ trait DivBackend {
         h: usize,
         l: usize,
     ) -> NrEstimate {
-        let hq = &mut hq[..h + 3];
-        hq[h + 2] = self.hi_mul(n, x, &mut hq[..h + 2]);
-        let y = end_ref(hq, h + 1);
-        let Some((neg, e_len)) = nr_err_band(d_top, y, n_top, err, h, h + 3, &mut |a, b, o| {
-            self.mid_mul(a, b, o)
-        }) else {
-            return NrEstimate::Failed;
-        };
-
-        // corr[i] is quotient digit i - GUARD; the window top tracks err's top so
-        // k floats with e_len while the digit alignment stays fixed.
-        let k = e_len + l - h + 1;
-        let c = &mut corr[..k + 1];
-        c[k] = self.hi_mul(x_norm, &err[..e_len], &mut c[..k]);
-        // x_norm's limbs below k aren't subtracted, so a |c| under that error comes out positive:
-        // the sign has to come from c. c is narrower than q, so a wrong-signed c wouldn't wrap.
-        let neg = neg && {
-            sub_buf(&mut c[1..], end_ref(x_norm, k));
-            c[k] >> 63 != 0
-        };
-        if neg {
-            twos_comp(c);
-        }
-
-        q[..l - 1].fill(0);
-        q[l - 1] = hq[2];
-        q[l..].copy_from_slice(&hq[3..]);
-        // The estimate is y - c: floor(y + |c|) drops c's fraction, floor(y - c) = y - ceil(c)
-        // borrows it. A c with no fraction reads guard 0 below, so correction restores the extra 1.
-        let wrapped = if neg {
-            add_buf(q, &c[GUARD..])
-        } else {
-            sub_buf(q, &c[GUARD..]) || dec_buf(q)
-        };
-        if wrapped {
-            return NrEstimate::Failed;
-        }
-
-        // Truncated products can be off by a few ulps at the second guard limb, so only the top
-        // guard limb proves the floor: an estimate within B^-1 of an integer boundary is ambiguous.
-        let guard = c[GUARD - 1];
-        if guard == 0 || guard == u64::MAX {
-            NrEstimate::NeedsCorrection
-        } else {
-            NrEstimate::Exact
-        }
+        nr_refine_quo_default(self, n, d_top, n_top, x, x_norm, hq, err, corr, q, h, l)
     }
+}
+
+#[inline]
+fn nr_quo_finish_estimate(
+    x_norm: &[u64],
+    hq: &[u64],
+    c: &mut [u64],
+    q: &mut [u64],
+    l: usize,
+    neg: bool,
+) -> NrEstimate {
+    let k = c.len() - 1;
+    // x_norm's limbs below k aren't subtracted, so a |c| under that error comes out positive:
+    // the sign has to come from c. c is narrower than q, so a wrong-signed c wouldn't wrap.
+    let neg = neg && {
+        sub_buf(&mut c[1..], end_ref(x_norm, k));
+        c[k] >> 63 != 0
+    };
+    if neg {
+        twos_comp(c);
+    }
+
+    q[..l - 1].fill(0);
+    q[l - 1] = hq[2];
+    q[l..].copy_from_slice(&hq[3..]);
+    // The estimate is y - c: floor(y + |c|) drops c's fraction, floor(y - c) = y - ceil(c)
+    // borrows it. A c with no fraction reads guard 0 below, so correction restores the extra 1.
+    let wrapped = if neg {
+        add_buf(q, &c[GUARD..])
+    } else {
+        sub_buf(q, &c[GUARD..]) || dec_buf(q)
+    };
+    if wrapped {
+        return NrEstimate::Failed;
+    }
+
+    // Truncated products can be off by a few ulps at the second guard limb, so only the top
+    // guard limb proves the floor: an estimate within B^-1 of an integer boundary is ambiguous.
+    let guard = c[GUARD - 1];
+    if guard == 0 || guard == u64::MAX {
+        NrEstimate::NeedsCorrection
+    } else {
+        NrEstimate::Exact
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nr_refine_quo_default<B: DivBackend + ?Sized>(
+    backend: &B,
+    n: &[u64],
+    d_top: &[u64],
+    n_top: &[u64],
+    x: &[u64],
+    x_norm: &[u64],
+    hq: &mut [u64],
+    err: &mut [u64],
+    corr: &mut [u64],
+    q: &mut [u64],
+    h: usize,
+    l: usize,
+) -> NrEstimate {
+    let hq = &mut hq[..h + 3];
+    hq[h + 2] = backend.hi_mul(n, x, &mut hq[..h + 2]);
+    let y = end_ref(hq, h + 1);
+    let Some((neg, e_len)) = nr_err_band(d_top, y, n_top, err, h, h + 3, &mut |a, b, o| {
+        backend.mid_mul(a, b, o)
+    }) else {
+        return NrEstimate::Failed;
+    };
+
+    // corr[i] is quotient digit i - GUARD; the window top tracks err's top so
+    // k floats with e_len while the digit alignment stays fixed.
+    let k = e_len + l - h + 1;
+    let c = &mut corr[..k + 1];
+    c[k] = backend.hi_mul(x_norm, &err[..e_len], &mut c[..k]);
+    nr_quo_finish_estimate(x_norm, hq, c, q, l, neg)
 }
 
 struct StaticBackend<const N: usize>;
@@ -1263,6 +1294,83 @@ impl DivBackend for DynBackend<'_, '_> {
         if let Some(c) = self.carry.as_deref_mut() {
             c.keep(x_norm, good);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn nr_refine_rcp(
+        &self,
+        d: &[u64],
+        rcp_lo: &mut [MaybeUninit<u64>],
+        rcp_hi: &mut [u64],
+        err: &mut [u64],
+        cor: &mut [u64],
+        p: usize,
+        trunc: bool,
+    ) -> bool {
+        let skip = trunc as usize;
+        debug_assert_eq!(rcp_hi.len(), p + 1);
+        debug_assert_eq!(rcp_lo.len() + rcp_hi.len() + skip, 2 * p + 1);
+        let cap = (2 * p + 1).min(err.len() - 1);
+        let Some((top, (neg, e_len))) = nr_rcp_shared_dyn(d, rcp_hi, err, cor, |err, carry| {
+            let (neg, e_len) = nr_err_band_tail(d, rcp_hi, &[], err, p, cap, carry)?;
+            Some((e_len, e_len - 1, (neg, e_len)))
+        }) else {
+            return false;
+        };
+        let c = &mut cor[..e_len];
+        c[e_len - 1] = top;
+        apply_rcp_correction_zero_lo(rcp_lo, rcp_hi, c, e_len - p - 1, skip, neg);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nr_refine_quo(
+        &self,
+        n: &[u64],
+        d_top: &[u64],
+        n_top: &[u64],
+        sh: u8,
+        x: &[u64],
+        x_norm: &[u64],
+        hq: &mut [u64],
+        err: &mut [u64],
+        corr: &mut [u64],
+        q: &mut [u64],
+        h: usize,
+        l: usize,
+    ) -> NrEstimate {
+        // CRITICAL GUARD (OPT-DIV-04): `n_top` is an exact top window of `n << sh` without
+        // truncating high bits ONLY when `n[n.len() - 1].leading_zeros() >= sh as u32`.
+        // Fall back to separate `(n, x)` when `< sh` or below transform-guarded `hi_mul` floor.
+        if n[n.len() - 1].leading_zeros() < sh as u32 || h + 2 <= k::mul_floors::dyn_partial_mul() {
+            return nr_refine_quo_default(self, n, d_top, n_top, x, x_norm, hq, err, corr, q, h, l);
+        }
+        let hq = &mut hq[..h + 3];
+        let Some((hq_top, corr_top, (neg, k))) = nr_quo_shared_dyn(
+            n_top,
+            x_norm,
+            &mut hq[..h + 2],
+            err,
+            corr,
+            |hq_lo, hq_top, err| {
+                let mut y_guard = DynScratch::acquire_for(h + 1);
+                let y = y_guard.get_init(h + 1);
+                y[..h].copy_from_slice(&hq_lo[2..]);
+                y[h] = hq_top;
+                let (neg, e_len) = nr_err_band(d_top, y, n_top, err, h, h + 3, &mut |a, b, o| {
+                    self.mid_mul(a, b, o)
+                })?;
+                let k = e_len + l - h + 1;
+                Some((e_len, k, (neg, k)))
+            },
+        ) else {
+            return NrEstimate::Failed;
+        };
+        hq[h + 2] = hq_top;
+        let c = &mut corr[..k + 1];
+        c[k] = corr_top;
+        nr_quo_finish_estimate(x_norm, hq, c, q, l, neg)
     }
 }
 
@@ -2362,17 +2470,16 @@ fn nr_rcp_plan(p_target: usize) -> NrRcpPlan {
     }
     plan
 }
-// The signed error band d y - num around the cancellation point (num[i] aligned with e[i]; an
-// empty num is the reciprocal's B^k), extended up while its limbs are neither 0 nor all ones.
-// None past cap.
-fn nr_err_band(
+// Extends the signed error band `d y - num` above its `p + 1`-limb middle product `e[..p + 1]`
+// (whose carry pair is `(acc0, acc1)`), stopping at 0 or all-ones; None past `cap`.
+fn nr_err_band_tail(
     d: &[u64],
     y: &[u64],
     num: &[u64],
     e: &mut [u64],
     p: usize,
     cap: usize,
-    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
+    (mut acc0, mut acc1): (u64, u64),
 ) -> Option<(bool, usize)> {
     let sub_num_limb = |val: u64, idx: usize, borrow: &mut u64| {
         let (v, b1) = val.overflowing_sub(num.get(idx).copied().unwrap_or(0));
@@ -2383,7 +2490,6 @@ fn nr_err_band(
     debug_assert_eq!(d.len(), 2 * p + 1);
     debug_assert_eq!(y.len(), p + 1);
     let mut e_idx = p + 1;
-    let (mut acc0, mut acc1) = mid(d, y, &mut e[..e_idx]);
     let mut acc2 = 0;
     let mut borrow = 0;
     if !num.is_empty() {
@@ -2405,6 +2511,22 @@ fn nr_err_band(
         }
     }
     Some((val == u64::MAX, e_idx))
+}
+
+// The signed error band d y - num around the cancellation point (num[i] aligned with e[i]; an
+// empty num is the reciprocal's B^k), extended up while its limbs are neither 0 nor all ones.
+// None past cap.
+fn nr_err_band(
+    d: &[u64],
+    y: &[u64],
+    num: &[u64],
+    e: &mut [u64],
+    p: usize,
+    cap: usize,
+    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
+) -> Option<(bool, usize)> {
+    let carry = mid(d, y, &mut e[..p + 1]);
+    nr_err_band_tail(d, y, num, e, p, cap, carry)
 }
 // Knuth long division of seed B^k by a bit-normalized d, through a rotating d.len()-limb ring.
 pub fn knuth_rcp_normalized(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u64) {

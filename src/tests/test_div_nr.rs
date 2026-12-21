@@ -1162,3 +1162,86 @@ fn test_nr_rem_finish_lo_mul_and_bnm1_exact_and_structured() {
         }
     }
 }
+
+// OPT-DIV-04 adversarial regression test: explicitly exercises BOTH sides of the critical
+// `n[n.len() - 1].leading_zeros() >= sh as u32` guard in `DynBackend::nr_refine_quo` at
+// transform sizes (FFT/NTT), plus `nr_rcp_shared_dyn` in `rcp_prepared_dyn`.
+// Without the guard, `n[last].leading_zeros() < sh` truncates the top bits of `n << sh` in
+// `n_top`, producing wrong quotients!
+#[test]
+fn test_nr_shared_spectrum_leading_zeros_guard_adversarial() {
+    // Choose `q_body` large enough that `h + 2 > dyn_partial_mul` AND `dyn_dispatch` picks FFT.
+    let partial_floor = k::mul_floors::dyn_partial_mul();
+    let d_len = (2 * partial_floor + 64).max(1024);
+    let q_body = d_len;
+
+    // (sh, n_lz, expect_shared_guard_open)
+    let cases: &[(u32, u32, bool)] = &[
+        // Guard rejects shared path (`n_lz < sh`): must fall back to separate `(n, x)` cleanly.
+        (1, 0, false),
+        (20, 0, false),
+        (20, 19, false),
+        (63, 0, false),
+        (63, 62, false),
+        // Guard accepts shared path (`n_lz >= sh`): must hit `nr_quo_shared_dyn` cleanly.
+        (0, 0, true),
+        (1, 1, true),
+        (1, 63, true),
+        (20, 20, true),
+        (20, 40, true),
+        (63, 63, true),
+    ];
+
+    for &(sh, n_lz, expect_shared) in cases {
+        let mut d = rand_nonzero_vec(d_len, 100_000 + sh as u64 * 97 + n_lz as u64);
+        d[d_len - 1] = (1u64 << (63 - sh)) | (d[d_len - 1] & ((1u64 << (63 - sh)) - 1));
+        assert_eq!(d[d_len - 1].leading_zeros(), sh);
+
+        let mut n = rand_nonzero_vec(d_len + q_body, 101_000 + sh as u64 * 53 + n_lz as u64);
+        let n_top_limb =
+            (1u64 << (63 - n_lz)) | (n[d_len + q_body - 1] & ((1u64 << (63 - n_lz)) - 1));
+        n[d_len + q_body - 1] = n_top_limb;
+        assert_eq!(n[n.len() - 1].leading_zeros(), n_lz);
+        assert_eq!(n_lz >= sh, expect_shared);
+
+        let what =
+            format!("d_len={d_len} q_body={q_body} sh={sh} n_lz={n_lz} shared={expect_shared}");
+
+        // Reference via BZ
+        let mut want_rem = n.clone();
+        let mut want_q = vec![0u64; q_body + 1];
+        let req = division_preflight(&want_rem, &d, &mut want_q).unwrap();
+        assert_eq!(
+            div_rem_prepared_dyn(&mut want_rem, &d, &mut want_q, req, DivAlg::BZ),
+            0
+        );
+
+        // Forced NR div (quotient-only)
+        let mut got_q = vec![0xDEAD_BEEFu64; q_body + 1];
+        let req = division_preflight(&n, &d, &mut got_q).unwrap();
+        assert_eq!(div_prepared_dyn(&n, &d, &mut got_q, req, DivAlg::NR), 0);
+        assert_eq!(got_q, want_q, "NR div {what}");
+
+        // Forced NR div_rem
+        let mut got_rem = n.clone();
+        let mut got_qr = vec![0xDEAD_BEEFu64; q_body + 1];
+        let req = division_preflight(&got_rem, &d, &mut got_qr).unwrap();
+        assert_eq!(
+            div_rem_prepared_dyn(&mut got_rem, &d, &mut got_qr, req, DivAlg::NR),
+            0
+        );
+        assert_eq!(got_qr, want_q, "NR div_rem q {what}");
+        assert_eq!(got_rem, want_rem, "NR div_rem rem {what}");
+    }
+
+    // Exercise `nr_rcp_shared_dyn` at transform size (`R = 2048`) for both normalized and shifted divisors.
+    for sh in [0u32, 23, 63] {
+        let r = 2048usize;
+        let mut d = rand_nonzero_vec(r + 1, 102_000 + sh as u64);
+        d[r] = (1u64 << (63 - sh)) | (d[r] & ((1u64 << (63 - sh)) - 1));
+        let mut got = vec![0xDEAD_BEEFu64; r];
+        rcp_prepared_dyn(&d, &mut got, RcpAlg::NR);
+        let exact = exact_rcp_reference(&d, r);
+        assert_rcp_precision(&format!("nr_rcp_shared_dyn r={r} sh={sh}"), &got, &exact);
+    }
+}
