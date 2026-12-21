@@ -2124,3 +2124,172 @@ fn test_exp_ln2_top_limb_boundaries() {
         }
     }
 }
+
+// Adversarial boundary tests for `OPT-TRANS-07` (`chunk_quotient`):
+// verifies `2^(wd - 1) <= A <= z * 2^k` and `z * 2^k - A < 1 + 2^-60` across `wd` boundaries
+// (`1, 2, 63, 64, 65, 128, 129`), `d_hi == u64::MAX`, `d_128 == u128::MAX` overflow, `num_hi >> 64 == d1`,
+// and both `limbs <= cap` and `limbs > cap`.
+#[test]
+fn test_chunk_quotient_boundaries() {
+    use crate::utils::trans::chunk_quotient_dyn_for_test;
+    use crate::utils::utils::bits;
+
+    let window = |x: &[u64], lo: i64| -> u64 {
+        let get = |i: i64| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| x.get(i))
+                .map_or(0, |&l| l as u128)
+        };
+        let l = lo.div_euclid(64);
+        ((get(l + 1) << 64 | get(l)) >> lo.rem_euclid(64)) as u64
+    };
+
+    let check_cq = |n: &[u64], d: &[u64], zb: u64, wd: u64, cap: usize, label: &str| {
+        let (bn, bd) = (bits(n), bits(d));
+        let ge = (1..=n.len().max(d.len()) as i64 + 1)
+            .map(|j| (window(n, bn as i64 - 64 * j), window(d, bd as i64 - 64 * j)))
+            .find(|(a, b)| a != b)
+            .map_or(true, |(a, b)| a > b);
+        let s = bd + zb + !ge as u64 - bn;
+        let k = s + wd - 1;
+        let a = chunk_quotient_dyn_for_test(n, d, zb, k, wd, cap);
+        let al = buf_len(&a);
+        assert_eq!(bits(&a[..al]), wd, "{label} wd={wd}: bits(A) != wd");
+
+        // Compare `A * d` vs `n * 2^(k - zb)` (shift left on whichever side has negative shift).
+        let sh = k as i64 - zb as i64;
+        let mut lhs = vec![0u64; al + d.len()];
+        lhs[al + d.len() - 1] = mul_buf(&a[..al], d, &mut lhs[..al + d.len() - 1]);
+        let mut rhs = n.to_vec();
+        if sh >= 0 {
+            let (sl, sb) = split_sh(sh as u64);
+            let mut shifted_rhs = vec![0u64; sl + rhs.len() + 1];
+            shifted_rhs[sl..sl + rhs.len()].copy_from_slice(&rhs);
+            shl_buf(&mut shifted_rhs[sl..], sb);
+            rhs = shifted_rhs;
+        } else {
+            let (sl, sb) = split_sh((-sh) as u64);
+            let mut shifted_lhs = vec![0u64; sl + lhs.len() + 1];
+            shifted_lhs[sl..sl + lhs.len()].copy_from_slice(&lhs);
+            shl_buf(&mut shifted_lhs[sl..], sb);
+            lhs = shifted_lhs;
+        }
+        assert_ne!(
+            cmp_buf(&lhs, &rhs),
+            Ordering::Greater,
+            "{label} wd={wd}: A > z * 2^k (violates ln_chain invariant!)"
+        );
+
+        // Verify tightness: `(rhs - lhs) < 2 * d_scaled` (and for wd <= 64, `(rhs - lhs) < (1 + 2^-60) * d_scaled`).
+        let w = lhs.len().max(rhs.len());
+        lhs.resize(w, 0);
+        rhs.resize(w, 0);
+        assert!(!sub_buf(&mut rhs, &lhs));
+        let mut d_scaled = if sh >= 0 {
+            d.to_vec()
+        } else {
+            let (sl, sb) = split_sh((-sh) as u64);
+            let mut ds = vec![0u64; sl + d.len() + 1];
+            ds[sl..sl + d.len()].copy_from_slice(d);
+            shl_buf(&mut ds[sl..], sb);
+            ds
+        };
+        if wd <= 64 && wd >= 2 {
+            // Check `rem * 2^60 < (2^60 + 1) * d_scaled`, i.e. `z * 2^k - A < 1 + 2^-60`.
+            let mut rem_hi = vec![0u64; rhs.len() + 1];
+            rem_hi[..rhs.len()].copy_from_slice(&rhs);
+            shl_buf(&mut rem_hi, 60);
+            let mut bound = vec![0u64; d_scaled.len() + 2];
+            bound[..d_scaled.len()].copy_from_slice(&d_scaled);
+            shl_buf(&mut bound, 60);
+            crate::utils::utils::add_buf(&mut bound, &d_scaled);
+            assert_eq!(
+                cmp_buf(&rem_hi, &bound),
+                Ordering::Less,
+                "{label} wd={wd}: gap too wide for ln_max_chunks"
+            );
+        } else if cap >= 2 * wd.div_ceil(64) as usize + 6 {
+            d_scaled.push(0);
+            shl_buf(&mut d_scaled, 1);
+            assert_eq!(
+                cmp_buf(&rhs, &d_scaled),
+                Ordering::Less,
+                "{label} wd={wd}: gap >= 2 units"
+            );
+        }
+    };
+
+    let cases: Vec<(Vec<u64>, Vec<u64>, u64, &str)> = vec![
+        // d_hi == u64::MAX, bd = 64, 65, 128, 129, 192
+        (vec![u64::MAX - 1], vec![u64::MAX], 64, "d=u64::MAX bd=64"),
+        (
+            vec![u64::MAX, u64::MAX],
+            vec![1, u64::MAX],
+            64,
+            "d_hi=u64::MAX bd=128",
+        ),
+        (
+            vec![u64::MAX, u64::MAX - 1, u64::MAX],
+            vec![1, u64::MAX, u64::MAX],
+            64,
+            "d_128=u128::MAX ov bd=192",
+        ),
+        (
+            vec![0, u64::MAX, 1],
+            vec![1, u64::MAX, 1],
+            128,
+            "d_128=u128::MAX ov bd=129",
+        ),
+        // num_hi >> 64 == d1 (n barely under d, ge == false, e == wd)
+        (
+            vec![0, u64::MAX - 1, 1 << 63],
+            vec![1, u64::MAX, 1 << 63],
+            64,
+            "num_hi_hi==d1 d1=2^63",
+        ),
+        (
+            vec![0, 0, u64::MAX],
+            vec![1, 1, u64::MAX],
+            64,
+            "num_hi_hi==d1 d1=MAX",
+        ),
+        // Knuth 2-step adjustment case: d1 = 2^63, d0 = u64::MAX, n barely under d
+        (
+            vec![u64::MAX, u64::MAX - 1, 1 << 63],
+            vec![u64::MAX, u64::MAX, 1 << 63],
+            64,
+            "knuth 2-step",
+        ),
+        // n barely above d (ge == true, e == wd - 1)
+        (
+            vec![1, 0, 1 << 63],
+            vec![0, 0, 1 << 63],
+            64,
+            "n barely above d",
+        ),
+        (
+            vec![1, 1 << 63, 1 << 63],
+            vec![0, 1 << 63, 1 << 63],
+            0,
+            "zb=0 barely above",
+        ),
+        // Tiny 1-bit / 2-bit operands
+        (vec![1], vec![1], 64, "1/1"),
+        (vec![3], vec![5], 64, "3/5"),
+        // Larger multi-limb operands for wd > 64
+        (rand_vec(8, 0x7001), rand_vec(8, 0x7002), 64, "rand 8x8"),
+        (rand_vec(12, 0x7003), rand_vec(6, 0x7004), 512, "rand 12x6"),
+        (rand_vec(6, 0x7005), rand_vec(12, 0x7006), 0, "rand 6x12"),
+    ];
+
+    for (n, d, zb, label) in &cases {
+        for wd in [1u64, 2, 3, 7, 32, 62, 63, 64, 65, 127, 128, 129] {
+            check_cq(n, d, *zb, wd, 16, label);
+            // Also test tight `cap` (triggers `limbs > cap` fallback for wd > 64)
+            if wd >= 65 {
+                check_cq(n, d, *zb, wd, 4, &format!("{label} tight_cap"));
+            }
+        }
+    }
+}

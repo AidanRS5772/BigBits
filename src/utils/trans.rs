@@ -1019,8 +1019,49 @@ fn chunk_quotient<'q, B: TransBackend>(
         qn[0] = 1;
         return &mut qn[..1];
     }
+    if wd <= 64 {
+        let (bn, bd) = (bits(n), bits(d));
+        // e = k + bn - bd - zb in {wd - 1, wd}, so 1 <= e <= 64.
+        let e = (k as i64 + bn as i64 - bd as i64 - zb as i64) as u32;
+        debug_assert!((1..=64).contains(&e));
+        // Top 128 bits of n (truncated down): u * 2^(bn - 128) <= n.
+        let u = ((window(n, bn as i64 - 64) as u128) << 64) | (window(n, bn as i64 - 128) as u128);
+        // Top 128 bits of d, rounded up when bd > 128: d <= v * 2^(bd - 128).
+        let d_raw =
+            ((window(d, bd as i64 - 64) as u128) << 64) | (window(d, bd as i64 - 128) as u128);
+        let (v, v_overflow) = if bd > 128 {
+            d_raw.overflowing_add(1)
+        } else {
+            (d_raw, false)
+        };
+        let q = if v_overflow {
+            // v = 2^128, so floor(u * 2^e / 2^128) = u >> (128 - e).
+            (u >> (128 - e)) as u64
+        } else {
+            let (d1, d0) = ((v >> 64) as u64, v as u64);
+            debug_assert!(d1 >= (1u64 << 63));
+            // u * 2^e = num_hi * 2^64 + n0.
+            let num_hi = u >> (64 - e);
+            let n0 = if e == 64 { 0 } else { (u as u64) << e };
+            let (mut q, mut r) = if (num_hi >> 64) as u64 >= d1 {
+                debug_assert_eq!((num_hi >> 64) as u64, d1);
+                (u64::MAX, (num_hi as u64) as u128 + d1 as u128)
+            } else {
+                ((num_hi / d1 as u128) as u64, num_hi % d1 as u128)
+            };
+            // Exact 3-by-2 Knuth adjustment (at most 2 steps since d1 >= 2^63).
+            while (r >> 64) == 0 && (q as u128) * (d0 as u128) > ((r << 64) | n0 as u128) {
+                q -= 1;
+                r += d1 as u128;
+            }
+            q
+        };
+        qn[0] = q.max(1u64 << (wd - 1));
+        return &mut qn[..1];
+    }
     let cap = qn.len();
-    let ql = (wd + 64).div_ceil(64) as usize + 1;
+    let aw = wd.div_ceil(64) as usize;
+    let ql = aw + 1;
     let t = (ql + 1).min(cap.saturating_sub(ql + 1)).max(1);
     let (cn, cd) = (n.len().saturating_sub(t), d.len().saturating_sub(t));
     let mut dl = d.len() - cd;
@@ -1029,8 +1070,8 @@ fn chunk_quotient<'q, B: TransBackend>(
         qd[dl] = 1;
         dl += 1;
     }
-    // q = floor(n' 2^c / d') <= z 2^kq.
-    let mut kq = k + 64;
+    // q = floor(n' 2^c / d') <= z 2^kq; shift directly to kq = k when it fits cap.
+    let mut kq = k;
     let mut c = kq as i64 - zb as i64 + 64 * (cn as i64 - cd as i64);
     let nt = &n[cn..];
     let limbs = ((bits(nt) as i64 + c).max(0) as u64).div_ceil(64) as usize;
@@ -1041,11 +1082,17 @@ fn chunk_quotient<'q, B: TransBackend>(
     let nq = &mut qn[..limbs.min(cap)];
     shifted(nt, c, nq);
     let nl = buf_len(nq);
-    let aw = wd.div_ceil(64) as usize;
     if nl >= dl {
         let q = &mut qq[..nl - dl + 1];
         B::div(&qn[..nl], &qd[..dl], q);
-        shifted(q, k as i64 - kq as i64, &mut qn[..aw]);
+        if kq == k {
+            let take = q.len().min(aw);
+            debug_assert!(q[take..].iter().all(|&l| l == 0));
+            qn[..take].copy_from_slice(&q[..take]);
+            qn[take..aw].fill(0);
+        } else {
+            shifted(q, k as i64 - kq as i64, &mut qn[..aw]);
+        }
     } else {
         qn[..aw].fill(0);
     }
@@ -1055,6 +1102,22 @@ fn chunk_quotient<'q, B: TransBackend>(
         a[((wd - 1) / 64) as usize] = 1 << ((wd - 1) % 64);
     }
     a
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn chunk_quotient_dyn_for_test(
+    n: &[u64],
+    d: &[u64],
+    zb: u64,
+    k: u64,
+    wd: u64,
+    cap: usize,
+) -> Vec<u64> {
+    let mut qn = vec![0u64; cap];
+    let mut qd = vec![0u64; cap + 2];
+    let mut qq = vec![0u64; cap + 2];
+    let a = chunk_quotient::<Dyn>((n, d), zb, (k, wd), &mut qn, [&mut qd, &mut qq]);
+    a.to_vec()
 }
 
 // Chunks a = A 2^-k <= z (A odd) off z = n / d (n 2^-64w in nb, d 2^-64v in db), each passed to
