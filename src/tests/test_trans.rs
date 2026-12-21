@@ -1310,7 +1310,8 @@ fn test_agm_first_step_is_two_floored_outputs() {
         let (mut got_b, mut got_a, mut scratch) =
             (vec![u64::MAX; g], vec![u64::MAX; g + 1], th3.to_vec());
         agm_first_dyn(th2, &mut scratch, &mut got_b, &mut got_a);
-        let batched = !th2.is_empty() && !batch_floored(g + 1, 3, 4);
+        let batched =
+            !th2.is_empty() && g + 1 >= k::ln::dyn_agm_first_batch() && !batch_floored(g + 1, 3, 4);
         for (name, exact, got) in [("b1", &b1, &got_b), ("a1", &a1, &got_a)] {
             let (by, above) = gap(exact, &got[..buf_len(got)]);
             match batched {
@@ -1327,6 +1328,12 @@ fn test_agm_first_step_is_two_floored_outputs() {
     if let Some(l) = past {
         sizes.extend([l - 2, l - 1, l, l + 50, 2 * l + 1]);
     }
+    let cut = k::ln::dyn_agm_first_batch();
+    if cut >= 4 && cut <= 1024 {
+        sizes.extend([cut - 2, cut - 1, cut, cut + 20]);
+    }
+    sizes.sort_unstable();
+    sizes.dedup();
     let mut seed = 88_000;
     for &g in &sizes {
         for z in [0, 1, g / 3] {

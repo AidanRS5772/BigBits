@@ -11,8 +11,8 @@ use crate::tuning::tuner::sweep::{
     cutoff_sweep_whole, geo_to, int, ints, keep, param_sweep, param_sweep_highest, with_knob,
 };
 use crate::utils::trans::{
-    exp_dyn, exp_dyn_at, exp_static, exp_static_at, ln_agm_dyn_terms, ln_dyn_at, theta_dyn_at,
-    ThetaMode,
+    agm_first_dyn, exp_dyn, exp_dyn_at, exp_static, exp_static_at, ln_agm_dyn_terms, ln_dyn_at,
+    theta_dyn_at, ThetaMode,
 };
 use std::hint::black_box;
 
@@ -211,6 +211,43 @@ pub fn tune_ln(level: Level) -> Vec<Tuned> {
             &around,
             &work,
             &|n, c, p| with_knob("ln.dyn_chunk_par_work", c, dynamic(n, a_dyn, p)),
+        ),
+    );
+    // First AGM step batching cutoff (`agm_first_by` with hi_sqr/hi_mul vs `batch_mul_dyn`),
+    // swept over `th3.len() = g + 1` before `dyn_agm_terms` / `dyn_agm_par_terms`.
+    let first_ends = ints(&[1 << 40, 0]);
+    keep(
+        "ln",
+        &mut out,
+        cutoff_sweep_whole(
+            level,
+            "ln.dyn_agm_first_batch",
+            &geo_to(96.0, 4.0, 1024),
+            1,
+            &|n, p| {
+                let g = n - 1;
+                [0, 1].map(|side| {
+                    let mut th2 = pad(g, n as u64 * 17 + 1, p);
+                    th2[g - 1] >>= 1;
+                    let mut th3_src = pad(n, n as u64 * 17 + 2, p);
+                    th3_src[g] = 1;
+                    th3_src[g - 1] >>= 7;
+                    let mut th3 = pad(n, 3, p);
+                    let mut b1 = pad(g, 4, p);
+                    let mut s = pad(n, 5, p);
+                    let probe = Probe::new("agm_first_dyn", move || {
+                        th3.copy_from_slice(&th3_src);
+                        agm_first_dyn(
+                            black_box(&th2),
+                            black_box(&mut th3),
+                            black_box(&mut b1),
+                            black_box(&mut s),
+                        );
+                        black_box((b1[0], s[0]));
+                    });
+                    with_knob("ln.dyn_agm_first_batch", &first_ends[side], probe)
+                })
+            },
         ),
     );
     // ln.dyn_sqrt_a and ln.static_sqrt_a keep their values: their best differs by size.

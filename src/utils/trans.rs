@@ -4251,12 +4251,12 @@ fn agm_frame(
 // here): b1 = θ2 θ3 into g limbs and a1 = (θ2² + θ3²) / 2 into g + 1.
 type AgmFirst = fn(&[u64], &mut [u64], &mut [u64], &mut [u64]);
 
-// The step by two high products: θ2 θ3, and (θ2 + θ3)² / 2 less it.
+// The step by two high products: θ2 θ3, and (θ2 + θ3)² / 2 less it (via a high square).
 fn agm_first_by<B: TransBackend>(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
     let g = b1.len();
     mul_shr::<B>(th2, th3, 64 * g as u64, b1);
     add_buf(th3, th2);
-    mul_shr::<B>(th3, th3, 64 * g as u64, s);
+    sqr_shr::<B>(th3, 64 * g as u64, s);
     shr_buf(s, 1);
     sub_buf(s, b1);
 }
@@ -4268,15 +4268,10 @@ pub(crate) const AGM_FIRST: [Form<2>; 2] = [
     Form::zero().with::<0, 0>(Coef::ONE).with::<1, 1>(Coef::ONE),
 ];
 
-// The dynamic step. Past the batch dispatcher's floor its two outputs are one batch of the two
-// inputs, four transforms where the two products take six, each a window from limb g up: θ2 θ3,
-// and θ2² + θ3², whose half is a1 with no θ2 + θ3 to form and nothing to take off. Each is
-// within a unit under its value. Under the floor, the two products.
 #[cfg(feature = "std")]
-#[doc(hidden)]
-pub fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
+fn agm_first_dyn_at(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64], cutoff: usize) {
     let g = b1.len();
-    if th2.is_empty() || batch_floored(th3.len(), 3, 4) {
+    if th2.is_empty() || th3.len() < cutoff || batch_floored(th3.len(), 3, 4) {
         return agm_first_by::<Dyn>(th2, th3, b1, s);
     }
     let full = batch_out_lens(&[th2, &*th3], &AGM_FIRST);
@@ -4290,6 +4285,38 @@ pub fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]
     shr_buf(w1, 1);
     s.copy_from_slice(&w1[..g + 1]);
     debug_assert!(w1[g + 1..].iter().all(|&l| l == 0), "θ2² + θ3² < 4");
+}
+
+// The dynamic step. From `ln.dyn_agm_first_batch` (and past the batch dispatcher's floor) its two
+// outputs are one batch of the two inputs, four transforms where the two products take six, each a
+// window from limb g up: θ2 θ3, and θ2² + θ3², whose half is a1 with no θ2 + θ3 to form and
+// nothing to take off. Each is within a unit under its value. Under the cutoff/floor, one high
+// product and one high square (`agm_first_by`).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
+    agm_first_dyn_at(th2, th3, b1, s, k::ln::dyn_agm_first_batch());
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn agm_first_dyn_cutoff_for_test(
+    th2: &[u64],
+    th3: &mut [u64],
+    b1: &mut [u64],
+    s: &mut [u64],
+    cutoff: usize,
+) {
+    agm_first_dyn_at(th2, th3, b1, s, cutoff);
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn agm_first_static_for_test<const N: usize>(
+    th2: &[u64],
+    th3: &mut [u64],
+    b1: &mut [u64],
+    s: &mut [u64],
+) {
+    agm_first_by::<Static<N>>(th2, th3, b1, s);
 }
 
 // ln X = c ln 2 - T into out, each buffer k limbs.

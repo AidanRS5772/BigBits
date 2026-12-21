@@ -672,3 +672,92 @@ fn test_agm_tail_paterson_stockmeyer_vs_horner() {
         assert!(seen[t], "failed to hit roots==0 terms={t}");
     }
 }
+
+// Verifies `OPT-TRANS-11`: `hi_sqr` in `agm_first_by` (dyn & static) and `ln.dyn_agm_first_batch`
+// cutoff across `{0, 128, 224, usize::MAX}` against exact schoolbook products and dyn/static parity.
+#[test]
+fn test_agm_first_hi_sqr_and_batch_cutoffs() {
+    use crate::utils::mul::batch_floored;
+    use crate::utils::trans::{agm_first_dyn_cutoff_for_test, agm_first_static_for_test};
+
+    let mut seed = 0x11_a641u64;
+    for &g in &[2usize, 16, 64, 127, 128, 160, 223, 224, 256, 300] {
+        for z in [0usize, 1, g / 3] {
+            seed += 2;
+            let mut th2 = rand_vec(g - z, seed);
+            *th2.last_mut().unwrap() >>= 1;
+            let th2 = &th2[..buf_len(&th2)];
+            let mut th3 = rand_vec(g + 1, seed + 1);
+            (th3[g], th3[g - 1]) = (1, th3[g - 1] >> 7);
+
+            // Exact schoolbook oracle: b1 = floor(th2 * th3 / B^g), a1 = floor((th2^2 + th3^2) / (2 B^g)).
+            let p = mul_ref(th2, &th3);
+            let want_b = window(&p, g, g);
+            let mut q2 = if th2.is_empty() {
+                vec![0; 2 * g + 3]
+            } else {
+                let mut v = mul_ref(th2, th2);
+                v.resize(2 * g + 3, 0);
+                v
+            };
+            let q3 = mul_ref(&th3, &th3);
+            add_buf(&mut q2, &q3);
+            let mut want_a = window(&q2, g, g + 2);
+            shr_buf(&mut want_a, 1);
+            want_a.truncate(g + 1);
+
+            // Static `agm_first_by::<Static<320>>` (uses `hi_sqr_static`).
+            let (mut st_b, mut st_a, mut st_th3) =
+                (vec![u64::MAX; g], vec![u64::MAX; g + 1], th3.clone());
+            agm_first_static_for_test::<320>(th2, &mut st_th3, &mut st_b, &mut st_a);
+
+            // Dynamic `agm_first_dyn_at` across cutoffs `{0, 128, 224, usize::MAX}`.
+            for &cutoff in &[0usize, 128, 224, usize::MAX] {
+                let (mut dyn_b, mut dyn_a, mut dyn_th3) =
+                    (vec![u64::MAX; g], vec![u64::MAX; g + 1], th3.clone());
+                agm_first_dyn_cutoff_for_test(th2, &mut dyn_th3, &mut dyn_b, &mut dyn_a, cutoff);
+
+                let batched = !th2.is_empty() && g + 1 >= cutoff && !batch_floored(g + 1, 3, 4);
+                for (name, exact, got) in [("b1", &want_b, &dyn_b), ("a1", &want_a, &dyn_a)] {
+                    let (hi, lo, above) = match cmp_buf(exact, got) {
+                        Ordering::Less => (got, exact, true),
+                        _ => (exact, got, false),
+                    };
+                    let mut diff = hi.clone();
+                    sub_buf(&mut diff, lo);
+                    let dl = buf_len(&diff);
+                    let err = if dl == 0 { 0 } else { diff[0] };
+                    assert!(dl <= 1, "g={g} z={z} cut={cutoff} {name}: diff={diff:?}");
+                    if batched {
+                        assert!(
+                            !above && err <= 1,
+                            "g={g} z={z} cut={cutoff} {name}: batched err={err} above={above}"
+                        );
+                    } else {
+                        assert!(
+                            err <= 4,
+                            "g={g} z={z} cut={cutoff} {name}: non-batched err={err}"
+                        );
+                    }
+                }
+                if !batched && g <= 300 {
+                    // Both ran `agm_first_by` (hi_mul + hi_sqr): must match within 1 ULP
+                    // (and bit-exact below guarded high-product thresholds).
+                    for (name, s_v, d_v) in [("b1", &st_b, &dyn_b), ("a1", &st_a, &dyn_a)] {
+                        let (hi, lo) = match cmp_buf(s_v, d_v) {
+                            Ordering::Less => (d_v, s_v),
+                            _ => (s_v, d_v),
+                        };
+                        let mut diff = hi.clone();
+                        sub_buf(&mut diff, lo);
+                        assert!(
+                            buf_len(&diff) <= 1 && diff[0] <= 1,
+                            "g={g} z={z} cut={cutoff} {name}: static vs dyn diff={:?}",
+                            &diff[..buf_len(&diff)]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
