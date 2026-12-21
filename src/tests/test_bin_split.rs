@@ -3225,3 +3225,142 @@ fn test_opt_series_05_static_pq_uninit_miri() {
         assert_within_one_ulp(&out_s, &out_d, "miri tight Hyper x=2L N=4");
     }
 }
+
+#[test]
+fn test_opt_series_06_floored_merge_and_need_r() {
+    // 1. Sparse-p signed & unsigned series exercising `dyn_merge_own` when `lp.is_empty()`
+    //    and `DynScratch`-backed `u` in floored `DynNode{BBP,Hyper}::merge`.
+    struct SparseSg<const SIGNED: bool>;
+    impl<const SIGNED: bool> BBPSeries for SparseSg<SIGNED> {
+        no_tail!(0);
+        const SIGNED: bool = SIGNED;
+        fn p(n: u64) -> u64 {
+            if n % 7 == 5 {
+                (n % 5) + 1
+            } else {
+                0
+            }
+        }
+        fn q(n: u64) -> u64 {
+            4 * n + 3
+        }
+        fn neg(n: u64) -> bool {
+            SIGNED && (n & 1 == 1)
+        }
+    }
+    impl<const SIGNED: bool> EngelSeries for SparseSg<SIGNED> {
+        no_tail!(0);
+        const SIGNED: bool = SIGNED;
+        fn p(n: u64) -> u64 {
+            <Self as BBPSeries>::p(n)
+        }
+        fn q(n: u64) -> u64 {
+            n + 2
+        }
+        fn neg(n: u64) -> bool {
+            <Self as BBPSeries>::neg(n)
+        }
+    }
+    impl<const SIGNED: bool> HyperSeries for SparseSg<SIGNED> {
+        no_tail!(0);
+        const SIGNED: bool = SIGNED;
+        fn p(n: u64) -> u64 {
+            <Self as BBPSeries>::p(n)
+        }
+        fn q(n: u64) -> u64 {
+            2 * n + 3
+        }
+        fn r(n: u64) -> u64 {
+            if n == 19 {
+                0
+            } else {
+                2 * n + 1
+            }
+        }
+        fn neg(n: u64) -> bool {
+            <Self as BBPSeries>::neg(n)
+        }
+    }
+
+    let cut = leaves(0, 2);
+    let ctx = Shift(4);
+    for (a, b) in [(0, 4), (0, 24), (3, 31)] {
+        let wb = DynNodeBBP::<SparseSg<false>>::leaf(&ctx, a, b, true);
+        let gb = bin_split_tree_at::<DynNodeBBP<SparseSg<false>>>(&ctx, a, b, true, cut);
+        assert_eq!((gb.p, gb.q), (wb.p, wb.q));
+
+        let wbs = DynNodeBBP::<SparseSg<true>>::leaf(&ctx, a, b, true);
+        let gbs = bin_split_tree_at::<DynNodeBBP<SparseSg<true>>>(&ctx, a, b, true, cut);
+        assert!(gbs.p == wbs.p && gbs.q == wbs.q && (gbs.p.is_empty() || gbs.neg == wbs.neg));
+
+        let wes = DynNodeEngel::<SparseSg<true>>::leaf(&ctx, a, b, true);
+        let ges = bin_split_tree_at::<DynNodeEngel<SparseSg<true>>>(&ctx, a, b, true, cut);
+        assert!(ges.p == wes.p && ges.q == wes.q && (ges.p.is_empty() || ges.neg == wes.neg));
+
+        for x in [&[1u64][..], &[0x9e37_79b9_7f4a_7c15, 5]] {
+            let sh = if x.len() == 1 { 4 } else { 76 };
+            let hctx = DynHyperCtx::new(x, sh);
+            for last in [true, false] {
+                let wh = DynNodeHyper::<SparseSg<true>>::leaf(&hctx, a, b, last);
+                let gh = bin_split_tree_at::<DynNodeHyper<SparseSg<true>>>(&hctx, a, b, last, cut);
+                assert!(
+                    gh.p == wh.p
+                        && gh.q == wh.q
+                        && gh.r == wh.r
+                        && (gh.p.is_empty() || gh.neg == wh.neg),
+                    "SparseSg Hyper [{a},{b}) x={x:x?} last={last}"
+                );
+            }
+        }
+    }
+
+    // 2. Verify `need_r = !last` skips final r(b - 1) update cleanly on 1-term and multi-term
+    //    narrow & wide Hyper leaves (dyn + static, x == 1 and x != 1), including r(b - 2) == 0.
+    struct ZeroAt<const Z: u64, const WIDE: bool>;
+    impl<const Z: u64, const WIDE: bool> WideHyperSeries for ZeroAt<Z, WIDE> {
+        no_tail!(0);
+        fn p(n: u128) -> u128 {
+            if WIDE {
+                (1u128 << 65) + n + 1
+            } else {
+                n + 1
+            }
+        }
+        fn q(n: u128) -> u128 {
+            if WIDE {
+                (1u128 << 66) + 2 * n + 3
+            } else {
+                2 * n + 3
+            }
+        }
+        fn r(n: u128) -> u128 {
+            if n == Z as u128 {
+                0
+            } else if WIDE {
+                (1u128 << 65) + 2 * n + 1
+            } else {
+                2 * n + 1
+            }
+        }
+    }
+    fn check_zero_at<const Z: u64, const WIDE: bool>() {
+        for x in [&[1u64][..], &[0x1234_5678, 3]] {
+            let sh = if x.len() == 1 { 4 } else { 76 };
+            let dctx = DynHyperCtx::new(x, sh);
+            let sctx = StaticHyperCtx::<32>::new(x, sh);
+            for b in [1u64, 2, 5, 8] {
+                let d_last = DynNodeHyper::<ZeroAt<Z, WIDE>>::leaf(&dctx, 0, b, true);
+                let d_mid = DynNodeHyper::<ZeroAt<Z, WIDE>>::leaf(&dctx, 0, b, false);
+                assert_eq!((d_last.p, d_last.q, d_last.r), (d_mid.p, d_mid.q, None));
+                let s_last = StaticNodeHyper::<32, ZeroAt<Z, WIDE>>::leaf(&sctx, 0, b, true);
+                let s_mid = StaticNodeHyper::<32, ZeroAt<Z, WIDE>>::leaf(&sctx, 0, b, false);
+                assert_eq!(s_last.ratio(&sctx), s_mid.ratio(&sctx));
+            }
+        }
+    }
+    check_zero_at::<0, false>();
+    check_zero_at::<3, false>();
+    check_zero_at::<7, false>();
+    check_zero_at::<3, true>();
+    check_zero_at::<7, true>();
+}

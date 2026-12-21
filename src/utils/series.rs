@@ -461,6 +461,7 @@ fn hyper_leaf_terms<S: WideHyperSeries, const WIDE: bool>(
     a: u64,
     b: u64,
     shift: u64,
+    need_r: bool,
     p: &mut [u64],
     q: &mut [u64],
     r: &mut [u64],
@@ -472,7 +473,12 @@ fn hyper_leaf_terms<S: WideHyperSeries, const WIDE: bool>(
         let ni = n as u128;
         debug_assert!(S::SIGNED || !S::neg(ni), "negative terms need SIGNED");
         let mut wn = S::SIGNED && S::neg(ni);
-        let (mut u, mut v, mut w, mut j) = (S::q(ni), S::r(ni), S::p(ni), 1u64);
+        let (mut u, mut v, mut w, mut j) = (
+            S::q(ni),
+            if n + 1 < b || need_r { S::r(ni) } else { 0 },
+            S::p(ni),
+            1u64,
+        );
         n += 1;
         if !WIDE {
             let (mut u64, mut v64, mut w64) = (u as u64, v as u64, w as u64);
@@ -480,9 +486,14 @@ fn hyper_leaf_terms<S: WideHyperSeries, const WIDE: bool>(
                 let m = n as u128;
                 debug_assert!(S::SIGNED || !S::neg(m), "negative terms need SIGNED");
                 let term = v64 as u128 * (S::p(m) as u64) as u128;
+                let rm = if n + 1 < b || need_r {
+                    S::r(m) as u64
+                } else {
+                    1
+                };
                 let Some((nu, nv, nw, sign)) = pack_step(
                     (u64, v64, w64, wn),
-                    (S::q(m) as u64, S::r(m) as u64, term, S::neg(m)),
+                    (S::q(m) as u64, rm, term, S::neg(m)),
                     shift,
                     S::SIGNED,
                 ) else {
@@ -519,8 +530,10 @@ fn hyper_leaf_terms<S: WideHyperSeries, const WIDE: bool>(
                 let rs = (&r[..r_len], -(e as i64));
                 add_term(p, &mut p_len, &mut e, &mut pn, rs, w as u64, wn, S::SIGNED);
             }
-            // BUG-SERIES-03: v == 0 clears and trims r_len to 0 (handled inside mul_acc).
-            mul_acc(r, &mut r_len, v);
+            if n < b || need_r {
+                // BUG-SERIES-03: v == 0 clears and trims r_len to 0 (handled inside mul_acc).
+                mul_acc(r, &mut r_len, v);
+            }
         }
         mul_acc(q, &mut q_len, u);
     }
@@ -533,7 +546,7 @@ fn hyper_leaf_terms<S: WideHyperSeries, const WIDE: bool>(
 fn hyper_x_leaf_terms<'t, S: WideHyperSeries, const WIDE: bool>(
     a: u64,
     b: u64,
-    (shift, x): (u64, &[u64]),
+    (shift, x, need_r): (u64, &[u64], bool),
     p: &mut [u64],
     q: &mut [u64],
     mut t: &'t mut [u64],
@@ -568,13 +581,15 @@ fn hyper_x_leaf_terms<'t, S: WideHyperSeries, const WIDE: bool>(
                     S::neg(n),
                     S::SIGNED,
                 );
-                let r = S::r(n);
-                if r == 0 {
-                    t_len = 0;
-                    et = 0;
-                } else {
-                    let c = mul_prim2(&mut t[..t_len], r);
-                    push_or_drop2(t, &mut t_len, &mut et, c);
+                if n + 1 < b as u128 || need_r {
+                    let r = S::r(n);
+                    if r == 0 {
+                        t_len = 0;
+                        et = 0;
+                    } else {
+                        let c = mul_prim2(&mut t[..t_len], r);
+                        push_or_drop2(t, &mut t_len, &mut et, c);
+                    }
                 }
             }
         }
@@ -1369,6 +1384,12 @@ fn dyn_merge_own(
     sh: u64,
     signed: bool,
 ) -> (Vec<u64>, Vec<u64>, bool) {
+    if lp.is_empty() || rq.is_empty() {
+        let q = product(lq, rq);
+        let p = u[..buf_len(u)].to_vec();
+        let neg = signed && un && !p.is_empty();
+        return (p, q, neg);
+    }
     let (sl, _) = split_sh(sh);
     let pl = lp.len() + rq.len();
     let mut p = vec![0; (sl + pl + 1).max(u.len()) + 1];
@@ -1702,8 +1723,20 @@ impl<S: WideBBPSeries> Node for DynNodeBBP<S> {
         let sh = ctx.0 * (r.b - r.a);
         let parts = [&l.p[..], &l.q, &r.p, &r.q];
         let (p, q, neg) = if merge_floored(&parts, BBP_TERMS, 2) {
-            let u = product(&l.q, &r.p);
-            dyn_merge_own((&l.p, &l.q, l.neg), (&u, &r.q, r.neg), sh, S::SIGNED)
+            let u_cap = if l.q.is_empty() || r.p.is_empty() {
+                0
+            } else {
+                l.q.len() + r.p.len()
+            };
+            let mut scratch = DynScratch::acquire_for(u_cap);
+            let u_buf = scratch.get_init(u_cap);
+            let u_len = mul_exact(&l.q, &r.p, u_buf);
+            dyn_merge_own(
+                (&l.p, &l.q, l.neg),
+                (&u_buf[..u_len], &r.q, r.neg),
+                sh,
+                S::SIGNED,
+            )
         } else {
             let signs = (S::SIGNED && l.neg, S::SIGNED && r.neg);
             let ([p, q], [neg, _]) = merge_batch(parts, &bbp_forms(sh, signs));
@@ -2054,9 +2087,9 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
             None => {
                 let (mut p, mut r) = (vec![0; pl], vec![0; ql]);
                 let (p_len, q_len, r_len, e, neg) = if narrow {
-                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, &mut p, &mut q, &mut r)
+                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, !last, &mut p, &mut q, &mut r)
                 } else {
-                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, &mut p, &mut q, &mut r)
+                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, !last, &mut p, &mut q, &mut r)
                 };
                 debug_assert_eq!(e, 0);
                 p.truncate(p_len);
@@ -2073,7 +2106,7 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
                 let [t, tmp] = scratch.get_splits_init([buf_len; 2]);
                 let exact =
                     |a: &[u64], b: &[u64], ea, _, out: &mut [u64]| (mul_exact(a, b, out), ea);
-                let k = (ctx.shift, x);
+                let k = (ctx.shift, x, !last);
                 let (p_len, q_len, e, t, et, neg) = if narrow {
                     hyper_x_leaf_terms::<S, false>(a, b, k, &mut p, &mut q, t, tmp, exact)
                 } else {
@@ -2106,8 +2139,20 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
         let signs = (S::SIGNED && left.neg, S::SIGNED && right.neg);
         let (lp, lq, rp, rq) = (&left.p[..], &left.q[..], &right.p[..], &right.q[..]);
         let own = |r: Option<Vec<u64>>| {
-            let u = product(rp, &lr);
-            let (p, q, neg) = dyn_merge_own((lp, lq, left.neg), (&u, rq, right.neg), sh, S::SIGNED);
+            let u_cap = if rp.is_empty() || lr.is_empty() {
+                0
+            } else {
+                rp.len() + lr.len()
+            };
+            let mut scratch = DynScratch::acquire_for(u_cap);
+            let u_buf = scratch.get_init(u_cap);
+            let u_len = mul_exact(rp, &lr, u_buf);
+            let (p, q, neg) = dyn_merge_own(
+                (lp, lq, left.neg),
+                (&u_buf[..u_len], rq, right.neg),
+                sh,
+                S::SIGNED,
+            );
             (p, q, r, neg)
         };
         let (p, q, r, neg) = match right.r.as_deref() {
@@ -2250,7 +2295,7 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
                 (len, et + d)
             }
         };
-        let k = (shift, x);
+        let k = (shift, x, !last);
         let (p_len, q_len, ep, t, er, neg) = if narrow {
             hyper_x_leaf_terms::<S, false>(a, b, k, p_init, q_init, t, tmp, t_mul)
         } else {
@@ -2278,11 +2323,12 @@ impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
                 let p_init = init_zero(&mut pq.p[..p_cap]);
                 let q_init = init_zero(&mut pq.q[..q_cap]);
                 let mut r_buf = uninit_array::<N>();
-                let r_init = init_zero(&mut r_buf[..q_cap]);
+                let r_cap = if last && b - a == 1 { 1 } else { q_cap };
+                let r_init = init_zero(&mut r_buf[..r_cap]);
                 let (p_len, q_len, r_len, ep, neg) = if narrow {
-                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, p_init, q_init, r_init)
+                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, !last, p_init, q_init, r_init)
                 } else {
-                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, p_init, q_init, r_init)
+                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, !last, p_init, q_init, r_init)
                 };
                 let r = (!last).then(|| StaticR {
                     buf: r_buf,
