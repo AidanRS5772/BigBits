@@ -3079,3 +3079,149 @@ fn test_bin_split_extend_mismatched_start_panics() {
     });
     bin_split_extend(&ctx, &mut node, 1, 10);
 }
+
+// Miri-targeted test exercising `MaybeUninit<u64>` storage in `StaticPQ<N>`, `StaticR<N>`, and
+// `StaticHyperCtx<N>` across all three static node families (leaf, merge, clone, Debug, cancel,
+// small-in-large N, tight N dropping bits, x==1 and x!=1, last=true/false, and r(n)==0).
+#[test]
+fn test_opt_series_05_static_pq_uninit_miri() {
+    #[derive(Debug, Clone)]
+    struct SgBbpSmall;
+    impl BBPSeries for SgBbpSmall {
+        no_tail!(0);
+        const SIGNED: bool = true;
+        fn p(n: u64) -> u64 {
+            (n % 5) + 1
+        }
+        fn q(n: u64) -> u64 {
+            4 * n + 3
+        }
+        fn neg(n: u64) -> bool {
+            n & 1 == 1
+        }
+    }
+    #[derive(Debug, Clone)]
+    struct SgEngelSmall;
+    impl EngelSeries for SgEngelSmall {
+        no_tail!(0);
+        const SIGNED: bool = true;
+        fn p(n: u64) -> u64 {
+            match n {
+                0 => 1,
+                1 => 2,
+                _ => (n % 3) + 1,
+            }
+        }
+        fn q(n: u64) -> u64 {
+            n + 2
+        }
+        fn neg(n: u64) -> bool {
+            n & 1 == 1
+        }
+    }
+    #[derive(Debug, Clone)]
+    struct SgHypSmall;
+    impl HyperSeries for SgHypSmall {
+        no_tail!(0);
+        const SIGNED: bool = true;
+        fn p(n: u64) -> u64 {
+            (n % 4) + 1
+        }
+        fn q(n: u64) -> u64 {
+            2 * n + 3
+        }
+        fn r(n: u64) -> u64 {
+            if n == 5 {
+                0
+            } else {
+                2 * n + 1
+            }
+        }
+        fn neg(n: u64) -> bool {
+            n & 1 == 1
+        }
+    }
+
+    let cut = leaves(0, 2);
+    // 1. Small-in-large N = 64 (leaves/merges use ~2..8 limbs out of 64; tail stays uninit).
+    {
+        let ctx = Shift(4);
+        let b = bin_split_tree_at::<StaticNodeBBP<64, SgBbpSmall>>(&ctx, 0, 9, true, cut);
+        let b2 = b.clone();
+        assert!(!format!("{b2:?}").is_empty());
+        let mut out_s = [0u64; 4];
+        let mut out_d = [0u64; 4];
+        let ns = b2.finalize(&ctx, 0, &mut out_s);
+        let bd = bin_split_tree_at::<DynNodeBBP<SgBbpSmall>>(&ctx, 0, 9, true, cut);
+        let nd = bd.finalize(&ctx, 0, &mut out_d);
+        assert_eq!(ns, nd);
+        assert_within_one_ulp(&out_s, &out_d, "miri static BBP N=64");
+
+        let e = bin_split_tree_at::<StaticNodeEngel<64, SgEngelSmall>>(&ctx, 0, 9, true, cut);
+        let e2 = e.clone();
+        assert!(!format!("{e2:?}").is_empty());
+        let ns = e2.finalize(&ctx, 0, &mut out_s);
+        let ed = bin_split_tree_at::<DynNodeEngel<SgEngelSmall>>(&ctx, 0, 9, true, cut);
+        let nd = ed.finalize(&ctx, 0, &mut out_d);
+        assert_eq!(ns, nd);
+        assert_within_one_ulp(&out_s, &out_d, "miri static Engel N=64");
+
+        for x in [&[1u64][..], &[0x9e37_79b9_7f4a_7c15, 7]] {
+            let sh = if x.len() == 1 { 4 } else { 76 };
+            let sctx = StaticHyperCtx::<64>::new(x, sh);
+            let sctx2 = sctx.clone();
+            assert!(!format!("{sctx2:?}").is_empty());
+            let dctx = DynHyperCtx::new(x, sh);
+            for last in [true, false] {
+                let h =
+                    bin_split_tree_at::<StaticNodeHyper<64, SgHypSmall>>(&sctx2, 0, 8, last, cut);
+                let h2 = h.clone();
+                assert!(!format!("{h2:?}").is_empty());
+                let ns = h2.finalize(&sctx2, 0, &mut out_s);
+                let hd = bin_split_tree_at::<DynNodeHyper<SgHypSmall>>(&dctx, 0, 8, last, cut);
+                let nd = hd.finalize(&dctx, 0, &mut out_d);
+                assert_eq!(ns, nd);
+                assert_within_one_ulp(&out_s, &out_d, "miri static Hyper N=64");
+            }
+        }
+    }
+
+    // 2. Tight N = 4 (forces truncation, hi_mul_from, shr_bits_uninit, shl_bits, and dropping!).
+    {
+        let ctx = Shift(17);
+        let b = bin_split_tree_at::<StaticNodeBBP<4, SgBbpSmall>>(&ctx, 0, 12, true, cut);
+        let e = bin_split_tree_at::<StaticNodeEngel<4, SgEngelSmall>>(&ctx, 0, 12, true, cut);
+        let sctx1 = StaticHyperCtx::<4>::new(&[1], 17);
+        let sctx2 = StaticHyperCtx::<4>::new(&[0x1234_5678_9abc_def1, 3], 83);
+        let h1 = bin_split_tree_at::<StaticNodeHyper<4, SgHypSmall>>(&sctx1, 0, 12, true, cut);
+        let h2 = bin_split_tree_at::<StaticNodeHyper<4, SgHypSmall>>(&sctx2, 0, 10, true, cut);
+        let mut out_s = [0u64; 2];
+        let mut out_d = [0u64; 2];
+
+        let ns = b.finalize(&ctx, 0, &mut out_s);
+        let nd = bin_split_tree_at::<DynNodeBBP<SgBbpSmall>>(&ctx, 0, 12, true, cut)
+            .finalize(&ctx, 0, &mut out_d);
+        assert_eq!(ns, nd);
+        assert_within_one_ulp(&out_s, &out_d, "miri tight BBP N=4");
+
+        let ns = e.finalize(&ctx, 0, &mut out_s);
+        let nd = bin_split_tree_at::<DynNodeEngel<SgEngelSmall>>(&ctx, 0, 12, true, cut)
+            .finalize(&ctx, 0, &mut out_d);
+        assert_eq!(ns, nd);
+        assert_within_one_ulp(&out_s, &out_d, "miri tight Engel N=4");
+
+        let dctx1 = DynHyperCtx::new(&[1], 17);
+        let ns = h1.finalize(&sctx1, 0, &mut out_s);
+        let nd = bin_split_tree_at::<DynNodeHyper<SgHypSmall>>(&dctx1, 0, 12, true, cut)
+            .finalize(&dctx1, 0, &mut out_d);
+        assert_eq!(ns, nd);
+        assert_within_one_ulp(&out_s, &out_d, "miri tight Hyper x=1 N=4");
+
+        let dctx2 = DynHyperCtx::new(&[0x1234_5678_9abc_def1, 3], 83);
+        let ns = h2.finalize(&sctx2, 0, &mut out_s);
+        let nd = bin_split_tree_at::<DynNodeHyper<SgHypSmall>>(&dctx2, 0, 10, true, cut)
+            .finalize(&dctx2, 0, &mut out_d);
+        assert_eq!(ns, nd);
+        assert_within_one_ulp(&out_s, &out_d, "miri tight Hyper x=2L N=4");
+    }
+}

@@ -637,14 +637,41 @@ fn prod_fits(a: u64, b: u64, f: impl Fn(u128) -> u128, cap: u64) -> bool {
 // Static nodes keep each part as m 2^e, m in N limbs and e in bits: exact while it fits N
 // limbs, and afterwards its top 64 N bits (P a bit or two fewer, for carries).
 
+#[inline(always)]
+const fn uninit_array<const N: usize>() -> [MaybeUninit<u64>; N] {
+    // SAFETY: an array of `MaybeUninit<u64>` requires no initialization.
+    unsafe { MaybeUninit::<[MaybeUninit<u64>; N]>::uninit().assume_init() }
+}
+
+// `shr_bits` on a `MaybeUninit<u64>` buffer whose `..len` prefix is initialized, initializing the
+// optional `out[len]` carry slot before exposing `&mut [u64]`. Returns `new_len` with
+// `out[..new_len]` initialized.
+#[inline(always)]
+fn shr_bits_uninit(out: &mut [MaybeUninit<u64>], len: usize, ov: u64, k: u64) -> usize {
+    let expose = (len + 1).min(out.len());
+    if expose > len {
+        out[len].write(0);
+    }
+    // SAFETY: `out[..len]` was initialized by the caller and `out[len]` was written if `expose > len`.
+    shr_bits(unsafe { assume_init_mut(&mut out[..expose]) }, len, ov, k)
+}
+
 // a b's limbs from its bit e up, for trimmed a and b, as (len, ov, e') for
 // (ov : out[..len]) 2^e' with e' <= e. Its bits from e up must fit N + 1 limbs.
-fn hi_mul_from<const N: usize>(a: &[u64], b: &[u64], e: u64, out: &mut [u64]) -> (usize, u64, u64) {
+// Initializes `out[..len]`.
+fn hi_mul_from<const N: usize>(
+    a: &[u64],
+    b: &[u64],
+    e: u64,
+    out: &mut [MaybeUninit<u64>],
+) -> (usize, u64, u64) {
     let n = a.len() + b.len();
     let d = ((e / 64) as usize).min(n - 2);
     if n - d <= N + 1 {
-        let ov = hi_mul_static::<N>(a, b, &mut out[..n - d - 1]);
-        return (n - d - 1, ov, 64 * d as u64);
+        let len = n - d - 1;
+        let out_init = init_zero(&mut out[..len]);
+        let ov = hi_mul_static::<N>(a, b, out_init);
+        return (len, ov, 64 * d as u64);
     }
     // Then a b's top limb is zero, so normalizing the operand with more leading zeros
     // moves the window down a limb.
@@ -653,8 +680,10 @@ fn hi_mul_from<const N: usize>(a: &[u64], b: &[u64], e: u64, out: &mut [u64]) ->
     let z = lz(x);
     let d = (((e + z) / 64) as usize).min(n - 2);
     debug_assert!(n - d <= N + 1 && 64 * d as u64 >= z);
-    let ov = hi_mul_shifted::<N>(x, y, &mut out[..n - d - 1]);
-    (n - d - 1, ov, 64 * d as u64 - z)
+    let len = n - d - 1;
+    let out_init = init_zero(&mut out[..len]);
+    let ov = hi_mul_shifted::<N>(x, y, out_init);
+    (len, ov, 64 * d as u64 - z)
 }
 
 // hi_mul_static of x << lz(x) and y, with x's copy out of the caller's frame.
@@ -668,47 +697,53 @@ fn hi_mul_shifted<const N: usize>(x: &[u64], y: &[u64], out: &mut [u64]) -> u64 
 }
 
 // a b as (len, e), with its top bit at 64 N - 1 once it doesn't fit N limbs.
-fn hi_mul_norm<const N: usize>(a: &[u64], b: &[u64], out: &mut [u64]) -> (usize, u64) {
+// Initializes `out[..len]`.
+fn hi_mul_norm<const N: usize>(a: &[u64], b: &[u64], out: &mut [MaybeUninit<u64>]) -> (usize, u64) {
     if a.is_empty() || b.is_empty() {
         return (0, 0);
     }
     let (top, cap) = (bits(a) + bits(b), 64 * N as u64);
     if top <= cap {
         let m = (a.len() + b.len()).min(N);
-        let c = mul_static::<N>(a, b, &mut out[..m]);
+        let out_init = init_zero(&mut out[..m]);
+        let c = mul_static::<N>(a, b, out_init);
         debug_assert_eq!(c, 0);
-        return (buf_len(&out[..m]), 0);
+        return (buf_len(out_init), 0);
     }
     // a b has top or top - 1 bits, so this window holds 64 N of them or more.
     let (len, ov, e) = hi_mul_from::<N>(a, b, top - 1 - cap, out);
+    // SAFETY: `hi_mul_from` initialized `out[..len]`.
     let win = if ov != 0 {
         64 * len as u64 + bit_len(ov)
     } else {
-        bits(&out[..len])
+        bits(unsafe { assume_init_ref(&out[..len]) })
     };
-    (shr_bits(out, len, ov, win - cap), e + win - cap)
+    (shr_bits_uninit(out, len, ov, win - cap), e + win - cap)
 }
 
 // floor(a b 2^(ea - e)) into out[off..off + len] above off zero limbs, returning
-// (off, len). It must fit N limbs.
+// (off, len). It must fit N limbs. Initializes `out[..off + len]`.
 fn product_at<const N: usize>(
     a: &[u64],
     b: &[u64],
     ea: u128,
     e: u128,
-    out: &mut [u64],
+    out: &mut [MaybeUninit<u64>],
 ) -> (usize, usize) {
     if a.is_empty() || b.is_empty() {
         return (0, 0);
     }
     if ea >= e {
         let (off, s) = split_sh((ea - e) as u64);
-        out[..off].fill(0);
-        let out = &mut out[off..];
-        let m = (a.len() + b.len()).min(out.len());
-        let c = mul_static::<N>(a, b, &mut out[..m]);
+        init_zero(&mut out[..off]);
+        let rem = &mut out[off..];
+        let m = (a.len() + b.len()).min(rem.len());
+        let init_m = (m + usize::from(s != 0)).min(rem.len());
+        let rem_init = init_zero(&mut rem[..init_m]);
+        let c = mul_static::<N>(a, b, &mut rem_init[..m]);
         debug_assert_eq!(c, 0);
-        (off, shl_bits(out, buf_len(&out[..m]), s))
+        let bl = buf_len(&rem_init[..m]);
+        (off, shl_bits(rem_init, bl, s))
     } else {
         let diff = e - ea;
         if diff >= (bits(a) + bits(b)) as u128 {
@@ -716,8 +751,29 @@ fn product_at<const N: usize>(
         }
         let diff = diff as u64;
         let (len, ov, er) = hi_mul_from::<N>(a, b, diff, out);
-        (0, shr_bits(out, len, ov, diff - er))
+        (0, shr_bits_uninit(out, len, ov, diff - er))
     }
+}
+
+// Tight upper bounds on exact `(p_cap, q_cap)` for a static leaf of `terms >= 1` terms,
+// clamped to `cap`. When `p_cap < cap`, exact P fits without dropping bits (`e == 0`).
+fn static_leaf_caps(narrow: bool, terms: u64, shift: u64, cap: usize) -> (usize, usize) {
+    let t = usize::try_from(terms).unwrap_or(cap).min(cap);
+    let words = shift
+        .saturating_mul(terms - 1)
+        .saturating_add(bit_len(terms))
+        .div_ceil(64)
+        .max(1);
+    let words = usize::try_from(words).unwrap_or(cap).min(cap);
+    let (pl, ql) = if narrow {
+        (t.saturating_add(words).saturating_add(1), t.max(1))
+    } else {
+        (
+            t.saturating_mul(2).saturating_add(words).saturating_add(4),
+            t.saturating_mul(2).saturating_add(1),
+        )
+    };
+    (pl.min(cap), ql.min(cap))
 }
 
 // One past the top bit a b 2^e can have, or 0 when it's zero.
@@ -755,33 +811,79 @@ fn sub_u128_to_i128(a: u128, b: u128) -> i128 {
 }
 
 // A static binary-splitting node's P 2^ep, Q 2^eq (exponents in bits), and P's sign.
+// Storage invariant: `p[..p_len]` and `q[..q_len]` are initialized; tails are uninitialized.
 // Canonical invariant (BUG-SERIES-01): `p_len == 0 => ep == 0`.
 // Kept private so `p`/`q` storage is isolated in one type.
-#[derive(Debug, Clone)]
 struct StaticPQ<const N: usize> {
-    p: [u64; N],
+    p: [MaybeUninit<u64>; N],
     p_len: usize,
     ep: u128,
-    q: [u64; N],
+    q: [MaybeUninit<u64>; N],
     q_len: usize,
     eq: u128,
     neg: bool,
 }
 
-impl<const N: usize> StaticPQ<N> {
-    fn zeroed() -> Self {
+impl<const N: usize> Clone for StaticPQ<N> {
+    fn clone(&self) -> Self {
+        let mut p = uninit_array::<N>();
+        let mut q = uninit_array::<N>();
+        init_copy(&mut p[..self.p_len], self.p_slice());
+        init_copy(&mut q[..self.q_len], self.q_slice());
         StaticPQ {
-            p: [0; N],
+            p,
+            p_len: self.p_len,
+            ep: self.ep,
+            q,
+            q_len: self.q_len,
+            eq: self.eq,
+            neg: self.neg,
+        }
+    }
+}
+
+impl<const N: usize> fmt::Debug for StaticPQ<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticPQ")
+            .field("p", &self.p_slice())
+            .field("p_len", &self.p_len)
+            .field("ep", &self.ep)
+            .field("q", &self.q_slice())
+            .field("q_len", &self.q_len)
+            .field("eq", &self.eq)
+            .field("neg", &self.neg)
+            .finish()
+    }
+}
+
+impl<const N: usize> StaticPQ<N> {
+    #[inline(always)]
+    const fn uninit() -> Self {
+        StaticPQ {
+            p: uninit_array::<N>(),
             p_len: 0,
             ep: 0,
-            q: [0; N],
+            q: uninit_array::<N>(),
             q_len: 0,
             eq: 0,
             neg: false,
         }
     }
 
+    #[inline(always)]
+    fn p_slice(&self) -> &[u64] {
+        // SAFETY: `self.p[..self.p_len]` is always initialized.
+        unsafe { assume_init_ref(&self.p[..self.p_len]) }
+    }
+
+    #[inline(always)]
+    fn q_slice(&self) -> &[u64] {
+        // SAFETY: `self.q[..self.q_len]` is always initialized.
+        unsafe { assume_init_ref(&self.q[..self.q_len]) }
+    }
+
     // Records leaf lengths/exponents/sign while enforcing canonical `p_len == 0 => ep == 0`.
+    // Caller must have initialized `self.p[..p_len]` and `self.q[..q_len]`.
     fn set_leaf(&mut self, p_len: usize, ep: u128, q_len: usize, neg: bool) {
         self.p_len = p_len;
         self.ep = if p_len == 0 { 0 } else { ep };
@@ -800,7 +902,7 @@ impl<const N: usize> StaticPQ<N> {
         let shift = self
             .shift_for(shift, terms, 0)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        (&self.p[..self.p_len], &self.q[..self.q_len], shift)
+        (self.p_slice(), self.q_slice(), shift)
     }
 
     fn is_neg(&self, signed: bool) -> bool {
@@ -823,7 +925,7 @@ fn static_finalize<const N: usize>(
         out.fill(0);
     } else {
         debug_assert!(sh >= i64::MIN as i128 && sh <= i64::MAX as i128);
-        ratio_to_fraction_static::<N>(&pq.p[..pq.p_len], &pq.q[..pq.q_len], sh as i64, out);
+        ratio_to_fraction_static::<N>(pq.p_slice(), pq.q_slice(), sh as i64, out);
     }
     pq.is_neg(signed)
 }
@@ -842,12 +944,12 @@ struct MergedMeta {
     neg: bool,
 }
 
-// Merges two static nodes' (P, Q) in place without passing `[u64; N]` arrays by value:
+// Merges two static nodes' (P, Q) in place without zero-filling `[0; N]`:
 // - LeftQ (BBP):             P = lp rq 2^sh + lq rp, Q = lq rq
 // - RightP (Engel):          P = lp rq 2^sh + rp,    Q = lq rq
 // - RightFactor(lr, ler):    P = lp rq 2^sh + rp lr, Q = lq rq
-// Writes merged `P` into `p_out`, writes merged `Q` into `r.p` for all three families, and leaves
-// `l.p` spare so `StaticNodeHyper::merge` reuses it for `R` with zero extra stack arrays.
+// Initializes and writes merged `P` into `p_out[..m.p_len]`, merged `Q` into `r.p[..m.q_len]`,
+// and leaves `l.p` spare so `StaticNodeHyper::merge` reuses it for `R`.
 // Enforces canonical `p_len == 0 => ep == 0` (BUG-SERIES-01).
 fn static_merge_pq<const N: usize>(
     l: &mut StaticPQ<N>,
@@ -855,32 +957,33 @@ fn static_merge_pq<const N: usize>(
     sh: u128,
     u_kind: MergeU<'_>,
     signed: bool,
-    p_out: &mut [u64; N],
+    p_out: &mut [MaybeUninit<u64>; N],
 ) -> MergedMeta {
     const { assert!(N >= 2) };
     let ea = l.ep.saturating_add(r.eq).saturating_add(sh);
-    let ta = term_top(&l.p[..l.p_len], &r.q[..r.q_len], ea);
+    let ta = term_top(l.p_slice(), r.q_slice(), ea);
     let (eu, tu) = match u_kind {
         MergeU::LeftQ => {
             let eu = l.eq.saturating_add(r.ep);
-            (eu, term_top(&l.q[..l.q_len], &r.p[..r.p_len], eu))
+            (eu, term_top(l.q_slice(), r.p_slice(), eu))
         }
         MergeU::RightP => {
             let tu = if r.p_len == 0 {
                 0
             } else {
-                r.ep.saturating_add(bits(&r.p[..r.p_len]) as u128)
+                r.ep.saturating_add(bits(r.p_slice()) as u128)
             };
             (r.ep, tu)
         }
         MergeU::RightFactor(lr, ler) => {
             let eu = r.ep.saturating_add(ler);
-            (eu, term_top(&r.p[..r.p_len], lr, eu))
+            (eu, term_top(r.p_slice(), lr, eu))
         }
     };
     let ep = p_exponent::<N>(ta, ea, tu, eu, !signed || l.neg == r.neg);
 
-    let (off, n) = product_at::<N>(&l.p[..l.p_len], &r.q[..r.q_len], ea, ep, p_out);
+    let (off, n) = product_at::<N>(l.p_slice(), r.q_slice(), ea, ep, p_out);
+    let t_init = off + n;
     let (p_len, neg) = match u_kind {
         MergeU::RightP => {
             // rp moves to P's exponent in place, dropping its bits below it.
@@ -888,39 +991,74 @@ fn static_merge_pq<const N: usize>(
                 (0, 0)
             } else if r.ep >= ep {
                 let (off, s) = split_sh((r.ep - ep) as u64);
-                (off, shl_bits(&mut r.p, r.p_len, s))
-            } else if ep - r.ep >= bits(&r.p[..r.p_len]) as u128 {
+                let expose_r = (r.p_len + usize::from(s != 0)).min(N);
+                if expose_r > r.p_len {
+                    r.p[r.p_len].write(0);
+                }
+                // SAFETY: `r.p[..r.p_len]` is initialized, and `r.p[r.p_len]` was written if needed.
+                let rp = unsafe { assume_init_mut(&mut r.p[..expose_r]) };
+                (off, shl_bits(rp, r.p_len, s))
+            } else if ep - r.ep >= bits(r.p_slice()) as u128 {
                 (0, 0)
             } else {
-                (0, shr_bits(&mut r.p, r.p_len, 0, (ep - r.ep) as u64))
+                // SAFETY: `r.p[..r.p_len]` is initialized; `shr_bits` with `ov == 0` stays in `..r.p_len`.
+                let rp = unsafe { assume_init_mut(&mut r.p[..r.p_len]) };
+                (0, shr_bits(rp, r.p_len, 0, (ep - r.ep) as u64))
             };
+            let new_len = t_init.max(uo + un);
+            let expose_p = (new_len + 1).min(N);
+            if expose_p > t_init {
+                init_zero(&mut p_out[t_init..expose_p]);
+            }
+            // SAFETY: `p_out[..t_init]` was initialized by `product_at`, `p_out[t_init..expose_p]`
+            // was zero-initialized above, and `r.p[..un]` is initialized.
             p_sum(
-                p_out,
-                off + n,
-                (uo, &r.p[..un]),
+                unsafe { assume_init_mut(&mut p_out[..expose_p]) },
+                t_init,
+                (uo, unsafe { assume_init_ref(&r.p[..un]) }),
                 (l.neg, r.neg),
                 ta == 0,
                 signed,
             )
         }
         MergeU::LeftQ | MergeU::RightFactor(_, _) => {
-            let (ua, ub) = match u_kind {
-                MergeU::LeftQ => (&l.q[..l.q_len], &r.p[..r.p_len]),
-                MergeU::RightFactor(lr, _) => (&r.p[..r.p_len], lr),
+            let (uo, un) = match u_kind {
+                MergeU::LeftQ => {
+                    // SAFETY: `l.q[..l.q_len]` and `r.p[..r.p_len]` are initialized and disjoint from `l.p`.
+                    let lq = unsafe { assume_init_ref(&l.q[..l.q_len]) };
+                    let rp = unsafe { assume_init_ref(&r.p[..r.p_len]) };
+                    product_at::<N>(lq, rp, eu, ep, &mut l.p)
+                }
+                MergeU::RightFactor(lr, _) => {
+                    // SAFETY: `r.p[..r.p_len]` is initialized.
+                    let rp = unsafe { assume_init_ref(&r.p[..r.p_len]) };
+                    product_at::<N>(rp, lr, eu, ep, &mut l.p)
+                }
                 MergeU::RightP => unreachable!(),
             };
-            let (uo, un) = product_at::<N>(ua, ub, eu, ep, &mut l.p);
+            let new_len = t_init.max(uo + un);
+            let expose_p = (new_len + 1).min(N);
+            if expose_p > t_init {
+                init_zero(&mut p_out[t_init..expose_p]);
+            }
+            // SAFETY: `p_out[..t_init]` initialized by `product_at`, `p_out[t_init..expose_p]`
+            // zero-initialized above, and `l.p[..uo + un]` initialized by `product_at` above.
             p_sum(
-                p_out,
-                off + n,
-                (uo, &l.p[uo..uo + un]),
+                unsafe { assume_init_mut(&mut p_out[..expose_p]) },
+                t_init,
+                (uo, unsafe { assume_init_ref(&l.p[uo..uo + un]) }),
                 (l.neg, r.neg),
                 ta == 0,
                 signed,
             )
         }
     };
-    let (q_len, e) = hi_mul_norm::<N>(&l.q[..l.q_len], &r.q[..r.q_len], &mut r.p);
+    // SAFETY: `l.q[..l.q_len]` and `r.q[..r.q_len]` are initialized and disjoint from `r.p`.
+    let (q_len, e) = hi_mul_norm::<N>(
+        unsafe { assume_init_ref(&l.q[..l.q_len]) },
+        unsafe { assume_init_ref(&r.q[..r.q_len]) },
+        &mut r.p,
+    );
     MergedMeta {
         p_len,
         ep: if p_len == 0 { 0 } else { ep },
@@ -1593,13 +1731,17 @@ pub struct StaticNodeBBP<const N: usize, S: WideBBPSeries> {
 impl<const N: usize, S: WideBBPSeries> StaticNodeBBP<N, S> {
     #[inline(never)]
     fn exact_leaf(shift: u64, a: u64, b: u64) -> Self {
-        let mut pq = StaticPQ::zeroed();
-        let k: LeafKernel = if fits_u64(a, b, |n| S::p(n) | S::q(n)) {
+        let mut pq = StaticPQ::uninit();
+        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
+        let (p_cap, q_cap) = static_leaf_caps(narrow, b - a, shift, N);
+        let p_init = init_zero(&mut pq.p[..p_cap]);
+        let q_init = init_zero(&mut pq.q[..q_cap]);
+        let k: LeafKernel = if narrow {
             bbp_leaf_terms::<S, false>
         } else {
             bbp_leaf_terms::<S, true>
         };
-        let (p_len, q_len, e, neg) = k(a, b, shift, &mut pq.p, &mut pq.q);
+        let (p_len, q_len, e, neg) = k(a, b, shift, p_init, q_init);
         debug_assert_eq!(e, 0, "leaf checks that P stays exact");
         pq.set_leaf(p_len, 0, q_len, neg);
         StaticNodeBBP {
@@ -1637,7 +1779,7 @@ impl<const N: usize, S: WideBBPSeries> Node for StaticNodeBBP<N, S> {
     // P = lp rq 2^(shift (b - m)) + lq rp, Q = lq rq.
     fn merge(ctx: &Shift, mut l: Self, mut r: Self) -> Self {
         let sh = ctx.0 as u128 * (r.b - r.a) as u128;
-        let mut p = [0; N];
+        let mut p = uninit_array::<N>();
         let m = static_merge_pq(&mut l.pq, &mut r.pq, sh, MergeU::LeftQ, S::SIGNED, &mut p);
         StaticNodeBBP {
             a: l.a,
@@ -1702,13 +1844,17 @@ pub struct StaticNodeEngel<const N: usize, S: WideEngelSeries> {
 impl<const N: usize, S: WideEngelSeries> StaticNodeEngel<N, S> {
     #[inline(never)]
     fn exact_leaf(shift: u64, a: u64, b: u64) -> Self {
-        let mut pq = StaticPQ::zeroed();
-        let k: LeafKernel = if fits_u64(a, b, |n| S::p(n) | S::q(n)) {
+        let mut pq = StaticPQ::uninit();
+        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
+        let (p_cap, q_cap) = static_leaf_caps(narrow, b - a, shift, N);
+        let p_init = init_zero(&mut pq.p[..p_cap]);
+        let q_init = init_zero(&mut pq.q[..q_cap]);
+        let k: LeafKernel = if narrow {
             engel_leaf_terms::<S, false>
         } else {
             engel_leaf_terms::<S, true>
         };
-        let (p_len, q_len, ep, neg) = k(a, b, shift, &mut pq.p, &mut pq.q);
+        let (p_len, q_len, ep, neg) = k(a, b, shift, p_init, q_init);
         pq.set_leaf(p_len, ep as u128, q_len, neg);
         StaticNodeEngel {
             a,
@@ -1743,7 +1889,7 @@ impl<const N: usize, S: WideEngelSeries> Node for StaticNodeEngel<N, S> {
     // P = lp rq 2^(shift (b - m)) + rp, Q = lq rq.
     fn merge(ctx: &Shift, mut l: Self, mut r: Self) -> Self {
         let sh = ctx.0 as u128 * (r.b - r.a) as u128;
-        let mut p = [0; N];
+        let mut p = uninit_array::<N>();
         let m = static_merge_pq(&mut l.pq, &mut r.pq, sh, MergeU::RightP, S::SIGNED, &mut p);
         StaticNodeEngel {
             a: l.a,
@@ -1798,11 +1944,36 @@ impl DynHyperCtx {
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct StaticHyperCtx<const N: usize> {
     shift: u64,
-    x: Option<([u64; N], usize)>,
+    // Only `limbs[..len]` is initialized when `Some((limbs, len))`.
+    x: Option<([MaybeUninit<u64>; N], usize)>,
     x_bits: u64,
+}
+
+impl<const N: usize> Clone for StaticHyperCtx<N> {
+    fn clone(&self) -> Self {
+        let x = self.x_slice().map(|xs| {
+            let mut limbs = uninit_array::<N>();
+            init_copy(&mut limbs[..xs.len()], xs);
+            (limbs, xs.len())
+        });
+        StaticHyperCtx {
+            shift: self.shift,
+            x,
+            x_bits: self.x_bits,
+        }
+    }
+}
+
+impl<const N: usize> fmt::Debug for StaticHyperCtx<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticHyperCtx")
+            .field("shift", &self.shift)
+            .field("x", &self.x_slice())
+            .field("x_bits", &self.x_bits)
+            .finish()
+    }
 }
 
 impl<const N: usize> StaticHyperCtx<N> {
@@ -1812,13 +1983,26 @@ impl<const N: usize> StaticHyperCtx<N> {
             "x must be trimmed and nonzero"
         );
         assert!(x.len() <= N, "x must fit N limbs");
-        let mut limbs = [0; N];
-        limbs[..x.len()].copy_from_slice(x);
+        let (x_opt, x_bits) = if x != [1] {
+            let mut limbs = uninit_array::<N>();
+            init_copy(&mut limbs[..x.len()], x);
+            (Some((limbs, x.len())), bits(x))
+        } else {
+            (None, 0)
+        };
         StaticHyperCtx {
             shift,
-            x: (x != [1]).then_some((limbs, x.len())),
-            x_bits: if x == [1] { 0 } else { bits(x) },
+            x: x_opt,
+            x_bits,
         }
+    }
+
+    #[inline(always)]
+    fn x_slice(&self) -> Option<&[u64]> {
+        self.x.as_ref().map(|(x, len)| {
+            // SAFETY: `x[..*len]` was initialized in `new` or `clone`.
+            unsafe { assume_init_ref(&x[..*len]) }
+        })
     }
 }
 
@@ -1959,75 +2143,162 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
     }
 }
 
+// Static Hyper node's R 2^e factor. Invariant: `buf[..len]` is initialized.
+struct StaticR<const N: usize> {
+    buf: [MaybeUninit<u64>; N],
+    len: usize,
+    e: u128,
+}
+
+impl<const N: usize> StaticR<N> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u64] {
+        // SAFETY: `self.buf[..self.len]` is always initialized.
+        unsafe { assume_init_ref(&self.buf[..self.len]) }
+    }
+}
+
+impl<const N: usize> Clone for StaticR<N> {
+    fn clone(&self) -> Self {
+        let mut buf = uninit_array::<N>();
+        init_copy(&mut buf[..self.len], self.as_slice());
+        StaticR {
+            buf,
+            len: self.len,
+            e: self.e,
+        }
+    }
+}
+
+impl<const N: usize> fmt::Debug for StaticR<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticR")
+            .field("buf", &self.as_slice())
+            .field("len", &self.len)
+            .field("e", &self.e)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StaticNodeHyper<const N: usize, S: WideHyperSeries> {
     a: u64,
     b: u64,
     pq: StaticPQ<N>,
-    r: Option<([u64; N], usize, u128)>,
+    r: Option<StaticR<N>>,
     _s: PhantomData<fn() -> S>,
 }
 
 impl<const N: usize, S: WideHyperSeries> StaticNodeHyper<N, S> {
     // t keeps its top 64 N bits as R for a later merge, or, in a leaf that ends the sum,
-    // only its bits from P's exponent up.
+    // only its bits from P's exponent up. Only writes `r` when `last == false`.
     #[inline(never)]
     fn x_leaf(
         a: u64,
         b: u64,
         (shift, x, last): (u64, &[u64], bool),
-        p: &mut [u64; N],
-        q: &mut [u64; N],
-        r: &mut [u64; N],
-    ) -> (usize, usize, usize, u64, u64, bool) {
+        p: &mut [MaybeUninit<u64>; N],
+        q: &mut [MaybeUninit<u64>; N],
+    ) -> (usize, usize, u64, bool, Option<StaticR<N>>) {
+        let terms = b - a;
+        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
+        let t_us = usize::try_from(terms).unwrap_or(N).min(N);
+        let words = shift
+            .saturating_mul(terms - 1)
+            .saturating_add(bit_len(terms))
+            .div_ceil(64)
+            .max(1);
+        let w_us = usize::try_from(words).unwrap_or(N).min(N);
+        let p_cap = t_us
+            .saturating_add(1)
+            .saturating_mul(x.len().saturating_add(if narrow { 1 } else { 4 }))
+            .saturating_add(w_us)
+            .saturating_add(2)
+            .min(N);
+        let q_cap = if narrow {
+            t_us.max(1)
+        } else {
+            t_us.saturating_mul(2).saturating_add(1)
+        }
+        .min(N);
+        let t_cap = if p_cap < N {
+            t_us.saturating_mul(x.len().saturating_add(if narrow { 1 } else { 2 }))
+                .saturating_add(2)
+                .min(N)
+        } else {
+            N
+        };
+        let p_init = init_zero(&mut p[..p_cap]);
+        let q_init = init_zero(&mut q[..q_cap]);
         let mut scratch = StaticScratch::<N, 2>::new();
-        let [t, tmp] = scratch.rows_uninit();
-        let (t, tmp) = (init_zero(t), init_zero(tmp));
+        let [t_raw, tmp_raw] = scratch.get_splits_uninit([t_cap, t_cap]);
+        let (t, tmp) = (init_zero(t_raw), init_zero(tmp_raw));
         let t_mul = |t: &[u64], x: &[u64], et: u64, e: u64, out: &mut [u64]| {
+            // SAFETY: `MaybeUninit<u64>` has identical layout to `u64`, and neither `product_at`
+            // nor `hi_mul_norm` ever writes uninitialized bytes into `out`.
+            let out_u = unsafe {
+                core::slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<MaybeUninit<u64>>(),
+                    out.len(),
+                )
+            };
             if last {
-                let (off, len) = product_at::<N>(t, x, et as u128, e as u128, out);
+                let (off, len) = product_at::<N>(t, x, et as u128, e as u128, out_u);
                 (off + len, e)
             } else {
-                let (len, d) = hi_mul_norm::<N>(t, x, out);
+                let (len, d) = hi_mul_norm::<N>(t, x, out_u);
                 (len, et + d)
             }
         };
         let k = (shift, x);
-        let (p_len, q_len, ep, t, er, neg) = if fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n)) {
-            hyper_x_leaf_terms::<S, false>(a, b, k, p, q, t, tmp, t_mul)
+        let (p_len, q_len, ep, t, er, neg) = if narrow {
+            hyper_x_leaf_terms::<S, false>(a, b, k, p_init, q_init, t, tmp, t_mul)
         } else {
-            hyper_x_leaf_terms::<S, true>(a, b, k, p, q, t, tmp, t_mul)
+            hyper_x_leaf_terms::<S, true>(a, b, k, p_init, q_init, t, tmp, t_mul)
         };
-        if !last {
-            r[..t.len()].copy_from_slice(t);
-        }
-        (p_len, q_len, t.len(), ep, er, neg)
+        let r = (!last).then(|| {
+            let mut buf = uninit_array::<N>();
+            init_copy(&mut buf[..t.len()], t);
+            StaticR {
+                buf,
+                len: t.len(),
+                e: if t.is_empty() { 0 } else { er as u128 },
+            }
+        });
+        (p_len, q_len, ep, neg, r)
     }
 
     #[inline(never)]
     fn exact_leaf(ctx: &StaticHyperCtx<N>, a: u64, b: u64, last: bool) -> Self {
-        let (mut pq, mut r) = (StaticPQ::zeroed(), [0; N]);
-        let (p_len, q_len, r_len, ep, er, neg) = match &ctx.x {
+        let mut pq = StaticPQ::uninit();
+        let (p_len, q_len, ep, neg, r) = match ctx.x_slice() {
             None => {
                 let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
+                let (p_cap, q_cap) = static_leaf_caps(narrow, b - a, ctx.shift, N);
+                let p_init = init_zero(&mut pq.p[..p_cap]);
+                let q_init = init_zero(&mut pq.q[..q_cap]);
+                let mut r_buf = uninit_array::<N>();
+                let r_init = init_zero(&mut r_buf[..q_cap]);
                 let (p_len, q_len, r_len, ep, neg) = if narrow {
-                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, &mut pq.p, &mut pq.q, &mut r)
+                    hyper_leaf_terms::<S, false>(a, b, ctx.shift, p_init, q_init, r_init)
                 } else {
-                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, &mut pq.p, &mut pq.q, &mut r)
+                    hyper_leaf_terms::<S, true>(a, b, ctx.shift, p_init, q_init, r_init)
                 };
-                (p_len, q_len, r_len, ep, 0, neg)
+                let r = (!last).then(|| StaticR {
+                    buf: r_buf,
+                    len: r_len,
+                    e: 0,
+                });
+                (p_len, q_len, ep, neg, r)
             }
-            Some((x, len)) => {
-                let x = (ctx.shift, &x[..*len], last);
-                Self::x_leaf(a, b, x, &mut pq.p, &mut pq.q, &mut r)
-            }
+            Some(x) => Self::x_leaf(a, b, (ctx.shift, x, last), &mut pq.p, &mut pq.q),
         };
         pq.set_leaf(p_len, ep as u128, q_len, neg);
         StaticNodeHyper {
             a,
             b,
             pq,
-            r: (!last).then_some((r, r_len, if r_len == 0 { 0 } else { er as u128 })),
+            r,
             _s: PhantomData,
         }
     }
@@ -2079,12 +2350,12 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
     // P = lp rq 2^(shift (b - m)) + rp lr, Q = lq rq, R = lr rr (reusing left.p).
     fn merge(ctx: &StaticHyperCtx<N>, mut left: Self, mut right: Self) -> Self {
         let sh = ctx.shift as u128 * (right.b - right.a) as u128;
-        let (lr, ler) = left
+        let left_r = left
             .r
             .as_ref()
-            .map(|(r, len, e)| (&r[..*len], *e))
             .expect("a node that ends the sum can't merge as a left child");
-        let mut p = [0; N];
+        let (lr, ler) = (left_r.as_slice(), left_r.e);
+        let mut p = uninit_array::<N>();
         let m = static_merge_pq(
             &mut left.pq,
             &mut right.pq,
@@ -2093,14 +2364,18 @@ impl<const N: usize, S: WideHyperSeries> Node for StaticNodeHyper<N, S> {
             S::SIGNED,
             &mut p,
         );
-        let r = right.r.as_ref().map(|(rr, len, er)| {
-            let (r_len, k) = hi_mul_norm::<N>(lr, &rr[..*len], &mut left.pq.p);
+        let r = right.r.as_ref().map(|rr| {
+            let (r_len, k) = hi_mul_norm::<N>(lr, rr.as_slice(), &mut left.pq.p);
             let er_out = if r_len == 0 {
                 0
             } else {
-                ler.saturating_add(*er).saturating_add(k as u128)
+                ler.saturating_add(rr.e).saturating_add(k as u128)
             };
-            (left.pq.p, r_len, er_out)
+            StaticR {
+                buf: left.pq.p,
+                len: r_len,
+                e: er_out,
+            }
         });
         StaticNodeHyper {
             a: left.a,
@@ -4520,7 +4795,7 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
             "horner needs a larger static capacity N"
         );
         let n = horner_acc_len(out.len(), false).min(N);
-        let x = ctx.x.as_ref().map(|(x, l)| &x[..*l]);
+        let x = ctx.x_slice();
         let xl = x.map_or(0, <[u64]>::len);
         let tmp_len = if x.is_some() { n } else { 0 };
         let mut scratch = StaticScratch::<N, 3>::new();
@@ -4569,13 +4844,13 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
         m >= 1 && m <= RECT_MAX_M && m as u64 <= b - a,
         "invalid rectangular block length"
     );
-    let (x, l) = ctx.x.as_ref().expect("rect needs x != 1");
+    let x = ctx.x_slice().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
     let (mut scratch, mut store) = (
         StaticScratch::<N, 3>::new(),
         StaticScratch::<N, RECT_MAX_M>::new(),
     );
-    let [acc, tmp, xs] = scratch.get_splits_uninit([n, n, *l]);
+    let [acc, tmp, xs] = scratch.get_splits_uninit([n, n, x.len()]);
     let mut pw_rest = store.get_uninit(m * n);
     let mut pw: [&mut [u64]; RECT_MAX_M] = core::array::from_fn(|i| {
         if i < m {
@@ -4585,7 +4860,6 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
         }
     });
     let mut zs = [0; RECT_MAX_M];
-    let x = &x[..*l];
     let xn = normalize(x, xs);
     let p = (&mut pw[..m], &mut zs[..m]);
     hyper_rect::<S>(
