@@ -983,29 +983,29 @@ pub fn ratio_to_fraction_dyn(p: &[u64], q: &[u64], shift: i64, out: &mut [u64]) 
     let q_need = if round_up { keep + 1 } else { 0 };
 
     let mut scratch = DynScratch::acquire_for(n_need + q_need);
-    let [n_raw, q_raw] = scratch.get_splits_uninit([n_need, q_need]);
+    let [n_buf, q_buf] = scratch.get_splits_init([n_need, q_need]);
     let n: &[u64] = if e >= 0 {
         let (w, v) = split_sh(e as u64);
-        init_zero(&mut n_raw[..w]);
-        let hi = init_copy(&mut n_raw[w..w + p.len()], p);
+        n_buf[..w].fill(0);
+        let hi = &mut n_buf[w..w + p.len()];
+        hi.copy_from_slice(p);
         let carry = shl_buf(hi, v);
-        n_raw[w + p.len()].write(carry);
-        // SAFETY: `n_raw[..w]` zeroed, `n_raw[w..w + p.len()]` copied, `n_raw[w + p.len()]` written.
-        unsafe { assume_init_ref(n_raw) }
+        n_buf[w + p.len()] = carry;
+        &*n_buf
     } else {
         let (w, v) = split_sh(e.unsigned_abs() as u64);
-        let n = init_copy(n_raw, &p[w..]);
-        shr_buf(n, v);
-        &*n
+        n_buf.copy_from_slice(&p[w..]);
+        shr_buf(n_buf, v);
+        &*n_buf
     };
     let q_div: &[u64] = if round_up {
-        let lo = init_copy(&mut q_raw[..keep], q_trunc);
+        let lo = &mut q_buf[..keep];
+        lo.copy_from_slice(q_trunc);
         if inc_buf(lo) {
-            q_raw[keep].write(1);
-            // SAFETY: `q_raw[..keep]` copied and `q_raw[keep]` written.
-            unsafe { assume_init_ref(q_raw) }
+            q_buf[keep] = 1;
+            &*q_buf
         } else {
-            &*lo
+            &q_buf[..keep]
         }
     } else {
         q_trunc
@@ -1879,8 +1879,7 @@ impl<S: WideHyperSeries> Node for DynNodeHyper<S> {
                 let mut p = vec![0; cap + words + 1];
                 let buf_len = cap + x.len();
                 let mut scratch = DynScratch::acquire_for(2 * buf_len);
-                let [t, tmp] = scratch.get_splits_uninit([buf_len; 2]);
-                let (t, tmp) = (init_zero(t), init_zero(tmp));
+                let [t, tmp] = scratch.get_splits_init([buf_len; 2]);
                 let exact =
                     |a: &[u64], b: &[u64], ea, _, out: &mut [u64]| (mul_exact(a, b, out), ea);
                 let k = (ctx.shift, x);
@@ -2658,17 +2657,17 @@ fn group_budget(acc: usize, out: usize) -> u64 {
 
 // Runs a Horner or rect kernel in the frame F = S 2^(64 w), w = len + zeros + HORNER_GUARD:
 // term n's numerator lands at bit 64 w - k (n - a + 1), so 2^-k is never applied and acc is F
-// throughout. Writes acc above its guard limb to out; returns S < 0.
+// throughout. `acc` must be zero-initialized by the caller. Writes acc above its guard limb
+// to out; returns S < 0.
 fn horner_run(
     (k, a, zeros): (u64, u64, usize),
     out: &mut [u64],
-    acc: &mut [MaybeUninit<u64>],
+    acc: &mut [u64],
     signed: bool,
     kernel: impl FnOnce(Bit, u64, &mut [u64]) -> (usize, bool),
 ) -> bool {
     let w = 64 * (out.len() + zeros + HORNER_GUARD) as i128;
     let bit = |n: u64| (w - k as i128 * (n - a + 1) as i128).max((i64::MIN / 2) as i128) as i64;
-    let acc = init_zero(acc);
     let budget = group_budget(acc.len(), out.len());
     let (len, neg) = kernel(&bit, budget, acc);
     let g = HORNER_GUARD;
@@ -2695,6 +2694,14 @@ fn mul_frac(acc: &mut [u64], len: usize, x: &[u64], tmp: &mut [u64], hi_mul: HiM
 // x shifted so its top bit is set, in out: x' = xn 2^(-64 x.len()) = x 2^(-bits(x)).
 fn normalize<'x>(x: &[u64], out: &'x mut [MaybeUninit<u64>]) -> &'x [u64] {
     let out = init_copy(&mut out[..x.len()], x);
+    shl_buf(out, x[x.len() - 1].leading_zeros() as u8);
+    out
+}
+
+#[cfg(feature = "std")]
+fn normalize_init<'x>(x: &[u64], out: &'x mut [u64]) -> &'x [u64] {
+    let out = &mut out[..x.len()];
+    out.copy_from_slice(x);
     shl_buf(out, x[x.len() - 1].leading_zeros() as u8);
     out
 }
@@ -3045,7 +3052,7 @@ pub(crate) fn rect_round<const I: usize, const O: usize>(
     let full: [usize; O] = core::array::from_fn(|k| power(j).len() + power(k + 1).len());
     let sizes = full.map(|n| if n > p { p + 1 } else { 0 });
     let mut guard = DynScratch::acquire_for(sizes.into_iter().sum());
-    let mut windows = guard.get_splits_uninit(sizes).map(init_zero);
+    let mut windows = guard.get_splits_init(sizes);
     {
         let (mut rows, mut scratch) = (new.iter_mut(), windows.iter_mut());
         let outs: [&mut [u64]; O] = core::array::from_fn(|k| {
@@ -3127,10 +3134,9 @@ fn bbp_horner<S: WideBBPSeries>(
     b: u64,
     zeros: usize,
     out: &mut [u64],
-    acc: &mut [MaybeUninit<u64>],
-    t: &mut [MaybeUninit<u64>],
+    acc: &mut [u64],
+    t: &mut [u64],
 ) -> bool {
-    let t = init_zero(t);
     let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_bbp::<S>(a, b, bit, budget, acc, t);
     horner_run((shift, a, zeros), out, acc, S::SIGNED, kernel)
 }
@@ -3141,7 +3147,7 @@ fn engel_horner<S: WideEngelSeries>(
     b: u64,
     zeros: usize,
     out: &mut [u64],
-    acc: &mut [MaybeUninit<u64>],
+    acc: &mut [u64],
 ) -> bool {
     let kernel = |bit: Bit, budget, acc: &mut [u64]| {
         horner_hyper::<EngelHyper<S>>(a, b, bit, budget, None, acc)
@@ -3149,20 +3155,17 @@ fn engel_horner<S: WideEngelSeries>(
     horner_run((shift, a, zeros), out, acc, S::SIGNED, kernel)
 }
 
-// acc and tmp hold horner_room limbs, and xs x.len().
+// `acc` (zero-initialized) and `tmp` hold horner_room limbs; `xn` is normalized x (if x != 1).
 fn hyper_horner<S: WideHyperSeries>(
-    (k, x): (u64, Option<&[u64]>),
+    (k, xn): (u64, Option<&[u64]>),
     a: u64,
     b: u64,
     zeros: usize,
     out: &mut [u64],
-    (acc, tmp, xs): (&mut [MaybeUninit<u64>], &mut [u64], &mut [MaybeUninit<u64>]),
+    (acc, tmp): (&mut [u64], &mut [u64]),
     hi_mul: HiMul,
 ) -> bool {
-    let (k, x) = match x {
-        None => (k, None),
-        Some(x) => (k - bits(x), Some((normalize(x, xs), tmp, hi_mul))),
-    };
+    let x = xn.map(|xn| (xn, tmp, hi_mul));
     let kernel = |bit: Bit, budget, acc: &mut [u64]| horner_hyper::<S>(a, b, bit, budget, x, acc);
     horner_run((k, a, zeros), out, acc, S::SIGNED, kernel)
 }
@@ -3170,21 +3173,21 @@ fn hyper_horner<S: WideHyperSeries>(
 // hyper_horner's buffers, plus m powers of narrow Horner's accumulator length in pw and their
 // zero low limb counts in zs.
 fn hyper_rect<S: WideHyperSeries>(
-    (k, x): (u64, &[u64]),
+    (k, xn): (u64, &[u64]),
     a: u64,
     b: u64,
     zeros: usize,
     out: &mut [u64],
-    (acc, tmp, xs): (&mut [MaybeUninit<u64>], &mut [u64], &mut [MaybeUninit<u64>]),
+    (acc, tmp): (&mut [u64], &mut [u64]),
     (pw, zs): (&mut [&mut [u64]], &mut [u64]),
     (powers, hi_mul): (RectPowers, HiMul),
 ) -> bool {
-    powers(normalize(x, xs), pw, zs, tmp);
+    powers(xn, pw, zs, tmp);
     let kernel = |bit: Bit, budget, acc: &mut [u64]| {
         let p = (&*pw, &*zs);
         rect_hyper::<S>(a, b, bit, budget, p, acc, tmp, hi_mul)
     };
-    horner_run((k - bits(x), a, zeros), out, acc, S::SIGNED, kernel)
+    horner_run((k, a, zeros), out, acc, S::SIGNED, kernel)
 }
 
 // Rectangular evaluation at an explicit block length. Used by the default policy too.
@@ -3211,19 +3214,18 @@ pub fn rect_dyn_m<S: WideHyperSeries>(
         .and_then(|s| s.checked_add(pw_len))
         .expect("scratch split size overflow");
     let mut scratch = DynScratch::acquire_for(total);
-    let [acc, tmp, xs, zs, mut pw_raw] = scratch.get_splits_uninit([n, n, x.len(), m, pw_len]);
-    let mut pw: Vec<&mut [u64]> = (0..m)
-        .map(|_| init_zero(split_uninit_off(&mut pw_raw, n)))
-        .collect();
-    let (bufs, p) = ((acc, init_zero(tmp), xs), (&mut pw[..], init_zero(zs)));
+    let [acc, tmp, xs, zs, pw_raw] = scratch.get_splits_init([n, n, x.len(), m, pw_len]);
+    acc.fill(0);
+    let mut pw: Vec<&mut [u64]> = pw_raw.chunks_exact_mut(n).collect();
+    let xn = normalize_init(x, xs);
     hyper_rect::<S>(
-        (ctx.shift, x),
+        (ctx.shift - bits(x), xn),
         a,
         b,
         zeros,
         out,
-        bufs,
-        p,
+        (acc, tmp),
+        (&mut pw[..], zs),
         (rect_powers_dyn, hi_mul_dyn),
     )
 }
@@ -4255,7 +4257,8 @@ impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, usize::MAX);
         let mut scratch = DynScratch::acquire_for(2 * n);
-        let [acc, t] = scratch.get_splits_uninit([n, n]);
+        let [acc, t] = scratch.get_splits_init([n, n]);
+        acc.fill(0);
         bbp_horner::<S>(ctx.0, a, b, zeros, out, acc, t)
     }
 }
@@ -4268,7 +4271,7 @@ impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
         let n = horner_room(out.len(), narrow, N);
         let mut scratch = StaticScratch::<N, 2>::new();
         let [acc, t] = scratch.get_splits_uninit([n, n]);
-        bbp_horner::<S>(ctx.0, a, b, zeros, out, acc, t)
+        bbp_horner::<S>(ctx.0, a, b, zeros, out, init_zero(acc), init_zero(t))
     }
 }
 
@@ -4280,7 +4283,9 @@ impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let n = horner_room(out.len(), narrow, usize::MAX);
         let mut scratch = DynScratch::acquire_for(n);
-        engel_horner::<S>(ctx.0, a, b, zeros, out, scratch.get_uninit(n))
+        let acc = scratch.get_init(n);
+        acc.fill(0);
+        engel_horner::<S>(ctx.0, a, b, zeros, out, acc)
     }
 }
 
@@ -4291,7 +4296,7 @@ impl<const N: usize, S: WideEngelSeries> SeriesNode for StaticNodeEngel<N, S> {
         let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
         let mut scratch = StaticScratch::<N>::new();
         let acc = scratch.get_uninit(horner_room(out.len(), narrow, N));
-        engel_horner::<S>(ctx.0, a, b, zeros, out, acc)
+        engel_horner::<S>(ctx.0, a, b, zeros, out, init_zero(acc))
     }
 }
 
@@ -4352,16 +4357,13 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
         let xl = x.map_or(0, <[u64]>::len);
         let tmp_len = if x.is_some() { n } else { 0 };
         let mut scratch = DynScratch::acquire_for(n + tmp_len + xl);
-        let [acc, tmp, xs] = scratch.get_splits_uninit([n, tmp_len, xl]);
-        hyper_horner::<S>(
-            (ctx.shift, x),
-            a,
-            b,
-            zeros,
-            out,
-            (acc, init_zero(tmp), xs),
-            hi_mul_dyn,
-        )
+        let [acc, tmp, xs] = scratch.get_splits_init([n, tmp_len, xl]);
+        acc.fill(0);
+        let (k, xn) = match x {
+            None => (ctx.shift, None),
+            Some(x) => (ctx.shift - bits(x), Some(normalize_init(x, xs))),
+        };
+        hyper_horner::<S>((k, xn), a, b, zeros, out, (acc, tmp), hi_mul_dyn)
     }
 
     fn rect(
@@ -4417,13 +4419,17 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
         let tmp_len = if x.is_some() { n } else { 0 };
         let mut scratch = StaticScratch::<N, 3>::new();
         let [acc, tmp, xs] = scratch.get_splits_uninit([n, tmp_len, xl]);
+        let (k, xn) = match x {
+            None => (ctx.shift, None),
+            Some(x) => (ctx.shift - bits(x), Some(normalize(x, xs))),
+        };
         hyper_horner::<S>(
-            (ctx.shift, x),
+            (k, xn),
             a,
             b,
             zeros,
             out,
-            (acc, init_zero(tmp), xs),
+            (init_zero(acc), init_zero(tmp)),
             hi_mul_static::<N>,
         )
     }
@@ -4473,15 +4479,16 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
         }
     });
     let mut zs = [0; RECT_MAX_M];
-    let x = (ctx.shift, &x[..*l]);
+    let x = &x[..*l];
+    let xn = normalize(x, xs);
     let p = (&mut pw[..m], &mut zs[..m]);
     hyper_rect::<S>(
-        x,
+        (ctx.shift - bits(x), xn),
         a,
         b,
         zeros,
         out,
-        (acc, init_zero(tmp), xs),
+        (init_zero(acc), init_zero(tmp)),
         p,
         (rect_powers_static::<N>, hi_mul_static::<N>),
     )
