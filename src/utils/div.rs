@@ -26,26 +26,53 @@ fn split_init_off<'a>(rest: &mut &'a mut [u64], n: usize) -> &'a mut [u64] {
     head
 }
 
-// Copies the top `out.len()` limbs of `src << sh` directly into uninitialized storage,
-// zero-padding low limbs when `src` is shorter, and returns the initialized slice.
+// Copies the top `out.len()` limbs of `src << sh` directly into uninitialized storage in a single
+// pass, zero-padding low limbs when `src` is shorter, and returns the initialized slice.
 #[inline]
 fn init_shl_top_copy<'a>(src: &[u64], out: &'a mut [MaybeUninit<u64>], sh: u8) -> &'a mut [u64] {
+    assert!(sh < 64, "shift left must be less than 64");
     let copy_len = src.len().min(out.len());
     let src_start = src.len() - copy_len;
     let out_start = out.len() - copy_len;
 
     let (pad, body) = out.split_at_mut(out_start);
     init_zero(pad);
-    let body = init_copy(body, &src[src_start..]);
-
-    if sh != 0 && copy_len != 0 {
-        shl_buf(body, sh);
-        if src_start != 0 {
-            body[0] |= src[src_start - 1] >> (64 - sh);
+    if sh == 0 || copy_len == 0 {
+        init_copy(body, &src[src_start..]);
+    } else {
+        let (l, r) = (sh as u32, 64 - sh as u32);
+        let src_body = &src[src_start..];
+        let seed = if src_start != 0 {
+            src[src_start - 1]
+        } else {
+            0
+        };
+        body[0].write((src_body[0] << l) | (seed >> r));
+        for ((dst, &cur), &prev) in body[1..].iter_mut().zip(&src_body[1..]).zip(src_body) {
+            dst.write((cur << l) | (prev >> r));
         }
     }
-    // SAFETY: `pad` was initialized by `init_zero` and `body` by `init_copy`, covering all of `out`.
+    // SAFETY: `pad` was initialized by `init_zero` and every limb of `body` was written above.
     unsafe { assume_init_mut(out) }
+}
+
+// Copies `src << sh` directly into equal-length uninitialized `out` in a single pass,
+// returning `(initialized_out, overflow_limb)`.
+#[inline]
+fn init_shl_copy<'a>(src: &[u64], out: &'a mut [MaybeUninit<u64>], sh: u8) -> (&'a mut [u64], u64) {
+    assert_eq!(src.len(), out.len());
+    assert!(sh < 64, "shift left must be less than 64");
+    if sh == 0 || src.is_empty() {
+        return (init_copy(out, src), 0);
+    }
+    let (l, r) = (sh as u32, 64 - sh as u32);
+    out[0].write(src[0] << l);
+    for ((dst, &cur), &prev) in out[1..].iter_mut().zip(&src[1..]).zip(src) {
+        dst.write((cur << l) | (prev >> r));
+    }
+    let top = src[src.len() - 1] >> r;
+    // SAFETY: `out[0]` and every limb of `out[1..]` were written above.
+    (unsafe { assume_init_mut(out) }, top)
 }
 
 // Copies the top `out.len()` limbs of `src << sh` into `out`; reads one limb below
@@ -823,6 +850,7 @@ trait DivBackend {
     fn bz_div_core(
         &self,
         n: &mut [u64],
+        n_top: u64,
         d: &[u64],
         out: &mut [u64],
         shift: u8,
@@ -985,12 +1013,13 @@ impl<const N: usize> DivBackend for StaticBackend<N> {
     fn bz_div_core(
         &self,
         n: &mut [u64],
+        n_top: u64,
         d: &[u64],
         out: &mut [u64],
         shift: u8,
         mode: RemainderMode,
     ) -> u64 {
-        bz_div_core_static::<N>(n, d, out, shift, mode)
+        bz_div_core_static::<N>(n, n_top, d, out, shift, mode)
     }
 
     #[inline(never)]
@@ -1073,12 +1102,13 @@ impl DivBackend for DynBackend<'_, '_> {
     fn bz_div_core(
         &self,
         n: &mut [u64],
+        n_top: u64,
         d: &[u64],
         out: &mut [u64],
         shift: u8,
         mode: RemainderMode,
     ) -> u64 {
-        bz_div_core_dyn(n, d, out, shift, mode)
+        bz_div_core_dyn(n, n_top, d, out, shift, mode)
     }
 
     #[inline]
@@ -1186,6 +1216,7 @@ fn nr_first<B: DivBackend>(
 fn finish_classical_div<B: DivBackend>(
     backend: &B,
     n: &mut [u64],
+    n_top: u64,
     d: &[u64],
     q: &mut [u64],
     q_tail: &mut [u64],
@@ -1194,8 +1225,8 @@ fn finish_classical_div<B: DivBackend>(
     mode: RemainderMode,
 ) -> u64 {
     let overflow = match algorithm {
-        DivAlg::Knuth => knuth_div_rem_core(n, d, q, shift, mode),
-        _ => backend.bz_div_core(n, d, q, shift, mode),
+        DivAlg::Knuth => knuth_div_rem_core(n, n_top, d, q, shift, mode),
+        _ => backend.bz_div_core(n, n_top, d, q, shift, mode),
     };
     absorb_div_overflow(q_tail, overflow)
 }
@@ -1246,6 +1277,7 @@ fn div_prepared<B: DivBackend>(
             finish_classical_div(
                 backend,
                 n_work,
+                0,
                 d,
                 q,
                 q_tail,
@@ -1256,11 +1288,12 @@ fn div_prepared<B: DivBackend>(
         })
     } else {
         B::with_scratch::<2, 0, 2, _>([n.len(), d.len()], |[n_work, d_work]| {
-            let n_work = init_copy(n_work, n);
+            let (n_work, n_top) = init_shl_copy(n, n_work, shift);
             let d = init_shl_top_copy(d, d_work, shift);
             finish_classical_div(
                 backend,
                 n_work,
+                n_top,
                 d,
                 q,
                 q_tail,
@@ -1325,6 +1358,7 @@ fn div_rem_prepared<B: DivBackend>(
         finish_classical_div(
             backend,
             n,
+            0,
             d,
             q,
             q_tail,
@@ -1335,9 +1369,11 @@ fn div_rem_prepared<B: DivBackend>(
     } else {
         B::with_scratch::<1, 0, 1, _>([d.len()], |[d_work]| {
             let d = init_shl_top_copy(d, d_work, shift);
+            let n_top = shl_buf(n, shift);
             finish_classical_div(
                 backend,
                 n,
+                n_top,
                 d,
                 q,
                 q_tail,
@@ -1784,6 +1820,7 @@ fn knuth_loop_rows<K: Rows>(
 
 fn knuth_div_rem_core(
     n: &mut [u64],
+    mut overflow: u64,
     d: &[u64],
     q: &mut [u64],
     normalization_shift: u8,
@@ -1793,7 +1830,6 @@ fn knuth_div_rem_core(
     debug_assert!(d.len() >= 2);
     debug_assert_eq!(d[d.len() - 1].leading_zeros(), 0);
 
-    let mut overflow = shl_buf(n, normalization_shift);
     let quotient_overflow = div_buf_of(n, &mut overflow, d, q);
     debug_assert_eq!(
         overflow, 0,
@@ -1918,8 +1954,10 @@ pub fn use_bz_for_top_block_at(dlen: usize, qlen: usize, leaf: usize, scale: f64
 // Burnikel-Ziegler on a normalized-divisor request: the top block (Knuth, or with top_n of
 // 2 d.len() limbs, BZ's 2/1 on the block padded to full size), then the 2/1 blocks below.
 // scratch holds 2 d.len() limbs with top_n, else d.len().
+#[allow(clippy::too_many_arguments)]
 fn bz_div_core(
     n: &mut [u64],
+    mut last_n: u64,
     d: &[u64],
     out: &mut [u64],
     shift: u8,
@@ -1932,7 +1970,6 @@ fn bz_div_core(
     let dlen = d.len();
     debug_assert!(dlen >= 2);
     debug_assert_eq!(d[dlen - 1].leading_zeros(), 0);
-    let mut last_n = shl_buf(n, shift);
     let blocks = (n.len() - dlen) / dlen;
     let init_idx = dlen * blocks;
     let init_len = n.len() - init_idx;
@@ -1976,6 +2013,7 @@ fn bz_div_core(
 #[cfg(feature = "std")]
 fn bz_div_core_dyn(
     n: &mut [u64],
+    n_top: u64,
     d: &[u64],
     out: &mut [u64],
     shift: u8,
@@ -1991,7 +2029,7 @@ fn bz_div_core_dyn(
     };
     // SAFETY: `top_n` was initialized by `get_splits_init` and `bz_div_core` only writes `u64`s.
     let top_n = top.then(|| unsafe { as_uninit_mut(top_n) });
-    bz_div_core(n, d, out, shift, mode, top_n, s, mul)
+    bz_div_core(n, n_top, d, out, shift, mode, top_n, s, mul)
 }
 
 // bz_div_core_dyn on stack scratch, in the smallest frame this shape needs: d.len() limbs of 2/1
@@ -1999,6 +2037,7 @@ fn bz_div_core_dyn(
 // N / 2 limbs).
 fn bz_div_core_static<const N: usize>(
     n: &mut [u64],
+    n_top: u64,
     d: &[u64],
     out: &mut [u64],
     shift: u8,
@@ -2007,9 +2046,9 @@ fn bz_div_core_static<const N: usize>(
     let dlen = d.len();
     let top = use_bz_for_top_block(dlen, (n.len() - dlen) % dlen + 1);
     match (top, dlen <= N / 2) {
-        (false, _) => bz_div_core_on::<N, 1>(n, d, out, shift, mode, false),
-        (true, true) => bz_div_core_on::<N, 2>(n, d, out, shift, mode, true),
-        (true, false) => bz_div_core_on::<N, 4>(n, d, out, shift, mode, true),
+        (false, _) => bz_div_core_on::<N, 1>(n, n_top, d, out, shift, mode, false),
+        (true, true) => bz_div_core_on::<N, 2>(n, n_top, d, out, shift, mode, true),
+        (true, false) => bz_div_core_on::<N, 4>(n, n_top, d, out, shift, mode, true),
     }
 }
 
@@ -2017,6 +2056,7 @@ fn bz_div_core_static<const N: usize>(
 #[inline(never)]
 fn bz_div_core_on<const N: usize, const K: usize>(
     n: &mut [u64],
+    n_top: u64,
     d: &[u64],
     out: &mut [u64],
     shift: u8,
@@ -2030,7 +2070,7 @@ fn bz_div_core_on<const N: usize, const K: usize>(
     let mut scratch = StaticScratch::<N, K>::new();
     let [top_n, s] = scratch.get_splits_uninit(if top { [2 * dlen, 2 * dlen] } else { [0, dlen] });
     let s = init_zero(s);
-    bz_div_core(n, d, out, shift, mode, top.then_some(top_n), s, mul)
+    bz_div_core(n, n_top, d, out, shift, mode, top.then_some(top_n), s, mul)
 }
 
 pub fn nr_rcp_schedule(p_target: usize, sizes: &mut [usize; 64]) -> usize {

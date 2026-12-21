@@ -345,6 +345,34 @@ fn test_shl_top_copy_alignment_and_discarded_limb_carry() {
 
     shl_top_copy(&[99, 1 << 63, 5, 6], &mut long, 0);
     assert_eq!(long, [5, 6]);
+
+    // Exhaustive single-pass parity against two-pass copy + shl_buf across shifts 0..64 and lengths.
+    for sh in 0u8..64 {
+        for src_len in [0usize, 1, 2, 3, 4, 7, 16, 17] {
+            let src = if src_len == 0 {
+                Vec::new()
+            } else {
+                rand_nonzero_vec(src_len, 88_000 + (sh as u64) * 31 + src_len as u64)
+            };
+            for out_len in [0usize, 1, 2, 3, 4, 8, 17] {
+                let mut got = vec![0xDEAD_BEEF_DEAD_BEEFu64; out_len];
+                shl_top_copy(&src, &mut got, sh);
+
+                let mut want = vec![0u64; out_len];
+                let copy_len = src.len().min(out_len);
+                let src_start = src.len() - copy_len;
+                let out_start = out_len - copy_len;
+                want[out_start..].copy_from_slice(&src[src_start..]);
+                if sh != 0 && copy_len != 0 {
+                    shl_buf(&mut want[out_start..], sh);
+                    if src_start != 0 {
+                        want[out_start] |= src[src_start - 1] >> (64 - sh);
+                    }
+                }
+                assert_eq!(got, want, "sh={sh} src_len={src_len} out_len={out_len}");
+            }
+        }
+    }
 }
 
 #[test]
