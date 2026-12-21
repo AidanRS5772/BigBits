@@ -90,7 +90,12 @@ pub fn index(path: &str) -> Option<usize> {
 #[cfg(feature = "std")]
 pub fn knob(path: &str) -> Option<&'static Knob> {
     let (s, k) = path.split_once('.')?;
-    schema::SCHEMA.iter().find(|x| x.name == s)?.knobs.iter().find(|x| x.name == k)
+    schema::SCHEMA
+        .iter()
+        .find(|x| x.name == s)?
+        .knobs
+        .iter()
+        .find(|x| x.name == k)
 }
 
 /// A knob's current value: the resolved value in a normal build, the live one in a tune build.
@@ -196,13 +201,20 @@ impl core::error::Error for KnobError {}
 pub fn parse_spec(spec: &str) -> Result<Vec<(usize, Value)>, KnobError> {
     let mut out = Vec::new();
     for item in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let (path, text) = item
-            .split_once('=')
-            .ok_or_else(|| KnobError::Invalid { path: item.into(), msg: "expected `path=value`".into() })?;
+        let (path, text) = item.split_once('=').ok_or_else(|| KnobError::Invalid {
+            path: item.into(),
+            msg: "expected `path=value`".into(),
+        })?;
         let path = path.trim();
-        let (i, k) = index(path).zip(knob(path)).ok_or_else(|| KnobError::Unknown(path.into()))?;
-        let invalid = |msg: String| KnobError::Invalid { path: path.into(), msg };
-        let parsed = file::parse(&format!("[s]\nk = {}\n", text.trim())).map_err(|e| invalid(e.msg))?;
+        let (i, k) = index(path)
+            .zip(knob(path))
+            .ok_or_else(|| KnobError::Unknown(path.into()))?;
+        let invalid = |msg: String| KnobError::Invalid {
+            path: path.into(),
+            msg,
+        };
+        let parsed =
+            file::parse(&format!("[s]\nk = {}\n", text.trim())).map_err(|e| invalid(e.msg))?;
         let raw = &parsed.sections[0].entries[0].value;
         let v = resolve::parse_raw(k, raw).map_err(invalid)?;
         resolve::check_value(k, &v).map_err(invalid)?;
@@ -356,12 +368,21 @@ pub struct Handle(HandleInner);
 /// Checks `v` as the value of the knob at `path` and prepares it for `install`.
 #[cfg(feature = "tune")]
 pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
-    let (i, k) = index(path).zip(knob(path)).ok_or_else(|| KnobError::Unknown(path.into()))?;
-    resolve::check_value(k, v).map_err(|msg| KnobError::Invalid { path: path.into(), msg })?;
+    let (i, k) = index(path)
+        .zip(knob(path))
+        .ok_or_else(|| KnobError::Unknown(path.into()))?;
+    resolve::check_value(k, v).map_err(|msg| KnobError::Invalid {
+        path: path.into(),
+        msg,
+    })?;
     Ok(Handle(match v {
         Value::Table(t) => {
             let two = matches!(k.ty, schema_types::Ty::Table { inputs: 2, .. });
-            let rows = if two { resolve::row_index(t) } else { Vec::new() };
+            let rows = if two {
+                resolve::row_index(t)
+            } else {
+                Vec::new()
+            };
             HandleInner::Table(
                 TABLE_OF[i],
                 Box::leak(Box::new(table::Table2 {
@@ -375,9 +396,10 @@ pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
             Box::leak(Box::new(&*Box::leak(w.clone().into_boxed_slice()))),
         ),
         v => {
-            let bits = v
-                .bits()
-                .ok_or_else(|| KnobError::Invalid { path: path.into(), msg: "step functions arrive later".into() })?;
+            let bits = v.bits().ok_or_else(|| KnobError::Invalid {
+                path: path.into(),
+                msg: "step functions arrive later".into(),
+            })?;
             HandleInner::Scalar(i, bits)
         }
     }))
@@ -389,8 +411,14 @@ pub fn prepare(path: &str, v: &Value) -> Result<Handle, KnobError> {
 pub fn install(h: Handle) {
     match h.0 {
         HandleInner::Scalar(i, bits) => CELLS[i].store(bits, core::sync::atomic::Ordering::Relaxed),
-        HandleInner::Table(j, t) => TABLE_CELLS[j].store(t as *const _ as *mut _, core::sync::atomic::Ordering::Release),
-        HandleInner::Net(j, w) => NET_CELLS[j].store(w as *const _ as *mut _, core::sync::atomic::Ordering::Release),
+        HandleInner::Table(j, t) => TABLE_CELLS[j].store(
+            t as *const _ as *mut _,
+            core::sync::atomic::Ordering::Release,
+        ),
+        HandleInner::Net(j, w) => NET_CELLS[j].store(
+            w as *const _ as *mut _,
+            core::sync::atomic::Ordering::Release,
+        ),
     }
 }
 

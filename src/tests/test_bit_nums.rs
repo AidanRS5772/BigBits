@@ -40,9 +40,21 @@ fn display_at<const N: usize>(rng: &mut StdRng) {
     for data in cases {
         let want = decimal(&data);
         assert_eq!(UBitIntStatic::<N>::make(data).to_string(), want, "N = {N}");
-        assert_eq!(BitIntStatic::<N>::make(data, false).to_string(), want, "N = {N}");
-        let negative = if want == "0" { want } else { format!("-{want}") };
-        assert_eq!(BitIntStatic::<N>::make(data, true).to_string(), negative, "N = {N}");
+        assert_eq!(
+            BitIntStatic::<N>::make(data, false).to_string(),
+            want,
+            "N = {N}"
+        );
+        let negative = if want == "0" {
+            want
+        } else {
+            format!("-{want}")
+        };
+        assert_eq!(
+            BitIntStatic::<N>::make(data, true).to_string(),
+            negative,
+            "N = {N}"
+        );
     }
 }
 

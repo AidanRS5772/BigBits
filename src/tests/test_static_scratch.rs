@@ -2574,12 +2574,12 @@ mod sound_scratch_and_net {
 
     #[test]
     fn test_ntt_and_fft_fast_paths_match_full_knobs() {
+        #[cfg(not(miri))]
+        use crate::utils::ntt_spec_uses_gpu;
         use crate::utils::{
             fft_calm_points, fft_tuning, ntt_calm, ntt_off_pool, ntt_tuning, ntt_tuning_static,
             FftKnobs, NttKnobs, FFT_ONE, NTT_NEVER, NTT_ONE,
         };
-        #[cfg(not(miri))]
-        use crate::utils::ntt_spec_uses_gpu;
 
         let ntt = NttKnobs::read();
         let n_calm = ntt.calm();
@@ -2597,11 +2597,11 @@ mod sound_scratch_and_net {
             assert_eq!(ntt_tuning(n_calm.saturating_add(1)), ntt.at(w));
             assert_eq!(
                 ntt_spec_uses_gpu(0),
-                ntt.gpu_spec_from().is_some_and(|f| 0 >= f) && w == ntt.threads
+                ntt.gpu_spec_from() == Some(0) && w == ntt.threads
             );
             assert_eq!(
                 ntt_spec_uses_gpu(usize::MAX),
-                ntt.gpu_spec_from().is_some_and(|f| usize::MAX >= f) && w == ntt.threads
+                ntt.gpu_spec_from().is_some() && w == ntt.threads
             );
         }
 

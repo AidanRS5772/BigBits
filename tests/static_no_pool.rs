@@ -28,7 +28,9 @@ fn limbs(len: usize, seed: u64) -> Vec<u64> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ len as u64;
     let mut v: Vec<u64> = (0..len)
         .map(|_| {
-            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            state = state
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
             state ^ state >> 29
         })
         .collect();
@@ -41,13 +43,20 @@ fn limbs(len: usize, seed: u64) -> Vec<u64> {
 fn static_entries() {
     // The NTT: by the dispatchers, and forced under a tuning with every floor at 0.
     let cut = bigbits_ntt::Cut { least: 1, count: 1 };
-    let pooled =
-        NTT_ONE.with_pool_from(Some(0)).with_pool_from64(Some(0)).with_split_from(Some(0)).with_cut_light(cut);
+    let pooled = NTT_ONE
+        .with_pool_from(Some(0))
+        .with_pool_from64(Some(0))
+        .with_split_from(Some(0))
+        .with_cut_light(cut);
     let (a, b) = (limbs(4000, 1), limbs(4000, 2));
     let mut out = vec![0; 7999];
     mul_static::<8192>(&a, &b, &mut out);
     sqr_static::<8192>(&a, &mut out);
-    for tuning in [pooled, pooled.with_wide(Some(0)).with_turn64(None), pooled.with_wide(Some(0)).with_turn64(Some(0))] {
+    for tuning in [
+        pooled,
+        pooled.with_wide(Some(0)).with_turn64(None),
+        pooled.with_wide(Some(0)).with_turn64(Some(0)),
+    ] {
         ntt_entry_static_at::<8192>(&a, &b, &mut out, &tuning);
         ntt_sqr_entry_static_at::<8192>(&a, &mut out, &tuning);
         let mut mid = vec![0; 1000];
@@ -62,7 +71,8 @@ fn static_entries() {
     let forms = [
         z().with::<0, 1>(Coef::ONE),
         z().with::<2, 3>(Coef::NEG_ONE),
-        z().with::<0, 2>(Coef { sh: 7, neg: false }).with::<1, 3>(Coef::NEG_ONE),
+        z().with::<0, 2>(Coef { sh: 7, neg: false })
+            .with::<1, 3>(Coef::NEG_ONE),
     ];
     let (c, d) = (limbs(3900, 3), limbs(3800, 4));
     let mut outs = [vec![0; 8192], vec![0; 8192], vec![0; 8192]];
@@ -85,13 +95,8 @@ fn static_entries() {
     let mut cyclic_out = vec![0; 4096];
     fft_sqr_mod_bnm1_static_at::<4096>(&a[..3000], &mut cyclic_out, &fft_pooled);
     let [o0, o1, o2] = &mut outs;
-    fft_batch_mul_static_at::<8192, 4, 3>(
-        [&a, &c, &b, &d],
-        &forms,
-        [o0, o1, o2],
-        &fft_pooled,
-    )
-    .unwrap();
+    fft_batch_mul_static_at::<8192, 4, 3>([&a, &c, &b, &d], &forms, [o0, o1, o2], &fft_pooled)
+        .unwrap();
 
     // Division, the reciprocal and the root, on the NTT's products.
     let (n, dv) = (limbs(4096, 5), limbs(1365, 6));
@@ -108,14 +113,19 @@ fn static_entries() {
     let x = limbs(3, 9);
     let mut sum = vec![0; 1000];
     series_eval_static::<1100, _>(&Hyper::<Exp>::new(&x, 600).unwrap(), &mut sum).unwrap();
-    series_eval_static_at::<1100, _>(&Bbp::<ATanh>::new(70), &mut sum, SeriesAlg::BinSplit).unwrap();
+    series_eval_static_at::<1100, _>(&Bbp::<ATanh>::new(70), &mut sum, SeriesAlg::BinSplit)
+        .unwrap();
     let arg = limbs(1040, 10);
     let mut e = vec![0; 1040];
     exp_static::<1100>(&arg, -1, &mut e).unwrap();
     ln_static::<1100>(&arg, 0, &mut e).unwrap();
     ln_agm_static_at::<2400, 6>(&arg, 0, &mut e).unwrap();
     let (mut th2, mut th3) = (vec![0; 1000], vec![0; 1001]);
-    for mode in [ThetaMode::Auto, ThetaMode::Serial, ThetaMode::Parallel { threads: true }] {
+    for mode in [
+        ThetaMode::Auto,
+        ThetaMode::Serial,
+        ThetaMode::Parallel { threads: true },
+    ] {
         theta_static_at::<1100, 3>(&x, 64 * 3 + 70, &mut th2, &mut th3, mode).unwrap();
     }
     let mut mean = vec![0; 1000];
@@ -128,9 +138,21 @@ fn static_entries() {
 #[test]
 fn static_entries_leave_the_pool_unstarted() {
     // A static entry's depth is on its caller's stack.
-    std::thread::Builder::new().stack_size(1 << 30).spawn(static_entries).unwrap().join().unwrap();
-    let build = || rayon::ThreadPoolBuilder::new().num_threads(2).build_global();
-    assert!(build().is_ok(), "a static entry started rayon's global pool");
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(static_entries)
+        .unwrap()
+        .join()
+        .unwrap();
+    let build = || {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build_global()
+    };
+    assert!(
+        build().is_ok(),
+        "a static entry started rayon's global pool"
+    );
     // The check's own check: a pool once started cannot be built.
     assert!(build().is_err());
 }

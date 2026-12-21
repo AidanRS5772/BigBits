@@ -51,10 +51,16 @@ impl Node for Seen {
     }
     fn merge(_: &(), mut l: Self, r: Self) -> Self {
         l.threads.extend(r.threads);
-        Seen { range: (l.range.0, r.range.1), threads: l.threads }
+        Seen {
+            range: (l.range.0, r.range.1),
+            threads: l.threads,
+        }
     }
     fn leaf(_: &(), a: u64, b: u64, _: bool) -> Self {
-        Seen { range: (a, b), threads: vec![thread::current().id()] }
+        Seen {
+            range: (a, b),
+            threads: vec![thread::current().id()],
+        }
     }
     fn finalize(&self, _: &(), _: usize, _: &mut [u64]) -> bool {
         false
@@ -65,13 +71,22 @@ impl Node for Seen {
 fn one_thread_stays_on_the_caller() {
     assert_eq!(set_threads(1), Ok(()));
     assert_eq!(rayon::current_num_threads(), 1);
-    assert_eq!(rayon::current_thread_index(), Some(0), "the caller is the whole pool");
+    assert_eq!(
+        rayon::current_thread_index(),
+        Some(0),
+        "the caller is the whole pool"
+    );
     assert_eq!(set_threads(4), Err(ThreadsError { threads: 1 }));
     assert!(!in_section());
 
     // A tree free to split at every node is built here, leaf by leaf.
     let me = thread::current().id();
-    let cut = SplitCutoffs { leaf_limbs: 0, leaf_terms: 1, par_limbs: 0, par_work: 0 };
+    let cut = SplitCutoffs {
+        leaf_limbs: 0,
+        leaf_terms: 1,
+        par_limbs: 0,
+        par_work: 0,
+    };
     let t = bin_split_tree_at::<Seen>(&(), 0, 64, true, cut);
     assert_eq!((t.range, t.threads.len()), ((0, 64), 64));
     assert!(t.threads.iter().all(|&id| id == me));
@@ -92,8 +107,14 @@ fn one_thread_stays_on_the_caller() {
         Form::zero().with::<0, 1>(Coef::ONE),
         Form::zero().with::<1, 1>(Coef::ONE),
     ];
-    let engines: [(&str, fn([&[u64]; 2], &[Form<2>; 3], [&mut [u64]; 3]) -> [bool; 3]); 3] =
-        [("batch_mul_dyn", batch_mul_dyn), ("fft_batch_mul", fft_batch_mul), ("ntt_batch_mul_dyn", ntt_batch_mul_dyn)];
+    let engines: [(
+        &str,
+        fn([&[u64]; 2], &[Form<2>; 3], [&mut [u64]; 3]) -> [bool; 3],
+    ); 3] = [
+        ("batch_mul_dyn", batch_mul_dyn),
+        ("fft_batch_mul", fft_batch_mul),
+        ("ntt_batch_mul_dyn", ntt_batch_mul_dyn),
+    ];
     for l in [300, 2500] {
         let (a, b) = (rand_vec(l, 5), rand_vec(l, 6));
         let mut want = [vec![0; 2 * l], vec![0; 2 * l], vec![0; 2 * l]];
@@ -103,7 +124,11 @@ fn one_thread_stays_on_the_caller() {
         for (name, engine) in engines {
             let mut got = [vec![1; 2 * l], vec![1; 2 * l], vec![1; 2 * l]];
             let [x, y, z] = &mut got;
-            assert_eq!(engine([&a, &b], &triple, [x, y, z]), [false; 3], "{name} {l}");
+            assert_eq!(
+                engine([&a, &b], &triple, [x, y, z]),
+                [false; 3],
+                "{name} {l}"
+            );
             assert_eq!(got, want, "{name} {l}");
         }
     }
@@ -116,7 +141,10 @@ fn one_thread_stays_on_the_caller() {
         assert_eq!(series[76..], table[..], "{name}");
     }
     // exp's chunks, against a pool of three with this thread outside it.
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
     for (l, m) in [(150, 0), (600, 40)] {
         let mut x = rand_vec(l, 3 + l as u64);
         x[l - 1] >>= 1;

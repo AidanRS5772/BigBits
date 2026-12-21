@@ -31,10 +31,18 @@ impl Node for Seen {
         self.range
     }
     fn merge(_: &(), l: Self, r: Self) -> Self {
-        Seen { range: (l.range.0, r.range.1), leaves: l.leaves + r.leaves, nested: l.nested + r.nested }
+        Seen {
+            range: (l.range.0, r.range.1),
+            leaves: l.leaves + r.leaves,
+            nested: l.nested + r.nested,
+        }
     }
     fn leaf(_: &(), a: u64, b: u64, _: bool) -> Self {
-        Seen { range: (a, b), leaves: 1, nested: in_section() as u64 }
+        Seen {
+            range: (a, b),
+            leaves: 1,
+            nested: in_section() as u64,
+        }
     }
     fn finalize(&self, _: &(), _: usize, _: &mut [u64]) -> bool {
         false
@@ -50,7 +58,11 @@ fn test_join_on_one_thread_stays_on_the_caller() {
     assert_eq!(ids, (me, me));
     // In order, like rayon's join on one thread.
     let order = std::sync::Mutex::new(Vec::new());
-    join_at(1, || order.lock().unwrap().push('a'), || order.lock().unwrap().push('b'));
+    join_at(
+        1,
+        || order.lock().unwrap().push('a'),
+        || order.lock().unwrap().push('b'),
+    );
     assert_eq!(*order.lock().unwrap(), ['a', 'b']);
     // On more it is rayon's join: the same results, wherever they ran.
     assert_eq!(join_at(2, || 1 + 1, || "b"), (2, "b"));
@@ -84,21 +96,35 @@ fn test_sections_mark_their_branches() {
         section(|| ());
         in_section()
     }));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    assert!(pool.install(in_section), "a pool's worker is nested wherever it is");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    assert!(
+        pool.install(in_section),
+        "a pool's worker is nested wherever it is"
+    );
 }
 
 // From a caller's top level a tree splits in parallel only with `par_work` (a join, whose
 // branches are marked); without it the tree is built in place and no leaf is nested.
 #[test]
 fn test_tree_gate_reads_the_section() {
-    let cut = |par_work| SplitCutoffs { leaf_limbs: 0, leaf_terms: 1, par_limbs: 0, par_work };
+    let cut = |par_work| SplitCutoffs {
+        leaf_limbs: 0,
+        leaf_terms: 1,
+        par_limbs: 0,
+        par_work,
+    };
     let t = bin_split_tree_at::<Seen>(&(), 0, 64, true, cut(u64::MAX));
     assert_eq!((t.range, t.leaves, t.nested), ((0, 64), 64, 0));
     let t = bin_split_tree_at::<Seen>(&(), 0, 64, true, cut(0));
     let split = rayon::current_num_threads() > 1;
     assert_eq!((t.leaves, t.nested), (64, if split { 64 } else { 0 }));
     // Inside a section the limb gate alone decides, so the same tree splits without par_work.
-    let (t, ()) = join(|| bin_split_tree_at::<Seen>(&(), 0, 64, true, cut(u64::MAX)), || ());
+    let (t, ()) = join(
+        || bin_split_tree_at::<Seen>(&(), 0, 64, true, cut(u64::MAX)),
+        || (),
+    );
     assert_eq!((t.leaves, t.nested), (64, 64));
 }

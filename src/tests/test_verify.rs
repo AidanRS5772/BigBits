@@ -1,6 +1,6 @@
+use super::verify::{verify_mul, verify_sqr, Residues, B1, B2, PRIMES, P_INV};
 use super::{mul_ref, rand_nonzero_vec, rand_vec};
 use crate::utils::utils::{add_buf, sub_buf};
-use super::verify::{verify_mul, verify_sqr, Residues, B1, B2, PRIMES, P_INV};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -29,8 +29,15 @@ fn test_verify_constants() {
     }
     for i in 0..3 {
         let p = PRIMES[i];
-        assert!(p % 2 == 1 && p > 1 << 62 && p < 1 << 63, "prime {i} is out of shape");
-        assert_eq!(gcd(p, PRIMES[(i + 1) % 3]), 1, "primes {i} and its neighbour share a factor");
+        assert!(
+            p % 2 == 1 && p > 1 << 62 && p < 1 << 63,
+            "prime {i} is out of shape"
+        );
+        assert_eq!(
+            gcd(p, PRIMES[(i + 1) % 3]),
+            1,
+            "primes {i} and its neighbour share a factor"
+        );
         assert_eq!(p.wrapping_mul(P_INV[i]), u64::MAX, "P_INV[{i}]");
         let b = ((1u128 << 64) % p as u128) as u64;
         assert_eq!(B1[i], b, "B1[{i}]");

@@ -109,8 +109,15 @@ impl Drop for TempProject {
 
 #[test]
 fn test_help_and_version_work_without_project() {
-    let out = Command::new(BIN).args(["bigbits", "--help"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(BIN)
+        .args(["bigbits", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("cargo bigbits"), "{stdout}");
     assert!(stdout.contains("init [--file FILE]"), "{stdout}");
@@ -131,9 +138,16 @@ fn test_init_creates_preserves_and_updates_config() {
 
     // 1. Fresh project: creates .cargo/config.toml.
     let out = proj.run_driver(&["bigbits", "--offline", "init"]);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let cfg = fs::read_to_string(proj.dir.join(".cargo/config.toml")).unwrap();
-    assert_eq!(cfg, "[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n");
+    assert_eq!(
+        cfg,
+        "[env]\nBIGBITS_TUNING = { value = \"bigbits-tuning.toml\", relative = true }\n"
+    );
 
     // 2. Second init without --file is a no-op and preserves custom config.
     proj.write(
@@ -141,20 +155,34 @@ fn test_init_creates_preserves_and_updates_config() {
         "# keep me\n[build]\njobs = 4\n\n[env]\nFOO = \"bar\"\nBIGBITS_TUNING = { value = \"custom.toml\", relative = true }\n",
     );
     let out2 = proj.run_driver(&["--offline", "init"]);
-    assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(stdout2.contains("already configured"), "{stdout2}");
     let cfg2 = fs::read_to_string(proj.dir.join(".cargo/config.toml")).unwrap();
-    assert!(cfg2.contains("custom.toml"), "must not overwrite without --file: {cfg2}");
+    assert!(
+        cfg2.contains("custom.toml"),
+        "must not overwrite without --file: {cfg2}"
+    );
 
     // 3. Explicit --file updates in place while preserving comments and other sections.
     let out3 = proj.run_driver(&["--offline", "init", "--file", "tuning/machine.toml"]);
-    assert!(out3.status.success(), "stderr: {}", String::from_utf8_lossy(&out3.stderr));
+    assert!(
+        out3.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
     let cfg3 = fs::read_to_string(proj.dir.join(".cargo/config.toml")).unwrap();
     assert!(cfg3.contains("# keep me"), "{cfg3}");
     assert!(cfg3.contains("jobs = 4"), "{cfg3}");
     assert!(cfg3.contains("FOO = \"bar\""), "{cfg3}");
-    assert!(cfg3.contains("BIGBITS_TUNING = { value = \"tuning/machine.toml\", relative = true }"), "{cfg3}");
+    assert!(
+        cfg3.contains("BIGBITS_TUNING = { value = \"tuning/machine.toml\", relative = true }"),
+        "{cfg3}"
+    );
 }
 
 #[test]
@@ -178,14 +206,26 @@ fn test_cross_target_is_refused_without_allow_cross() {
     proj.make_downstream("", "");
 
     // Via explicit --target.
-    let out = proj.run_driver(&["--offline", "--target", "aarch64-unknown-none", "tune", "fft"]);
+    let out = proj.run_driver(&[
+        "--offline",
+        "--target",
+        "aarch64-unknown-none",
+        "tune",
+        "fft",
+    ]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("refusing to run `tune` for target `aarch64-unknown-none`"), "{stderr}");
+    assert!(
+        stderr.contains("refusing to run `tune` for target `aarch64-unknown-none`"),
+        "{stderr}"
+    );
     assert!(stderr.contains("--allow-cross"), "{stderr}");
 
     // Via .cargo/config.toml [build] target.
-    proj.write(".cargo/config.toml", "[build]\ntarget = \"wasm32-unknown-unknown\"\n");
+    proj.write(
+        ".cargo/config.toml",
+        "[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+    );
     let out2 = proj.run_driver(&["--offline", "tune", "fft"]);
     assert!(!out2.status.success());
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
@@ -208,7 +248,11 @@ fn test_build_rs_warns_when_tune_enabled_outside_harness() {
         .args(["check", "--offline", "-vv"])
         .output()
         .expect("cargo check");
-    assert!(out.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -229,7 +273,11 @@ fn test_build_rs_warns_when_tune_enabled_outside_harness() {
         .args(["check", "--offline", "-vv"])
         .output()
         .expect("cargo check with harness env");
-    assert!(out2.status.success(), "stderr:\n{}", String::from_utf8_lossy(&out2.stderr));
+    assert!(
+        out2.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
     let combined2 = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out2.stdout),
@@ -261,9 +309,18 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
     );
     let st_out = String::from_utf8_lossy(&st.stdout);
     let st_err = String::from_utf8_lossy(&st.stderr);
-    assert!(st_out.contains("cpu,verify-120"), "expected auto-forwarded feature in status:\n{st_out}");
-    assert!(st_out.contains("cargo bigbits init"), "expected init hint:\n{st_out}");
-    assert!(!st_err.contains("outside `cargo bigbits`"), "harness must silence tune warning:\n{st_err}");
+    assert!(
+        st_out.contains("cpu,verify-120"),
+        "expected auto-forwarded feature in status:\n{st_out}"
+    );
+    assert!(
+        st_out.contains("cargo bigbits init"),
+        "expected init hint:\n{st_out}"
+    );
+    assert!(
+        !st_err.contains("outside `cargo bigbits`"),
+        "harness must silence tune warning:\n{st_err}"
+    );
 
     // Verify generated harness Cargo.toml copied [profile.release] and enabled `fft-verify-120`.
     let harness_toml = fs::read_to_string(proj.dir.join("target/bigbits-tune/Cargo.toml")).unwrap();
@@ -274,14 +331,26 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
 
     // 2. `cargo bigbits list fft` reuses the already-compiled harness binary quickly.
     let ls = proj.run_driver(&["--offline", "--quiet", "list", "fft"]);
-    assert!(ls.status.success(), "list failed: {}", String::from_utf8_lossy(&ls.stderr));
+    assert!(
+        ls.status.success(),
+        "list failed: {}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
     let ls_out = String::from_utf8_lossy(&ls.stdout);
     assert!(ls_out.contains("fft.enabled"), "{ls_out}");
 
     // 3. `cargo bigbits tune exp --level quick --no-gate` BEFORE init: writes bigbits-tuning.toml
     //    and prints the `cargo bigbits init` hint. (`exp` is a DAG leaf, so overriding it on top
     //    of an up-to-date bundled preset produces zero upstream-mismatch warnings.)
-    let tn = proj.run_driver(&["--offline", "--quiet", "tune", "exp", "--level", "quick", "--no-gate"]);
+    let tn = proj.run_driver(&[
+        "--offline",
+        "--quiet",
+        "tune",
+        "exp",
+        "--level",
+        "quick",
+        "--no-gate",
+    ]);
     assert!(
         tn.status.success(),
         "tune failed:\nstdout:\n{}\nstderr:\n{}",
@@ -289,24 +358,47 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
         String::from_utf8_lossy(&tn.stderr)
     );
     let tuning_file = proj.dir.join("bigbits-tuning.toml");
-    assert!(tuning_file.exists(), "expected bigbits-tuning.toml to be written");
+    assert!(
+        tuning_file.exists(),
+        "expected bigbits-tuning.toml to be written"
+    );
     let tuning_text = fs::read_to_string(&tuning_file).unwrap();
-    assert!(tuning_text.contains("features = \"cpu,verify-120\""), "{tuning_text}");
+    assert!(
+        tuning_text.contains("features = \"cpu,verify-120\""),
+        "{tuning_text}"
+    );
     assert!(tuning_text.contains("[exp]"), "{tuning_text}");
     let tn_err = String::from_utf8_lossy(&tn.stderr);
-    assert!(tn_err.contains("cargo bigbits init"), "expected init hint after tune before init:\n{tn_err}");
+    assert!(
+        tn_err.contains("cargo bigbits init"),
+        "expected init hint after tune before init:\n{tn_err}"
+    );
 
     // 4. `cargo bigbits init`: configures .cargo/config.toml to point at bigbits-tuning.toml.
     let init = proj.run_driver(&["--offline", "init"]);
-    assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
 
     // 5. `cargo bigbits status` after init: sees bigbits-tuning.toml supplying [exp] with 0
     //    warnings!
     let st2 = proj.run_driver(&["--offline", "--quiet", "status"]);
-    assert!(st2.status.success(), "status2 failed: {}", String::from_utf8_lossy(&st2.stderr));
+    assert!(
+        st2.status.success(),
+        "status2 failed: {}",
+        String::from_utf8_lossy(&st2.stderr)
+    );
     let st2_out = String::from_utf8_lossy(&st2.stdout);
-    assert!(st2_out.contains("[exp]") && st2_out.contains("bigbits-tuning.toml"), "{st2_out}");
-    assert!(!st2_out.contains("warning:"), "unexpected warning in status:\n{st2_out}");
+    assert!(
+        st2_out.contains("[exp]") && st2_out.contains("bigbits-tuning.toml"),
+        "{st2_out}"
+    );
+    assert!(
+        !st2_out.contains("warning:"),
+        "unexpected warning in status:\n{st2_out}"
+    );
 
     // 6. Downstream project builds cleanly with the tuned file and zero warnings!
     let chk = Command::new(env!("CARGO"))
@@ -318,16 +410,29 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
         .args(["check", "--offline"])
         .output()
         .expect("downstream cargo check");
-    assert!(chk.status.success(), "downstream check failed:\n{}", String::from_utf8_lossy(&chk.stderr));
+    assert!(
+        chk.status.success(),
+        "downstream check failed:\n{}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
     let chk_err = String::from_utf8_lossy(&chk.stderr);
-    assert!(!chk_err.contains("warning: big_bits"), "unexpected big_bits warning:\n{chk_err}");
-    assert!(!chk_err.contains("re-tune with matching features"), "features must match:\n{chk_err}");
+    assert!(
+        !chk_err.contains("warning: big_bits"),
+        "unexpected big_bits warning:\n{chk_err}"
+    );
+    assert!(
+        !chk_err.contains("re-tune with matching features"),
+        "features must match:\n{chk_err}"
+    );
 
     // 7. Refuses `--write-preset` in a downstream project!
     let wp = proj.run_driver(&["--offline", "--quiet", "tune", "fft", "--write-preset"]);
     assert!(!wp.status.success());
     let wp_err = String::from_utf8_lossy(&wp.stderr);
-    assert!(wp_err.contains("--write-preset is only for BigBits' own checkout"), "{wp_err}");
+    assert!(
+        wp_err.contains("--write-preset is only for BigBits' own checkout"),
+        "{wp_err}"
+    );
 }
 
 #[test]
@@ -387,20 +492,51 @@ fn test_harness_manifest_array_tables_multiline_patches_and_cli_flags() {
         String::from_utf8_lossy(&st.stderr)
     );
     let harness_toml = fs::read_to_string(proj.dir.join("target/bigbits-tune/Cargo.toml")).unwrap();
-    assert!(harness_toml.contains("[profile . \"release\"]"), "{harness_toml}");
+    assert!(
+        harness_toml.contains("[profile . \"release\"]"),
+        "{harness_toml}"
+    );
     assert!(harness_toml.contains("opt-level = 3"), "{harness_toml}");
-    assert!(!harness_toml.contains("opt-level = 0"), "multiline leaked:\n{harness_toml}");
-    assert!(!harness_toml.contains("[[bench]]"), "[[bench]] leaked:\n{harness_toml}");
-    assert!(!harness_toml.contains("nonexistent_in_harness"), "{harness_toml}");
-    assert!(!harness_toml.contains("[[bin]]"), "[[bin]] leaked:\n{harness_toml}");
-    assert!(harness_toml.contains("[patch.\"https://example.invalid/unused\"]"), "{harness_toml}");
-    assert!(!harness_toml.contains("path = \"vendor/dummy\""), "relative patch path not rebased:\n{harness_toml}");
-    assert!(!harness_toml.contains("dummy2.path = \"vendor/dummy2\""), "dotted patch path not rebased:\n{harness_toml}");
-    assert!(harness_toml.contains("vendor/dummy") && harness_toml.contains("vendor/dummy2"), "expected rebased patch paths:\n{harness_toml}");
+    assert!(
+        !harness_toml.contains("opt-level = 0"),
+        "multiline leaked:\n{harness_toml}"
+    );
+    assert!(
+        !harness_toml.contains("[[bench]]"),
+        "[[bench]] leaked:\n{harness_toml}"
+    );
+    assert!(
+        !harness_toml.contains("nonexistent_in_harness"),
+        "{harness_toml}"
+    );
+    assert!(
+        !harness_toml.contains("[[bin]]"),
+        "[[bin]] leaked:\n{harness_toml}"
+    );
+    assert!(
+        harness_toml.contains("[patch.\"https://example.invalid/unused\"]"),
+        "{harness_toml}"
+    );
+    assert!(
+        !harness_toml.contains("path = \"vendor/dummy\""),
+        "relative patch path not rebased:\n{harness_toml}"
+    );
+    assert!(
+        !harness_toml.contains("dummy2.path = \"vendor/dummy2\""),
+        "dotted patch path not rebased:\n{harness_toml}"
+    );
+    assert!(
+        harness_toml.contains("vendor/dummy") && harness_toml.contains("vendor/dummy2"),
+        "expected rebased patch paths:\n{harness_toml}"
+    );
 
     // 2. BUG-TUNING-03: `tune --help` prints help without tuning or writing a file.
     let help = proj.run_driver(&["--offline", "--quiet", "tune", "--help"]);
-    assert!(help.status.success(), "stderr: {}", String::from_utf8_lossy(&help.stderr));
+    assert!(
+        help.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
     assert!(String::from_utf8_lossy(&help.stdout).contains("usage:"));
     assert!(!proj.dir.join("bigbits-tuning.toml").exists());
 
@@ -433,15 +569,24 @@ fn test_harness_manifest_array_tables_multiline_patches_and_cli_flags() {
         "tune --out= failed:\n{}",
         String::from_utf8_lossy(&out_eq.stderr)
     );
-    assert!(proj.dir.join("custom-eq.toml").exists(), "custom-eq.toml not written");
-    assert!(!proj.dir.join("bigbits-tuning.toml").exists(), "should not write default path");
+    assert!(
+        proj.dir.join("custom-eq.toml").exists(),
+        "custom-eq.toml not written"
+    );
+    assert!(
+        !proj.dir.join("bigbits-tuning.toml").exists(),
+        "should not write default path"
+    );
 
     // 6. BUG-TUNING-02: `--locked` and `--frozen` emit actionable lockfile diagnostic.
     //    Remove `target/bigbits-tune/Cargo.lock` so Cargo re-seeds from project's Cargo.lock
     //    (which lacks the temporary `bigbits-tune` root package).
     let _ = fs::remove_file(proj.dir.join("target/bigbits-tune/Cargo.lock"));
     let locked = proj.run_driver(&["--offline", "--locked", "status"]);
-    assert!(!locked.status.success(), "expected --locked failure on fresh harness lockfile");
+    assert!(
+        !locked.status.success(),
+        "expected --locked failure on fresh harness lockfile"
+    );
     let locked_err = String::from_utf8_lossy(&locked.stderr);
     assert!(
         locked_err.contains("big_bits/tune")
@@ -451,7 +596,10 @@ fn test_harness_manifest_array_tables_multiline_patches_and_cli_flags() {
     );
 
     let frozen = proj.run_driver(&["--frozen", "status"]);
-    assert!(!frozen.status.success(), "expected --frozen failure on fresh harness lockfile");
+    assert!(
+        !frozen.status.success(),
+        "expected --frozen failure on fresh harness lockfile"
+    );
     let frozen_err = String::from_utf8_lossy(&frozen.stderr);
     assert!(
         frozen_err.contains("--frozen") && frozen_err.contains("--offline"),
@@ -466,7 +614,11 @@ fn test_build_rs_reruns_when_missing_tuning_file_is_created() {
 
     // Configure BIGBITS_TUNING before the tuning file exists.
     let init = proj.run_driver(&["--offline", "init"]);
-    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
 
     // Initial check before `bigbits-tuning.toml` exists: build.rs must emit rerun-if-changed for
     // the missing path and its parent directory BEFORE reading.
@@ -479,7 +631,11 @@ fn test_build_rs_reruns_when_missing_tuning_file_is_created() {
         .args(["check", "--offline", "-vv"])
         .output()
         .expect("first cargo check");
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     let out1 = format!(
         "{}\n{}",
         String::from_utf8_lossy(&first.stdout),

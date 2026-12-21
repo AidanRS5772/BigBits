@@ -8,14 +8,14 @@ macro_rules! no_tail {
     };
 }
 
+mod test_agm;
 mod test_batch;
 mod test_bin_split;
 mod test_bit_nums;
-mod test_series;
 pub(crate) mod test_div;
 mod test_fmath;
 mod test_mul;
-mod test_agm;
+mod test_series;
 mod test_sqrt;
 mod test_static_scratch;
 mod test_theta;

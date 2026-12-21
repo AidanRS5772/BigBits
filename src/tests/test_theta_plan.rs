@@ -32,15 +32,25 @@ fn check_levels(p: &ThetaPlan, what: &str) -> (usize, usize) {
     assert_eq!((p.level[0], p.by_level[0]), (0, 0), "{what}: q");
     for v in 1..p.values {
         let (a, b) = (p.op[v].a as usize, p.op[v].b as usize);
-        assert_eq!(p.level[v], 1 + p.level[a].max(p.level[b]), "{what}: value {v}'s level");
+        assert_eq!(
+            p.level[v],
+            1 + p.level[a].max(p.level[b]),
+            "{what}: value {v}'s level"
+        );
     }
     let order = &p.by_level[..p.values];
     let mut seen = vec![false; p.values];
     for &v in order {
-        assert!(!std::mem::replace(&mut seen[v as usize], true), "{what}: value {v} twice");
+        assert!(
+            !std::mem::replace(&mut seen[v as usize], true),
+            "{what}: value {v} twice"
+        );
     }
     let key = |&v: &u8| (p.level[v as usize], p.op[v as usize].a, p.op[v as usize].b);
-    assert!(order[1..].windows(2).all(|w| key(&w[0]) < key(&w[1])), "{what}: by_level's order");
+    assert!(
+        order[1..].windows(2).all(|w| key(&w[0]) < key(&w[1])),
+        "{what}: by_level's order"
+    );
     let (mut own, mut batched) = (0, 0);
     let levels = p.level[..p.values].iter().copied().max().unwrap();
     for level in 1..=levels {
@@ -48,10 +58,16 @@ fn check_levels(p: &ThetaPlan, what: &str) -> (usize, usize) {
         let mut read: Vec<u8> = ops.iter().flat_map(|&v| [p.op[v].a, p.op[v].b]).collect();
         read.sort();
         read.dedup();
-        own += ops.iter().map(|&v| if p.op[v].a == p.op[v].b { 2 } else { 3 }).sum::<usize>();
+        own += ops
+            .iter()
+            .map(|&v| if p.op[v].a == p.op[v].b { 2 } else { 3 })
+            .sum::<usize>();
         batched += read.len() + ops.len();
     }
-    assert!(batched <= own, "{what}: {batched} transforms by levels, {own} op by op");
+    assert!(
+        batched <= own,
+        "{what}: {batched} transforms by levels, {own} op by op"
+    );
     (own, batched)
 }
 
@@ -195,7 +211,10 @@ fn test_theta_plans_slot_pool_coverage() {
     assert_eq!((p0.values, p0.slots, p0.width), (1, 1, 1));
 
     let p1 = ThetaPlans::<1>::PARALLEL;
-    assert!((1..p1.values).any(|v| p1.op[v].a == p1.op[v].b), "T=1 has squares");
+    assert!(
+        (1..p1.values).any(|v| p1.op[v].a == p1.op[v].b),
+        "T=1 has squares"
+    );
 
     let p4 = ThetaPlans::<4>::PARALLEL;
     assert!(p4.width >= 2, "T=4 parallel plan must have width >= 2");

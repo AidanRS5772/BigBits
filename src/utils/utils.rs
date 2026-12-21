@@ -2397,7 +2397,7 @@ pub mod fmath {
     ];
 
     pub(crate) const fn exp2(t: f64) -> f64 {
-        if t != t {
+        if t.is_nan() {
             return t;
         }
         if t >= 1024.0 {
@@ -2419,13 +2419,13 @@ pub mod fmath {
         if y == 0.0 || x == 1.0 {
             return 1.0;
         }
-        if y != y {
+        if y.is_nan() {
             return y;
         }
         if x == 0.0 {
             return if y > 0.0 { 0.0 } else { f64::INFINITY };
         }
-        if !(x > 0.0) {
+        if x.is_nan() || x < 0.0 {
             return f64::NAN;
         }
         exp2(y * log2(x))
