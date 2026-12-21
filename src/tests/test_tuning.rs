@@ -1539,6 +1539,207 @@ fn test_net_trainer_learns_repeats_and_folds() {
     );
 }
 
+#[cfg(feature = "tune")]
+#[test]
+fn test_net_trainer_hidden_sizes_convergence_and_determinism() {
+    use crate::tuning::tuner::net::{
+        copy_hidden, council_hidden, lost_by, picks, split_and_vote, split_by, vote, Mlp, Rng,
+        Samples,
+    };
+    // Build a deterministic nonlinear multi-class dataset with correlated features (like real
+    // dispatcher shape features), an eligibility mask, and a flat feature, exercising H = 24,
+    // H = 32 (specialized 4x8 kernels), and H = 12 (generic fallback).
+    let make_data = |seed: u64, n: usize, f: usize, k: usize| -> (Samples, Vec<f64>) {
+        let mut rng = Rng::new(seed);
+        let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 24) as f32;
+        let mut s = Samples::new(f, k);
+        let mut all_ns = Vec::with_capacity(n * k);
+        for i in 0..n {
+            let a = 4.0 * unit() - 2.0;
+            let b = 4.0 * unit() - 2.0;
+            let d = 2.0 * unit() - 1.0;
+            let mut x = vec![0.0f32; f];
+            for c in 0..f {
+                x[c] = if c == f - 1 {
+                    3.25 // flat feature
+                } else {
+                    match c % 6 {
+                        0 => a,
+                        1 => b,
+                        2 => d,
+                        3 => a + b,
+                        4 => a - b,
+                        _ => 0.5 * (a * a + b * b),
+                    }
+                };
+            }
+            let r2 = a * a + b * b;
+            let mut ns = vec![0.0f64; k];
+            for c in 0..k {
+                // Masked algorithm 0 on every 5th sample where a < 0.
+                if c == 0 && i % 5 == 0 && a < 0.0 {
+                    ns[c] = f64::NAN;
+                    continue;
+                }
+                let score = match c {
+                    0 => r2 as f64,
+                    1 => ((a - 1.2).powi(2) + (b + 0.6).powi(2)) as f64,
+                    2 => ((a + 1.0).powi(2) + (b - 1.1).powi(2)) as f64,
+                    _ => ((a - b).powi(2) + 0.4 * d.abs()) as f64,
+                };
+                ns[c] = 100.0 * (1.0 + 0.5 * score);
+            }
+            s.push_times(&x, &ns);
+            all_ns.extend_from_slice(&ns);
+        }
+        (s, all_ns)
+    };
+
+    for (f, h, k, check_copy) in [
+        (10usize, 24usize, 4usize, true),
+        (15, 32, 4, true),
+        (6, 12, 3, false),
+    ] {
+        let (train, _) = make_data(42 + h as u64, 80, f, k);
+        let (val, val_ns) = make_data(999 + h as u64, 120, f, k);
+
+        // Determinism: identical seed + samples yield bit-identical weights.
+        let m1 = Mlp::train_hidden(&train, 7, h);
+        let m2 = Mlp::train_hidden(&train, 7, h);
+        assert_eq!(m1.weights(k), m2.weights(k), "h={h} nondeterministic");
+        assert_eq!(m1.flat, vec![f - 1], "h={h} flat feature");
+        assert!(m1.loss.is_finite() && m1.loss >= 0.0);
+
+        // Convergence: single model achieves low time loss on held-out shapes.
+        let z = m1.logits(&val.x);
+        let (mean_loss, _, total_loss) = lost_by(&picks(&z, &val.can, k), &val_ns, k);
+        assert!(
+            mean_loss < 0.04 && total_loss < 0.04,
+            "h={h} poor convergence: mean={mean_loss:.4}, total={total_loss:.4}"
+        );
+
+        if check_copy {
+            // Council + split_and_vote exact parity with (split_by, vote).
+            let members = council_hidden(&train, 10, h);
+            let (sp_fused, vt_fused) = split_and_vote(&members, &val.x, &val.can, 0);
+            let sp_ref = split_by(&members, &val.x, &val.can, 0);
+            let vt_ref = vote(&members, &val.x, &val.can);
+            assert_eq!(sp_fused, sp_ref, "h={h} split_and_vote split mismatch");
+            for (a, b) in vt_fused.iter().zip(&vt_ref) {
+                assert!(
+                    (a - b).abs() <= 1e-5,
+                    "h={h} split_and_vote vote mismatch: {a} vs {b}"
+                );
+            }
+
+            // Student distillation (`copy_hidden`) with staged restart pruning:
+            // deterministic and matches council vote quality closely on held-out data.
+            let vote_loss = lost_by(&picks(&vt_ref, &val.can, k), &val_ns, k).0;
+            let cp1 = copy_hidden(&members, &train.x, &train.can, 100, h);
+            let cp2 = copy_hidden(&members, &train.x, &train.can, 100, h);
+            assert_eq!(
+                cp1.weights(k),
+                cp2.weights(k),
+                "h={h} copy_hidden nondeterministic"
+            );
+            let cp_loss = lost_by(&picks(&cp1.logits(&val.x), &val.can, k), &val_ns, k).0;
+            assert!(
+                cp_loss <= vote_loss + 0.015,
+                "h={h} copy_hidden degraded quality: copy={cp_loss:.4} vs vote={vote_loss:.4}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "tune")]
+#[test]
+#[ignore = "reproducible wall-clock timing probe for OPT-TUNING-06 (run in --release)"]
+fn bench_opt_tuning_06_net_training() {
+    use crate::tuning::tuner::net::{
+        copy_hidden, council_hidden, lost_by, picks, split_by, vote, Rng, Samples,
+    };
+    use std::time::Instant;
+
+    let (f, h, k) = (15usize, 32usize, 4usize);
+    let make = |seed: u64, n: usize| -> (Samples, Vec<f64>) {
+        let mut rng = Rng::new(seed);
+        let mut unit = || (rng.next() >> 40) as f32 / (1u64 << 24) as f32;
+        let mut s = Samples::new(f, k);
+        let mut ns_all = Vec::with_capacity(n * k);
+        for i in 0..n {
+            let a = 4.0 * unit() - 2.0;
+            let b = 4.0 * unit() - 2.0;
+            let c0 = 2.0 * unit() - 1.0;
+            let c1 = 2.0 * unit() - 1.0;
+            let x = [
+                a,
+                b,
+                c0,
+                c1,
+                a + b,
+                a - b,
+                a * a,
+                b * b,
+                a * b,
+                c0.abs(),
+                c1.abs(),
+                (a + c0).abs(),
+                (b - c1).abs(),
+                0.5 * (a * a + b * b),
+                1.0,
+            ];
+            let mut ns = [0.0f64; 4];
+            for c in 0..k {
+                if c == 0 && i % 7 == 0 {
+                    ns[c] = f64::NAN;
+                    continue;
+                }
+                let d = match c {
+                    0 => a * a + b * b + 0.2 * c0,
+                    1 => (a - 1.1).powi(2) + (b + 0.7).powi(2) - 0.15 * c1,
+                    2 => (a + 1.0).powi(2) + (b - 1.0).powi(2) + 0.1 * a * b,
+                    _ => (a - b).powi(2) + 0.25 * (c0 + c1).abs(),
+                };
+                ns[c] = 100.0 * (1.0 + 0.4 * d.max(0.0) as f64);
+            }
+            s.push_times(&x, &ns);
+            ns_all.extend_from_slice(&ns);
+        }
+        (s, ns_all)
+    };
+
+    let (train, _) = make(1, 600);
+    let (pool, _) = make(2, 6000);
+    let (val, val_ns) = make(3, 1000);
+
+    let t0 = Instant::now();
+    let members = council_hidden(&train, 0, h);
+    let council_s = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let _sp = split_by(&members, &pool.x, &pool.can, 0);
+    let _vt = vote(&members, &pool.x, &pool.can);
+    let infer_s = t1.elapsed().as_secs_f64();
+
+    let t2 = Instant::now();
+    let copied = copy_hidden(&members, &pool.x, &pool.can, 100, h);
+    let copy_s = t2.elapsed().as_secs_f64();
+
+    let vote_l = lost_by(
+        &picks(&vote(&members, &val.x, &val.can), &val.can, k),
+        &val_ns,
+        k,
+    );
+    let copy_l = lost_by(&picks(&copied.logits(&val.x), &val.can, k), &val_ns, k);
+    println!(
+        "OPT-TUNING-06 probe: council={council_s:.3}s infer={infer_s:.3}s copy={copy_s:.3}s total={:.3}s | vote_loss={:.3}% copy_loss={:.3}%",
+        council_s + infer_s + copy_s,
+        100.0 * vote_l.0,
+        100.0 * copy_l.0
+    );
+    assert!(copy_l.0 < 0.02, "copy loss regressed: {:.4}", copy_l.0);
+}
+
 // --- The file format ---
 
 const SAMPLE: &str = "# BigBits tuning file.\n# Second line.\n[meta]\nformat = 1\ncpu = \"Apple M1\"\n\n\

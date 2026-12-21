@@ -866,10 +866,7 @@ fn splits<S: Stack>(
 ) -> Vec<(bool, f32)> {
     let (x, can) = inputs_of::<S>(cands, which, threads);
     let (per, k) = (modes::<S>(threads), S::WAYS.len());
-    let (split, vote) = (
-        net::split_by(members, &x, &can, S::NEAR),
-        net::vote(members, &x, &can),
-    );
+    let (split, vote) = net::split_and_vote(members, &x, &can, S::NEAR);
     (0..which.len())
         .map(|i| {
             let rows = per * i..per * (i + 1);
