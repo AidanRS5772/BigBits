@@ -2206,23 +2206,23 @@ fn test_series_scratch_paths_small_miri() {
     round_zs[0] = chain_zs[0];
     round_zs[1] = chain_zs[1];
     // j = 2, O = 2: makes x'^3 (full = 6 > p) and x'^4 (full = 8 > p), exercising window path.
-    rect_round::<3, 2>(&mut round_pw, &round_zs, 2);
-    for k in 2..4 {
-        round_zs[k] = round_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64;
-    }
+    rect_round::<3, 2>(&mut round_pw, &mut round_zs, 2);
     // j = 4, O = 3: makes x'^5, x'^6, x'^7.
-    rect_round::<4, 3>(&mut round_pw, &round_zs, 4);
-    for k in 4..7 {
-        round_zs[k] = round_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64;
-    }
+    rect_round::<4, 3>(&mut round_pw, &mut round_zs, 4);
     // j = 7, O = 4: makes x'^8..x'^11.
-    rect_round::<5, 4>(&mut round_pw, &round_zs, 7);
+    rect_round::<5, 4>(&mut round_pw, &mut round_zs, 7);
     for k in 0..m {
         // Guard limbs make round powers agree with chain powers within a few ulps at limb 0.
         assert_eq!(
             round_pw[k][1..],
             chain_pw[k][1..],
             "miri rect_round power {} top limbs",
+            k + 1
+        );
+        assert_eq!(
+            round_zs[k],
+            round_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64,
+            "miri rect_round zs {}",
             k + 1
         );
     }
@@ -2243,13 +2243,11 @@ fn test_series_scratch_paths_small_miri() {
     r1_pw[1].copy_from_slice(&c1_pw[1]);
     r1_zs[0] = c1_zs[0];
     r1_zs[1] = c1_zs[1];
-    rect_round::<3, 2>(&mut r1_pw, &r1_zs, 2);
-    for k in 2..4 {
-        r1_zs[k] = r1_pw[k].iter().position(|&l| l != 0).unwrap_or(0) as u64;
-    }
-    rect_round::<3, 2>(&mut r1_pw, &r1_zs, 4);
+    rect_round::<3, 2>(&mut r1_pw, &mut r1_zs, 2);
+    rect_round::<3, 2>(&mut r1_pw, &mut r1_zs, 4);
     for k in 0..5 {
         assert_eq!(r1_pw[k], c1_pw[k], "miri rect_round exact power {}", k + 1);
+        assert_eq!(r1_zs[k], c1_zs[k], "miri rect_round exact zs {}", k + 1);
     }
     assert_eq!(
         r1_pw[5][1..],
@@ -2576,6 +2574,53 @@ fn test_opt_series_07p1_rect_round_8_and_16() {
             &want_sg,
             &format!("rect_round O=8/16 SgHyp m={m}"),
         );
+    }
+}
+
+#[test]
+fn test_opt_series_09_horner_bbp_single_eval_per_term() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static P_CNT: AtomicUsize = AtomicUsize::new(0);
+    static Q_CNT: AtomicUsize = AtomicUsize::new(0);
+
+    // Covers GROUP_MAX-capped groups (SH=1), mid-sized groups (SH=16), and 1-term groups (SH=100).
+    struct CountBbp<const SH: u32>;
+    impl<const SH: u32> WideBBPSeries for CountBbp<SH> {
+        no_tail!(1);
+        fn p(n: u128) -> u128 {
+            P_CNT.fetch_add(1, Ordering::Relaxed);
+            (n % 7) + 1
+        }
+        fn q(n: u128) -> u128 {
+            Q_CNT.fetch_add(1, Ordering::Relaxed);
+            (1u128 << SH) + 2 * n + 1
+        }
+    }
+
+    fn check<const SH: u32>(t: u64) {
+        let mut out = [0u64; 6];
+        let want = want_bbp::<CountBbp<SH>>(4, 1, 1 + t, 0, 6);
+        P_CNT.store(0, Ordering::Relaxed);
+        Q_CNT.store(0, Ordering::Relaxed);
+        let neg = series_eval_at::<DynNodeBBP<CountBbp<SH>>>(
+            &Shift(4),
+            1,
+            1 + t,
+            0,
+            &mut out,
+            SeriesAlg::Horner,
+        );
+        assert_close(&out, neg, &want, &format!("horner_bbp SH={SH} t={t}"));
+        assert_eq!(
+            (P_CNT.load(Ordering::Relaxed), Q_CNT.load(Ordering::Relaxed)),
+            (t as usize, t as usize),
+            "expected exactly 1 S::p and 1 S::q call per term for SH={SH} t={t}"
+        );
+    }
+    for t in [1, 2, 17, 32, 33, 64, 100] {
+        check::<1>(t);
+        check::<16>(t);
+        check::<70>(t);
     }
 }
 

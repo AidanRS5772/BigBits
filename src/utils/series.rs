@@ -3061,6 +3061,16 @@ fn low_zeros(x: &[u64]) -> usize {
     x.iter().position(|&l| l != 0).unwrap_or(0)
 }
 
+// x's zero low limbs, given that `x[..start]` are all zero.
+#[inline(always)]
+fn low_zeros_from(x: &[u64], start: usize) -> usize {
+    debug_assert!(x[..start].iter().all(|&l| l == 0));
+    match x[start..].iter().position(|&l| l != 0) {
+        Some(i) => start + i,
+        None => 0,
+    }
+}
+
 // The terms n - 1 down to n - m that share one division: while Q = ∏q(j) fits budget bits,
 // the largest p(j) times Q (a bound on every weight, as r(j) <= q(j)) fits u128, and
 // room(j, its bits) allows, but always one. rs[k] gets term n - 1 - k's r; returns (m, Q).
@@ -3180,7 +3190,8 @@ impl<S: WideEngelSeries> WideHyperSeries for EngelHyper<S> {
 
 // acc += floor(Σ_k p_k 2^(d_k) / q_k) per group of terms, from n = b - 1 down: the group's
 // numerator Σ_k p_k (Q / q_k) 2^(d_k) in t (signed, as its terms may differ in sign), one
-// division by Q, and one pass into acc.
+// division by Q, and one pass into acc. Caches `(p, q)` pairs on the stack so each term
+// evaluates `S::p` and `S::q` once.
 fn horner_bbp<S: WideBBPSeries>(
     a: u64,
     b: u64,
@@ -3190,27 +3201,55 @@ fn horner_bbp<S: WideBBPSeries>(
     t: &mut [u64],
 ) -> (usize, bool) {
     let (mut len, mut e, mut neg) = (0, 0, false);
-    let mut ws = [0u128; GROUP_MAX];
+    let mut pq = [(0u128, 0u128); GROUP_MAX];
+    let mut pending: Option<(u128, u128)> = None;
     // The group's numerator stays below GROUP_MAX times its largest weighted term.
     let cap = 64 * t.len() as u64;
     let room = |j: u64, w: u64| bit(j).max(0) as u64 + w + 8 <= cap;
     let mut n = b;
     while n > a {
-        let coef = |i: u128| (S::p(i), S::q(i), S::q(i));
-        let (m, q_all) = group((a, n), budget, coef, room, &mut ws);
-        suffix(&mut ws, m);
-        let (mut pre, mut top) = (1u128, 0);
-        for (k, w) in ws[..m].iter_mut().enumerate() {
+        let (mut m, mut q_all, mut p_max) = (0, 1u128, 0u128);
+        for j in (a..n).rev() {
+            if m == GROUP_MAX {
+                break;
+            }
+            let (p, q) = pending.take().unwrap_or_else(|| {
+                let i = j as u128;
+                (S::p(i), S::q(i))
+            });
+            if m != 0 {
+                let fits = |nq: u128| {
+                    let w = p_max.max(p).checked_mul(nq);
+                    bit_len128(nq) <= budget && w.is_some_and(|w| room(j, bit_len128(w)))
+                };
+                if !q_all.checked_mul(q).is_some_and(fits) {
+                    pending = Some((p, q));
+                    break;
+                }
+            }
+            q_all *= q;
+            p_max = p_max.max(p);
+            pq[m] = (p, q);
+            m += 1;
+        }
+        let mut pre = 1u128;
+        for (p, q) in pq[..m].iter_mut() {
+            *p *= pre;
+            pre *= *q;
+        }
+        let (mut suf, mut top) = (1u128, 0u64);
+        for k in (0..m).rev() {
             let j = n - 1 - k as u64;
-            let i = j as u128;
-            *w *= S::p(i) * pre;
-            pre *= S::q(i);
-            top = top.max(bit(j).max(0) as u64 + bit_len128(*w));
+            let (wp, q) = pq[k];
+            let w = wp * suf;
+            pq[k].0 = w;
+            suf *= q;
+            top = top.max(bit(j).max(0) as u64 + bit_len128(w));
         }
         let top = ((top + 8) / 64 + 1).min(t.len() as u64) as usize;
         t[..top].fill(0);
         let (mut tl, mut te, mut tn) = (0, 0, false);
-        for (k, &w) in ws[..m].iter().enumerate() {
+        for (k, &(w, _)) in pq[..m].iter().enumerate() {
             let j = n - 1 - k as u64;
             let i = j as u128;
             debug_assert!(S::SIGNED || !S::neg(i), "negative terms need SIGNED");
@@ -3224,6 +3263,7 @@ fn horner_bbp<S: WideBBPSeries>(
         add_pass(acc, &mut len, &mut e, &mut neg, x, tn, S::SIGNED);
         n -= m as u64;
     }
+    debug_assert!(pending.is_none());
     debug_assert_eq!(e, 0, "Horner's accumulator overflowed");
     (len, neg)
 }
@@ -3310,20 +3350,28 @@ fn rect_first(xn: &[u64], first: &mut [u64]) {
 }
 
 // The next power from the last: out <- about prev x' at the frame, for x1 = x' without its zero
-// low limbs. The product of prev's limbs past its own by x1 is the whole of it while it fits the
-// frame, exact, above the limbs it leaves zero; past that its top limbs, from a window a limb
-// lower in tmp.
-fn rect_step(prev: &[u64], x1: &[u64], out: &mut [u64], tmp: &mut [u64], hi_mul: HiMul) {
-    let (p, a) = (out.len(), &prev[low_zeros(prev)..]);
+// low limbs and `prev_z = low_zeros(prev)`. Returns `low_zeros(out)`, starting past the `p - full`
+// explicit zero limbs when the product fits the frame.
+fn rect_step(
+    prev: &[u64],
+    prev_z: usize,
+    x1: &[u64],
+    out: &mut [u64],
+    tmp: &mut [u64],
+    hi_mul: HiMul,
+) -> usize {
+    let (p, a) = (out.len(), &prev[prev_z..]);
     let full = a.len() + x1.len();
     if full <= p {
         let low = p - full;
         out[..low].fill(0);
         out[p - 1] = hi_mul(a, x1, &mut out[low..p - 1]);
+        low_zeros_from(out, low)
     } else {
         let top = hi_mul(a, x1, &mut tmp[..p]);
         out[..p - 1].copy_from_slice(&tmp[1..p]);
         out[p - 1] = top;
+        low_zeros(out)
     }
 }
 
@@ -3338,14 +3386,15 @@ pub(crate) fn rect_powers(
 ) {
     let (first, rest) = pw.split_first_mut().expect("rect needs a power");
     rect_first(xn, first);
-    let x1 = &first[low_zeros(first)..];
+    let z0 = low_zeros_from(first, first.len() - xn.len().min(first.len()));
+    zs[0] = z0 as u64;
+    let x1 = &first[z0..];
     let mut prev: &[u64] = first;
-    for x in rest.iter_mut() {
-        rect_step(prev, x1, x, tmp, hi_mul);
+    let mut prev_z = z0;
+    for (x, z) in rest.iter_mut().zip(&mut zs[1..]) {
+        prev_z = rect_step(prev, prev_z, x1, x, tmp, hi_mul);
+        *z = prev_z as u64;
         prev = x;
-    }
-    for (z, x) in zs.iter_mut().zip(pw.iter()) {
-        *z = low_zeros(x) as u64;
     }
 }
 
@@ -3371,7 +3420,7 @@ const RECT_ROUND: usize = 16;
 pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
     let (p, m) = (pw[0].len(), pw.len());
     rect_first(xn, pw[0]);
-    zs[0] = low_zeros(pw[0]) as u64;
+    zs[0] = low_zeros_from(pw[0], p - xn.len().min(p)) as u64;
     let mut j = 1;
     while j < m {
         let avail = j.min(RECT_ROUND).min(m - j);
@@ -3384,8 +3433,14 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
         if n == 1 || batch_floored(p - zs[j - 1] as usize, n, 2 * n + 1) {
             let (made, rest) = pw.split_at_mut(j);
             let x1 = &made[0][zs[0] as usize..];
-            rect_step(made[j - 1], x1, rest[0], tmp, hi_mul_dyn);
-            zs[j] = low_zeros(rest[0]) as u64;
+            zs[j] = rect_step(
+                made[j - 1],
+                zs[j - 1] as usize,
+                x1,
+                rest[0],
+                tmp,
+                hi_mul_dyn,
+            ) as u64;
             j += 1;
             continue;
         }
@@ -3395,9 +3450,6 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
             4 => rect_round::<5, 4>(pw, zs, j),
             8 => rect_round::<9, 8>(pw, zs, j),
             _ => rect_round::<17, 16>(pw, zs, j),
-        }
-        for k in j..j + n {
-            zs[k] = low_zeros(pw[k]) as u64;
         }
         j += n;
     }
@@ -3418,18 +3470,19 @@ pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; 
 // The next O powers of pw from its first j, as one batch of I = O + 1 inputs: x'^j, and x'^1..x'^O
 // (x'^j's own square where O = j), each a power's limbs past its zero low ones. A product longer
 // than the frame is a window with a limb under it, which is dropped as rect_step drops its own;
-// a shorter one is exact, above the limbs it leaves zero.
+// a shorter one is exact, above the limbs it leaves zero. Updates `zs[j..j + O]`.
 // Kept out of `rect_powers_dyn`'s frame so `O = 8, 16` stack buffers are not stacked together.
 #[cfg(feature = "std")]
 #[inline(never)]
 pub(crate) fn rect_round<const I: usize, const O: usize>(
     pw: &mut [&mut [u64]],
-    zs: &[u64],
+    zs: &mut [u64],
     j: usize,
 ) {
     let p = pw[0].len();
     let (made, new) = pw.split_at_mut(j);
-    let power = |i: usize| &made[i - 1][zs[i - 1] as usize..];
+    let (zs_made, zs_new) = zs.split_at_mut(j);
+    let power = |i: usize| &made[i - 1][zs_made[i - 1] as usize..];
     let inputs: [&[u64]; I] = core::array::from_fn(|i| match i {
         0 => power(j),
         i if i != j => power(i),
@@ -3455,8 +3508,13 @@ pub(crate) fn rect_round<const I: usize, const O: usize>(
         });
         batch_mul_dyn(inputs, &forms, outs);
     }
-    for k in (0..O).filter(|&k| full[k] > p) {
-        new[k].copy_from_slice(&windows[k][1..]);
+    for k in 0..O {
+        if full[k] > p {
+            new[k].copy_from_slice(&windows[k][1..]);
+            zs_new[k] = low_zeros(new[k]) as u64;
+        } else {
+            zs_new[k] = low_zeros_from(new[k], p - full[k]) as u64;
+        }
     }
 }
 
