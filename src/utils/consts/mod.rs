@@ -185,7 +185,7 @@ fn write_cache<T>(cache: &DynCache<T>) -> RwLockWriteGuard<'_, DynCacheState<T>>
 }
 
 macro_rules! const_cache {
-    ($limbs:ident, $table:ident, $file:literal, $dyn_fn:ident, $cache_ty:ty, $init:expr, $build:path) => {
+    ($limbs:ident, $table:ident, $file:literal, $dyn_fn:ident, $cache_ty:ty, $init:expr, $max_len:expr, $build:path) => {
         pub(crate) const $limbs: usize = include_bytes!($file).len() / 8;
         static $table: [u64; $limbs] = {
             const BIN: &[u8] = include_bytes!($file);
@@ -198,16 +198,43 @@ macro_rules! const_cache {
         #[cfg(feature = "std")]
         pub fn $dyn_fn(out: &mut [u64]) {
             static CACHE: DynCache<$cache_ty> = DynCache::new($init);
-            cached(&$table, &CACHE, out, $build);
+            cached_capped(&$table, &CACHE, out, $max_len, $build);
         }
     };
 }
 
+// Target length for a cache-miss build: exact `out_len + 1` on a cold cache (`prev_len == 0`) so
+// cold calls pay zero overhead, and geometric `1.25x` growth (`prev_len + prev_len / 4`, clamped
+// to `max_len`) on warm extensions so unit-step precision sweeps amortize to O(log K) builds.
 #[cfg(feature = "std")]
+#[inline]
+fn cached_target_len(out_len: usize, prev_len: usize, max_len: usize) -> usize {
+    let min_len = out_len
+        .checked_add(1)
+        .expect("cached output length overflow");
+    if prev_len > 0 {
+        min_len.max(prev_len.saturating_add(prev_len / 4).min(max_len))
+    } else {
+        min_len
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
 fn cached<T: CacheNodes>(
     table: &[u64],
     cache: &DynCache<T>,
     out: &mut [u64],
+    build: impl FnOnce(&mut T, &mut Vec<u64>, usize),
+) {
+    cached_capped(table, cache, out, usize::MAX, build);
+}
+
+#[cfg(feature = "std")]
+fn cached_capped<T: CacheNodes>(
+    table: &[u64],
+    cache: &DynCache<T>,
+    out: &mut [u64],
+    max_len: usize,
     build: impl FnOnce(&mut T, &mut Vec<u64>, usize),
 ) {
     struct BuildGuard<'a, T: CacheNodes> {
@@ -259,7 +286,7 @@ fn cached<T: CacheNodes>(
     //   help steal subtasks and then sleep on `built` (waking whenever owner leaves `BUILD_ON_POOL`)
     //   so high-fan-out `rayon::scope` workloads never blow worker stacks.
     let on_pool = rayon::current_thread_index().is_some();
-    let mut guard = loop {
+    let (mut guard, prev_len) = loop {
         if on_pool {
             let owner = cache.owner_flag.load(Ordering::Acquire);
             if owner == BUILD_EXTERNAL
@@ -280,12 +307,12 @@ fn cached<T: CacheNodes>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if *owner == BUILD_IDLE {
-            let prev_nodes = {
+            let (prev_nodes, prev_len) = {
                 let mut c = write_cache(cache);
                 if get(&c, out) {
                     return;
                 }
-                mem::take(&mut c.nodes)
+                (mem::take(&mut c.nodes), c.buf.len())
             };
             let prev_range = prev_nodes.consistent_range();
             let tag = if on_pool {
@@ -295,13 +322,16 @@ fn cached<T: CacheNodes>(
             };
             *owner = tag;
             cache.owner_flag.store(tag, Ordering::Release);
-            break BuildGuard {
-                cache,
-                nodes: prev_nodes,
-                buf: Vec::new(),
-                prev_range,
-                committed: false,
-            };
+            break (
+                BuildGuard {
+                    cache,
+                    nodes: prev_nodes,
+                    buf: Vec::new(),
+                    prev_range,
+                    committed: false,
+                },
+                prev_len,
+            );
         }
 
         if on_pool
@@ -329,13 +359,15 @@ fn cached<T: CacheNodes>(
         }
     };
 
-    build(&mut guard.nodes, &mut guard.buf, out.len() + 1);
+    let target = cached_target_len(out.len(), prev_len, max_len);
+    build(&mut guard.nodes, &mut guard.buf, target);
     assert_eq!(
         guard.buf.len(),
-        out.len() + 1,
-        "cached build must produce out.len() + 1 limbs"
+        target,
+        "cached build must produce target limbs"
     );
-    out.copy_from_slice(&guard.buf[1..]);
+    let start = guard.buf.len() - out.len();
+    out.copy_from_slice(&guard.buf[start..]);
     guard.committed = true;
     let nodes = mem::take(&mut guard.nodes);
     let buf = mem::take(&mut guard.buf);
@@ -516,6 +548,7 @@ const_cache!(
     ln2_dyn,
     Ln2Nodes,
     (None, None, None, None),
+    usize::MAX,
     ln2_build
 );
 
@@ -588,6 +621,9 @@ const PI_POW: u128 = 333_833_583_375;
 const PI_SHIFT: u64 = 15;
 // Largest term index n for which `Pi::p(n)` fits in `u128` (`Pi::p(9_649_387) > u128::MAX`).
 const PI_MAX_TERM: u128 = 9_649_386;
+// Largest `len` accepted by `pi_build` (`f = len - 1`, `pi_end(f) <= PI_MAX_TERM + 1`).
+#[cfg(feature = "std")]
+const PI_MAX_CACHE_LEN: usize = 7_101_344;
 #[cfg(feature = "std")]
 const PI_CTX: DynHyperCtx = DynHyperCtx::new_shift(PI_SHIFT);
 
@@ -771,6 +807,7 @@ const_cache!(
     pi_dyn,
     Option<DynNodeHyper<Pi>>,
     None,
+    PI_MAX_CACHE_LEN,
     pi_build
 );
 
@@ -1465,5 +1502,103 @@ mod tests {
             assert_eq!(r.unwrap(), &expected[1..]);
         }
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    // ─── OPT-CONSTS-02: geometric 1.25x cache growth & cap safety ────────────
+
+    #[test]
+    fn test_cached_geometric_growth_and_cap_safety() {
+        // Cold builds stay exact `out_len + 1` (0% cold overhead).
+        assert_eq!(cached_target_len(16, 0, PI_MAX_CACHE_LEN), 17);
+        assert_eq!(cached_target_len(1025, 0, PI_MAX_CACHE_LEN), 1026);
+        assert_eq!(cached_target_len(1025, 0, usize::MAX), 1026);
+
+        // Warm small extensions grow geometrically by 1.25x (`prev + prev / 4`).
+        assert_eq!(cached_target_len(1026, 1026, PI_MAX_CACHE_LEN), 1282);
+        assert_eq!(cached_target_len(1282, 1282, PI_MAX_CACHE_LEN), 1602);
+        // Large jumps exceeding 1.25x stay exact `out_len + 1`.
+        assert_eq!(cached_target_len(4096, 1026, PI_MAX_CACHE_LEN), 4097);
+
+        // Cap safety near `PI_MAX_CACHE_LEN`: overshoot clamps cleanly without tripping `Pi::p`.
+        assert!(pi_end(PI_MAX_CACHE_LEN - 1) <= PI_MAX_TERM as u64 + 1);
+        assert_eq!(
+            cached_target_len(6_500_000, 6_000_000, PI_MAX_CACHE_LEN),
+            PI_MAX_CACHE_LEN
+        );
+        assert_eq!(
+            cached_target_len(PI_MAX_CACHE_LEN - 1, PI_MAX_CACHE_LEN - 4, PI_MAX_CACHE_LEN),
+            PI_MAX_CACHE_LEN
+        );
+        // Explicitly invalid request past the cap is never silently shrunk.
+        assert_eq!(
+            cached_target_len(PI_MAX_CACHE_LEN, PI_MAX_CACHE_LEN - 4, PI_MAX_CACHE_LEN),
+            PI_MAX_CACHE_LEN + 1
+        );
+
+        // End-to-end capped mock cache: verify exact build sizes and top-limb slicing.
+        let cache = DynCache::<MockNodes>::new(MockNodes::default());
+        let mut built_lens = Vec::new();
+        let cap = 40usize;
+        let run = |len: usize, built_lens: &mut Vec<usize>| {
+            let mut out = vec![0u64; len];
+            cached_capped(&[], &cache, &mut out, cap, |nodes, buf, target| {
+                built_lens.push(target);
+                nodes.end = Some(target as u64);
+                // Store MSB-aligned synthetic limbs from a common 64-limb reference so top-`len`
+                // slices match across every build length.
+                let ref_buf = synth_buf(64);
+                *buf = ref_buf[64 - target..].to_vec();
+            });
+            out
+        };
+        let ref_buf = synth_buf(64);
+        assert_eq!(run(16, &mut built_lens), &ref_buf[64 - 16..]);
+        assert_eq!(built_lens, vec![17]);
+        // Warm +1 extension grows 17 -> 17 + 4 = 21.
+        assert_eq!(run(17, &mut built_lens), &ref_buf[64 - 17..]);
+        assert_eq!(built_lens, vec![17, 21]);
+        // 18..=20 are pure cache hits (zero additional builds).
+        for l in 18..=20 {
+            assert_eq!(run(l, &mut built_lens), &ref_buf[64 - l..]);
+        }
+        assert_eq!(built_lens, vec![17, 21]);
+        // 21 grows 21 -> 26; 26 grows 26 -> 32; 32 grows 32 -> 40 (exact cap); 39 hits.
+        assert_eq!(run(21, &mut built_lens), &ref_buf[64 - 21..]);
+        assert_eq!(run(26, &mut built_lens), &ref_buf[64 - 26..]);
+        assert_eq!(run(32, &mut built_lens), &ref_buf[64 - 32..]);
+        assert_eq!(run(39, &mut built_lens), &ref_buf[64 - 39..]);
+        assert_eq!(built_lens, vec![17, 21, 26, 32, 40]);
+
+        // End-to-end incremental unit-step sweep on real `pi_build` and `ln2_build` (16..=80):
+        // O(log K) builds instead of 65 linear rebuilds, exact match against `PI_TABLE`/`LN2_TABLE`.
+        let pi_cache = DynCache::<Option<DynNodeHyper<Pi>>>::new(None);
+        let mut pi_builds = 0usize;
+        for l in 16..=80 {
+            let mut out = vec![0u64; l];
+            cached_capped(&[], &pi_cache, &mut out, PI_MAX_CACHE_LEN, |n, b, t| {
+                pi_builds += 1;
+                pi_build(n, b, t);
+            });
+            assert_eq!(out, &PI_TABLE[PI_LIMBS - l..], "pi incremental len {l}");
+        }
+        assert!(
+            pi_builds <= 10,
+            "expected O(log K) geometric pi builds over 65 unit steps, got {pi_builds}"
+        );
+
+        let ln2_cache = DynCache::<Ln2Nodes>::new((None, None, None, None));
+        let mut ln2_builds = 0usize;
+        for l in 16..=80 {
+            let mut out = vec![0u64; l];
+            cached_capped(&[], &ln2_cache, &mut out, usize::MAX, |n, b, t| {
+                ln2_builds += 1;
+                ln2_build(n, b, t);
+            });
+            assert_eq!(out, &LN2_TABLE[LN2_LIMBS - l..], "ln2 incremental len {l}");
+        }
+        assert!(
+            ln2_builds <= 10,
+            "expected O(log K) geometric ln2 builds over 65 unit steps, got {ln2_builds}"
+        );
     }
 }
