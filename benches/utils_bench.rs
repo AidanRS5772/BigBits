@@ -1139,6 +1139,264 @@ fn bench_mod_rows_dispatch(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_mul_opt_scratch(c: &mut Criterion) {
+    use big_bits::utils::mul::{
+        fft_entry_dyn, fft_mid_mul_dyn, fft_sqr_mod_bnm1_dyn, ntt_entry_dyn, ntt_mid_mul_dyn,
+        ntt_sqr_mod_bnm1_dyn,
+    };
+
+    let mut group = c.benchmark_group(format!("mul_opt_scratch/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0x5C4A_7C40);
+    for n in [2048usize, 4096] {
+        let mut a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        let mut b: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        a[n - 1] |= 1;
+        b[n - 1] |= 1;
+        let mut out = vec![0u64; 2 * n - 1];
+        group.bench_with_input(BenchmarkId::new("fft_entry_dyn", n), &n, |bench, _| {
+            bench.iter(|| fft_entry_dyn(black_box(&a), black_box(&b), black_box(&mut out)));
+        });
+        group.bench_with_input(BenchmarkId::new("ntt_entry_dyn", n), &n, |bench, _| {
+            bench.iter(|| ntt_entry_dyn(black_box(&a), black_box(&b), black_box(&mut out)));
+        });
+    }
+    let s = 2048usize;
+    let mut long: Vec<u64> = (0..2 * s - 1).map(|_| rng.gen()).collect();
+    let mut short: Vec<u64> = (0..s).map(|_| rng.gen()).collect();
+    long[2 * s - 2] |= 1;
+    short[s - 1] |= 1;
+    let mut mid_out = vec![0u64; s];
+    group.bench_function("fft_mid_mul_dyn/2048", |bench| {
+        bench
+            .iter(|| fft_mid_mul_dyn(black_box(&long), black_box(&short), black_box(&mut mid_out)));
+    });
+    group.bench_function("ntt_mid_mul_dyn/2048", |bench| {
+        bench
+            .iter(|| ntt_mid_mul_dyn(black_box(&long), black_box(&short), black_box(&mut mid_out)));
+    });
+    let m = 2048usize;
+    let mut bnm1_out = vec![0u64; m];
+    group.bench_function("fft_sqr_mod_bnm1_dyn/2048", |bench| {
+        bench.iter(|| fft_sqr_mod_bnm1_dyn(black_box(&short), black_box(&mut bnm1_out)));
+    });
+    group.bench_function("ntt_sqr_mod_bnm1_dyn/2048", |bench| {
+        bench.iter(|| ntt_sqr_mod_bnm1_dyn(black_box(&short), black_box(&mut bnm1_out)));
+    });
+    group.finish();
+}
+
+fn bench_mul_opt_dispatch(c: &mut Criterion) {
+    use big_bits::utils::mul::{
+        hi_sqr_dyn, hi_sqr_guarded_dyn, mid_mul_dyn, mul_dyn, mul_static, sqr_dyn, sqr_static,
+    };
+
+    let mut group = c.benchmark_group(format!("mul_opt_dispatch/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0xD15A_7C40);
+    for n in [4usize, 8, 16] {
+        let mut a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        let mut b: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        a[n - 1] |= 1;
+        b[n - 1] |= 1;
+        let mut out = vec![0u64; 2 * n - 1];
+        group.bench_with_input(BenchmarkId::new("mul_dyn", n), &n, |bench, _| {
+            bench.iter(|| mul_dyn(black_box(&a), black_box(&b), black_box(&mut out)));
+        });
+        group.bench_with_input(BenchmarkId::new("sqr_dyn", n), &n, |bench, _| {
+            bench.iter(|| sqr_dyn(black_box(&a), black_box(&mut out)));
+        });
+        group.bench_with_input(BenchmarkId::new("mul_static", n), &n, |bench, _| {
+            bench.iter(|| mul_static::<64>(black_box(&a), black_box(&b), black_box(&mut out)));
+        });
+        group.bench_with_input(BenchmarkId::new("sqr_static", n), &n, |bench, _| {
+            bench.iter(|| sqr_static::<64>(black_box(&a), black_box(&mut out)));
+        });
+        let mut long: Vec<u64> = (0..2 * n - 1).map(|_| rng.gen()).collect();
+        long[2 * n - 2] |= 1;
+        let mut mid_out = vec![0u64; n];
+        group.bench_with_input(BenchmarkId::new("mid_mul_dyn", n), &n, |bench, _| {
+            bench.iter(|| mid_mul_dyn(black_box(&long), black_box(&a), black_box(&mut mid_out)));
+        });
+    }
+    for n in [200usize, 600] {
+        let mut a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        a[n - 1] |= 1;
+        let mut out = vec![0u64; n];
+        group.bench_with_input(BenchmarkId::new("hi_sqr_guarded_dyn", n), &n, |bench, _| {
+            bench.iter(|| hi_sqr_guarded_dyn(black_box(&a), black_box(&mut out)));
+        });
+        group.bench_with_input(BenchmarkId::new("hi_sqr_dyn", n), &n, |bench, _| {
+            bench.iter(|| hi_sqr_dyn(black_box(&a), black_box(&mut out)));
+        });
+    }
+    for n in [4096usize, 8192] {
+        let mut a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        let mut b: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        a[n - 1] |= 1;
+        b[n - 1] |= 1;
+        let mut out = vec![0u64; 2 * n - 1];
+        group.bench_with_input(BenchmarkId::new("mul_dyn_fft", n), &n, |bench, _| {
+            bench.iter(|| mul_dyn(black_box(&a), black_box(&b), black_box(&mut out)));
+        });
+    }
+    group.finish();
+}
+
+fn bench_mul_opt_batch(c: &mut Criterion) {
+    use big_bits::utils::mul::{
+        batch_mul_dyn, batch_mul_static, batch_mul_terms_dyn, batch_out_lens, fft_batch_mul,
+        ntt_batch_mul_dyn, Coef, Form,
+    };
+
+    let mut group = c.benchmark_group(format!("mul_opt_batch/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0xBA7C_4001);
+    let make = |n: usize, r: &mut StdRng| -> Vec<u64> {
+        let mut v: Vec<u64> = (0..n).map(|_| r.gen()).collect();
+        v[n - 1] |= 1;
+        v
+    };
+
+    // OPT-MUL-04: floored small batch (dyn + static) & pre-shifts solver overhead
+    {
+        let a = make(16, &mut rng);
+        let b = make(16, &mut rng);
+        let c_in = make(16, &mut rng);
+        let mut f0 = Form::<3>::zero();
+        f0.set(0, 1, Coef::ONE);
+        f0.set(1, 2, Coef::NEG_ONE);
+        let mut f1 = Form::<3>::zero();
+        f1.set(0, 2, Coef::ONE);
+        f1.set(0, 0, Coef { neg: false, sh: 1 });
+        let forms = [f0, f1];
+        let ins = [&a[..], &b[..], &c_in[..]];
+        let lens = batch_out_lens(&ins, &forms);
+        let mut o0 = vec![0u64; lens[0]];
+        let mut o1 = vec![0u64; lens[1]];
+        group.bench_function("floored_small_dyn/16", |bench| {
+            bench.iter(|| {
+                batch_mul_dyn(
+                    black_box(ins),
+                    black_box(&forms),
+                    [black_box(&mut o0[..]), black_box(&mut o1[..])],
+                )
+            });
+        });
+        group.bench_function("floored_small_static/16", |bench| {
+            bench.iter(|| {
+                batch_mul_static::<64, 3, 2>(
+                    black_box(ins),
+                    black_box(&forms),
+                    [black_box(&mut o0[..]), black_box(&mut o1[..])],
+                )
+            });
+        });
+    }
+
+    // OPT-MUL-06: bit-shifted first terms (all-direct path)
+    {
+        let a = make(64, &mut rng);
+        let b = make(64, &mut rng);
+        let c_in = make(64, &mut rng);
+        let mut f0 = Form::<3>::zero();
+        f0.set(0, 1, Coef { neg: false, sh: 1 });
+        let mut f1 = Form::<3>::zero();
+        f1.set(0, 1, Coef { neg: false, sh: 3 });
+        f1.set(1, 2, Coef { neg: false, sh: 2 });
+        let forms = [f0, f1];
+        let ins = [&a[..], &b[..], &c_in[..]];
+        let lens = batch_out_lens(&ins, &forms);
+        let mut o0 = vec![0u64; lens[0]];
+        let mut o1 = vec![0u64; lens[1]];
+        group.bench_function("terms_direct_shifted/64", |bench| {
+            bench.iter(|| {
+                batch_mul_terms_dyn(
+                    black_box(ins),
+                    black_box(&forms),
+                    [black_box(&mut o0[..]), black_box(&mut o1[..])],
+                )
+            });
+        });
+    }
+
+    // OPT-MUL-04 + OPT-MUL-05: NTT batch (fused accumulate) & FFT batch (pre_shifts + apart)
+    {
+        let n = 2048usize;
+        let a = make(n, &mut rng);
+        let b = make(n, &mut rng);
+        let c_in = make(n, &mut rng);
+        let d_in = make(n, &mut rng);
+        let mut f0 = Form::<4>::zero();
+        f0.set(0, 1, Coef::ONE);
+        f0.set(1, 2, Coef::NEG_ONE);
+        f0.set(2, 3, Coef { neg: false, sh: 1 });
+        let mut f1 = Form::<4>::zero();
+        f1.set(0, 2, Coef::ONE);
+        f1.set(0, 3, Coef::NEG_ONE);
+        f1.set(1, 3, Coef { neg: false, sh: 2 });
+        let forms = [f0, f1];
+        let ins = [&a[..], &b[..], &c_in[..], &d_in[..]];
+        let lens = batch_out_lens(&ins, &forms);
+        let mut o0 = vec![0u64; lens[0]];
+        let mut o1 = vec![0u64; lens[1]];
+        group.bench_function("ntt_batch_dyn/2048", |bench| {
+            bench.iter(|| {
+                ntt_batch_mul_dyn(
+                    black_box(ins),
+                    black_box(&forms),
+                    [black_box(&mut o0[..]), black_box(&mut o1[..])],
+                )
+            });
+        });
+        group.bench_function("fft_batch_dyn/2048", |bench| {
+            bench.iter(|| {
+                fft_batch_mul(
+                    black_box(ins),
+                    black_box(&forms),
+                    [black_box(&mut o0[..]), black_box(&mut o1[..])],
+                )
+            });
+        });
+        // Asymmetric shifts to exercise batch_pre_shifts and batch_mul_dyn (Apart / FftShared)
+        let mut g0 = Form::<4>::zero();
+        g0.set(
+            0,
+            1,
+            Coef {
+                neg: false,
+                sh: 128,
+            },
+        );
+        g0.set(2, 3, Coef::ONE);
+        let mut g1 = Form::<4>::zero();
+        g1.set(
+            0,
+            2,
+            Coef {
+                neg: false,
+                sh: 384,
+            },
+        );
+        g1.set(1, 3, Coef::NEG_ONE);
+        let gforms = [g0, g1];
+        let glens = batch_out_lens(&ins, &gforms);
+        let mut go0 = vec![0u64; glens[0]];
+        let mut go1 = vec![0u64; glens[1]];
+        group.bench_function("batch_mul_dyn_shifted/2048", |bench| {
+            bench.iter(|| {
+                batch_mul_dyn(
+                    black_box(ins),
+                    black_box(&gforms),
+                    [black_box(&mut go0[..]), black_box(&mut go1[..])],
+                )
+            });
+        });
+    }
+
+    group.finish();
+}
+
 #[path = "probes/division_flow.rs"]
 mod division_flow;
 
@@ -1153,7 +1411,10 @@ criterion_group!(
     bench_mod_net_logits,
     bench_mod_in_section,
     bench_mod_ntt_fft_knobs,
-    bench_mod_rows_dispatch
+    bench_mod_rows_dispatch,
+    bench_mul_opt_scratch,
+    bench_mul_opt_dispatch,
+    bench_mul_opt_batch
 );
 
 criterion_main!(benches);

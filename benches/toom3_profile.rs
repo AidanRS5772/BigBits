@@ -26,6 +26,10 @@ enum Alg {
     KaraSqr,
     StaticSqr,
     SqrSizing,
+    SparseToom,
+    SparseKara,
+    SparseToomSqr,
+    SparseKaraSqr,
     Kern(Kern),
 }
 
@@ -106,6 +110,14 @@ fn cases() -> Vec<Case> {
     for n in [200, 600, 2400, 9600] {
         add("sizingsqr", Alg::SqrSizing, n, n);
     }
+    for &n in &[600, 2400] {
+        add("sparse_toom", Alg::SparseToom, n, n);
+        add("sparse_toomsqr", Alg::SparseToomSqr, n, n);
+    }
+    for &n in &[256, 600] {
+        add("sparse_kara", Alg::SparseKara, n, n);
+        add("sparse_karasqr", Alg::SparseKaraSqr, n, n);
+    }
     for (name, kern) in [
         ("add_rsh1", Kern::AddRsh1),
         ("sub_rsh1", Kern::SubRsh1),
@@ -163,12 +175,14 @@ fn run_static_sqr(a: &[u64], out: &mut [u64]) -> u64 {
 #[inline(never)]
 fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     match c.alg {
-        Alg::Toom => toom_3_entry_dyn(black_box(a), black_box(b), black_box(out)),
-        Alg::Kara => karatsuba_entry_dyn(black_box(a), black_box(b), black_box(out)),
+        Alg::Toom | Alg::SparseToom => toom_3_entry_dyn(black_box(a), black_box(b), black_box(out)),
+        Alg::Kara | Alg::SparseKara => {
+            karatsuba_entry_dyn(black_box(a), black_box(b), black_box(out))
+        }
         Alg::Static => run_static(black_box(a), black_box(b), black_box(out)),
         Alg::Sizing => find_toom_3_scratch(black_box(c.l), black_box(c.s)) as u64,
-        Alg::ToomSqr => toom_3_sqr_entry_dyn(black_box(a), black_box(out)),
-        Alg::KaraSqr => karatsuba_sqr_entry_dyn(black_box(a), black_box(out)),
+        Alg::ToomSqr | Alg::SparseToomSqr => toom_3_sqr_entry_dyn(black_box(a), black_box(out)),
+        Alg::KaraSqr | Alg::SparseKaraSqr => karatsuba_sqr_entry_dyn(black_box(a), black_box(out)),
         Alg::StaticSqr => run_static_sqr(black_box(a), black_box(out)),
         Alg::SqrSizing => find_toom_3_sqr_scratch(black_box(c.l)) as u64,
         Alg::Kern(k) => {
@@ -183,7 +197,8 @@ fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
                 Kern::IncDec1 | Kern::IncDecAll => {
                     let mut c = 0;
                     for _ in 0..256 {
-                        c += inc_buf(black_box(&mut *x)) as u64 + dec_buf(black_box(&mut *x)) as u64;
+                        c +=
+                            inc_buf(black_box(&mut *x)) as u64 + dec_buf(black_box(&mut *x)) as u64;
                     }
                     return c;
                 }
@@ -194,11 +209,24 @@ fn call(c: &Case, a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
 }
 
 fn inputs(c: &Case) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
-    let a = operand(c.l, c.l as u64 * 7919);
-    let b = match c.alg {
-        Alg::ToomSqr | Alg::KaraSqr | Alg::StaticSqr => a.clone(),
+    let mut a = operand(c.l, c.l as u64 * 7919);
+    let mut b = match c.alg {
+        Alg::ToomSqr | Alg::KaraSqr | Alg::StaticSqr | Alg::SparseToomSqr | Alg::SparseKaraSqr => {
+            a.clone()
+        }
         _ => operand(c.s, c.s as u64 * 104_729 + 1),
     };
+    match c.alg {
+        Alg::SparseToom | Alg::SparseKara | Alg::SparseToomSqr | Alg::SparseKaraSqr => {
+            // Zero the middle third and low half-tail so Karatsuba/Toom-3 trimming triggers.
+            let n = a.len();
+            a[n / 6..n / 2].fill(0);
+            a[n * 2 / 3..n - 2].fill(0);
+            b[n / 6..n / 2].fill(0);
+            b[n * 2 / 3..n - 2].fill(0);
+        }
+        _ => {}
+    }
     let fill = match c.alg {
         Alg::Kern(Kern::IncDecAll) => u64::MAX,
         _ => 0,
@@ -247,7 +275,10 @@ fn main() {
         }
         Some("check") => {
             let mut digest = 0xcbf2_9ce4_8422_2325u64;
-            for c in all.iter().filter(|c| !matches!(c.alg, Alg::Sizing | Alg::SqrSizing | Alg::Kern(_))) {
+            for c in all
+                .iter()
+                .filter(|c| !matches!(c.alg, Alg::Sizing | Alg::SqrSizing | Alg::Kern(_)))
+            {
                 let (a, b, mut out) = inputs(c);
                 let top = call(c, &a, &b, &mut out);
                 let mut want = vec![0; c.l + c.s - 1];

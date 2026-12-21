@@ -3249,9 +3249,9 @@ fn fft_product_run(
     a: &[u64],
     b: Option<&[u64]>,
     out: &mut [u64],
-    scratch: &mut [MaybeUninit<u64>],
+    scratch: &mut [u64],
 ) -> Result<u64, FftError> {
-    let scratch = init_zero(&mut scratch[..plan.scratch_len()]);
+    let scratch = &mut scratch[..plan.scratch_len()];
     match b {
         Some(b) => plan.mul(a, b, out, scratch),
         None => plan.sqr(a, out, scratch),
@@ -3276,7 +3276,7 @@ fn fft_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &FftTuning) -> u64 
         let plan = plan.with_verification(FFT_VERIFICATION);
         let need = plan.scratch_len();
         let mut guard = DynScratch::acquire_for(need);
-        fft_product_run(&plan, a, b, out, guard.get_uninit(need))
+        fft_product_run(&plan, a, b, out, guard.get_init(need))
     });
     match res {
         Ok(top) => top,
@@ -3365,6 +3365,7 @@ fn fft_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
         let [tables, scratch] = guard.get_splits_uninit([table_len, work]);
         FftProduct::new_in(la, lb, init_zero(tables), t).and_then(|plan| {
             let plan = plan.with_verification(FFT_VERIFICATION);
+            let scratch = init_zero(&mut scratch[..plan.scratch_len()]);
             fft_product_run(&plan, a, b, out, scratch)
         })
     };
@@ -3470,11 +3471,11 @@ fn ntt_product_run(
     a: &[u64],
     b: Option<&[u64]>,
     out: &mut [u64],
-    scratch: &mut [MaybeUninit<u64>],
+    scratch: &mut [u64],
 ) -> u64 {
     match b {
-        Some(b) => product.mul(a, b, out, init_zero(&mut scratch[..product.scratch_len()])),
-        None => product.sqr(a, out, init_zero(&mut scratch[..product.sqr_scratch_len()])),
+        Some(b) => product.mul(a, b, out, &mut scratch[..product.scratch_len()]),
+        None => product.sqr(a, out, &mut scratch[..product.sqr_scratch_len()]),
     }
 }
 
@@ -3491,7 +3492,7 @@ fn ntt_dyn(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: &Tuning) -> u64 {
         None => product.sqr_scratch_len(),
     };
     let mut guard = DynScratch::acquire_for(need);
-    ntt_product_run(&product, a, b, out, guard.get_uninit(need))
+    ntt_product_run(&product, a, b, out, guard.get_init(need))
 }
 
 // Static NTT scratch: tables + serial turn scratch for la + lb <= N + 1.
@@ -3534,7 +3535,11 @@ fn ntt_static<const N: usize>(a: &[u64], b: Option<&[u64]>, out: &mut [u64], t: 
     let mut guard = NttScratch::<N>::new();
     let [tables, scratch] = guard.get_splits_uninit([tables, work]);
     let product = Product::new_in(la, lb, init_zero(tables), t).expect(NTT_REACH);
-    ntt_product_run(&product, a, b, out, scratch)
+    let need = match b {
+        Some(_) => product.scratch_len(),
+        None => product.sqr_scratch_len(),
+    };
+    ntt_product_run(&product, a, b, out, init_zero(&mut scratch[..need]))
 }
 
 //END NTT MULTIPLICATION
@@ -4917,10 +4922,10 @@ pub fn fft_sqr_mod_bnm1(a: &[u64], out: &mut [u64]) {
 fn fft_cyclic_run(
     plan: &fft_limb::SpectrumPlan<'_>,
     a: &[u64],
-    spec: &mut [MaybeUninit<u64>],
+    spec: &mut [u64],
     out: &mut [u64],
 ) -> Result<i64, FftError> {
-    let mut x = plan.forward(a, init_zero(&mut spec[..plan.spectrum_len()]));
+    let mut x = plan.forward(a, &mut spec[..plan.spectrum_len()]);
     x.square();
     plan.invert_carried(x, 0, out)
 }
@@ -4940,7 +4945,7 @@ pub fn fft_sqr_mod_bnm1_dyn_at(a: &[u64], out: &mut [u64], t: &FftTuning) {
     let res = fft_limb::SpectrumPlan::cyclic(m, terms, t).and_then(|plan| {
         let spec_len = plan.spectrum_len();
         let mut guard = DynScratch::acquire_for(spec_len);
-        fft_cyclic_run(&plan, a, guard.get_uninit(spec_len), out)
+        fft_cyclic_run(&plan, a, guard.get_init(spec_len), out)
     });
     match res {
         Ok(carry) => fft_cyclic_wrap(out, carry),
@@ -4987,6 +4992,7 @@ pub fn fft_sqr_mod_bnm1_static_at<const N: usize>(a: &[u64], out: &mut [u64], t:
         let mut guard = FftCyclicScratch::<N>::new();
         let [tables, spec] = guard.get_splits_uninit([table_len, spec_max]);
         let plan = fft_limb::SpectrumPlan::cyclic_in(m, terms, init_zero(tables), t)?;
+        let spec = init_zero(&mut spec[..plan.spectrum_len()]);
         fft_cyclic_run(&plan, a, spec, out)
     });
     match res {
@@ -5022,7 +5028,7 @@ pub fn sqr_mod_bnm1_dyn(a: &[u64], out: &mut [u64]) {
         Bnm1Pick::CyclicNtt => ntt_sqr_mod_bnm1_dyn(a, out),
         Bnm1Pick::SqrFold => {
             let mut guard = DynScratch::acquire_for(2 * a.len());
-            let square = init_zero(guard.get_uninit(2 * a.len()));
+            let square = guard.get_init(2 * a.len());
             sqr_dyn(a, square);
             fold_mod_bnm1(square, out);
         }
@@ -5126,13 +5132,7 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
     let run = |conv: Convolution, out: &mut [u64]| -> bool {
         let work = conv.sqr_scratch_len();
         let mut guard = DynScratch::acquire_for(3 * m + work);
-        let [lo, mid, hi, scratch] = guard.get_splits_uninit([m, m, m, work]);
-        let (lo, mid, hi, scratch) = (
-            init_zero(lo),
-            init_zero(mid),
-            init_zero(hi),
-            init_zero(scratch),
-        );
+        let [lo, mid, hi, scratch] = guard.get_splits_init([m, m, m, work]);
         if conv.sqr(a, lo, mid, hi, scratch).is_err() {
             return false;
         }
@@ -5167,7 +5167,7 @@ fn ntt_sqr_mod_bnm1_dyn_impl(a: &[u64], out: &mut [u64], t: &Tuning, explicit: b
         return;
     }
     let mut guard = DynScratch::acquire_for(2 * a.len());
-    let full = init_zero(guard.get_uninit(2 * a.len()));
+    let full = guard.get_init(2 * a.len());
     ntt_sqr_entry_dyn_at(a, full, t);
     fold_mod_bnm1(full, out);
 }
@@ -5991,15 +5991,14 @@ fn fft_mid_run(
     long: &[u64],
     short: &[u64],
     out: &mut [u64],
-    s0: &mut [MaybeUninit<u64>],
-    s1: &mut [MaybeUninit<u64>],
-    tmp: &mut [MaybeUninit<u64>],
+    s0: &mut [u64],
+    s1: &mut [u64],
+    tmp: &mut [u64],
 ) -> Option<(u64, u64)> {
     let (s, w) = (short.len(), plan.spectrum_len());
-    let mut x = plan.forward(long, init_zero(&mut s0[..w]));
-    let y = plan.forward(short, init_zero(&mut s1[..w]));
+    let mut x = plan.forward(long, &mut s0[..w]);
+    let y = plan.forward(short, &mut s1[..w]);
     x.mul_assign(&y);
-    let tmp = init_zero(tmp);
     plan.invert_carried(x, s - 1, tmp).ok()?;
     out.copy_from_slice(&tmp[..s]);
     Some(fft_mid_tail(long, short, tmp))
@@ -6024,7 +6023,7 @@ pub fn fft_mid_mul_dyn_at(
     let words = plan.spectrum_len();
     let res = {
         let mut guard = DynScratch::acquire_for(2 * words + s + 2);
-        let [s0, s1, tmp] = guard.get_splits_uninit([words, words, s + 2]);
+        let [s0, s1, tmp] = guard.get_splits_init([words, words, s + 2]);
         fft_mid_run(&plan, long, short, out, s0, s1, tmp)
     };
     match res {
@@ -6104,7 +6103,16 @@ fn fft_mid_static<const N: usize>(
         let [tables, s0, s1, tmp] = guard.get_splits_uninit([tables, words, words, s + 2]);
         let plan = fft_limb::SpectrumPlan::new_in(len, terms, init_zero(tables), &fft_off_pool(t))
             .expect("static_mid_fft_lens found this plan");
-        fft_mid_run(&plan, long, short, out, s0, s1, tmp)
+        let w = plan.spectrum_len();
+        fft_mid_run(
+            &plan,
+            long,
+            short,
+            out,
+            init_zero(&mut s0[..w]),
+            init_zero(&mut s1[..w]),
+            init_zero(tmp),
+        )
     };
     match ok {
         Some(of) => of,
@@ -6169,8 +6177,7 @@ fn ntt_mid_gpu(long: &[u64], short: &[u64], out: &mut [u64], t: &Tuning) -> Opti
     let b = plan.forward(short, &mut ss);
     product.mul_assign(&b);
     let mut guard = DynScratch::acquire_for(3 * (s + 2));
-    let [lo, mid, hi] = guard.get_splits_uninit([s + 2, s + 2, s + 2]);
-    let (lo, mid, hi) = (init_zero(lo), init_zero(mid), init_zero(hi));
+    let [lo, mid, hi] = guard.get_splits_init([s + 2, s + 2, s + 2]);
     plan.invert_band(product, s - 3, lo, mid, hi).ok()?;
     Some(ntt_mid_finish(long, short, [lo, mid, hi], out))
 }
@@ -6217,13 +6224,7 @@ fn ntt_mid_mul_dyn_impl(
     };
     let words = plan.spectrum_len();
     let mut guard = DynScratch::acquire_for(2 * words + 3 * (s + 2));
-    let [spectra, lo, mid, hi] = guard.get_splits_uninit([2 * words, s + 2, s + 2, s + 2]);
-    let (spectra, lo, mid, hi) = (
-        init_zero(spectra),
-        init_zero(lo),
-        init_zero(mid),
-        init_zero(hi),
-    );
+    let [spectra, lo, mid, hi] = guard.get_splits_init([2 * words, s + 2, s + 2, s + 2]);
     plan.scope(3, |scoped| {
         ntt_mid_band(
             scoped,
@@ -7661,6 +7662,38 @@ fn fft_batch_output_carried<'a, const I: usize, const O: usize>(
 }
 
 #[cfg(feature = "std")]
+fn fft_batch_output_carried_init<const I: usize, const O: usize>(
+    plan: &fft_limb::SpectrumPlan,
+    spectra: &[Option<fft_limb::Spectrum>; I],
+    slot: &[usize; I],
+    shape: &BatchShape<I, O>,
+    live: &BatchLive<I, O>,
+    k: usize,
+    sum: &mut [u64],
+    acc: &mut [u64],
+) -> Result<(), FftError> {
+    let mut fused = plan.zeroed(sum);
+    batch_fuse_terms!(
+        fused,
+        spectra,
+        slot,
+        shape,
+        live,
+        k,
+        fft_limb::Sign::Plus,
+        fft_limb::Sign::Minus
+    );
+    let reach = acc.len().min(plan.len() + 1);
+    let (head, tail) = acc.split_at_mut(reach);
+    let carry = plan.invert_carried(fused, 0, head)?;
+    if let Some((first, rest)) = tail.split_first_mut() {
+        *first = carry as u64;
+        rest.fill(if carry < 0 { u64::MAX } else { 0 });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "std")]
 fn fft_batch_forward<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
     live: &BatchLive<I, O>,
@@ -7707,10 +7740,10 @@ fn fft_batch_forward<const I: usize, const O: usize>(
     let mut spectra: [Option<fft_limb::Spectrum>; I] = core::array::from_fn(|_| None);
     let forwards = spectra
         .iter_mut()
-        .zip(store.get_uninit(used * words).chunks_exact_mut(words))
+        .zip(store.get_init(used * words).chunks_exact_mut(words))
         .zip(batch_read(&slot));
     each_task(fwd_helpers, forwards, |((spec, buf), i), _| {
-        *spec = Some(fwd_plan.forward(ys[i], init_zero(buf)));
+        *spec = Some(fwd_plan.forward(ys[i], buf));
     });
     drop(copies);
     run(&out_plan, words, out_helpers, &slot, &spectra)
@@ -7755,7 +7788,7 @@ fn fft_batch_apart<const I: usize, const O: usize>(
             };
             let mut made = DynScratch::acquire_for(limbs);
             let mut bufs =
-                made.get_split_vec_uninit(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
+                made.get_split_vec_init(pairs().map(|(a, b)| inputs[a].len() + inputs[b].len()));
             debug_assert_eq!(bufs.iter().map(|buf| buf.len()).sum::<usize>(), limbs);
             let mut passed_pair = [[false; I]; I];
             let tasks = pairs()
@@ -7764,9 +7797,9 @@ fn fft_batch_apart<const I: usize, const O: usize>(
             each_task(prod_helpers, tasks, |(((a, b), buf), ok), guard| {
                 let sa = spectra[slot[a]].as_ref().expect("input spectrum");
                 let sb = spectra[slot[b]].as_ref().expect("input spectrum");
-                let mut prod = prod_plan.zeroed(init_zero(guard.get_uninit(words)));
+                let mut prod = prod_plan.zeroed(guard.get_init(words));
                 prod.mul_add(sa, sb);
-                match prod_plan.invert_carried(prod, 0, init_zero(buf)) {
+                match prod_plan.invert_carried(prod, 0, buf) {
                     Ok(carry) => {
                         debug_assert_eq!(carry, 0, "exact product overflowed la + lb limbs");
                         *ok = true;
@@ -7781,9 +7814,7 @@ fn fft_batch_apart<const I: usize, const O: usize>(
             let mut sums = DynScratch::acquire_for(most);
             let copy = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
                 debug_assert_eq!(from, 0, "an output in full reads its products whole");
-                // SAFETY: `each_task` drained every pair in `tasks` and called `init_zero(buf)` on it.
-                let src = unsafe { assume_init_ref(&bufs[index[a][b]][..prod.len()]) };
-                prod.copy_from_slice(src);
+                prod.copy_from_slice(&bufs[index[a][b]][..prod.len()]);
             };
             let signs = batch_terms(
                 inputs,
@@ -7828,11 +7859,11 @@ fn fft_batch_dyn<const I: usize, const O: usize>(
             each_task(out_helpers, tasks, |(k, base, out, done), guard| {
                 let moves = (base, shape.down[k]);
                 let acc_len = batch_acc_len(out, moves);
-                let [sum, acc] = guard.get_splits_uninit([words, acc_len]);
-                *done = match fft_batch_output_carried(
+                let [sum, acc] = guard.get_splits_init([words, acc_len]);
+                *done = match fft_batch_output_carried_init(
                     out_plan, spectra, slot, shape, live, k, sum, acc,
                 ) {
-                    Ok(acc) => Some(batch_finish(acc, out, moves)),
+                    Ok(()) => Some(batch_finish(acc, out, moves)),
                     Err(_) => None,
                 };
             });
@@ -8130,7 +8161,7 @@ pub(crate) fn batch_mul_dyn_at<const I: usize, const O: usize>(
             let sizes: [usize; O] =
                 core::array::from_fn(|k| if cut[k] == 0 { 0 } else { cut_lens[k] });
             let mut guard = DynScratch::acquire_for(sizes.iter().sum());
-            let mut scratch = guard.get_splits_uninit(sizes).map(init_zero);
+            let mut scratch = guard.get_splits_init(sizes);
             let done = {
                 let mut bufs = scratch.each_mut().into_iter().zip(outputs.each_mut());
                 let mut work: [&mut [u64]; O] = core::array::from_fn(|k| {
@@ -8942,8 +8973,7 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
         let moves = (base, shape.down[k]);
         let acc_len = batch_acc_len(outputs[k], moves);
         let reach = span.min(acc_len);
-        let [lo, mid, hi, acc] = guard.get_splits_uninit([reach, reach, reach, acc_len]);
-        let (lo, mid, hi) = (init_zero(lo), init_zero(mid), init_zero(hi));
+        let [lo, mid, hi, acc] = guard.get_splits_init([reach, reach, reach, acc_len]);
         let mut fused = plan.zeroed(&mut dev_acc);
         let mut terms = Vec::with_capacity(live.of(k).len());
         for (a, b, neg, rest) in batch_fused(shape, live, k) {
@@ -8954,7 +8984,8 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
         if plan.invert(fused, lo, mid, hi).is_err() {
             return None;
         }
-        let acc = ntt_batch_accumulate(lo, mid, hi, acc);
+        // SAFETY: `ntt_batch_accumulate` writes initialized `u64` limbs to every element of `acc`.
+        let acc = ntt_batch_accumulate(lo, mid, hi, unsafe { as_uninit_mut(acc) });
         negs[k] = batch_finish(acc, outputs[k], moves);
     }
     Some(negs)
@@ -9007,7 +9038,7 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
             };
             let helpers = |tasks: usize| if pooled { tasks.saturating_sub(1) } else { 0 };
             let mut store = DynScratch::acquire_for(used * words);
-            let store = store.get_uninit(used * words);
+            let store = store.get_init(used * words);
             let mut negs = [false; O];
             plan.scope(ops, |scoped| {
                 let mut spectra: [Option<Spectrum>; I] = core::array::from_fn(|_| None);
@@ -9016,7 +9047,7 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
                     .zip(store.chunks_exact_mut(words))
                     .zip(batch_read(&slot));
                 each_task(helpers(used), forwards, |((spectrum, words), i), _| {
-                    *spectrum = Some(scoped.forward(ys[i], init_zero(words)))
+                    *spectrum = Some(scoped.forward(ys[i], words))
                 });
                 let spectra = &spectra;
                 let tasks = outputs
@@ -9036,12 +9067,11 @@ fn ntt_batch_dyn<const I: usize, const O: usize>(
                         // A coefficient at or past acc's top adds nothing to it.
                         let reach = span.min(acc_len);
                         let [sum, lo, mid, hi, acc] =
-                            guard.get_splits_uninit([words, reach, reach, reach, acc_len]);
-                        let (sum, lo, mid, hi) =
-                            (init_zero(sum), init_zero(lo), init_zero(mid), init_zero(hi));
+                            guard.get_splits_init([words, reach, reach, reach, acc_len]);
                         let band = [&mut *lo, &mut *mid, &mut *hi];
                         ntt_batch_output(scoped, spectra, &slot, shape, live, k, sum, band);
-                        let acc = ntt_batch_accumulate(lo, mid, hi, acc);
+                        // SAFETY: `ntt_batch_accumulate` writes initialized `u64` limbs to every element of `acc`.
+                        let acc = ntt_batch_accumulate(lo, mid, hi, unsafe { as_uninit_mut(acc) });
                         *neg = batch_finish(acc, out, moves);
                     },
                 );

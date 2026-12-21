@@ -129,6 +129,9 @@ fn cases() -> Vec<Case> {
         (256, 16),
         (256, 32),
         (256, 64),
+        (256, 96),
+        (384, 64),
+        (512, 96),
     ] {
         add(format!("unbal/mul_buf/{l}x{s}"), Alg::MulBuf, l, s, false);
         add(format!("unbal/mul_dyn/{l}x{s}"), Alg::MulDyn, l, s, false);
