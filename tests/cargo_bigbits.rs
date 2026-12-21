@@ -301,21 +301,14 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
     assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));
 
     // 5. `cargo bigbits status` after init: sees bigbits-tuning.toml supplying [exp] with 0
-    //    warnings from `bigbits-tuning.toml` (bundled `presets/` may emit upstream-hash warnings
-    //    until presets are refreshed after schema `.after` updates).
+    //    warnings!
     let st2 = proj.run_driver(&["--offline", "--quiet", "status"]);
     assert!(st2.status.success(), "status2 failed: {}", String::from_utf8_lossy(&st2.stderr));
     let st2_out = String::from_utf8_lossy(&st2.stdout);
     assert!(st2_out.contains("[exp]") && st2_out.contains("bigbits-tuning.toml"), "{st2_out}");
-    for line in st2_out.lines().filter(|l| l.starts_with("warning:")) {
-        assert!(
-            line.contains("presets/") && line.contains("was tuned on different upstream values"),
-            "unexpected warning in status:\n{st2_out}"
-        );
-    }
+    assert!(!st2_out.contains("warning:"), "unexpected warning in status:\n{st2_out}");
 
-    // 6. Downstream project builds cleanly with the tuned file and zero warnings from
-    //    `bigbits-tuning.toml` or `big_bits/tune`!
+    // 6. Downstream project builds cleanly with the tuned file and zero warnings!
     let chk = Command::new(env!("CARGO"))
         .current_dir(&proj.dir)
         .env_remove("BIGBITS_TUNING")
@@ -327,12 +320,7 @@ fn test_downstream_end_to_end_status_tune_init_and_rebuild() {
         .expect("downstream cargo check");
     assert!(chk.status.success(), "downstream check failed:\n{}", String::from_utf8_lossy(&chk.stderr));
     let chk_err = String::from_utf8_lossy(&chk.stderr);
-    for line in chk_err.lines().filter(|l| l.contains("warning: big_bits")) {
-        assert!(
-            line.contains("presets/") && line.contains("was tuned on different upstream values"),
-            "unexpected big_bits warning:\n{chk_err}"
-        );
-    }
+    assert!(!chk_err.contains("warning: big_bits"), "unexpected big_bits warning:\n{chk_err}");
     assert!(!chk_err.contains("re-tune with matching features"), "features must match:\n{chk_err}");
 
     // 7. Refuses `--write-preset` in a downstream project!
