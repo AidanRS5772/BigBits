@@ -6463,9 +6463,17 @@ fn test_simd_output_strips_exhaustive() {
             (193, 37),
             (256, 32),
             (max_s, max_s),
+            (max_s + 1, 1),
+            (max_s + 1, 6),
+            (max_s + 1, 7),
             (max_s + 1, max_s),
+            (max_s + 7, 13),
+            (2 * max_s, 1),
             (2 * max_s, max_s),
+            (2 * max_s + 1, max_s),
             (2 * max_s + 7, max_s),
+            (3 * max_s, max_s),
+            (3 * max_s + 5, 55),
         ] {
             if s <= max_s {
                 mul_shapes.push((l, s));

@@ -574,8 +574,6 @@ pub(crate) mod strips {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use super::absorb_top;
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    use crate::utils::utils::add_buf;
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use core::mem::MaybeUninit;
 
     /// Exact 28-bit column-sum headroom: `112 * 64 / 28 = 256` digits (`256 * (2^28 - 1)^2 + carry < 2^64`).
@@ -773,6 +771,7 @@ pub(crate) mod strips {
             hi_dig = $hi_dig:expr,
             mid_dig = $mid_dig:expr,
             panel = $panel:ident,
+            stream = $stream:ident,
             window = $window:ident,
             sqr_strip = $sqr_strip:ident,
         ) => {
@@ -785,36 +784,16 @@ pub(crate) mod strips {
                 assert!(out.len() >= len, "out is not large enough for multiplication");
                 #[allow(unused_unsafe)]
                 let top = unsafe {
-                    let mut da_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
                     let mut db_buf = MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
-                    let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let db = (db_buf.as_mut_ptr() as *mut $elem).add($pad);
                     let q = unpack_padded(0, b, db);
                     if al <= $max_s {
+                        let mut da_buf =
+                            MaybeUninit::<AlignedBuf<$elem, { $dig + 2 * $pad }>>::uninit();
+                        let da = (da_buf.as_mut_ptr() as *mut $elem).add($pad);
                         $panel(a, da, db, q, al + bl, out.as_mut_ptr())
                     } else {
-                        let mut prod_buf = MaybeUninit::<[u64; 2 * $max_s]>::uninit();
-                        let prod_ptr = prod_buf.as_mut_ptr() as *mut u64;
-                        out[$max_s + bl - 1] =
-                            $panel(&a[..$max_s], da, db, q, $max_s + bl, out.as_mut_ptr());
-                        let (mut top, mut off) = (0u64, $max_s);
-                        while off < al {
-                            let pl = (al - off).min($max_s);
-                            let pn = pl + bl;
-                            let hi = $panel(&a[off..off + pl], da, db, q, pn, prod_ptr);
-                            prod_ptr.add(pn - 1).write(hi);
-                            let prod = core::slice::from_raw_parts_mut(prod_ptr, pn);
-                            let c = add_buf(prod, &out[off..off + bl]);
-                            debug_assert!(!c);
-                            if off + pl < al {
-                                out[off..off + pn].copy_from_slice(prod);
-                            } else {
-                                out[off..len].copy_from_slice(&prod[..pn - 1]);
-                                top = prod[pn - 1];
-                            }
-                            off += $max_s;
-                        }
-                        top
+                        $stream(a, db, q, al + bl, out.as_mut_ptr())
                     }
                 };
                 absorb_top(out, len, top)
@@ -945,9 +924,18 @@ pub(crate) mod strips {
         use core::arch::aarch64::*;
 
         const PAD: usize = 24;
-        const DIG: usize = STRIP28_MAX_S * 64 / 28 + 8;
+        const D_CHUNK: usize = STRIP28_MAX_S * 64 / 28;
+        const DIG: usize = D_CHUNK + 8;
         const HI_DIG: usize = (STRIP28_MAX_S + 8) * 64 / 28 + 8;
         const MID_DIG: usize = (2 * STRIP28_MAX_S + 6) * 64 / 28 + 8;
+
+        #[inline(always)]
+        unsafe fn pad_right(d: *mut u32, count: usize) {
+            let zero = vdupq_n_u32(0);
+            for i in 0..PAD / 4 {
+                vst1q_u32(d.add(count + 4 * i), zero);
+            }
+        }
 
         #[inline(always)]
         unsafe fn pad_zeros(d: *mut u32, count: usize) {
@@ -977,6 +965,28 @@ pub(crate) mod strips {
                     vst1q_u32(o, vandq_u32(vshlq_u32(v, sh), mask));
                 },
                 pad_zeros
+            )
+        }
+
+        #[inline(always)]
+        unsafe fn unpack_right(x: &[u64], d: *mut u32) -> usize {
+            let idx = vld1q_u8([0u8, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13].as_ptr());
+            let sh = vld1q_s32([0, -4, 0, -4].as_ptr());
+            let mask = vdupq_n_u32((1 << 28) - 1);
+            unpack_padded_body!(
+                0,
+                x,
+                d,
+                7,
+                16,
+                14,
+                16,
+                48,
+                |p, o| {
+                    let v = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(p), idx));
+                    vst1q_u32(o, vandq_u32(vshlq_u32(v, sh), mask));
+                },
+                pad_right
             )
         }
 
@@ -1061,6 +1071,55 @@ pub(crate) mod strips {
             top
         }
 
+        // Continuous streaming loop for `a.len() > STRIP28_MAX_S`: slides a 2-chunk `a`-digit
+        // window across `a`, keeping `carry` intact without overlap `add_buf` or panel copies.
+        #[inline(never)]
+        unsafe fn stream(a: &[u64], db: *const u32, q: usize, n: usize, out: *mut u64) -> u64 {
+            let (al, len) = (a.len(), n - 1);
+            let mut da_buf = MaybeUninit::<AlignedBuf<u32, { 2 * D_CHUNK + 2 * PAD }>>::uninit();
+            let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
+            let p0 = unpack_padded(0, &a[..STRIP28_MAX_S], da);
+            debug_assert_eq!(p0, D_CHUNK);
+            let (mut carry, mut top) = (0u64, 0u64);
+            for (i, at) in (0..STRIP28_MAX_S).step_by(7).enumerate() {
+                let k = 16 * i;
+                let j1 = (k + 16).min(q);
+                let hi = k + 16 <= q && j1 >= 12;
+                let c = strip(da, db, k, 0, j1, false, hi);
+                carry = pack(&c, carry, out.add(at));
+            }
+            let mut off = STRIP28_MAX_S;
+            while off < al {
+                if off > STRIP28_MAX_S {
+                    core::ptr::copy(da.add(D_CHUNK), da, D_CHUNK);
+                }
+                let pl = (al - off).min(STRIP28_MAX_S);
+                let p_cur = unpack_right(&a[off..off + pl], da.add(D_CHUNK));
+                let p = D_CHUNK + p_cur;
+                let end_at = if off + pl < al {
+                    off + STRIP28_MAX_S
+                } else {
+                    n
+                };
+                for (i, at) in (off..end_at).step_by(7).enumerate() {
+                    let k = D_CHUNK + 16 * i;
+                    let j0 = k.saturating_sub(p);
+                    let j1 = (k + 16).min(q).max(j0);
+                    let lo = k >= p && j0 + 12 <= j1;
+                    let c = strip(da, db, k, j0, j1, lo, false);
+                    if at + 7 <= len {
+                        carry = pack(&c, carry, out.add(at));
+                    } else {
+                        let mut t = [0u64; 7];
+                        carry = pack(&c, carry, t.as_mut_ptr());
+                        store_tail(out, at, len, &t, &mut top);
+                    }
+                }
+                off += STRIP28_MAX_S;
+            }
+            top
+        }
+
         #[inline(always)]
         unsafe fn window(
             da: *const u32,
@@ -1141,6 +1200,7 @@ pub(crate) mod strips {
             hi_dig = HI_DIG,
             mid_dig = MID_DIG,
             panel = panel,
+            stream = stream,
             window = window,
             sqr_strip = sqr_strip,
         );
@@ -1159,9 +1219,19 @@ pub(crate) mod strips {
         use core::arch::x86_64::*;
 
         const PAD: usize = 24;
-        const DIG: usize = STRIP28_MAX_S * 64 / 28 + 8;
+        const D_CHUNK: usize = STRIP28_MAX_S * 64 / 28;
+        const DIG: usize = D_CHUNK + 8;
         const HI_DIG: usize = (STRIP28_MAX_S + 8) * 64 / 28 + 8;
         const MID_DIG: usize = (2 * STRIP28_MAX_S + 6) * 64 / 28 + 8;
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn pad_right(d: *mut u32, count: usize) {
+            let zero = _mm_setzero_si128();
+            for i in 0..PAD / 4 {
+                _mm_storeu_si128(d.add(count + 4 * i) as *mut __m128i, zero);
+            }
+        }
 
         #[inline]
         #[target_feature(enable = "avx2")]
@@ -1196,6 +1266,32 @@ pub(crate) mod strips {
                     );
                 },
                 pad_zeros
+            )
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn unpack_right(x: &[u64], d: *mut u32) -> usize {
+            let idx = _mm_setr_epi8(0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13);
+            let sh = _mm_setr_epi32(0, 4, 0, 4);
+            let mask = _mm_set1_epi32((1 << 28) - 1);
+            unpack_padded_body!(
+                0,
+                x,
+                d,
+                7,
+                16,
+                14,
+                16,
+                48,
+                |p, o| {
+                    let v = _mm_shuffle_epi8(_mm_loadu_si128(p as *const __m128i), idx);
+                    _mm_storeu_si128(
+                        o as *mut __m128i,
+                        _mm_and_si128(_mm_srlv_epi32(v, sh), mask),
+                    );
+                },
+                pad_right
             )
         }
 
@@ -1269,6 +1365,55 @@ pub(crate) mod strips {
                     carry = pack!(s, carry, t.as_mut_ptr());
                     store_tail(out, at, len, &t, &mut top);
                 }
+            }
+            top
+        }
+
+        #[inline(never)]
+        #[target_feature(enable = "avx2")]
+        unsafe fn stream(a: &[u64], db: *const u32, q: usize, n: usize, out: *mut u64) -> u64 {
+            let (al, len) = (a.len(), n - 1);
+            let mut da_buf = MaybeUninit::<AlignedBuf<u32, { 2 * D_CHUNK + 2 * PAD }>>::uninit();
+            let da = (da_buf.as_mut_ptr() as *mut u32).add(PAD);
+            let p0 = unpack_padded(0, &a[..STRIP28_MAX_S], da);
+            debug_assert_eq!(p0, D_CHUNK);
+            let (mut carry, mut top) = (0u64, 0u64);
+            for (i, at) in (0..STRIP28_MAX_S).step_by(7).enumerate() {
+                let k = (16 * i) as isize;
+                let j0 = -1isize;
+                let j1 = (k + 16).min(q as isize).max(j0);
+                let mut s = [_mm256_setzero_si256(); 4];
+                strip_add(da.offset(k - j0), db.offset(j0), (j1 - j0) as usize, &mut s);
+                carry = pack!(s, carry, out.add(at));
+            }
+            let mut off = STRIP28_MAX_S;
+            while off < al {
+                if off > STRIP28_MAX_S {
+                    core::ptr::copy(da.add(D_CHUNK), da, D_CHUNK);
+                }
+                let pl = (al - off).min(STRIP28_MAX_S);
+                let p_cur = unpack_right(&a[off..off + pl], da.add(D_CHUNK));
+                let p = (D_CHUNK + p_cur) as isize;
+                let end_at = if off + pl < al {
+                    off + STRIP28_MAX_S
+                } else {
+                    n
+                };
+                for (i, at) in (off..end_at).step_by(7).enumerate() {
+                    let k = (D_CHUNK + 16 * i) as isize;
+                    let j0 = (k + 1 - p).max(-1);
+                    let j1 = (k + 16).min(q as isize).max(j0);
+                    let mut s = [_mm256_setzero_si256(); 4];
+                    strip_add(da.offset(k - j0), db.offset(j0), (j1 - j0) as usize, &mut s);
+                    if at + 7 <= len {
+                        carry = pack!(s, carry, out.add(at));
+                    } else {
+                        let mut t = [0u64; 7];
+                        carry = pack!(s, carry, t.as_mut_ptr());
+                        store_tail(out, at, len, &t, &mut top);
+                    }
+                }
+                off += STRIP28_MAX_S;
             }
             top
         }
@@ -1367,6 +1512,7 @@ pub(crate) mod strips {
             hi_dig = HI_DIG,
             mid_dig = MID_DIG,
             panel = panel,
+            stream = stream,
             window = window,
             sqr_strip = sqr_strip,
         );
@@ -1385,7 +1531,8 @@ pub(crate) mod strips {
         use core::arch::x86_64::*;
 
         const PAD: usize = 8;
-        const DIG: usize = STRIP48_MAX_S * 4 / 3 + 8;
+        const D_CHUNK: usize = STRIP48_MAX_S * 4 / 3;
+        const DIG: usize = D_CHUNK + 8;
         const HI_DIG: usize = (STRIP48_MAX_S + 7) * 4 / 3 + 8;
         const MID_DIG: usize = (2 * STRIP48_MAX_S + 6) * 4 / 3 + 8;
 
@@ -1394,6 +1541,15 @@ pub(crate) mod strips {
         const D: f64 = (3u64 << 51) as f64;
         const Q: u64 = 1 << 13;
         const INIT_L: i64 = ((Q << 48) - Q) as i64;
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn pad_right(d: *mut f64, count: usize) {
+            let zero = _mm256_setzero_pd();
+            for i in (0..PAD).step_by(4) {
+                _mm256_storeu_pd(d.add(count + i), zero);
+            }
+        }
 
         #[inline]
         #[target_feature(enable = "avx2,fma")]
@@ -1430,6 +1586,34 @@ pub(crate) mod strips {
                     _mm256_storeu_pd(o, _mm256_sub_pd(_mm256_or_pd(v, one), one));
                 },
                 pad_zeros
+            )
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn unpack_right(x: &[u64], d: *mut f64) -> usize {
+            let idx = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 8, 9, 10, 11, -1, -1,
+            ));
+            let one = _mm256_set1_pd(ONE);
+            unpack_padded_body!(
+                0,
+                x,
+                d,
+                6,
+                8,
+                24,
+                28,
+                80,
+                |p, o| {
+                    let v = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(p as *const __m128i)),
+                        _mm_loadu_si128(p.add(12) as *const __m128i),
+                    );
+                    let v = _mm256_castsi256_pd(_mm256_shuffle_epi8(v, idx));
+                    _mm256_storeu_pd(o, _mm256_sub_pd(_mm256_or_pd(v, one), one));
+                },
+                pad_right
             )
         }
 
@@ -1592,6 +1776,63 @@ pub(crate) mod strips {
             top
         }
 
+        #[inline(never)]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn stream(a: &[u64], db: *const f64, q: usize, n: usize, out: *mut u64) -> u64 {
+            let (al, len) = (a.len(), n - 1);
+            let mut da_buf = MaybeUninit::<AlignedBuf<f64, { 2 * D_CHUNK + 2 * PAD }>>::uninit();
+            let da = (da_buf.as_mut_ptr() as *mut f64).add(PAD);
+            let p0 = unpack_padded(0, &a[..STRIP48_MAX_S], da);
+            debug_assert_eq!(p0, D_CHUNK);
+            let (mut carry, mut top) = (Q, 0u64);
+            let (init_l, zero) = (_mm256_set1_epi64x(INIT_L), _mm256_setzero_si256());
+            let mut prev_h1 = zero;
+            for (i, at) in (0..STRIP48_MAX_S).step_by(6).enumerate() {
+                let k = 8 * i;
+                let j1 = (k + 8).min(q);
+                let mut acc = [init_l, init_l, zero, zero];
+                strip_acc(da.add(k), db, j1, &mut acc);
+                let (r, nh, nc) = pack(&acc, prev_h1, carry);
+                (prev_h1, carry) = (nh, nc);
+                (out.add(at) as *mut [u64; 6]).write(r);
+            }
+            let mut off = STRIP48_MAX_S;
+            while off < al {
+                if off > STRIP48_MAX_S {
+                    core::ptr::copy(da.add(D_CHUNK), da, D_CHUNK);
+                }
+                let pl = (al - off).min(STRIP48_MAX_S);
+                let p_cur = unpack_right(&a[off..off + pl], da.add(D_CHUNK));
+                let p = D_CHUNK + p_cur;
+                let end_at = if off + pl < al {
+                    off + STRIP48_MAX_S
+                } else {
+                    n
+                };
+                for (i, at) in (off..end_at).step_by(6).enumerate() {
+                    let k = D_CHUNK + 8 * i;
+                    let j0 = (k + 1).saturating_sub(p);
+                    let j1 = (k + 8).min(q).max(j0);
+                    let mut acc = [init_l, init_l, zero, zero];
+                    strip_acc(
+                        da.offset(k as isize - j0 as isize),
+                        db.add(j0),
+                        j1 - j0,
+                        &mut acc,
+                    );
+                    let (r, nh, nc) = pack(&acc, prev_h1, carry);
+                    (prev_h1, carry) = (nh, nc);
+                    if at + 6 <= len {
+                        (out.add(at) as *mut [u64; 6]).write(r);
+                    } else {
+                        store_tail(out, at, len, &r, &mut top);
+                    }
+                }
+                off += STRIP48_MAX_S;
+            }
+            top
+        }
+
         #[inline]
         #[target_feature(enable = "avx2,fma")]
         unsafe fn window(
@@ -1692,6 +1933,7 @@ pub(crate) mod strips {
             hi_dig = HI_DIG,
             mid_dig = MID_DIG,
             panel = panel,
+            stream = stream,
             window = window,
             sqr_strip = sqr_strip,
         );
