@@ -2167,6 +2167,56 @@ fn sum_into<'a>(sum: &'a mut [u64], long: &[u64], short: &[u64]) -> &'a [u64] {
     &sum[..n + carry]
 }
 
+// Trims leading zeros on both operands, calls `mul` on the minimal prefix of `out`, and zeroes any
+// unused tail of `out` (or all of `out` when either operand trims to empty) so callers using
+// unzeroed/reused scratch buffers never observe stale or poisoned limbs.
+#[inline(always)]
+fn mul_trimmed_into(
+    a: &[u64],
+    b: &[u64],
+    out: &mut [u64],
+    mul: impl FnOnce(&[u64], &[u64], &mut [u64]) -> u64,
+) -> u64 {
+    let a = &a[..buf_len(a)];
+    let b = &b[..buf_len(b)];
+    if a.is_empty() || b.is_empty() {
+        out.fill(0);
+        return 0;
+    }
+    let full = a.len() + b.len();
+    if full <= out.len() {
+        let of = mul(a, b, &mut out[..full]);
+        debug_assert_eq!(of, 0);
+        out[full..].fill(0);
+        0
+    } else {
+        mul(a, b, out)
+    }
+}
+
+// Squaring counterpart of `mul_trimmed_into`.
+#[inline(always)]
+fn sqr_trimmed_into(
+    a: &[u64],
+    out: &mut [u64],
+    sqr: impl FnOnce(&[u64], &mut [u64]) -> u64,
+) -> u64 {
+    let a = &a[..buf_len(a)];
+    if a.is_empty() {
+        out.fill(0);
+        return 0;
+    }
+    let full = 2 * a.len();
+    if full <= out.len() {
+        let of = sqr(a, &mut out[..full]);
+        debug_assert_eq!(of, 0);
+        out[full..].fill(0);
+        0
+    } else {
+        sqr(a, out)
+    }
+}
+
 // a0 b + a1 b B^split (a split at split, b no longer than split), into out (>= a + b - 1 limbs):
 // a0 b into out[..split + s] (a limb wide, so nothing above is written), the s limbs a1 b overlaps
 // kept in keep (at least s limbs), a1 b into out[split..], and the kept limbs added back.
@@ -2182,6 +2232,19 @@ fn split_mul(
 ) -> u64 {
     let s = b.len();
     let (a0, a1) = a.split_at(split);
+    if buf_len(a0) == 0 {
+        out[..split].fill(0);
+        if buf_len(a1) == 0 {
+            out[split..].fill(0);
+            return 0;
+        }
+        return mul(a1, b, &mut out[split..], tmp);
+    }
+    if buf_len(a1) == 0 {
+        mul(a0, b, &mut out[..split + s], tmp);
+        out[split + s..].fill(0);
+        return 0;
+    }
     mul(a0, b, &mut out[..split + s], tmp);
     let overlap = init_copy(&mut keep[..s], &out[split..split + s]);
     let of = mul(a1, b, &mut out[split..], tmp);
@@ -2206,24 +2269,22 @@ fn karatsuba_core_balanced(
     let (b_long, b_short) = if b1.len() > split { (b1, b0) } else { (b0, b1) };
     let cross = &mut cross[..a1.len() + b_long.len() + 1];
     let (a_sum, b_sum) = out[..cross.len() + 1].split_at_mut(a1.len() + 1);
-    karatsuba_mul(
-        sum_into(a_sum, a1, a0),
-        sum_into(b_sum, b_long, b_short),
-        cross,
-        scratch,
-        kara,
-    );
+    let a_s = sum_into(a_sum, a1, a0);
+    let b_s = sum_into(b_sum, b_long, b_short);
+    mul_trimmed_into(a_s, b_s, cross, |x, y, o| {
+        karatsuba_mul(x, y, o, scratch, kara)
+    });
 
     let (z0, z2) = out.split_at_mut(2 * split);
-    karatsuba_mul(a0, b0, z0, scratch, kara);
-    let of = karatsuba_mul(a1, b1, z2, scratch, kara);
-    sub_buf(cross, z0);
+    mul_trimmed_into(a0, b0, z0, |x, y, o| karatsuba_mul(x, y, o, scratch, kara));
+    let of = mul_trimmed_into(a1, b1, z2, |x, y, o| karatsuba_mul(x, y, o, scratch, kara));
+    sub_buf(cross, &z0[..buf_len(z0)]);
     sub_buf(cross, &z2[..buf_len(z2)]);
     // z2's top limb, at z2.len() and not at its trimmed length.
     if of > 0 {
         sub_prim(&mut cross[z2.len()..], of);
     }
-    of + add_buf(&mut out[split..], cross) as u64
+    of + add_buf(&mut out[split..], &cross[..buf_len(cross)]) as u64
 }
 
 fn karatsuba_core_uninit(
@@ -3165,11 +3226,6 @@ pub fn is_toom_3(l: usize, s: usize) -> bool {
     is_toom_3_at(l, s, k::mul::toom3_leaf())
 }
 
-#[inline(always)]
-fn trim_top(x: &[u64]) -> &[u64] {
-    &x[..x.len() - (x[x.len() - 1] == 0) as usize]
-}
-
 // src B^at into out, the limbs that fit; returns what lands past out's end (the carry and src's
 // limb at out.len()), owed to the top limb. src's limbs past that are zero.
 #[inline(always)]
@@ -3232,7 +3288,7 @@ fn toom_3_interpolate(
     } else {
         rsub_rsh1(wm, w1);
     } // (v1 - vm1) / 2 [0 1 0 1 0]
-    sub_buf(w1, v0); // [1 1 1 1 0]
+    sub_buf(w1, &v0[..buf_len(v0)]); // [1 1 1 1 0]
     sub_rsh1(w2, w1); // [2 1 0 0 0]
     sub_buf(w1, wm); // [1 0 1 0 0]
 
@@ -3241,7 +3297,7 @@ fn toom_3_interpolate(
     let lv = vinf_len.min(out.len() - 4 * k);
     let mut of = vinf_mul(&mut out[4 * k..]);
     let (lo, hi) = out.split_at_mut(4 * k);
-    let vinf = &hi[..lv];
+    let vinf = &hi[..buf_len(&hi[..lv])];
     // c3 = t2 - 2 vinf.
     sub_twice(w2, vinf);
     if of != 0 {
@@ -3253,8 +3309,8 @@ fn toom_3_interpolate(
     let borrow = sub_buf(c2, vinf) as u64 + sub_prim(&mut c2[lv..], of) as u64;
     sub_buf(wm, w2); // c1 = tm1 - c3
     of += add_prim(&mut out[4 * k..], top1 - borrow) as u64;
-    of += add_at(out, k, wm);
-    of + add_at(out, 3 * k, w2)
+    of += add_at(out, k, &wm[..buf_len(wm)]);
+    of + add_at(out, 3 * k, &w2[..buf_len(w2)])
 }
 
 // Toom-(3,3): a = a0 + a1 X + a2 X^2, b likewise, X = B^k, s > 2k. vm1 and v2 in scratch; v0, v1
@@ -3299,21 +3355,24 @@ fn toom_33(
     let mid = unsafe { assume_init_mut(mid) };
     let (asm1, bsm1) = mid.split_at(kk);
     // Each product of evaluations fits its 2k + 1 limbs, so returns 0.
-    toom_3_mul_at(trim_top(asm1), trim_top(bsm1), wm, rest, leaf, kara);
-    toom_3_mul_at(
-        trim_top(as2),
-        trim_top(bs2),
-        &mut mid[..w],
-        rest,
-        leaf,
-        kara,
-    );
+    mul_trimmed_into(asm1, bsm1, wm, |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
+    mul_trimmed_into(as2, bs2, &mut mid[..w], |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
     // v1 into out[2k..4k + 1] over as2 and bs2, then v0.
     let ([bs1, _, w1], _) = split_buf_mut(&mut *out, [kk, k - 1, w]);
-    toom_3_mul_at(trim_top(as1), trim_top(bs1), w1, rest, leaf, kara);
-    toom_3_mul_at(a0, b0, &mut out[..2 * k], rest, leaf, kara);
+    mul_trimmed_into(as1, bs1, w1, |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
+    mul_trimmed_into(a0, b0, &mut out[..2 * k], |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
     toom_3_interpolate(out, k, wm, &mut mid[..w], a2.len() + b2.len(), neg, |o| {
-        toom_3_mul_at(a2, b2, o, rest, leaf, kara)
+        mul_trimmed_into(a2, b2, o, |x, y, dst| {
+            toom_3_mul_at(x, y, dst, rest, leaf, kara)
+        })
     })
 }
 
@@ -3346,8 +3405,9 @@ fn toom_32(
     bs1[k] = add_into(&mut bs1[..k], b0, b1) as u64;
     let sb = cmp_buf(b0, b1) == core::cmp::Ordering::Less;
     let (hi, lo) = if sb { (b1, &b0[..b1.len()]) } else { (b0, b1) };
-    addsub_into_uninit::<false>(&mut bsm1[..hi.len()], hi, lo);
-    init_zero(&mut bsm1[hi.len()..]);
+    let hi_len = hi.len();
+    addsub_into_uninit::<false>(&mut bsm1[..hi_len], hi, lo);
+    init_zero(&mut bsm1[hi_len..]);
     let neg = sa != sb;
     init_zero(&mut wm[k..]);
     // SAFETY: `wm[..k]` initialized by `toom_3_eval`, `wm[k..]` by `init_zero`.
@@ -3356,12 +3416,20 @@ fn toom_32(
     // `addsub_into_uninit` + `init_zero`.
     let w1 = unsafe { assume_init_mut(w1) };
     let (asm1, bsm1) = w1.split_at(kk);
-    toom_3_mul_at(trim_top(asm1), bsm1, wm, rest, leaf, kara);
-    toom_3_mul_at(trim_top(as1), trim_top(bs1), w1, rest, leaf, kara);
-    toom_3_mul_at(a0, b0, &mut out[..2 * k], rest, leaf, kara);
+    mul_trimmed_into(asm1, &bsm1[..hi_len], wm, |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
+    mul_trimmed_into(as1, bs1, w1, |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
+    mul_trimmed_into(a0, b0, &mut out[..2 * k], |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
     // vinf = a2 b1: out[3k..3k + lv] and of.
     let lv = (a2.len() + b1.len()).min(out.len() - 3 * k);
-    let mut of = toom_3_mul_at(a2, b1, &mut out[3 * k..], rest, leaf, kara);
+    let mut of = mul_trimmed_into(a2, b1, &mut out[3 * k..], |x, y, o| {
+        toom_3_mul_at(x, y, o, rest, leaf, kara)
+    });
 
     // (v1 - |vm1|) / 2 and |vm1| plus it are c0 + c2 and c1 + c3 where vm1 < 0, and the other way
     // round where it is not.
@@ -3371,12 +3439,13 @@ fn toom_32(
     // c2 = c02 - v0: its low k limbs straight into the gap out[2k..3k], the rest in place.
     let (v0, gap) = out[..3 * k].split_at_mut(2 * k);
     let borrow = sub_into(gap, &c02[..k], &v0[..k]);
-    sub_buf(&mut c02[k..], &v0[k..]);
+    sub_buf(&mut c02[k..], &v0[k..k + buf_len(&v0[k..])]);
     sub_prim(&mut c02[k..], borrow as u64);
-    sub_buf(c13, &out[3 * k..3 * k + lv]);
+    let vinf_len = buf_len(&out[3 * k..3 * k + lv]);
+    sub_buf(c13, &out[3 * k..3 * k + vinf_len]);
     sub_prim(&mut c13[lv..], of); // c1
-    of += add_at(out, 3 * k, &c02[k..]);
-    of + add_at(out, k, c13)
+    of += add_at(out, 3 * k, &c02[k..k + buf_len(&c02[k..])]);
+    of + add_at(out, k, &c13[..buf_len(c13)])
 }
 
 // a x b, either order, into out (>= a + b - 1 limbs): under `leaf` karatsuba_mul, for s <= l / 2
@@ -4841,22 +4910,18 @@ fn karatsuba_sqr_core_impl(
 ) -> u64 {
     let (x0, x1) = buf.split_at(split);
     // z0 + ((x0 + x1)² - z0 - z2) B^split + z2 B^(2 split); z0 = x0² and z2 = x1² tile out.
-    karatsuba_sqr_mul(
-        sum_into(&mut out[..=x1.len()], x1, x0),
-        cross,
-        scratch,
-        cuts,
-    );
+    let s = sum_into(&mut out[..=x1.len()], x1, x0);
+    sqr_trimmed_into(s, cross, |x, o| karatsuba_sqr_mul(x, o, scratch, cuts));
     let (z0, z2) = out.split_at_mut(2 * split);
-    karatsuba_sqr_mul(x0, z0, scratch, cuts);
-    let of = karatsuba_sqr_mul(x1, z2, scratch, cuts);
-    sub_buf(cross, z0);
+    sqr_trimmed_into(x0, z0, |x, o| karatsuba_sqr_mul(x, o, scratch, cuts));
+    let of = sqr_trimmed_into(x1, z2, |x, o| karatsuba_sqr_mul(x, o, scratch, cuts));
+    sub_buf(cross, &z0[..buf_len(z0)]);
     sub_buf(cross, &z2[..buf_len(z2)]);
     // z2's top limb, past z2 (nonzero only where out is exact).
     if of > 0 {
         sub_prim(&mut cross[z2.len()..], of);
     }
-    of + add_buf(&mut out[split..], cross) as u64
+    of + add_buf(&mut out[split..], &cross[..buf_len(cross)]) as u64
 }
 
 // x² cut at split into out (>= 2n - 1 limbs), cross of karatsuba_split's length (n >= 4).
@@ -5031,12 +5096,18 @@ fn toom_3_sqr_core<const TABLE: bool>(
     let wm = unsafe { assume_init_mut(wm) };
     let w2 = unsafe { assume_init_mut(w2) };
     toom_3_eval2(&v0[..kk], a1, a2, &mut w1[..kk]);
-    toom_3_sqr_step::<TABLE>(trim_top(&w2[..kk]), wm, rest, cuts);
-    toom_3_sqr_step::<TABLE>(trim_top(&w1[..kk]), w2, rest, cuts);
-    toom_3_sqr_step::<TABLE>(trim_top(&v0[..kk]), &mut w1[..w], rest, cuts);
-    toom_3_sqr_step::<TABLE>(a0, v0, rest, cuts);
+    sqr_trimmed_into(&w2[..kk], wm, |x, o| {
+        toom_3_sqr_step::<TABLE>(x, o, rest, cuts)
+    });
+    sqr_trimmed_into(&w1[..kk], w2, |x, o| {
+        toom_3_sqr_step::<TABLE>(x, o, rest, cuts)
+    });
+    sqr_trimmed_into(&v0[..kk], &mut w1[..w], |x, o| {
+        toom_3_sqr_step::<TABLE>(x, o, rest, cuts)
+    });
+    sqr_trimmed_into(a0, v0, |x, o| toom_3_sqr_step::<TABLE>(x, o, rest, cuts));
     toom_3_interpolate(out, k, wm, w2, 2 * a2.len(), false, |o| {
-        toom_3_sqr_step::<TABLE>(a2, o, rest, cuts)
+        sqr_trimmed_into(a2, o, |x, dst| toom_3_sqr_step::<TABLE>(x, dst, rest, cuts))
     })
 }
 
@@ -5957,6 +6028,61 @@ fn hi_guarded_window(
     full[n - 1]
 }
 
+// Specialized squaring guarded window: `(x_t B^g + x_g)^2 = x_t^2 B^(2g) + 2 x_g x_t B^g + x_g^2`.
+// Computes `2 x_g x_t` in `g` `add_mul` passes (plus an optional MSB carry `add_buf`) and `x_g^2`
+// directly via `sqr_fixed_2` for `g == 2`, halving the guard work vs `hi_guarded_window`.
+fn hi_sqr_guarded_window(
+    full: &mut [MaybeUninit<u64>],
+    (x_g, x_t): (&[u64], &[u64]),
+    out: &mut [u64],
+    core: impl FnOnce(&mut [u64]),
+) -> u64 {
+    assert!(
+        full.len() >= out.len() + 1,
+        "guarded window buffer too short for output"
+    );
+    let g = x_g.len();
+    let full = init_zero(full);
+    core(&mut full[2 * g..]);
+    let mut carry_bit = 0u64;
+    for (i, &limb) in x_g.iter().enumerate() {
+        let doubled = (limb << 1) | carry_bit;
+        carry_bit = limb >> 63;
+        let c = add_mul(&mut full[g + i..], x_t, doubled);
+        debug_assert_eq!(c, 0);
+    }
+    if carry_bit != 0 {
+        let c = add_buf(&mut full[2 * g..], x_t);
+        debug_assert!(!c);
+    }
+    match g {
+        0 => {}
+        1 => {
+            let sq = x_g[0] as u128 * x_g[0] as u128;
+            full[0] = sq as u64;
+            let c = add_prim(&mut full[1..], (sq >> 64) as u64);
+            debug_assert!(!c);
+        }
+        2 => {
+            let mut sq = [0u64; 4];
+            sq[3] = sqr_fixed_2(x_g, &mut sq[..3]);
+            full[0] = sq[0];
+            full[1] = sq[1];
+            let c = add_buf(&mut full[2..], &sq[2..]);
+            debug_assert!(!c);
+        }
+        _ => {
+            for (i, &limb) in x_g.iter().enumerate() {
+                let c = add_mul(&mut full[i..], x_g, limb);
+                debug_assert_eq!(c, 0);
+            }
+        }
+    }
+    let n = full.len();
+    out.copy_from_slice(&full[n - 1 - out.len()..n - 1]);
+    full[n - 1]
+}
+
 // The static guard, clamped so the split paths' low buffers (out_len + 2 guard - 1
 // limbs) fit N. With operands of at most N limbs, the windows from N - 1 are exact.
 fn hi_mul_static_guard<const N: usize>(out_len: usize) -> usize {
@@ -6034,6 +6160,29 @@ fn hi_guarded_static_single<const N: usize>(
         full.get_uninit(full_len),
         (a_g, a_t),
         (b_g, b_t),
+        out,
+        core,
+    ))
+}
+
+#[inline(always)]
+fn hi_sqr_guarded_static_single<const N: usize>(
+    (x_g, x_t): (&[u64], &[u64]),
+    out: &mut [u64],
+    core: impl FnOnce(&mut [u64]),
+) -> Option<u64> {
+    let full_len = 2 * (x_g.len() + x_t.len());
+    assert!(
+        full_len >= out.len() + 1,
+        "guarded window buffer too short for output"
+    );
+    if full_len > N {
+        return None;
+    }
+    let mut full = StaticScratch::<N>::new();
+    Some(hi_sqr_guarded_window(
+        full.get_uninit(full_len),
+        (x_g, x_t),
         out,
         core,
     ))
@@ -6403,7 +6552,7 @@ pub fn hi_sqr_guarded_dyn(buf: &[u64], out: &mut [u64]) -> u64 {
     let full_len = 2 * (x_g.len() + x_t.len());
     let mut scratch = DynScratch::acquire_for(full_len);
     let full = scratch.get_uninit(full_len);
-    hi_guarded_window(full, (x_g, x_t), (x_g, x_t), out, |p| {
+    hi_sqr_guarded_window(full, (x_g, x_t), out, |p| {
         sqr_dyn(x_t, p);
     })
 }
@@ -6432,7 +6581,7 @@ pub fn hi_sqr_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
 pub fn hi_sqr_guarded_static<const N: usize>(buf: &[u64], out: &mut [u64]) -> u64 {
     let out_len = out.len();
     let (x_g, x_t) = hi_guard_split(buf, out_len, hi_mul_static_guard::<N>(out_len));
-    if let Some(of) = hi_guarded_static_single::<N>((x_g, x_t), (x_g, x_t), out, |p| {
+    if let Some(of) = hi_sqr_guarded_static_single::<N>((x_g, x_t), out, |p| {
         sqr_static::<N>(x_t, p);
     }) {
         return of;

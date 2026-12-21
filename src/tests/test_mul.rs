@@ -7710,3 +7710,335 @@ fn test_mid_mul_buf_four_rows_bit_identical() {
         }
     }
 }
+
+#[test]
+fn test_kara_toom_trim_poison_and_hi_sqr_guarded_miri() {
+    use crate::utils::utils::{buf_len, cmp_buf};
+
+    const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    const TAIL_SENTINEL: u64 = 0x1122_3344_5566_7788;
+
+    // 1. Sparse, zero-half, zero-third, and exact-canceling Toom-3 / Karatsuba operands
+    // with poisoned outputs (exact and oversized) and low leaf cutoffs so recursion exercises
+    // both `toom_33`, `toom_32`, `split_mul`, `karatsuba_core_balanced`, `karatsuba_sqr_core`,
+    // and `toom_3_sqr_core` under Miri and debug scratch poisoning.
+    let shapes: &[(usize, usize)] = &[
+        (6, 6),
+        (9, 6),
+        (10, 4),
+        (12, 7),
+        (13, 13),
+        (15, 9),
+        (16, 11),
+        (18, 6),
+        (21, 14),
+    ];
+    for &(l, s) in shapes {
+        let k = l.div_ceil(3);
+        let half = l / 2;
+        let a_cases: [Vec<u64>; 6] = [
+            // All zero
+            vec![0u64; l],
+            // Only low limb nonzero
+            {
+                let mut v = vec![0u64; l];
+                v[0] = 0xFFFF_FFFF_FFFF_FFFB;
+                v
+            },
+            // Only high limb nonzero
+            {
+                let mut v = vec![0u64; l];
+                v[l - 1] = 1;
+                v
+            },
+            // Zero low half / zero high half
+            {
+                let mut v = vec![0u64; l];
+                for x in &mut v[..half] {
+                    *x = u64::MAX;
+                }
+                v
+            },
+            // a0 + a2 == a1 => a(-1) == 0 (exact Toom-3 evaluation cancellation!)
+            {
+                let mut v = vec![0u64; l];
+                let lo = 0x0123_4567_89AB_CDEFu64;
+                let hi = 0x1111_2222_3333_4444u64;
+                v[0] = lo;
+                if 2 * k < l {
+                    v[2 * k] = hi;
+                }
+                if k < l {
+                    v[k] = lo.wrapping_add(if 2 * k < l { hi } else { 0 });
+                }
+                v
+            },
+            // Sparse mixed limbs with interior zeros
+            (0..l)
+                .map(|i| if i % 4 == 0 { u64::MAX - i as u64 } else { 0 })
+                .collect(),
+        ];
+        let b_cases: [Vec<u64>; 4] = [
+            vec![0u64; s],
+            {
+                let mut v = vec![0u64; s];
+                v[0] = 7;
+                if s > 1 {
+                    v[s - 1] = 0x8000_0000_0000_0001;
+                }
+                v
+            },
+            // b0 == b1 => b(-1) == 0 in toom_32!
+            {
+                let mut v = vec![0u64; s];
+                if k < s {
+                    for i in 0..(s - k).min(k) {
+                        let val = 0xAAAA_5555_0000_0001u64.wrapping_add(i as u64);
+                        v[i] = val;
+                        v[k + i] = val;
+                    }
+                } else {
+                    v[0] = u64::MAX;
+                }
+                v
+            },
+            (0..s)
+                .map(|i| if i % 3 == 1 { u64::MAX } else { 0 })
+                .collect(),
+        ];
+
+        for a in &a_cases {
+            for b in &b_cases {
+                let exact_len = l + s - 1;
+                let mut want = vec![0u64; exact_len];
+                let want_of = mul_buf(a, b, &mut want);
+
+                // Exact-length poisoned outputs
+                let mut out_kd = vec![POISON; exact_len];
+                let of_kd = karatsuba_entry_dyn(a, b, &mut out_kd);
+                assert_eq!((out_kd.as_slice(), of_kd), (want.as_slice(), want_of));
+
+                let mut out_ks = vec![POISON; exact_len];
+                let of_ks = karatsuba_entry_static::<64>(a, b, &mut out_ks);
+                assert_eq!((out_ks.as_slice(), of_ks), (want.as_slice(), want_of));
+
+                let mut out_td = vec![POISON; exact_len];
+                let of_td = toom_3_entry_dyn_at(a, b, &mut out_td, TOOM_3_MIN_LEAF);
+                assert_eq!((out_td.as_slice(), of_td), (want.as_slice(), want_of));
+
+                let mut out_ts = vec![POISON; exact_len];
+                let of_ts = toom_3_entry_static_at::<64>(a, b, &mut out_ts, TOOM_3_MIN_LEAF);
+                assert_eq!((out_ts.as_slice(), of_ts), (want.as_slice(), want_of));
+
+                // Oversized output (+3 limbs), all poisoned: product fits in l + s limbs
+                // (of == 0) and extra tail limbs must be zeroed (matching absorb_top contract).
+                let mut wide = vec![POISON; l + s + 3];
+                wide[l + s..].fill(TAIL_SENTINEL);
+                let of_w = toom_3_entry_dyn_at(a, b, &mut wide, TOOM_3_MIN_LEAF);
+                assert_eq!(of_w, 0);
+                assert_eq!(&wide[..exact_len], want.as_slice());
+                assert_eq!(wide[exact_len], want_of);
+                assert_eq!(&wide[l + s..], &[0; 3]);
+            }
+        }
+    }
+
+    // 2. Squaring (Karatsuba + Toom-3 dyn/static) with sparse/zero/canceling inputs
+    for &n in &[6usize, 9, 12, 15, 19] {
+        let k = n.div_ceil(3);
+        let cases: [Vec<u64>; 5] = [
+            vec![0u64; n],
+            {
+                let mut v = vec![0u64; n];
+                v[0] = u64::MAX;
+                v
+            },
+            {
+                let mut v = vec![0u64; n];
+                v[n - 1] = u64::MAX;
+                v
+            },
+            {
+                let mut v = vec![0u64; n];
+                v[0] = 0x5555_5555_5555_5555;
+                if 2 * k < n {
+                    v[2 * k] = 0x3333_3333_3333_3333;
+                }
+                v[k] = v[0].wrapping_add(if 2 * k < n { v[2 * k] } else { 0 });
+                v
+            },
+            (0..n)
+                .map(|i| if i % 3 == 0 { u64::MAX } else { 0 })
+                .collect(),
+        ];
+        for x in &cases {
+            let exact_len = 2 * n - 1;
+            let mut want = vec![0u64; exact_len];
+            let want_of = sqr_buf(x, &mut want);
+
+            let mut out_kd = vec![POISON; exact_len];
+            let of_kd = karatsuba_sqr_entry_dyn(x, &mut out_kd);
+            assert_eq!((out_kd.as_slice(), of_kd), (want.as_slice(), want_of));
+
+            let mut out_ks = vec![POISON; exact_len];
+            let of_ks = karatsuba_sqr_entry_static::<64>(x, &mut out_ks);
+            assert_eq!((out_ks.as_slice(), of_ks), (want.as_slice(), want_of));
+
+            let mut out_td = vec![POISON; exact_len];
+            let of_td = toom_3_sqr_entry_dyn_at(x, &mut out_td, TOOM_3_MIN_LEAF);
+            assert_eq!((out_td.as_slice(), of_td), (want.as_slice(), want_of));
+
+            let mut out_ts = vec![POISON; exact_len];
+            let of_ts = toom_3_sqr_entry_static_at::<64>(x, &mut out_ts, TOOM_3_MIN_LEAF);
+            assert_eq!((out_ts.as_slice(), of_ts), (want.as_slice(), want_of));
+        }
+    }
+
+    // 3. `hi_sqr_guarded_dyn` and `hi_sqr_guarded_static` across guard lengths 0, 1, 2
+    // and both MSB = 0 and MSB = 1 on guard limbs (plus exact split fallback when 2*(g+t) > N).
+    for &(n, out_len) in &[
+        (3usize, 3usize), // g = 0
+        (4, 3),           // g = 1
+        (5, 3),           // g = 2
+        (6, 4),           // g = 2
+        (8, 5),           // g = 2
+        (10, 6),          // g = 2
+        (10, 10),         // g = 0 (out_len == n)
+        (12, 9),          // g = 2, forces split path on N = 16
+    ] {
+        let inputs: [Vec<u64>; 6] = [
+            vec![0u64; n],
+            vec![u64::MAX; n], // MSB = 1 on all guard limbs + max carry
+            (0..n).map(|i| 1u64 << (i % 64)).collect(),
+            (0..n)
+                .map(|i| 0x7FFF_FFFF_FFFF_FFFFu64.wrapping_sub(i as u64 * 13))
+                .collect(), // MSB = 0 on guard limbs
+            (0..n)
+                .map(|i| 0x8000_0000_0000_0000u64 | (i as u64 * 0x1010_1010_1010_1011))
+                .collect(), // MSB = 1, low bits varied
+            {
+                // Low guard MSB = 1, high guard MSB = 0 (carry between guard limbs)
+                let mut v = vec![0xFFFF_FFFF_FFFF_FFFEu64; n];
+                let core_start = n.saturating_sub(out_len);
+                if core_start >= 1 {
+                    v[core_start - 1] = 0x7FFF_FFFF_FFFF_FFFF;
+                }
+                v
+            },
+        ];
+        for x in &inputs {
+            // Exact reference via guarded truncation matching `hi_guard_split`
+            let mut want = vec![0u64; out_len];
+            let full_len = 2 * n;
+            let mut full = vec![0u64; full_len];
+            sqr_buf(x, &mut full);
+
+            let mut out_d = vec![POISON; out_len];
+            let top_d = hi_sqr_guarded_dyn(x, &mut out_d);
+
+            // Also compare directly against `hi_mul_guarded_dyn(x, x, ...)` (must be BIT-IDENTICAL!)
+            let mut out_mul_d = vec![POISON; out_len];
+            let top_mul_d = hi_mul_guarded_dyn(x, x, &mut out_mul_d);
+            assert_eq!(
+                (out_d.as_slice(), top_d),
+                (out_mul_d.as_slice(), top_mul_d),
+                "hi_sqr_guarded_dyn must be bit-identical to hi_mul_guarded_dyn(x, x) at n={n}, out={out_len}"
+            );
+
+            // Static single-product path (N = 32 fits all these)
+            let mut out_s32 = vec![POISON; out_len];
+            let top_s32 = hi_sqr_guarded_static::<32>(x, &mut out_s32);
+            assert_eq!(
+                (out_s32.as_slice(), top_s32),
+                (out_mul_d.as_slice(), top_mul_d),
+                "hi_sqr_guarded_static::<32> mismatch at n={n}, out={out_len}"
+            );
+
+            // Static split path (N = 16: for n=12, out=9, full_len > 16)
+            let mut out_s16 = vec![POISON; out_len];
+            let top_s16 = hi_sqr_guarded_static::<16>(x, &mut out_s16);
+            let mut out_mul_s16 = vec![POISON; out_len];
+            let top_mul_s16 = hi_mul_guarded_static::<16>(x, x, &mut out_mul_s16);
+            // Both guarded windows must stay within 1 ulp of exact high square
+            want.copy_from_slice(&full[full_len - 1 - out_len..full_len - 1]);
+            let want_top = full[full_len - 1];
+            let check_ulp = |got: &[u64], got_top: u64, label: &str| {
+                let mut diff = vec![0u64; out_len + 1];
+                let mut ref_w = want.clone();
+                ref_w.push(want_top);
+                let mut got_w = got.to_vec();
+                got_w.push(got_top);
+                assert!(
+                    cmp_buf(&ref_w, &got_w) != core::cmp::Ordering::Less,
+                    "{label} exceeded exact at n={n}, out={out_len}"
+                );
+                sub_into(&mut diff, &ref_w, &got_w);
+                assert!(
+                    buf_len(&diff) <= 1 && diff[0] <= 1,
+                    "{label} > 1 ulp error at n={n}, out={out_len}: diff={diff:?}"
+                );
+            };
+            check_ulp(&out_d, top_d, "hi_sqr_guarded_dyn");
+            check_ulp(&out_s16, top_s16, "hi_sqr_guarded_static::<16>");
+            check_ulp(&out_mul_s16, top_mul_s16, "hi_mul_guarded_static::<16>");
+        }
+    }
+}
+
+#[test]
+fn test_kara_toom_trim_large_sparse() {
+    const POISON: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    // Larger shapes exercising real production cutoffs (schoolbook + Karatsuba + Toom-3)
+    for &(l, s) in &[(120usize, 120usize), (150, 95), (200, 70), (240, 240)] {
+        let mut a = vec![0u64; l];
+        let mut b = vec![0u64; s];
+        for i in (0..l).step_by(7) {
+            a[i] = 0xF0F0_0F0F_AAAA_5555u64.wrapping_mul(i as u64 + 1);
+        }
+        // Leave top third of b zero to stress trimming at every level
+        for i in (0..s / 2).step_by(5) {
+            b[i] = 0xFFFF_FFFF_FFFF_FFFFu64 ^ (i as u64);
+        }
+        let exact_len = l + s - 1;
+        let mut want = vec![0u64; exact_len];
+        let want_of = mul_buf(&a, &b, &mut want);
+
+        for (label, got, of) in [
+            ("kara_dyn", {
+                let mut o = vec![POISON; exact_len];
+                let c = karatsuba_entry_dyn(&a, &b, &mut o);
+                (o, c)
+            }),
+            ("toom_dyn", {
+                let mut o = vec![POISON; exact_len];
+                let c = toom_3_entry_dyn(&a, &b, &mut o);
+                (o, c)
+            }),
+            ("toom_static", {
+                let mut o = vec![POISON; exact_len];
+                let c = toom_3_entry_static::<512>(&a, &b, &mut o);
+                (o, c)
+            }),
+        ]
+        .into_iter()
+        .map(|(l, (o, c))| (l, o, c))
+        {
+            assert_eq!(
+                (got.as_slice(), of),
+                (want.as_slice(), want_of),
+                "{label} mismatch at ({l}, {s})"
+            );
+        }
+
+        // Sparse squaring
+        let mut want_sq = vec![0u64; 2 * l - 1];
+        let want_sq_of = sqr_buf(&a, &mut want_sq);
+        let mut got_sq = vec![POISON; 2 * l - 1];
+        let got_sq_of = toom_3_sqr_entry_dyn(&a, &mut got_sq);
+        assert_eq!(
+            (got_sq.as_slice(), got_sq_of),
+            (want_sq.as_slice(), want_sq_of),
+            "toom_3_sqr_entry_dyn mismatch at l={l}"
+        );
+    }
+}
