@@ -1132,8 +1132,78 @@ fn resolve_harness_features(project_features: &[String], opts: &DriverOpts) -> V
     out
 }
 
+/// Whether `cmd` measures runtime performance or trains networks and therefore must run on the
+/// target machine in `--release` mode. Note: `dispatch` (`tuner/dispatch.rs::check`, via
+/// `time_fit`), `check` (`tuner/check.rs::compare`), `division`, `tune`, and all `--net`
+/// subcommands are genuine timing/compute commands and must stay `true`; only metadata-only
+/// queries (`list`, `status`, `help`) are `false`.
 fn is_timing_command(cmd: &str) -> bool {
     !matches!(cmd, "list" | "status" | "help" | "--help" | "-h")
+}
+
+fn is_help_invocation(cmd: &str, forwarded: &[String]) -> bool {
+    matches!(cmd, "help" | "--help" | "-h")
+        || has_flag(forwarded, "--help")
+        || has_flag(forwarded, "-h")
+}
+
+/// Whether the harness should compile/run with `--release` instead of `--profile dev`.
+/// Timing and training commands (`tune`, `check`, `dispatch`, `division`, `--net`, ...) strictly
+/// require `--release`. Metadata-only commands (`status`, `list`, `help`, or `<cmd> --help`/`-h`)
+/// use `--profile dev` to avoid a full release/LTO build unless an up-to-date release harness
+/// binary is already built and can be reused directly.
+fn harness_needs_release(cmd: &str, forwarded: &[String], release_bin_ready: bool) -> bool {
+    if is_timing_command(cmd) && !is_help_invocation(cmd, forwarded) {
+        return true;
+    }
+    release_bin_ready
+}
+
+fn harness_release_bin_path(harness_target: &Path, cargo_target: Option<&str>) -> PathBuf {
+    let bin_name = format!("bigbits-tune{}", env::consts::EXE_SUFFIX);
+    match cargo_target {
+        Some(t) => harness_target.join(t).join("release").join(bin_name),
+        None => harness_target.join("release").join(bin_name),
+    }
+}
+
+fn build_harness_cargo_args(
+    opts: &DriverOpts,
+    forwarded: &[String],
+    harness_manifest: &Path,
+    explicit_cargo_target: Option<&str>,
+    use_release: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![OsString::from("run")];
+    if use_release {
+        args.push(OsString::from("--release"));
+    } else {
+        args.push(OsString::from("--profile"));
+        args.push(OsString::from("dev"));
+    }
+    args.push(OsString::from("--manifest-path"));
+    args.push(harness_manifest.as_os_str().to_os_string());
+    if opts.quiet {
+        args.push(OsString::from("--quiet"));
+    }
+    if opts.offline {
+        args.push(OsString::from("--offline"));
+    }
+    if opts.frozen {
+        args.push(OsString::from("--frozen"));
+    }
+    if opts.locked {
+        args.push(OsString::from("--locked"));
+    }
+    if let Some(t) = explicit_cargo_target {
+        args.push(OsString::from("--target"));
+        args.push(OsString::from(t));
+    }
+    args.push(OsString::from("--"));
+    for a in forwarded {
+        args.push(OsString::from(a));
+    }
+    args
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -1362,34 +1432,34 @@ fn run_harness(opts: &DriverOpts, pass: &[String]) -> Result<ExitCode, String> {
     };
     let existed_before = watched_out.as_ref().is_some_and(|p| p.exists());
 
+    // If project sets a cross target for a non-timing command (like `list` or `status`), build the
+    // harness for the host so it can actually run unless the user explicitly passed `--target`.
+    let explicit_cargo_target = if let Some(ref t) = opts.target {
+        Some(t.as_str())
+    } else if effective_target.as_deref().is_some_and(|t| t != host) && !is_timing_command(cmd_name)
+    {
+        Some(host.as_str())
+    } else {
+        None
+    };
+    let artifact_target = explicit_cargo_target.or(effective_target.as_deref());
+    let release_bin_ready =
+        !manifest_changed && harness_release_bin_path(&harness_target, artifact_target).exists();
+    let use_release = harness_needs_release(cmd_name, &forwarded, release_bin_ready);
+    let cargo_args = build_harness_cargo_args(
+        opts,
+        &forwarded,
+        &harness_manifest,
+        explicit_cargo_target,
+        use_release,
+    );
+
     let mut cargo = Command::new(cargo_bin());
     cargo
         .current_dir(&info.workspace_root)
         .env("BIGBITS_TUNE_HARNESS", "1")
         .env("CARGO_TARGET_DIR", &harness_target)
-        .args(["run", "--release", "--manifest-path"])
-        .arg(&harness_manifest);
-    if opts.quiet {
-        cargo.arg("--quiet");
-    }
-    if opts.offline {
-        cargo.arg("--offline");
-    }
-    if opts.frozen {
-        cargo.arg("--frozen");
-    }
-    if opts.locked {
-        cargo.arg("--locked");
-    }
-    // If project sets a cross target for a non-timing command (like `list` or `status`), build the
-    // harness for the host so it can actually run unless the user explicitly passed `--target`.
-    if let Some(ref t) = opts.target {
-        cargo.arg("--target").arg(t);
-    } else if effective_target.as_deref().is_some_and(|t| t != host) && !is_timing_command(cmd_name)
-    {
-        cargo.arg("--target").arg(&host);
-    }
-    cargo.arg("--").args(&forwarded);
+        .args(&cargo_args);
 
     if opts.verbose {
         eprintln!(
@@ -2254,5 +2324,83 @@ bigbits-fft.path = \"vendor/fft\"
         // Empty `--target ""` and `--manifest-path ""` are rejected just like `--target=`.
         assert!(parse_args(&["--target".into(), "".into()]).is_err());
         assert!(parse_args(&["--manifest-path".into(), "".into()]).is_err());
+    }
+
+    #[test]
+    fn test_harness_cargo_args_profile_selection() {
+        let manifest = Path::new("/work/target/bigbits-tune/Cargo.toml");
+        let opts = DriverOpts {
+            offline: true,
+            quiet: true,
+            ..Default::default()
+        };
+        let to_strs = |v: Vec<OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+        let args_for = |forwarded: &[&str], release_ready: bool| -> Vec<String> {
+            let fwd: Vec<String> = forwarded.iter().map(|s| (*s).to_string()).collect();
+            let use_release = harness_needs_release(fwd[0].as_str(), &fwd, release_ready);
+            to_strs(build_harness_cargo_args(
+                &opts,
+                &fwd,
+                manifest,
+                None,
+                use_release,
+            ))
+        };
+
+        // Metadata-only commands use `--profile dev` when no release binary is ready.
+        for cmd in [
+            &["status"][..],
+            &["list"][..],
+            &["list", "fft"][..],
+            &["help"][..],
+            &["tune", "--help"][..],
+            &["dispatch", "-h"][..],
+            &["check", "--help"][..],
+        ] {
+            let args = args_for(cmd, false);
+            assert!(
+                args.windows(2).any(|w| w == ["--profile", "dev"]),
+                "expected --profile dev for {cmd:?}, got {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--release"),
+                "unexpected --release for {cmd:?}, got {args:?}"
+            );
+            // When an up-to-date release binary already exists, reuse it to avoid building dev.
+            let reused = args_for(cmd, true);
+            assert!(
+                reused.iter().any(|a| a == "--release"),
+                "expected release reuse for {cmd:?}, got {reused:?}"
+            );
+        }
+
+        // Timing and training commands STRICTLY require `--release` regardless of cache state.
+        for cmd in [
+            &["tune"][..],
+            &["tune", "exp", "--level", "quick"][..],
+            &["check"][..],
+            &["check", "--file", "custom.toml"][..],
+            &["dispatch"][..],
+            &["dispatch", "--level", "quick"][..],
+            &["division", "--level", "quick"][..],
+            &["mul", "--net", "--level", "quick"][..],
+            &["series", "--net", "--timings", "t.tsv"][..],
+        ] {
+            for ready in [false, true] {
+                let args = args_for(cmd, ready);
+                assert!(
+                    args.iter().any(|a| a == "--release"),
+                    "timing command {cmd:?} (ready={ready}) MUST use --release, got {args:?}"
+                );
+                assert!(
+                    !args.iter().any(|a| a == "dev"),
+                    "timing command {cmd:?} (ready={ready}) MUST NOT use dev, got {args:?}"
+                );
+            }
+        }
     }
 }
