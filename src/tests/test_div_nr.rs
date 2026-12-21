@@ -535,8 +535,8 @@ fn resume_rcp(seed: &[u64], d: &[u64], t: usize, x: &mut Vec<u64>) -> bool {
     }
     *x = vec![0; t + 1];
     let (mut err, mut cor) = (
-        vec![MaybeUninit::uninit(); d_work.len() + 1],
-        vec![MaybeUninit::uninit(); d_work.len() + 1],
+        vec![0x5CA7_C4ED_5CA7_C4EDu64; d_work.len() + 1],
+        vec![0x5CA7_C4ED_5CA7_C4EDu64; d_work.len() + 1],
     );
     let backend = DynBackend::new(None);
     nr_rcp_resume(

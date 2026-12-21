@@ -6,8 +6,25 @@ use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 use crate::utils::{
-    assume_init_mut, init_copy, init_zero, mul::*, rows_dispatch, utils::*, Rows, StaticScratch,
+    assume_init_mut, init_copy, init_zero, mul::*, rows_dispatch, split_uninit_off, utils::*, Rows,
+    StaticScratch,
 };
+
+// Reinterprets an initialized `&mut [u64]` as `&mut [MaybeUninit<u64>]`.
+// SAFETY: caller must never write uninitialized bytes through the returned slice.
+#[cfg(feature = "std")]
+#[inline(always)]
+unsafe fn as_uninit_mut(buf: &mut [u64]) -> &mut [MaybeUninit<u64>] {
+    core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u64>>(), buf.len())
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+fn split_init_off<'a>(rest: &mut &'a mut [u64], n: usize) -> &'a mut [u64] {
+    let (head, tail) = core::mem::take(rest).split_at_mut(n);
+    *rest = tail;
+    head
+}
 
 // Copies the top `out.len()` limbs of `src << sh` directly into uninitialized storage,
 // zero-padding low limbs when `src` is shorter, and returns the initialized slice.
@@ -817,12 +834,23 @@ trait DivBackend {
         f: impl FnOnce([&mut [MaybeUninit<u64>]; M]) -> R,
     ) -> R;
 
+    fn with_scratch_init<const K: usize, const EXTRA: usize, const M: usize, R>(
+        lens: [usize; M],
+        f: impl FnOnce([&mut [u64]; M]) -> R,
+    ) -> R;
+
+    fn with_scratch_mixed<const K: usize, const EXTRA: usize, const MU: usize, const MI: usize, R>(
+        uninit_lens: [usize; MU],
+        init_lens: [usize; MI],
+        f: impl FnOnce([&mut [MaybeUninit<u64>]; MU], [&mut [u64]; MI]) -> R,
+    ) -> R;
+
     fn resume_rcp(
         &self,
         _d_work: &[u64],
         _x: &mut [u64],
-        _rcp_err: &mut [MaybeUninit<u64>],
-        _rcp_cor: &mut [MaybeUninit<u64>],
+        _rcp_err: &mut [u64],
+        _rcp_cor: &mut [u64],
         _sizes: &[usize],
     ) -> bool {
         false
@@ -872,9 +900,9 @@ trait DivBackend {
         x_norm: &[u64],
         d_top: &mut [MaybeUninit<u64>],
         n_top: &mut [MaybeUninit<u64>],
-        hq: &mut [MaybeUninit<u64>],
-        err: &mut [MaybeUninit<u64>],
-        corr: &mut [MaybeUninit<u64>],
+        hq: &mut [u64],
+        err: &mut [u64],
+        corr: &mut [u64],
         q: &mut [u64],
         h: usize,
         l: usize,
@@ -884,16 +912,9 @@ trait DivBackend {
         }
         let d_top = init_shl_top_copy(d, d_top, sh);
         let n_top = init_shl_top_copy(n, n_top, sh);
-        let hq = {
-            let hq_uninit = &mut hq[..h + 3];
-            let (lo, hi) = hq_uninit.split_at_mut(h + 2);
-            let lo = init_zero(lo);
-            hi[0].write(self.hi_mul(n, x, lo));
-            // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
-            unsafe { assume_init_mut(hq_uninit) }
-        };
+        let hq = &mut hq[..h + 3];
+        hq[h + 2] = self.hi_mul(n, x, &mut hq[..h + 2]);
         let y = end_ref(hq, h + 1);
-        let err = init_zero(err);
         let Some((neg, e_len)) = nr_err_band(d_top, y, n_top, err, h, h + 3, &mut |a, b, o| {
             self.mid_mul(a, b, o)
         }) else {
@@ -903,14 +924,8 @@ trait DivBackend {
         // corr[i] is quotient digit i - GUARD; the window top tracks err's top so
         // k floats with e_len while the digit alignment stays fixed.
         let k = e_len + l - h + 1;
-        let c = {
-            let c_uninit = &mut corr[..k + 1];
-            let (lo, hi) = c_uninit.split_at_mut(k);
-            let lo = init_zero(lo);
-            hi[0].write(self.hi_mul(x_norm, &err[..e_len], lo));
-            // SAFETY: `lo` was initialized by `init_zero` and `hi` (length 1) by `write`.
-            unsafe { assume_init_mut(c_uninit) }
-        };
+        let c = &mut corr[..k + 1];
+        c[k] = self.hi_mul(x_norm, &err[..e_len], &mut c[..k]);
         // x_norm's limbs below k aren't subtracted, so a |c| under that error comes out positive:
         // the sign has to come from c. c is narrower than q, so a wrong-signed c wouldn't wrap.
         let neg = neg && {
@@ -986,6 +1001,40 @@ impl<const N: usize> DivBackend for StaticBackend<N> {
         let mut scratch = StaticScratch::<N, K, EXTRA>::new();
         f(scratch.get_splits_uninit(lens))
     }
+
+    #[inline(never)]
+    fn with_scratch_init<const K: usize, const EXTRA: usize, const M: usize, R>(
+        lens: [usize; M],
+        f: impl FnOnce([&mut [u64]; M]) -> R,
+    ) -> R {
+        let mut scratch = StaticScratch::<N, K, EXTRA>::new();
+        f(scratch.get_splits_uninit(lens).map(init_zero))
+    }
+
+    #[inline(never)]
+    fn with_scratch_mixed<
+        const K: usize,
+        const EXTRA: usize,
+        const MU: usize,
+        const MI: usize,
+        R,
+    >(
+        uninit_lens: [usize; MU],
+        init_lens: [usize; MI],
+        f: impl FnOnce([&mut [MaybeUninit<u64>]; MU], [&mut [u64]; MI]) -> R,
+    ) -> R {
+        let total = uninit_lens
+            .iter()
+            .chain(init_lens.iter())
+            .copied()
+            .try_fold(0usize, usize::checked_add)
+            .expect("scratch split size overflow");
+        let mut scratch = StaticScratch::<N, K, EXTRA>::new();
+        let mut rest = scratch.get_uninit(total);
+        let uninits = uninit_lens.map(|n| split_uninit_off(&mut rest, n));
+        let inits = init_lens.map(|n| init_zero(split_uninit_off(&mut rest, n)));
+        f(uninits, inits)
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1039,15 +1088,55 @@ impl DivBackend for DynBackend<'_, '_> {
     ) -> R {
         let total = lens.iter().copied().fold(0usize, usize::saturating_add);
         let mut scratch = DynScratch::acquire_for(total);
-        f(scratch.get_splits_uninit(lens))
+        // SAFETY: `get_splits_init` initializes every limb (and keeps `init_len` warm in the
+        // pool); callers only write initialized `u64` limbs through the returned slices.
+        f(scratch
+            .get_splits_init(lens)
+            .map(|s| unsafe { as_uninit_mut(s) }))
+    }
+
+    #[inline]
+    fn with_scratch_init<const K: usize, const EXTRA: usize, const M: usize, R>(
+        lens: [usize; M],
+        f: impl FnOnce([&mut [u64]; M]) -> R,
+    ) -> R {
+        let total = lens.iter().copied().fold(0usize, usize::saturating_add);
+        let mut scratch = DynScratch::acquire_for(total);
+        f(scratch.get_splits_init(lens))
+    }
+
+    #[inline]
+    fn with_scratch_mixed<
+        const K: usize,
+        const EXTRA: usize,
+        const MU: usize,
+        const MI: usize,
+        R,
+    >(
+        uninit_lens: [usize; MU],
+        init_lens: [usize; MI],
+        f: impl FnOnce([&mut [MaybeUninit<u64>]; MU], [&mut [u64]; MI]) -> R,
+    ) -> R {
+        let total = uninit_lens
+            .iter()
+            .chain(init_lens.iter())
+            .copied()
+            .try_fold(0usize, usize::checked_add)
+            .expect("scratch split size overflow");
+        let mut scratch = DynScratch::acquire_for(total);
+        let mut rest = scratch.get_init(total);
+        // SAFETY: `get_init` initialized every limb; callers never write `MaybeUninit::uninit()`.
+        let uninits = uninit_lens.map(|n| unsafe { as_uninit_mut(split_init_off(&mut rest, n)) });
+        let inits = init_lens.map(|n| split_init_off(&mut rest, n));
+        f(uninits, inits)
     }
 
     fn resume_rcp(
         &self,
         d_work: &[u64],
         x: &mut [u64],
-        rcp_err: &mut [MaybeUninit<u64>],
-        rcp_cor: &mut [MaybeUninit<u64>],
+        rcp_err: &mut [u64],
+        rcp_cor: &mut [u64],
         sizes: &[usize],
     ) -> bool {
         self.carry
@@ -1085,8 +1174,7 @@ fn nr_first<B: DivBackend>(
         });
     }
     // The full quotient fits static capacity N too: q_len + 1 <= n.len() <= N.
-    B::with_scratch::<1, 0, 1, _>([full], |[t]| {
-        let t = init_zero(t);
+    B::with_scratch_init::<1, 0, 1, _>([full], |[t]| {
         attempt(t).then(|| {
             q.copy_from_slice(&t[..q_len]);
             t[q_len]
@@ -1134,8 +1222,7 @@ fn div_prepared<B: DivBackend>(
                 NrEstimate::Exact => true,
                 NrEstimate::Failed => false,
                 NrEstimate::NeedsCorrection => {
-                    B::with_scratch::<2, 0, 2, _>([n.len(), n.len()], |[prod, num]| {
-                        let prod = init_zero(prod);
+                    B::with_scratch_mixed::<2, 0, 1, 1, _>([n.len()], [n.len()], |[num], [prod]| {
                         let num = init_copy(num, n);
                         nr_exact_correction(num, d, q, prod, &mut |a, b, o| backend.mul(a, b, o))
                     })
@@ -1209,8 +1296,7 @@ fn div_rem_prepared<B: DivBackend>(
             // Even a proven quotient needs the windowed product for the remainder.
             let w = d.len() + 1;
             let prod_len = d.len() + q.len().min(w) - 1;
-            B::with_scratch::<2, 0, 2, _>([prod_len, w], |[prod, rem]| {
-                let prod = init_zero(prod);
+            B::with_scratch_mixed::<2, 0, 1, 1, _>([w], [prod_len], |[rem], [prod]| {
                 let Some(rem) = nr_rem_finish(n, d, q, rem, prod, &mut |a, b, o| {
                     backend.mul(a, b, o);
                 }) else {
@@ -1899,12 +1985,13 @@ fn bz_div_core_dyn(
     let top = dyn_bz_top_padded(dlen, (n.len() - dlen) % dlen + 1);
     let (top_len, s_len) = if top { (2 * dlen, 2 * dlen) } else { (0, dlen) };
     let mut scratch = DynScratch::acquire_for(top_len + s_len);
-    let [top_n, s] = scratch.get_splits_uninit([top_len, s_len]);
-    let s = init_zero(s);
+    let [top_n, s] = scratch.get_splits_init([top_len, s_len]);
     let mul = |a: &mut [u64], b: &[u64], o: &mut [u64]| {
         mul_dyn(a, b, o);
     };
-    bz_div_core(n, d, out, shift, mode, top.then_some(top_n), s, mul)
+    // SAFETY: `top_n` was initialized by `get_splits_init` and `bz_div_core` only writes `u64`s.
+    let top_n = top.then(|| unsafe { as_uninit_mut(top_n) });
+    bz_div_core(n, d, out, shift, mode, top_n, s, mul)
 }
 
 // bz_div_core_dyn on stack scratch, in the smallest frame this shape needs: d.len() limbs of 2/1
@@ -2235,8 +2322,8 @@ fn nr_rcp_resume<B: DivBackend>(
     c: &RcpCarry,
     d_work: &[u64],
     x: &mut [u64],
-    err: &mut [MaybeUninit<u64>],
-    cor: &mut [MaybeUninit<u64>],
+    err: &mut [u64],
+    cor: &mut [u64],
     sizes: &[usize],
 ) -> bool {
     let Some(i) = sizes.iter().position(|&p| p <= c.p) else {
@@ -2245,8 +2332,6 @@ fn nr_rcp_resume<B: DivBackend>(
     let p = sizes[i];
     end_mut(x, p + 1).copy_from_slice(end_ref(&c.x[..=c.p], p + 1));
     let done = i == 0 || {
-        let err = init_zero(err);
-        let cor = init_zero(cor);
         let first = sizes[i - 1];
         backend.nr_refine_rcp(
             end_ref(d_work, 2 * p + 1),
@@ -2276,35 +2361,22 @@ fn nr_quo_est<B: DivBackend>(backend: &mut B, n: &[u64], d: &[u64], q: &mut [u64
     let x_len = h + 3;
     let plan = nr_rcp_plan(x_len - 1);
     let d_len = plan.d_len;
-    let buf_sizes = [
-        x_len,
-        x_len,
-        h + 3,
-        h + 4,
-        l + 5,
-        d_len + 1,
-        d_len + 1,
-        4,
-        d_len,
-        2 * h + 1,
-        2 * h + 1,
-    ];
+    let uninit_sizes = [x_len, x_len, 4, d_len, 2 * h + 1, 2 * h + 1];
+    let init_sizes = [h + 3, h + 4, l + 5, d_len + 1, d_len + 1];
     // With l <= h, d_len <= h + 4 and 2h + 1 <= N these come to 12h + 38 limbs at most.
-    B::with_scratch::<6, 64, 11, _>(
-        buf_sizes,
-        |[x, x_norm, hq, err, corr, rcp_err, rcp_cor, seed_n, d_work, d_top, n_top]| {
+    B::with_scratch_mixed::<6, 64, 6, 5, _>(
+        uninit_sizes,
+        init_sizes,
+        |[x, x_norm, seed_n, d_work, d_top, n_top], [hq, err, corr, rcp_err, rcp_cor]| {
             let sh = d[d.len() - 1].leading_zeros() as u8;
             let x = init_zero(x);
             let d_work = init_shl_top_copy(d, d_work, sh);
             let resumed = backend.resume_rcp(d_work, x, rcp_err, rcp_cor, plan.sizes());
-            if !resumed {
-                let rcp_err = init_zero(rcp_err);
-                let rcp_cor = init_zero(rcp_cor);
-                if !nr_rcp_chain(backend, d_work, x, rcp_err, rcp_cor, seed_n, plan.sizes())
-                    && !backend.nr_rcp_fallback(d_work, x, rcp_err)
-                {
-                    return NrEstimate::Failed;
-                }
+            if !resumed
+                && !nr_rcp_chain(backend, d_work, x, rcp_err, rcp_cor, seed_n, plan.sizes())
+                && !backend.nr_rcp_fallback(d_work, x, rcp_err)
+            {
+                return NrEstimate::Failed;
             }
             let x_norm = init_copy(x_norm, x);
             let estimate =
@@ -2406,20 +2478,23 @@ fn nr_rcp_attempt<B: DivBackend>(backend: &B, d: &[u64], rcp: &mut [u64]) -> boo
         }
         None => plan.d_len + 1,
     };
-    let buf_sizes = [work_len, err_len, err_len, work_len.min(2) + 2, plan.d_len];
-    B::with_scratch::<4, 16, 5, _>(buf_sizes, |[work, err, cor, seed_n, d_work]| {
-        let work = init_zero(work);
-        let err = init_zero(err);
-        let cor = init_zero(cor);
-        let d_work = init_shl_top_copy(d, d_work, sh);
-        if !nr_rcp_chain(backend, d_work, work, err, cor, seed_n, plan.sizes())
-            || shl_buf(work, sh) != 0
-        {
-            return false;
-        }
-        rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
-        true
-    })
+    let uninit_sizes = [work_len, work_len.min(2) + 2, plan.d_len];
+    let init_sizes = [err_len, err_len];
+    B::with_scratch_mixed::<4, 16, 3, 2, _>(
+        uninit_sizes,
+        init_sizes,
+        |[work, seed_n, d_work], [err, cor]| {
+            let work = init_zero(work);
+            let d_work = init_shl_top_copy(d, d_work, sh);
+            if !nr_rcp_chain(backend, d_work, work, err, cor, seed_n, plan.sizes())
+                || shl_buf(work, sh) != 0
+            {
+                return false;
+            }
+            rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
+            true
+        },
+    )
 }
 
 #[cfg(all(test, feature = "std"))]

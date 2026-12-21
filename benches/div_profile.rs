@@ -1,4 +1,11 @@
-use big_bits::utils::div::{div_dyn, div_rem_dyn, div_rem_static, div_static, rcp_dyn, rcp_static};
+use big_bits::utils::{
+    div::{
+        div_2_1, div_dyn, div_prepared_dyn, div_rem_dyn, div_rem_static, div_static,
+        division_preflight, rcp_dyn, rcp_prepared_dyn, rcp_static, reciprocal_preflight, DivAlg,
+        RcpAlg,
+    },
+    mul::mul_dyn,
+};
 use std::{
     env,
     hint::black_box,
@@ -26,6 +33,9 @@ enum Operation {
     Div,
     DivRem,
     Rcp,
+    KnuthRcp,
+    BzDiv,
+    Div21Short,
 }
 
 impl Operation {
@@ -34,6 +44,9 @@ impl Operation {
             Self::Div => "div",
             Self::DivRem => "div_rem",
             Self::Rcp => "rcp",
+            Self::KnuthRcp => "knuth_rcp",
+            Self::BzDiv => "bz_div",
+            Self::Div21Short => "div_2_1_short",
         }
     }
 }
@@ -46,6 +59,7 @@ struct ProfileCase {
     divisor_limbs: usize,
     output_limbs: usize,
     exact_output: bool,
+    unnormalized: bool,
     capacity: usize,
     expected_path: &'static str,
     batch: u64,
@@ -66,6 +80,29 @@ const fn dynamic_case(
         divisor_limbs,
         output_limbs,
         exact_output: false,
+        unnormalized: false,
+        capacity: 0,
+        expected_path,
+        batch,
+    }
+}
+
+const fn dynamic_unnorm_case(
+    name: &'static str,
+    operation: Operation,
+    divisor_limbs: usize,
+    output_limbs: usize,
+    expected_path: &'static str,
+    batch: u64,
+) -> ProfileCase {
+    ProfileCase {
+        name,
+        model: Model::Dynamic,
+        operation,
+        divisor_limbs,
+        output_limbs,
+        exact_output: false,
+        unnormalized: true,
         capacity: 0,
         expected_path,
         batch,
@@ -88,6 +125,7 @@ const fn static_case(
         divisor_limbs,
         output_limbs,
         exact_output: false,
+        unnormalized: false,
         capacity,
         expected_path,
         batch,
@@ -109,6 +147,7 @@ const fn dynamic_exact_case(
         divisor_limbs,
         output_limbs,
         exact_output: true,
+        unnormalized: false,
         capacity: 0,
         expected_path,
         batch,
@@ -131,6 +170,7 @@ const fn static_exact_case(
         divisor_limbs,
         output_limbs,
         exact_output: true,
+        unnormalized: false,
         capacity,
         expected_path,
         batch,
@@ -428,6 +468,119 @@ const CASES: &[ProfileCase] = &[
         "nr/ntt-middle, padded window",
         1,
     ),
+    // Targeted Wave 3B optimization cases:
+    dynamic_case(
+        "dyn_div_small_16",
+        Operation::Div,
+        16,
+        16,
+        "knuth/small-dispatch",
+        4096,
+    ),
+    dynamic_case(
+        "dyn_div_d1_sh0",
+        Operation::Div,
+        1,
+        1024,
+        "div_prim_into/s=0",
+        512,
+    ),
+    dynamic_unnorm_case(
+        "dyn_div_d1_sh20",
+        Operation::Div,
+        1,
+        1024,
+        "div_prim_into/s=20",
+        512,
+    ),
+    dynamic_case(
+        "dyn_div_d2_sh0",
+        Operation::Div,
+        2,
+        1024,
+        "div_prim2_into/s=0",
+        256,
+    ),
+    dynamic_unnorm_case(
+        "dyn_div_d2_sh20",
+        Operation::Div,
+        2,
+        1024,
+        "div_prim2_into/s=20",
+        256,
+    ),
+    dynamic_unnorm_case(
+        "dyn_div_rem_d2_sh20",
+        Operation::DivRem,
+        2,
+        1024,
+        "div_rem_prim2_into/s=20",
+        256,
+    ),
+    dynamic_unnorm_case(
+        "dyn_div_knuth_sh20",
+        Operation::Div,
+        88,
+        88,
+        "knuth/unnormalized-sh20",
+        512,
+    ),
+    dynamic_unnorm_case(
+        "dyn_div_bz_sh20",
+        Operation::Div,
+        1024,
+        4096,
+        "bz/unnormalized-sh20",
+        1,
+    ),
+    dynamic_case(
+        "dyn_rcp_knuth_100",
+        Operation::KnuthRcp,
+        101,
+        100,
+        "knuth-rcp/ring-buffer",
+        256,
+    ),
+    dynamic_case(
+        "dyn_div_nr_256_sh0",
+        Operation::Div,
+        256,
+        256,
+        "nr/sh=0-borrow",
+        32,
+    ),
+    dynamic_unnorm_case(
+        "dyn_div_nr_256_sh20",
+        Operation::Div,
+        256,
+        256,
+        "nr/sh=20-shared-d_top",
+        32,
+    ),
+    dynamic_case(
+        "dyn_div_rem_nr_256",
+        Operation::DivRem,
+        256,
+        256,
+        "nr/div_rem-lo_mul",
+        32,
+    ),
+    dynamic_case(
+        "dyn_div_bz_short_top",
+        Operation::BzDiv,
+        1024,
+        1400,
+        "bz/short-top-block",
+        4,
+    ),
+    dynamic_case(
+        "dyn_div_2_1_short",
+        Operation::Div21Short,
+        1024,
+        1024,
+        "div_2_1/q_hi=0",
+        8,
+    ),
 ];
 
 struct Workload {
@@ -436,26 +589,43 @@ struct Workload {
     numerator: Vec<u64>,
     divisor: Vec<u64>,
     output: Vec<u64>,
+    scratch: Vec<u64>,
 }
 
 impl Workload {
     fn new(case: ProfileCase) -> Self {
         let numerator_len = match case.operation {
-            Operation::Div | Operation::DivRem => {
+            Operation::Div | Operation::DivRem | Operation::BzDiv => {
                 case.divisor_limbs + case.output_limbs - usize::from(!case.exact_output)
             }
-            Operation::Rcp => 0,
+            Operation::Div21Short => 2 * case.divisor_limbs,
+            Operation::Rcp | Operation::KnuthRcp => 0,
         };
-        let numerator_template = deterministic_limbs(numerator_len, 0x1234_5678_9abc_def0);
+        let mut numerator_template = deterministic_limbs(numerator_len, 0x1234_5678_9abc_def0);
+        if case.operation == Operation::Div21Short {
+            let active = case.divisor_limbs + case.divisor_limbs / 3;
+            numerator_template[active..].fill(0);
+        }
         let numerator = numerator_template.clone();
-        let divisor = deterministic_limbs(case.divisor_limbs, 0xfedc_ba98_7654_3210);
+        let mut divisor = deterministic_limbs(case.divisor_limbs, 0xfedc_ba98_7654_3210);
+        if case.unnormalized {
+            if let Some(last) = divisor.last_mut() {
+                *last = (*last >> 20) | 1;
+            }
+        }
         let output = vec![0; case.output_limbs];
+        let scratch = if case.operation == Operation::Div21Short {
+            vec![0; 2 * case.divisor_limbs]
+        } else {
+            Vec::new()
+        };
         Self {
             case,
             numerator_template,
             numerator,
             divisor,
             output,
+            scratch,
         }
     }
 
@@ -479,6 +649,41 @@ impl Workload {
                     );
                 }
                 Operation::Rcp => rcp_dyn(black_box(&self.divisor), black_box(&mut self.output)),
+                Operation::KnuthRcp => {
+                    if reciprocal_preflight(&self.divisor, &self.output) {
+                        rcp_prepared_dyn(
+                            black_box(&self.divisor),
+                            black_box(&mut self.output),
+                            RcpAlg::Knuth,
+                        );
+                    }
+                }
+                Operation::BzDiv => {
+                    if let Some(req) =
+                        division_preflight(&self.numerator, &self.divisor, &mut self.output)
+                    {
+                        div_prepared_dyn(
+                            black_box(&self.numerator),
+                            black_box(&self.divisor),
+                            black_box(&mut self.output),
+                            req,
+                            DivAlg::BZ,
+                        );
+                    }
+                }
+                Operation::Div21Short => {
+                    self.numerator.copy_from_slice(&self.numerator_template);
+                    let mut mul = |a: &mut [u64], b: &[u64], o: &mut [u64]| {
+                        mul_dyn(a, b, o);
+                    };
+                    div_2_1(
+                        black_box(&mut self.numerator),
+                        black_box(&self.divisor),
+                        black_box(&mut self.output),
+                        &mut self.scratch,
+                        &mut mul,
+                    );
+                }
             },
             Model::Static => match self.case.capacity {
                 128 => self.execute_static::<128>(),
@@ -514,6 +719,9 @@ impl Workload {
             }
             Operation::Rcp => {
                 rcp_static::<N>(black_box(&self.divisor), black_box(&mut self.output))
+            }
+            Operation::KnuthRcp | Operation::BzDiv | Operation::Div21Short => {
+                unreachable!("dynamic-only profile operation")
             }
         }
     }
@@ -608,6 +816,7 @@ fn main() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage())
             }
+            "--bench" => {}
             _ => usage(),
         }
     }
