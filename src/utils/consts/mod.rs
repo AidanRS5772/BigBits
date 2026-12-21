@@ -553,18 +553,17 @@ const_cache!(
 );
 
 #[inline(never)]
-fn ln2_share_static<const N: usize, S: Ln2Weight>(n: u64, len: usize) -> [u64; N] {
+fn ln2_share_static<const N: usize, S: Ln2Weight>(n: u64, t: &mut [u64]) {
     let s = bin_split::<StaticNodeBBP<N, S>>(&LN2_CTX, 0, n);
-    let (mut dq, mut t) = (StaticScratch::<N>::new(), [0; N]);
-    let dq = dq.get_uninit((len + 3).min(N));
+    let mut dq = StaticScratch::<N>::new();
+    let dq = dq.get_uninit((t.len() + 3).min(N));
     ln2_share(
         s.ratio(&LN2_CTX),
         S::WEIGHT,
         dq,
-        &mut t[..len],
+        t,
         ratio_to_fraction_static::<N>,
     );
-    t
 }
 
 // Past the table, sums the series at out.len() + guard limbs.
@@ -587,18 +586,18 @@ pub(crate) fn ln2_static_sum<const N: usize>(
     }
 
     let n = ln2_end(len);
-    let mut buf = StaticScratch::<N>::new();
-    let buf = init_copy(
-        buf.get_uninit(len),
-        &ln2_share_static::<N, Ln2S<6, 1>>(n, len)[..len],
-    );
-    // The remaining three shares in turn, each summed as it comes.
-    for share in [
+    let mut scratch = StaticScratch::<N, 2>::new();
+    let [buf, share] = scratch.get_splits_uninit([len, len]);
+    let (buf, share) = (init_zero(buf), init_zero(share));
+    // First share writes directly into `buf`; the remaining three add into it in turn.
+    ln2_share_static::<N, Ln2S<6, 1>>(n, buf);
+    for share_fn in [
         ln2_share_static::<N, Ln2S<6, 5>>,
         ln2_share_static::<N, Ln2S<2, 1>>,
         ln2_share_static::<N, Ln2S<1, 1>>,
     ] {
-        let carry = add_buf(buf, &share(n, len)[..len]);
+        share_fn(n, share);
+        let carry = add_buf(buf, share);
         debug_assert!(!carry, "ln(2) < 1");
     }
     out.copy_from_slice(&buf[guard..]);
@@ -812,27 +811,27 @@ const_cache!(
 );
 
 #[inline(never)]
-fn pi_ratio_static<const N: usize>(f: usize) -> [u64; N] {
+fn pi_ratio_static<const N: usize>(f: usize, v: &mut [u64]) {
+    debug_assert_eq!(v.len(), f + 1);
     let ctx = StaticHyperCtx::<N>::new(&[1], PI_SHIFT);
     let s = bin_split::<StaticNodeHyper<N, Pi>>(&ctx, 1, pi_end(f));
     debug_assert!(s.is_neg(), "S < 0");
-    let (mut scratch, mut v) = (StaticScratch::<N, 2>::new(), [0; N]);
+    let mut scratch = StaticScratch::<N, 2>::new();
     let [qt, t] = scratch.get_splits_uninit([f + 1, f + 2]);
-    let (qt, t) = pi_denominator(s.ratio(&ctx), init_zero(qt), &mut v[..f + 1], init_zero(t));
-    ratio_to_fraction_static::<N>(qt, t, 0, &mut v[..f + 1]);
-    v
+    let (qt, t) = pi_denominator(s.ratio(&ctx), init_zero(qt), v, init_zero(t));
+    ratio_to_fraction_static::<N>(qt, t, 0, v);
 }
 
 // A frame of its own, as pi_ratio_static's: the radicand's scratch is gone before the product.
 #[inline(never)]
-fn pi_root_static<const N: usize>(f: usize) -> [u64; N] {
-    let (mut x, mut root) = (StaticScratch::<N>::new(), [0; N]);
+fn pi_root_static<const N: usize>(f: usize, root: &mut [u64]) {
+    debug_assert_eq!(root.len(), f + 1);
+    let mut x = StaticScratch::<N>::new();
     pi_root(
         init_zero(x.get_uninit(f + 2)),
-        &mut root[..f + 1],
+        root,
         sqrt_approx_static::<N>,
     );
-    root
 }
 
 pub(crate) fn pi_static_sum<const N: usize>(out: &mut [u64]) -> Result<(), CapacityError> {
@@ -840,13 +839,14 @@ pub(crate) fn pi_static_sum<const N: usize>(out: &mut [u64]) -> Result<(), Capac
     if f + 3 > N {
         return Err(CapacityError { min_n: f + 3 });
     }
+    let mut scratch = StaticScratch::<N, 3>::new();
+    let [v, root, buf] = scratch.get_splits_uninit([f + 1, f + 1, f + 1]);
+    let (v, root, buf) = (init_zero(v), init_zero(root), init_zero(buf));
     // The series' ratio, then the root, in turn.
-    let v = pi_ratio_static::<N>(f);
-    let root = pi_root_static::<N>(f);
+    pi_ratio_static::<N>(f, v);
+    pi_root_static::<N>(f, root);
 
-    let mut buf = StaticScratch::<N>::new();
-    let buf = init_zero(buf.get_uninit(f + 1));
-    let top = hi_mul_static::<N>(&root[..f + 1], &v[..f + 1], &mut buf[..f]);
+    let top = hi_mul_static::<N>(root, v, &mut buf[..f]);
     debug_assert_eq!(top, 3);
     buf[f] = top;
     out.copy_from_slice(&buf[1..]);
@@ -1600,5 +1600,75 @@ mod tests {
             ln2_builds <= 10,
             "expected O(log K) geometric ln2 builds over 65 unit steps, got {ln2_builds}"
         );
+    }
+
+    // ─── OPT-CONSTS-04: static out-slice paths (len << N and full-N tight) ──
+
+    #[test]
+    fn test_static_consts_small_and_full_n_exact() {
+        // Miri-friendly sizes exercising both `len << N` (len = 1, 2, 4 in N = 16/32)
+        // and full-`N` capacity bounds (`N - 3` guarded / `N - 2` unguarded, plus error path).
+        fn check_n<const N: usize>(lens: &[usize]) {
+            // Empty outputs at tight N >= 3.
+            let mut empty = [];
+            ln2_static_sum::<N>(&mut empty, 0).unwrap();
+            ln2_static_sum::<N>(&mut empty, 1).unwrap();
+            pi_static_sum::<N>(&mut empty).unwrap();
+
+            for &l in lens {
+                let mut ln2_out = vec![0xdead_beef_u64; l];
+                ln2_static_sum::<N>(&mut ln2_out, 1).unwrap();
+                assert_eq!(ln2_out, &LN2_TABLE[LN2_LIMBS - l..], "ln2 N={N} len={l}");
+
+                let mut pi_out = vec![0xdead_beef_u64; l];
+                pi_static_sum::<N>(&mut pi_out).unwrap();
+                assert_eq!(pi_out, &PI_TABLE[PI_LIMBS - l..], "pi N={N} len={l}");
+            }
+
+            // Full-`N` capacity exact match + 1-past-capacity `CapacityError`.
+            let full = N - 3;
+            let mut ln2_full = vec![0u64; full];
+            ln2_static_sum::<N>(&mut ln2_full, 1).unwrap();
+            assert_eq!(
+                ln2_full,
+                &LN2_TABLE[LN2_LIMBS - full..],
+                "ln2 full N={N} len={full}"
+            );
+            assert_eq!(
+                ln2_static_sum::<N>(&mut vec![0u64; full + 1], 1),
+                Err(CapacityError { min_n: N + 1 })
+            );
+
+            // Unguarded `ln2_static_sum` at `len = N - 2` (sum of 4 truncated shares: <= 4 ulps).
+            let mut ln2_ung = vec![0u64; N - 2];
+            ln2_static_sum::<N>(&mut ln2_ung, 0).unwrap();
+            let want_ung = &LN2_TABLE[LN2_LIMBS - (N - 2)..];
+            let mut diff = want_ung.to_vec();
+            let borrow = sub_buf(&mut diff, &ln2_ung);
+            assert!(
+                !borrow && diff[0] <= 4 && diff[1..].iter().all(|&l| l == 0),
+                "ln2 unguarded N={N} out of 4-ulp bound: diff={diff:#x?}"
+            );
+
+            let mut pi_full = vec![0u64; full];
+            pi_static_sum::<N>(&mut pi_full).unwrap();
+            assert_eq!(
+                pi_full,
+                &PI_TABLE[PI_LIMBS - full..],
+                "pi full N={N} len={full}"
+            );
+            assert_eq!(
+                pi_static_sum::<N>(&mut vec![0u64; full + 1]),
+                Err(CapacityError { min_n: N + 1 })
+            );
+        }
+
+        check_n::<6>(&[1, 2]);
+        check_n::<16>(&[1, 2, 4, 8]);
+        #[cfg(not(miri))]
+        {
+            check_n::<64>(&[1, 4, 16, 32]);
+            check_n::<256>(&[1, 8, 32, 64, 128]);
+        }
     }
 }
