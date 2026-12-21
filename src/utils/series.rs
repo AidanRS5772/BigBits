@@ -3360,12 +3360,13 @@ fn rect_powers_static<const N: usize>(
 
 // The most powers one round makes (rect_powers_dyn).
 #[cfg(feature = "std")]
-const RECT_ROUND: usize = 4;
+const RECT_ROUND: usize = 16;
 
 // The dynamic powers, in rounds: from x'^1..x'^j the next n <= min(j, RECT_ROUND) are x'^j by each
 // of x'^1..x'^n, n products with x'^j in common, which is one batch (the user's say, 2026-11-20:
-// "skip zeros and fully use the batch multiplier"). A round under the batch dispatcher's floor,
-// by x'^j's limbs, and a round of one, is a step of the chain.
+// "skip zeros and fully use the batch multiplier"). Uses doubling stages up to O in {2, 3, 4, 8, 16}.
+// A round under the batch dispatcher's floor, by x'^j's limbs, and a round of one, is a step of
+// the chain.
 #[cfg(feature = "std")]
 pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
     let (p, m) = (pw[0].len(), pw.len());
@@ -3373,7 +3374,13 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
     zs[0] = low_zeros(pw[0]) as u64;
     let mut j = 1;
     while j < m {
-        let n = j.min(RECT_ROUND).min(m - j);
+        let avail = j.min(RECT_ROUND).min(m - j);
+        let n = match avail {
+            16.. => 16,
+            8..=15 => 8,
+            4..=7 => 4,
+            _ => avail,
+        };
         if n == 1 || batch_floored(p - zs[j - 1] as usize, n, 2 * n + 1) {
             let (made, rest) = pw.split_at_mut(j);
             let x1 = &made[0][zs[0] as usize..];
@@ -3385,7 +3392,9 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
         match n {
             2 => rect_round::<3, 2>(pw, zs, j),
             3 => rect_round::<4, 3>(pw, zs, j),
-            _ => rect_round::<5, 4>(pw, zs, j),
+            4 => rect_round::<5, 4>(pw, zs, j),
+            8 => rect_round::<9, 8>(pw, zs, j),
+            _ => rect_round::<17, 16>(pw, zs, j),
         }
         for k in j..j + n {
             zs[k] = low_zeros(pw[k]) as u64;
@@ -3410,7 +3419,9 @@ pub(crate) fn rect_forms<const I: usize, const O: usize>(j: usize) -> [Form<I>; 
 // (x'^j's own square where O = j), each a power's limbs past its zero low ones. A product longer
 // than the frame is a window with a limb under it, which is dropped as rect_step drops its own;
 // a shorter one is exact, above the limbs it leaves zero.
+// Kept out of `rect_powers_dyn`'s frame so `O = 8, 16` stack buffers are not stacked together.
 #[cfg(feature = "std")]
+#[inline(never)]
 pub(crate) fn rect_round<const I: usize, const O: usize>(
     pw: &mut [&mut [u64]],
     zs: &[u64],

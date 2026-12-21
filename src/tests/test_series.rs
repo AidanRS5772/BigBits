@@ -2542,6 +2542,43 @@ fn test_opt_series_03_mul_frac_and_fused_horner_hyper() {
     }
 }
 
+#[test]
+fn test_opt_series_07p1_rect_round_8_and_16() {
+    use crate::utils::mul::batch_floored;
+    let mut rng = StdRng::seed_from_u64(0x5071);
+    let Some(floor) = (2..=300).find(|&l| !batch_floored(l, 8, 17) && !batch_floored(l, 16, 33))
+    else {
+        return;
+    };
+    let len = floor + 13;
+    let p = len + 3;
+    let mut x: Vec<u64> = (0..p / 2 + 1).map(|_| rng.gen()).collect();
+    x[0] |= 1;
+    *x.last_mut().unwrap() |= 1 << 63;
+    let bits = 64 * x.len() as u64;
+    let ctx = DynHyperCtx::new(&x, bits + 4);
+    let t = 68u64;
+    let want_exp = want_hyper::<Exp>(&ctx, 1, 1 + t, 0, len);
+    let want_sg = want_hyper::<SgHyp>(&ctx, 0, t, 0, len);
+    for m in [16usize, 17, 23, 32, 33, 45, 64] {
+        let mut out = vec![0u64; len];
+        let neg = rect_dyn_m::<Exp>(&ctx, 1, 1 + t, 0, &mut out, m);
+        assert_close(
+            &out,
+            neg,
+            &want_exp,
+            &format!("rect_round O=8/16 Exp m={m}"),
+        );
+        let neg = rect_dyn_m::<SgHyp>(&ctx, 0, t, 0, &mut out, m);
+        assert_close(
+            &out,
+            neg,
+            &want_sg,
+            &format!("rect_round O=8/16 SgHyp m={m}"),
+        );
+    }
+}
+
 // The series section's random-knob check (test_tuning.rs): series_eval_range's own pick under the
 // live cost model and Horner cutoffs, and every forced algorithm, against the exact sum, for BBP,
 // Engel and Hyper ranges (x of 1 to 256 bits), dynamic and static.
