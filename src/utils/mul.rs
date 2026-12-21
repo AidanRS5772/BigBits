@@ -8751,22 +8751,41 @@ fn fft_batch_apart<const I: usize, const O: usize>(
                     .all(|t| pair_ok(t.a as usize, t.b as usize))
             };
             let whole: [bool; O] = core::array::from_fn(|k| !live.of(k).is_empty() && passed(k));
-            let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
-            let mut sums = DynScratch::acquire_for(most);
-            let copy = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
-                debug_assert_eq!(from, 0, "an output in full reads its products whole");
-                prod.copy_from_slice(&bufs[index[a][b]][..prod.len()]);
-            };
-            let signs = batch_terms(
-                inputs,
-                forms,
-                live,
-                outputs,
-                &whole,
-                &[0; O],
-                sums.get_uninit(most),
-                copy,
-            );
+            let (mut top, mut fresh, mut flip) = ([0i64; O], whole, [false; O]);
+            batch_for_each_pair(live, &whole, |a, b| {
+                let made = &bufs[index[a][b]];
+                let trimmed = &made[..buf_len(made)];
+                for k in 0..O {
+                    if !whole[k] {
+                        continue;
+                    }
+                    let Some(c) = forms[k].0[a][b] else {
+                        continue;
+                    };
+                    if fresh[k] && c.sh % 64 == 0 {
+                        let at = split_sh(c.sh).0;
+                        let out = &mut *outputs[k];
+                        if out.len() >= at + trimmed.len() {
+                            out[..at].fill(0);
+                            out[at..at + trimmed.len()].copy_from_slice(trimmed);
+                            out[at + trimmed.len()..].fill(0);
+                            (fresh[k], flip[k]) = (false, c.neg);
+                            continue;
+                        }
+                    }
+                    batch_accumulate_into(
+                        outputs[k],
+                        trimmed,
+                        c,
+                        0,
+                        0,
+                        &mut fresh[k],
+                        flip[k],
+                        &mut top[k],
+                    );
+                }
+            });
+            let signs = batch_finalize_outputs(outputs, &whole, &[0; O], &fresh, &flip, &top);
             core::array::from_fn(|k| passed(k).then_some(signs[k]))
         },
     )
@@ -8854,6 +8873,71 @@ fn batch_direct<const O: usize>(
     (0..O).find(|&k| fresh[k] && matches!(uses[k], Some((c, at)) if c.sh % 64 == 0 && at == from))
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn batch_accumulate_into(
+    out: &mut [u64],
+    made: &[u64],
+    c: Coef,
+    floor_k: usize,
+    from: usize,
+    fresh_k: &mut bool,
+    flip_k: bool,
+    top_k: &mut i64,
+) {
+    if core::mem::take(fresh_k) {
+        out[floor_k..].fill(0);
+    }
+    // made[0] is the output's limb `at`: past its floor, or `skip` limbs under it.
+    let (limbs, bit) = split_sh(c.sh);
+    let at = from + limbs;
+    let (skip, off) = (floor_k.saturating_sub(at), at.max(floor_k));
+    let made = &made[..buf_len(made)];
+    let made = &made[skip.min(made.len())..];
+    let region = &mut out[off..];
+    *top_k += match (c.neg != flip_k, bit) {
+        (false, 0) => add_buf(region, made) as i64,
+        (true, 0) => -(sub_buf(region, made) as i64),
+        (false, _) => add_mul(region, made, 1 << bit) as i64,
+        (true, _) => -(sub_mul(region, made, 1 << bit) as i64),
+    };
+}
+
+#[inline(always)]
+fn batch_finalize_outputs<const O: usize>(
+    outputs: &mut [&mut [u64]; O],
+    which: &[bool; O],
+    floor: &[usize; O],
+    fresh: &[bool; O],
+    flip: &[bool; O],
+    top: &[i64; O],
+) -> [bool; O] {
+    core::array::from_fn(|k| {
+        if !which[k] {
+            return false;
+        }
+        let above = floor[k].min(outputs[k].len());
+        let out = &mut outputs[k][above..];
+        // No term reached it.
+        if fresh[k] {
+            out.fill(0);
+            return false;
+        }
+        debug_assert!(
+            top[k] == 0 || top[k] == -1,
+            "an output too short for its form"
+        );
+        if top[k] < 0 {
+            twos_comp(out);
+        }
+        // What it held is minus its value where it is flipped.
+        match top[k] < 0 {
+            true => !flip[k],
+            false => flip[k] && buf_len(out) != 0,
+        }
+    })
+}
+
 // The outputs `which` selects, term by term: each product once, made in the first output that
 // can take it as its own limbs (batch_direct) or in `prod`, and added into or taken from every
 // other output that has it, at its shift. An output is two's complement under a signed top word
@@ -8923,48 +9007,19 @@ fn batch_terms<const I: usize, const O: usize>(
                     &mut *outputs[k],
                 ),
             };
-            if core::mem::take(&mut fresh[k]) {
-                out[floor[k]..].fill(0);
-            }
-            // made[0] is the output's limb `at`: past its floor, or `skip` limbs under it.
-            let (limbs, bit) = split_sh(c.sh);
-            let at = from + limbs;
-            let (skip, off) = (floor[k].saturating_sub(at), at.max(floor[k]));
-            let made = &made[..buf_len(made)];
-            let made = &made[skip.min(made.len())..];
-            let region = &mut out[off..];
-            top[k] += match (c.neg != flip[k], bit) {
-                (false, 0) => add_buf(region, made) as i64,
-                (true, 0) => -(sub_buf(region, made) as i64),
-                (false, _) => add_mul(region, made, 1 << bit) as i64,
-                (true, _) => -(sub_mul(region, made, 1 << bit) as i64),
-            };
+            batch_accumulate_into(
+                out,
+                made,
+                c,
+                floor[k],
+                from,
+                &mut fresh[k],
+                flip[k],
+                &mut top[k],
+            );
         }
     });
-    core::array::from_fn(|k| {
-        if !which[k] {
-            return false;
-        }
-        let above = floor[k].min(outputs[k].len());
-        let out = &mut outputs[k][above..];
-        // No term reached it.
-        if fresh[k] {
-            out.fill(0);
-            return false;
-        }
-        debug_assert!(
-            top[k] == 0 || top[k] == -1,
-            "an output too short for its form"
-        );
-        if top[k] < 0 {
-            twos_comp(out);
-        }
-        // What it held is minus its value where it is flipped.
-        match top[k] < 0 {
-            true => !flip[k],
-            false => flip[k] && buf_len(out) != 0,
-        }
-    })
+    batch_finalize_outputs(outputs, which, floor, &fresh, &flip, &top)
 }
 
 // batch_terms on the dynamic products: where a batch a dynamic engine can't vouch for goes, and
@@ -9858,32 +9913,73 @@ fn ntt_batch_output<const I: usize, const O: usize>(
         .expect("a plan on the CPU has no device to fault");
 }
 
-// Accumulates signed 192-bit coefficients (lo, mid, hi) into two's-complement `acc` mod B^acc.len().
+// Fused single-pass `i128` accumulation of signed 192-bit coefficients `(lo, mid, hi)` into
+// two's-complement `acc` mod `B^acc.len()`. Each step's sum stays in `[-2, 3*B - 1]` with carry
+// in `[-1, 2]`, so arithmetic `>> 64` carries exact signed floor division.
 pub(crate) fn ntt_batch_accumulate<'a>(
     lo: &[u64],
     mid: &[u64],
     hi: &[u64],
     acc: &'a mut [MaybeUninit<u64>],
 ) -> &'a mut [u64] {
-    let (low, high) = acc.split_at_mut(lo.len());
-    init_copy(low, lo);
-    init_zero(high);
-    // SAFETY: `low` initialized via `init_copy`, `high` initialized via `init_zero`.
-    let acc = unsafe { assume_init_mut(acc) };
-    for (from, limbs) in [(1, mid), (2, hi)] {
-        if let Some(top) = acc.get_mut(from..) {
-            let held = limbs.len().min(top.len());
-            add_buf(top, &limbs[..held]);
+    let (r, m) = (lo.len(), acc.len());
+    debug_assert!(mid.len() == r && hi.len() == r && m >= r);
+    if r == 0 {
+        return init_zero(acc);
+    }
+    let mut c = 0i128;
+    let head = 3.min(m);
+    for (j, slot) in acc[..head].iter_mut().enumerate() {
+        let mut s = c;
+        if j < r {
+            s += lo[j] as i128;
+        }
+        if j >= 1 && j - 1 < r {
+            s += mid[j - 1] as i128;
+        }
+        if j >= 2 && j - 2 < r {
+            s += hi[j - 2] as i128;
+        }
+        slot.write(s as u64);
+        c = s >> 64;
+    }
+    if r > 3 {
+        for (slot, (((&l, &md), &h2), &h3)) in acc[3..r].iter_mut().zip(
+            lo[3..r]
+                .iter()
+                .zip(&mid[2..r - 1])
+                .zip(&hi[1..r - 2])
+                .zip(&hi[..r - 3]),
+        ) {
+            let s = c + l as i128 + md as i128 + h2 as i128 - (h3 >> 63) as i128;
+            slot.write(s as u64);
+            c = s >> 64;
         }
     }
-    let mut borrow = false;
-    for (j, limb) in acc.iter_mut().enumerate().skip(3) {
-        let sign = hi.get(j - 3).map_or(0, |hi| hi >> 63);
-        let (d, b1) = limb.overflowing_sub(sign);
-        let (d, b2) = d.overflowing_sub(borrow as u64);
-        (*limb, borrow) = (d, b1 | b2);
+    let tail_from = r.max(head);
+    let tail_to = (r + 3).min(m);
+    for (j, slot) in acc[tail_from..tail_to].iter_mut().enumerate() {
+        let j = tail_from + j;
+        let mut s = c;
+        if j >= 1 && j - 1 < r {
+            s += mid[j - 1] as i128;
+        }
+        if j >= 2 && j - 2 < r {
+            s += hi[j - 2] as i128;
+        }
+        if j >= 3 && j - 3 < r {
+            s -= (hi[j - 3] >> 63) as i128;
+        }
+        slot.write(s as u64);
+        c = s >> 64;
     }
-    acc
+    if let Some((first, rest)) = acc[tail_to..].split_first_mut() {
+        first.write(c as u64);
+        init_fill(rest, (c >> 64) as u64);
+    }
+    // SAFETY: every index in `0..head`, `head..r` (when `r > 3`), `tail_from..tail_to`, and
+    // `tail_to..m` was written via `.write` or `init_fill`.
+    unsafe { assume_init_mut(acc) }
 }
 
 #[cfg(feature = "gpu")]
@@ -9912,11 +10008,6 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
         }
         *spec = Some(s);
     }
-    let of = |i: usize| {
-        spectra[slot[i]]
-            .as_ref()
-            .expect("a live term's input has a spectrum")
-    };
     let max_need = (0..O)
         .filter_map(|k| {
             let base = shape.base[k]?;
@@ -9937,12 +10028,16 @@ fn ntt_batch_gpu<const I: usize, const O: usize>(
         let reach = span.min(acc_len);
         let [lo, mid, hi, acc] = guard.get_splits_init([reach, reach, reach, acc_len]);
         let mut fused = plan.zeroed(&mut dev_acc);
-        let mut terms = Vec::with_capacity(live.of(k).len());
-        for (a, b, neg, rest) in batch_fused(shape, live, k) {
-            let sign = if neg { Sign::Minus } else { Sign::Plus };
-            terms.push((of(a), of(b), rest, sign));
-        }
-        fused.mul_add_terms(&terms);
+        batch_fuse_terms!(
+            fused,
+            spectra,
+            slot,
+            shape,
+            live,
+            k,
+            Sign::Plus,
+            Sign::Minus
+        );
         if plan.invert(fused, lo, mid, hi).is_err() {
             return None;
         }
