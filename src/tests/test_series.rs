@@ -2338,6 +2338,120 @@ fn test_opt_series_01_eligible_fast_paths_avoid_scans() {
     assert!(CALLS.load(Ordering::Relaxed) > 0);
 }
 
+#[test]
+fn test_opt_series_02_shape_bit_exact_log2_and_eval_counts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 1. Bit-exact IEEE-754 log2 bit-packing vs float division across u128 domain.
+    let log2_div = |v: u128| {
+        if v <= 1 {
+            return 0.0f64;
+        }
+        let b = 127 - v.leading_zeros();
+        let f = (v << (127 - b) >> 75) as f64 / (1u64 << 52) as f64 - 1.0;
+        b as f64 + f + 0.344 * f * (1.0 - f)
+    };
+    let log2_pack = |v: u128| {
+        if v <= 1 {
+            return 0.0f64;
+        }
+        let lz = v.leading_zeros();
+        let b = 127 - lz;
+        let f =
+            f64::from_bits(0x3FF0_0000_0000_0000 | (((v << lz) >> 75) as u64 & ((1 << 52) - 1)))
+                - 1.0;
+        b as f64 + f + 0.344 * f * (1.0 - f)
+    };
+    let mut rng = StdRng::seed_from_u64(0x502);
+    for v in [
+        0u128,
+        1,
+        2,
+        3,
+        4,
+        (1 << 52) - 1,
+        1 << 52,
+        (1 << 53) - 1,
+        u64::MAX as u128,
+        1 << 64,
+        (1 << 64) + 1,
+        (1 << 127) - 1,
+        1 << 127,
+        u128::MAX - 1,
+        u128::MAX,
+    ]
+    .into_iter()
+    .chain((0..2000).map(|_| rng.gen::<u128>()))
+    {
+        assert_eq!(log2_pack(v).to_bits(), log2_div(v).to_bits(), "v = {v:#x}");
+    }
+
+    // 2. Verify no duplicate q(mid)/r(mid) evaluations in CoreShape and Shape.
+    static P_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static Q_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static R_CALLS: AtomicUsize = AtomicUsize::new(0);
+    struct CountShape;
+    impl WideBBPSeries for CountShape {
+        no_tail!(1);
+        fn p(n: u128) -> u128 {
+            P_CALLS.fetch_add(1, Ordering::Relaxed);
+            n + 1
+        }
+        fn q(n: u128) -> u128 {
+            Q_CALLS.fetch_add(1, Ordering::Relaxed);
+            4 * n + 3
+        }
+    }
+    impl WideHyperSeries for CountShape {
+        no_tail!(1);
+        fn p(n: u128) -> u128 {
+            <Self as WideBBPSeries>::p(n)
+        }
+        fn q(n: u128) -> u128 {
+            <Self as WideBBPSeries>::q(n)
+        }
+        fn r(n: u128) -> u128 {
+            R_CALLS.fetch_add(1, Ordering::Relaxed);
+            2 * n + 1
+        }
+    }
+    let reset = || {
+        P_CALLS.store(0, Ordering::Relaxed);
+        Q_CALLS.store(0, Ordering::Relaxed);
+        R_CALLS.store(0, Ordering::Relaxed);
+    };
+    reset();
+    let _ = StaticNodeBBP::<64, CountShape>::core_shape(&Shift(4), 1, 501, 16, 0);
+    assert_eq!(
+        (
+            P_CALLS.load(Ordering::Relaxed),
+            Q_CALLS.load(Ordering::Relaxed),
+            R_CALLS.load(Ordering::Relaxed)
+        ),
+        (1, 1, 0)
+    );
+    reset();
+    let _ = DynNodeBBP::<CountShape>::shape(&Shift(4), 1, 501, 16, 0);
+    assert_eq!(
+        (
+            P_CALLS.load(Ordering::Relaxed),
+            Q_CALLS.load(Ordering::Relaxed),
+            R_CALLS.load(Ordering::Relaxed)
+        ),
+        (1, 4, 0) // mid, lo, hi, a
+    );
+    reset();
+    let hctx = DynHyperCtx::new(&[3, 5], 132);
+    let _ = DynNodeHyper::<CountShape>::shape(&hctx, 1, 501, 16, 0);
+    assert_eq!(
+        (
+            P_CALLS.load(Ordering::Relaxed),
+            Q_CALLS.load(Ordering::Relaxed),
+            R_CALLS.load(Ordering::Relaxed)
+        ),
+        (1, 4, 3) // r: mid, lo, hi (never duplicate mid)
+    );
+}
+
 // The series section's random-knob check (test_tuning.rs): series_eval_range's own pick under the
 // live cost model and Horner cutoffs, and every forced algorithm, against the exact sum, for BBP,
 // Engel and Hyper ranges (x of 1 to 256 bits), dynamic and static.

@@ -1090,10 +1090,17 @@ pub fn ratio_to_fraction_static<const N: usize>(p: &[u64], q: &[u64], shift: i64
     debug_assert!(y[n..].iter().all(|&l| l == 0), "finalize expects S < 1");
 }
 
+// Limbs of t terms that each add about coef_bits + shift bits.
+#[inline(always)]
+fn limbs_from_bits(t: u64, coef_bits: u64, shift: u64) -> u64 {
+    t.saturating_mul(coef_bits.saturating_add(shift))
+        .div_ceil(64)
+}
+
 // Limbs of b - a terms that each add about bits(f(midpoint)) + shift bits.
 fn est_limbs(a: u64, b: u64, f: impl Fn(u128) -> u128, shift: u64) -> u64 {
-    let bits = bit_len128(f((a + (b - a) / 2) as u128)).saturating_add(shift);
-    (b - a).saturating_mul(bits).div_ceil(64)
+    let t = b - a;
+    limbs_from_bits(t, bit_len128(f((a + t / 2) as u128)), shift)
 }
 
 // A BBP or Engel leaf kernel: (a, b, shift, p, q) -> (P's length, Q's, P's exponent, sign).
@@ -3578,10 +3585,10 @@ fn coef_limbs(bits: u64) -> usize {
 }
 
 impl CoreShape {
-    // A range's CoreShape: the frame shifts k = shift - bits(x) a term, and P (the tree's width)
-    // is the larger of Q 2^(shift t) and R x^t, as Node::limbs estimates it. BBP and Engel have
-    // no x and r = 0.
-    fn new<N: Node>(
+    // A range's CoreShape and midpoint `r` bit-length (0 unless Hyper): the frame shifts
+    // k = shift - bits(x) a term, and P (the tree's width) is the larger of Q 2^(shift t) and
+    // R x^t, as Node::limbs estimates it. Evaluates p(mid), q(mid), and (for Hyper) r(mid) once.
+    fn new_with_rb<N: Node>(
         family: Family,
         (a, b): (u64, u64),
         (len, zeros): (usize, usize),
@@ -3592,26 +3599,53 @@ impl CoreShape {
             impl Fn(u128) -> u128,
         ),
         cap: usize,
+    ) -> (CoreShape, u64) {
+        let t = b - a;
+        let mid = (a + t / 2) as u128;
+        let qb = bit_len128(q(mid));
+        let pb = bit_len128(p(mid));
+        let (rb, rl) = if family == Family::Hyper {
+            let rb = bit_len128(r(mid));
+            (rb, limbs_from_bits(t, rb, x_bits))
+        } else {
+            (0, 0)
+        };
+        (
+            CoreShape {
+                family,
+                t,
+                len,
+                zeros,
+                k: shift.saturating_sub(x_bits),
+                xl,
+                shift,
+                signed,
+                qb,
+                pb,
+                p: limbs_from_bits(t, qb, shift).max(rl),
+                q: limbs_from_bits(t, qb, 0),
+                r: rl,
+                cap,
+                leaf: (N::leaf_limbs(), N::leaf_terms()),
+            },
+            rb,
+        )
+    }
+
+    // A range's CoreShape: pure `core`, with no Gauss/Stirling/log2 features.
+    fn new<N: Node>(
+        family: Family,
+        range: (u64, u64),
+        out: (usize, usize),
+        params: (u64, u64, usize, bool),
+        coefs: (
+            impl Fn(u128) -> u128,
+            impl Fn(u128) -> u128,
+            impl Fn(u128) -> u128,
+        ),
+        cap: usize,
     ) -> CoreShape {
-        let mid = (a + (b - a) / 2) as u128;
-        let rl = est_limbs(a, b, r, x_bits);
-        CoreShape {
-            family,
-            t: b - a,
-            len,
-            zeros,
-            k: shift.saturating_sub(x_bits),
-            xl,
-            shift,
-            signed,
-            qb: bit_len128(q(mid)),
-            pb: bit_len128(p(mid)),
-            p: est_limbs(a, b, &q, shift).max(rl),
-            q: est_limbs(a, b, &q, 0),
-            r: rl,
-            cap,
-            leaf: (N::leaf_limbs(), N::leaf_terms()),
-        }
+        Self::new_with_rb::<N>(family, range, out, params, coefs, cap).0
     }
 
     // A static node's algorithm and rect's block length: the least of its model's predictions.
@@ -3917,9 +3951,7 @@ impl Shape {
             impl Fn(u128) -> u128,
         ),
     ) -> Shape {
-        let mid = (a + (b - a) / 2) as u128;
-        let rm = r(mid);
-        let core = CoreShape::new::<N>(
+        let (core, rb) = CoreShape::new_with_rb::<N>(
             family,
             (a, b),
             (len, zeros),
@@ -3929,19 +3961,28 @@ impl Shape {
         );
         // The mean of log2 f over the range, from the two Gauss points (the midpoint alone is
         // half a bit high for a coefficient that grows like n).
-        // log2 to within 0.01, without libm: the bit length and a parabola across the top bits.
+        // log2 to within 0.01, without libm: the bit length and a parabola across the top bits,
+        // using IEEE-754 exponent/mantissa bit-packing (bit-exact with `(top >> 75) / 2^52 - 1`).
         let log2 = |v: u128| {
             if v <= 1 {
                 return 0.0;
             }
-            let b = 127 - v.leading_zeros();
-            let f = (v << (127 - b) >> 75) as f64 / (1u64 << 52) as f64 - 1.0;
+            let lz = v.leading_zeros();
+            let b = 127 - lz;
+            let f = f64::from_bits(
+                0x3FF0_0000_0000_0000 | (((v << lz) >> 75) as u64 & ((1 << 52) - 1)),
+            ) - 1.0;
             b as f64 + f + 0.344 * f * (1.0 - f)
         };
         let at = |x: f64| a as u128 + (((b - a) as f64 * x) as u128).min((b - a - 1) as u128);
         let (lo, hi) = (at(0.211_324_865), at(0.788_675_135));
         let gq = [log2(q(lo)), log2(q(hi))];
-        let (lq, lr) = ((gq[0] + gq[1]) / 2.0, (log2(r(lo)) + log2(r(hi))) / 2.0);
+        let lq = (gq[0] + gq[1]) / 2.0;
+        let lr = if family == Family::Hyper {
+            (log2(r(lo)) + log2(r(hi))) / 2.0
+        } else {
+            0.0
+        };
         // The bits of ∏q over the range. For a q that grows, as c n^d through the two Gauss
         // points, summed by Stirling's formula: their mean alone is 2-3.5% high for q(n) = n
         // from n = 1 (the sum of a logarithm from near its singularity), and whether a range
@@ -3973,7 +4014,7 @@ impl Shape {
         };
         Shape {
             core,
-            rb: bit_len128(rm),
+            rb,
             xb: x_bits,
             lq,
             lr,
