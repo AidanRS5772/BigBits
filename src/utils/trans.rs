@@ -27,7 +27,7 @@ use crate::utils::utils::{
 };
 use crate::utils::{init_copy, init_zero, CapacityError, StaticScratch, THETA_STATIC_SLOTS};
 #[cfg(feature = "std")]
-use crate::utils::{join2, pool_width, section, split_uninit_off, DynScratch};
+use crate::utils::{join2, pool_width, section, DynScratch};
 
 // `$f` called with `$T`, a const generic, set to a usize knob's value `$v`: a const argument in a
 // normal build (where accessors are `const fn`), and in a tune build a match over the knob's valid
@@ -292,6 +292,23 @@ fn chunks_par(n: usize, v: usize, work: usize) -> bool {
     n >= 2 && n.saturating_mul(v) >= work && pool_width() > 1
 }
 
+fn chunk_bits_finish<'r>(
+    out: &'r mut [u64],
+    s: u64,
+    width: u64,
+    sh: u8,
+    n: usize,
+) -> Option<(&'r [u64], u64)> {
+    shr_buf(out, sh);
+    out[n - 1] &= u64::MAX >> (64 * n as u64 - width);
+    let skip = out[..n].iter().position(|&l| l != 0)?;
+    let tz = out[skip].trailing_zeros();
+    let r = &mut out[skip..n];
+    shr_buf(r, tz as u8);
+    let r = &r[..buf_len(r)];
+    Some((r, s + width - 64 * skip as u64 - tz as u64))
+}
+
 // x's chunk [s, s + width) into out as an odd r with its bit offset k, or None when it's 0.
 fn chunk_bits<'r>(
     x: &[u64],
@@ -304,14 +321,23 @@ fn chunk_bits<'r>(
     let n = width.div_ceil(64) as usize;
     let c = (n + 1).min(x.len() - l);
     let out = init_copy(&mut out[..c], &x[l..l + c]);
-    shr_buf(out, sh);
-    out[n - 1] &= u64::MAX >> (64 * n as u64 - width);
-    let skip = out[..n].iter().position(|&l| l != 0)?;
-    let tz = out[skip].trailing_zeros();
-    let r = &mut out[skip..n];
-    shr_buf(r, tz as u8);
-    let r = &r[..buf_len(r)];
-    Some((r, s + width - 64 * skip as u64 - tz as u64))
+    chunk_bits_finish(out, s, width, sh, n)
+}
+
+#[cfg(feature = "std")]
+fn chunk_bits_init<'r>(
+    x: &[u64],
+    e: u64,
+    s: u64,
+    width: u64,
+    out: &'r mut [u64],
+) -> Option<(&'r [u64], u64)> {
+    let (l, sh) = split_sh(e - s - width);
+    let n = width.div_ceil(64) as usize;
+    let c = (n + 1).min(x.len() - l);
+    let out = &mut out[..c];
+    out.copy_from_slice(&x[l..l + c]);
+    chunk_bits_finish(out, s, width, sh, n)
 }
 
 // Inner-loop arithmetic and series backend (`Dyn` under `std`, `Static<N>` in `core`).
@@ -428,7 +454,7 @@ fn exp_zeros(r: &[u64], k: u64) -> usize {
 #[cfg(feature = "std")]
 fn for_each_slot_par<'a, T: Sync>(
     items: &[T],
-    slots: Vec<&'a mut [MaybeUninit<u64>]>,
+    slots: Vec<&'a mut [u64]>,
     f: impl Fn(&T, &mut [u64]) + Sync + Send,
 ) -> Vec<&'a mut [u64]> {
     debug_assert_eq!(items.len(), slots.len());
@@ -437,7 +463,6 @@ fn for_each_slot_par<'a, T: Sync>(
         .zip(slots.into_par_iter())
         .map(|(t, s)| {
             section(|| {
-                let s = init_zero(s);
                 f(t, s);
                 s
             })
@@ -475,17 +500,17 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     let par_work = k::exp::dyn_chunk_par_work();
     if chunks_par(count, v, par_work) {
         let mut scratch = DynScratch::acquire_for(v + (v + 1) + rs_len);
-        let [a, c, mut rs] = scratch.get_splits_uninit([v, v + 1, rs_len]);
-        let (a, c) = (init_zero(a), init_zero(c));
+        let [a, c, mut rs] = scratch.get_splits_init([v, v + 1, rs_len]);
         let mut parts = Vec::new();
         for (cs, width) in chunks() {
-            let r = split_uninit_off(&mut rs, slot(width));
-            parts.extend(chunk_bits(x, e, cs, width, r));
+            let (r, rest) = core::mem::take(&mut rs).split_at_mut(slot(width));
+            rs = rest;
+            parts.extend(chunk_bits_init(x, e, cs, width, r));
         }
         if chunks_par(parts.len(), v, par_work) {
             let bs_total: usize = parts.iter().map(|&(r, k)| w - exp_zeros(r, k)).sum();
             let mut results = DynScratch::acquire_for(bs_total);
-            let bs = results.get_split_vec_uninit(parts.iter().map(|&(r, k)| w - exp_zeros(r, k)));
+            let bs = results.get_split_vec_init(parts.iter().map(|&(r, k)| w - exp_zeros(r, k)));
             // The top bit's series beside the chunks'.
             let (top, bs) = join2(
                 true,
@@ -504,7 +529,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         }
         // Sparse input dropped below `par_work`: reuse `a`, `c`, and `parts` with one `b` buffer.
         let mut b_sc = DynScratch::acquire_for(v);
-        let b = init_zero(b_sc.get_uninit(v));
+        let b = b_sc.get_init(v);
         let top = exp_series::<Dyn>(&[1], s + 1, w, a);
         a[top..].fill(0);
         for &(r, k) in &parts {
@@ -515,12 +540,11 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
     }
     // Serial path: zero Vec allocations and one reusable chunk buffer.
     let mut scratch = DynScratch::acquire_for(3 * v + 1 + r_max);
-    let [a, b, c, r_raw] = scratch.get_splits_uninit([v, v, v + 1, r_max]);
-    let (a, b, c) = (init_zero(a), init_zero(b), init_zero(c));
+    let [a, b, c, r_raw] = scratch.get_splits_init([v, v, v + 1, r_max]);
     let top = exp_series::<Dyn>(&[1], s + 1, w, a);
     a[top..].fill(0);
     for (cs, width) in chunks() {
-        if let Some((r, k)) = chunk_bits(x, e, cs, width, &mut r_raw[..slot(width)]) {
+        if let Some((r, k)) = chunk_bits_init(x, e, cs, width, &mut r_raw[..slot(width)]) {
             let bl = exp_series::<Dyn>(r, k, w, b);
             exp_combine::<Dyn>(a, &b[..bl], z, c);
         }
@@ -646,7 +670,7 @@ pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u
     let fs = exp_sqr(o, sqr_bits);
     let sizes = [o + 3, (o + 2).max(fs + 1), (o + 1).max(fs + 3)];
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
-    let bufs = scratch.get_splits_uninit(sizes).map(init_zero);
+    let bufs = scratch.get_splits_init(sizes);
     exp_reduced(
         x,
         m,
@@ -792,7 +816,7 @@ pub(crate) fn pair_shr_dyn(
         ];
     }
     let mut guard = DynScratch::acquire_for(kept[0] + kept[1]);
-    let [w0, w1] = guard.get_splits_uninit(kept).map(init_zero);
+    let [w0, w1] = guard.get_splits_init(kept);
     batch_mul_dyn([a, b[0], b[1]], &PAIR, [&mut *w0, &mut *w1]);
     [
         shr_window(full[0], sh[0], w0, o0),
@@ -1126,13 +1150,14 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let cq = 2 * ((end + 64).div_ceil(64) as usize + 1) + 3;
     let sizes = [v, v, v, cq, cq.max(v + 1), cq.max(v + 1)];
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
-    let [nb, db, acc, qn, qd, qq] = scratch.get_splits_uninit(sizes).map(init_zero);
+    let [nb, db, acc, qn, qd, qq] = scratch.get_splits_init(sizes);
+    acc.fill(0);
     ln_init(x, m, neg, w, nb, db, &mut qq[..v]);
 
     let eval_chunk = |a: &[u64], k: u64, c: LnChunk, b: &mut [u64]| -> usize {
         let [l_sq, l_s] = [2 * a.len(), c.0 - c.1];
         let mut sc = DynScratch::acquire_for(l_sq + l_s);
-        let [sq, s] = sc.get_splits_uninit([l_sq, l_s]).map(init_zero);
+        let [sq, s] = sc.get_splits_init([l_sq, l_s]);
         ln_chunk_sum::<Dyn>(a, k, c, [sq, s, b])
     };
 
@@ -1148,7 +1173,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
     let may_par = max_chunks >= 2 && max_chunks.saturating_mul(v) >= par_work;
     let sl = if !may_par {
         let mut b_sc = DynScratch::acquire_for(v + 1);
-        let b = init_zero(b_sc.get_uninit(v + 1));
+        let b = b_sc.get_init(v + 1);
         ln_chain::<Dyn>((nb, db), z, end, min, bufs, |a, k, a2| {
             carry |= add_buf(acc, a2);
             if let Some(c) = ln_chunk(a, k, w) {
@@ -1172,7 +1197,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
         );
         if chunks_par(chunks.len(), v, par_work) {
             let mut results = DynScratch::acquire_for(chunks.len() * (v + 1));
-            let bs = results.get_split_vec_uninit(chunks.iter().map(|_| v + 1));
+            let bs = results.get_split_vec_init(chunks.iter().map(|_| v + 1));
             let (nb, db) = (&*nb, &*db);
             // The tail reuses qq, which the chain is done with.
             let (bs, tl) = join2(
@@ -1191,7 +1216,7 @@ pub fn ln_dyn_entry(x: &[u64], m: u64, neg: bool, out: &mut [u64]) -> u64 {
             return f.out(acc, carry, out);
         }
         let mut b_sc = DynScratch::acquire_for(v + 1);
-        let b = init_zero(b_sc.get_uninit(v + 1));
+        let b = b_sc.get_init(v + 1);
         for &(i, l, k, c) in &chunks {
             let bl = eval_chunk(&pool[i..i + l], k, c, b);
             carry |= add_buf(acc, &b[..bl]);
@@ -1739,7 +1764,7 @@ fn ln_dyn_at_norm(
         o + 2 + t.div_ceil(64) as usize,
     ];
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
-    let bufs = scratch.get_splits_uninit(sizes).map(init_zero);
+    let bufs = scratch.get_splits_init(sizes);
     ln_reduced_norm(
         nx,
         top,
@@ -2857,7 +2882,9 @@ pub(crate) fn theta_dyn_flow_scoped<const T: usize>(
     let pool_slots = (p.slots + workers.max(1) - 1).min(p.values);
     let sizes = [g2, g3, wq, pool_slots * wq];
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
-    let [a2, a3, tmp, slot_buf] = scratch.get_splits_uninit(sizes).map(init_zero);
+    let [a2, a3, tmp, slot_buf] = scratch.get_splits_init(sizes);
+    a2.fill(0);
+    a3.fill(0);
     let mut acc: Acc = [a2, a3, tmp];
     {
         let pool = SlotPool::new(slot_buf, wq, pool_slots);
@@ -3026,13 +3053,11 @@ pub fn theta_dyn_at<const T: usize>(
         .into_iter()
         .chain(lens[..slots].iter().copied());
     let mut scratch = DynScratch::acquire_for(sizes.clone().sum());
-    let mut bufs: Vec<&mut [u64]> = scratch
-        .get_split_vec_uninit(sizes)
-        .into_iter()
-        .map(init_zero)
-        .collect();
+    let mut bufs: Vec<&mut [u64]> = scratch.get_split_vec_init(sizes);
     let (acc, rest) = bufs.split_at_mut(3);
     let acc: &mut Acc = acc.try_into().expect("three buffers");
+    acc[0].fill(0);
+    acc[1].fill(0);
     match workers {
         Some(_) => {
             let pool = SlotPool::new(rest[0], wq, pool_slots);
@@ -3336,7 +3361,7 @@ pub fn agm_dyn(a: &[u64], b: &[u64], out: &mut [u64]) {
 pub fn agm_dyn_at(a: &[u64], b: &[u64], max_terms: usize, out: &mut [u64]) -> (usize, usize) {
     let l = out.len();
     let mut scratch = DynScratch::acquire_for(5 * (l + 2));
-    let bufs = scratch.get_splits_uninit([l + 2; 5]).map(init_zero);
+    let bufs = scratch.get_splits_init([l + 2; 5]);
     agm_core::<Dyn>(a, b, max_terms, out, bufs, usize::MAX)
 }
 
@@ -3453,7 +3478,7 @@ pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mu
     let full = batch_out_lens(&[th2, &*th3], &AGM_FIRST);
     let sizes = full.map(|n| n - g);
     let mut guard = DynScratch::acquire_for(sizes[0] + sizes[1]);
-    let [w0, w1] = guard.get_splits_uninit(sizes).map(init_zero);
+    let [w0, w1] = guard.get_splits_init(sizes);
     batch_mul_dyn([th2, &*th3], &AGM_FIRST, [&mut *w0, &mut *w1]);
     // θ2 θ3 < 1: the window's limb past b1 is zero.
     shr_window(full[0], 64 * g as u64, w0, b1);
@@ -3522,7 +3547,7 @@ fn ln_agm_dyn_norm<const T: usize>(nx: &LnNorm, lead: Option<u64>, out: &mut [u6
         nx,
         (f, frame),
         out,
-        scratch.get_splits_uninit([k; 4]).map(init_zero),
+        scratch.get_splits_init([k; 4]),
         theta_dyn::<T>,
         (agm_first_dyn, agm_dyn),
         (pi_dyn, ln2_dyn, ratio_to_fraction_dyn),

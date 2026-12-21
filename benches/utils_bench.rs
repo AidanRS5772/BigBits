@@ -1614,6 +1614,402 @@ fn bench_consts_opt_dyn_inc(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_trans_opt_exp(c: &mut Criterion) {
+    use big_bits::utils::trans::{exp_dyn, exp_dyn_entry, exp_static, exp_static_entry};
+
+    let mut group = c.benchmark_group(format!("trans_opt_exp/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0xE901_0001);
+
+    for o in [1usize, 4, 16, 64] {
+        let mut x_lt = vec![0u64; o + 1];
+        let mut x_gt = vec![0u64; o + 1];
+        let mut x_lg = vec![0u64; o + 1];
+        for i in 0..=o {
+            x_lt[i] = rng.gen();
+            x_gt[i] = rng.gen();
+            x_lg[i] = rng.gen();
+        }
+        // 0 < X < ln 2 (m = -1; top limb < 0xb17217f7d1cf79ab)
+        x_lt[o] = (x_lt[o] & 0x7fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000;
+        // ln 2 < X < 1 (m = -1; top limb > 0xb17217f7d1cf79ab)
+        x_gt[o] = (x_gt[o] & 0x1fff_ffff_ffff_ffff) | 0xd000_0000_0000_0000;
+        // Larger X (m = 0; X in [1, 2^64))
+        x_lg[o] = (x_lg[o] % 1000) + 7;
+
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+
+        group.bench_with_input(BenchmarkId::new("exp_dyn/lt_ln2", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn(black_box(&x_lt), black_box(-1), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("exp_dyn/gt_ln2", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn(black_box(&x_gt), black_box(-1), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("exp_dyn/large_x", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn(black_box(&x_lg), black_box(0), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(
+            BenchmarkId::new("exp_static_512/lt_ln2", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        exp_static::<512>(black_box(&x_lt), black_box(-1), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("exp_static_512/gt_ln2", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        exp_static::<512>(black_box(&x_gt), black_box(-1), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("exp_static_512/large_x", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        exp_static::<512>(black_box(&x_lg), black_box(0), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+    }
+
+    // Entry-level benchmarks covering serial/parallel chunk allocation (OPT-TRANS-03) and
+    // static by-value `[u64; N]` return overhead (OPT-TRANS-04).
+    for o in [16usize, 64, 256] {
+        let mut xf: Vec<u64> = (0..o).map(|_| rng.gen()).collect();
+        xf[o - 1] = (xf[o - 1] >> 2) | (1u64 << 61);
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+        group.bench_with_input(BenchmarkId::new("exp_dyn_entry", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn_entry(
+                    black_box(&xf),
+                    black_box(0),
+                    black_box(&mut out),
+                ))
+            });
+        });
+        if o <= 64 {
+            group.bench_with_input(
+                BenchmarkId::new("exp_static_entry_512", o),
+                &o,
+                |bench, _| {
+                    bench.iter(|| {
+                        black_box(
+                            exp_static_entry::<512>(
+                                black_box(&xf),
+                                black_box(0),
+                                black_box(&mut out),
+                            )
+                            .unwrap(),
+                        )
+                    });
+                },
+            );
+        }
+    }
+
+    group.finish();
+}
+
+fn bench_trans_opt_ln(c: &mut Criterion) {
+    use big_bits::utils::trans::{
+        ln_agm_dyn_at, ln_dyn, ln_dyn_at, ln_dyn_entry, ln_static, ln_static_at, ln_static_entry,
+    };
+
+    let mut group = c.benchmark_group(format!("trans_opt_ln/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0x1401_0002);
+
+    for o in [1usize, 4, 16, 64, 256] {
+        let mut x_gen: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_gen[o] = (x_gen[o] % 1000) + 17; // e >= 4 (generic |c| > 1)
+
+        // |c| == 1 in ln2_combine: X in [2, 4), e == 1 (m = 0, top limb = 2 or 3)
+        let mut x_c1: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_c1[o] = 3;
+
+        // c == 0 in ln_reduced (e == 0, X in [1, 2)) and below (e == -1, X in [1/2, 1))
+        let mut x_e0: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_e0[o] = 1;
+        let mut x_below: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_below[o] |= 1u64 << 63;
+
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+
+        group.bench_with_input(BenchmarkId::new("ln_dyn/generic", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(ln_dyn(black_box(&x_gen), black_box(0), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("ln_dyn/c1", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(ln_dyn(black_box(&x_c1), black_box(0), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("ln_dyn/j0_above", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(
+                    ln_dyn_at(
+                        black_box(&x_e0),
+                        black_box(0),
+                        black_box(&mut out),
+                        black_box(0.0),
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("ln_dyn/j0_below", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(
+                    ln_dyn_at(
+                        black_box(&x_below),
+                        black_box(-1),
+                        black_box(&mut out),
+                        black_box(0.0),
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+        group.bench_with_input(
+            BenchmarkId::new("ln_static_512/generic", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        ln_static::<512>(black_box(&x_gen), black_box(0), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("ln_static_512/j0_below", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        ln_static_at::<512>(
+                            black_box(&x_below),
+                            black_box(-1),
+                            black_box(&mut out),
+                            black_box(0.0),
+                        )
+                        .unwrap(),
+                    )
+                });
+            },
+        );
+    }
+
+    // ln_agm_dyn_at::<5> with exact cl == 0 (tests OPT-TRANS-10 c == 0 fast path in ln2_combine).
+    for o in [16usize, 64] {
+        let f = o + 1;
+        let l = (64u64 * (f as u64 + 1) + 3).div_ceil(4 * 6 * 6).max(2);
+        let e = -(l as i128 + 1);
+        let me = e.div_euclid(64) as i64;
+        let bit = e.rem_euclid(64) as u32;
+        let mut x_c0: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_c0[o] = (x_c0[o] >> (63 - bit)) | (1u64 << bit);
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+        group.bench_with_input(BenchmarkId::new("ln_agm_dyn/c0", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(
+                    ln_agm_dyn_at::<5>(black_box(&x_c0), black_box(me), black_box(&mut out))
+                        .unwrap(),
+                )
+            });
+        });
+    }
+
+    // Entry-level ln benchmarks (OPT-TRANS-03 / 04 / 07 / 08).
+    for o in [16usize, 64, 256] {
+        let mut xf: Vec<u64> = (0..o).map(|_| rng.gen()).collect();
+        xf[o - 1] = (xf[o - 1] >> 3) | (1u64 << 60);
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+        group.bench_with_input(BenchmarkId::new("ln_dyn_entry", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(ln_dyn_entry(
+                    black_box(&xf),
+                    black_box(0),
+                    black_box(false),
+                    black_box(&mut out),
+                ))
+            });
+        });
+        if o <= 64 {
+            group.bench_with_input(
+                BenchmarkId::new("ln_static_entry_512", o),
+                &o,
+                |bench, _| {
+                    bench.iter(|| {
+                        black_box(
+                            ln_static_entry::<512>(
+                                black_box(&xf),
+                                black_box(0),
+                                black_box(false),
+                                black_box(&mut out),
+                            )
+                            .unwrap(),
+                        )
+                    });
+                },
+            );
+        }
+    }
+
+    group.finish();
+}
+
+fn bench_trans_opt_agm(c: &mut Criterion) {
+    use big_bits::utils::trans::{agm_dyn, agm_dyn_at, agm_static};
+
+    let mut group = c.benchmark_group(format!("trans_opt_agm/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0xA641_0003);
+
+    for o in [32usize, 128, 512] {
+        let mut a: Vec<u64> = (0..o).map(|_| rng.gen()).collect();
+        let mut b: Vec<u64> = (0..o).map(|_| rng.gen()).collect();
+        a[o - 1] |= 1u64 << 63;
+        b[o - 1] = (b[o - 1] >> 2) | (1u64 << 60);
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+
+        group.bench_with_input(BenchmarkId::new("agm_dyn", o), &o, |bench, _| {
+            bench.iter(|| {
+                agm_dyn(black_box(&a), black_box(&b), black_box(&mut out));
+                black_box(out[0])
+            });
+        });
+        if o <= 128 {
+            group.bench_with_input(BenchmarkId::new("agm_static_256", o), &o, |bench, _| {
+                bench.iter(|| {
+                    agm_static::<256>(black_box(&a), black_box(&b), black_box(&mut out)).unwrap();
+                    black_box(out[0])
+                });
+            });
+        } else {
+            group.bench_with_input(BenchmarkId::new("agm_static_516", o), &o, |bench, _| {
+                bench.iter(|| {
+                    agm_static::<516>(black_box(&a), black_box(&b), black_box(&mut out)).unwrap();
+                    black_box(out[0])
+                });
+            });
+        }
+
+        // Tail-focused inputs (gap t chosen so agm_tail runs ~10 and ~16 terms directly,
+        // targeting OPT-TRANS-13 Paterson-Stockmeyer).
+        if o >= 128 {
+            let mut b_tail = a.clone();
+            let top_diff = o - o / 16 - 1;
+            b_tail[top_diff] ^= 1u64 << 32;
+            group.bench_with_input(BenchmarkId::new("agm_dyn_tail_10", o), &o, |bench, _| {
+                bench.iter(|| {
+                    black_box(agm_dyn_at(
+                        black_box(&a),
+                        black_box(&b_tail),
+                        black_box(10),
+                        black_box(&mut out),
+                    ))
+                });
+            });
+            group.bench_with_input(BenchmarkId::new("agm_dyn_tail_19", o), &o, |bench, _| {
+                bench.iter(|| {
+                    black_box(agm_dyn_at(
+                        black_box(&a),
+                        black_box(&b_tail),
+                        black_box(19),
+                        black_box(&mut out),
+                    ))
+                });
+            });
+        }
+    }
+
+    group.finish();
+}
+
+fn bench_trans_opt_theta(c: &mut Criterion) {
+    use big_bits::utils::trans::{theta_dyn, theta_dyn_at, ThetaMode};
+
+    let mut group = c.benchmark_group(format!("trans_opt_theta/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0x74E7_A004);
+
+    // Near dyn_par_limbs (256) and exact power-of-2 wq frames (wq = 512, 1024 with l = 16).
+    for (label, w2, w3, l) in [
+        ("par_258", 256usize, 257usize, 16u64),
+        ("par_300", 298, 299, 16),
+        ("pow2_wq512", 510, 511, 16),
+        ("pow2_wq1024", 1022, 1023, 16),
+    ] {
+        let mut x: Vec<u64> = (0..w3).map(|_| rng.gen()).collect();
+        x[w3 - 1] |= 1u64 << 63;
+        let shift = 64 * x.len() as u64 + l;
+        let mut th2 = vec![0u64; w2];
+        let mut th3 = vec![0u64; w3];
+        group.throughput(Throughput::Elements(w3 as u64));
+
+        group.bench_with_input(
+            BenchmarkId::new("theta_dyn_t4_auto", label),
+            &label,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(theta_dyn::<4>(
+                        black_box(&x),
+                        black_box(shift),
+                        black_box(&mut th2),
+                        black_box(&mut th3),
+                    ))
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("theta_dyn_t10_par", label),
+            &label,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(theta_dyn_at::<10>(
+                        black_box(&x),
+                        black_box(shift),
+                        black_box(&mut th2),
+                        black_box(&mut th3),
+                        ThetaMode::Parallel { threads: true },
+                    ))
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 #[path = "probes/division_flow.rs"]
 mod division_flow;
 
@@ -1635,7 +2031,11 @@ criterion_group!(
     bench_div_providers,
     bench_consts_opt_build,
     bench_consts_opt_static,
-    bench_consts_opt_dyn_inc
+    bench_consts_opt_dyn_inc,
+    bench_trans_opt_exp,
+    bench_trans_opt_ln,
+    bench_trans_opt_agm,
+    bench_trans_opt_theta
 );
 
 criterion_main!(benches);
