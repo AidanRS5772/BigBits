@@ -1915,6 +1915,85 @@ pub(crate) fn div_3_2_limb_portable(
 pub(crate) fn div_3_2_limb(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
     div_3_2_limb_portable(u2, u1, u0, d1, d0, v)
 }
+
+// BMI2 (`mulx`) counterpart of `div_3_2_limb` on x86-64: eliminates fixed-`rax` moves and `mul`
+// flag clobbers, and runs `q * d0` concurrently with `(u1, u0) - d`.
+// SAFETY: caller must ensure the CPU supports BMI2 (`mulx`).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn div_3_2_limb_bmi2(
+    u2: u64,
+    u1: u64,
+    u0: u64,
+    d1: u64,
+    d0: u64,
+    v: u64,
+) -> (u64, u64, u64) {
+    let (q, r1, r0): (u64, u64, u64);
+    asm!(
+        // q:q0 = v * u2 + (u2, u1); rdx holds u2 across `mulx`.
+        "mulx {q}, {q0}, {v}",
+        "add {q0}, {r0}",
+        "adc {q}, rdx",
+        // r0:u0 = (u1 - q*d1):u0 - d - q*d0 (remainder for q + 1).
+        "mov rdx, {q}",
+        "mulx {t}, {r1}, {d0}",
+        "sub {u0}, {d0}",
+        "sbb {r0}, {d1}",
+        "imul rdx, {d1}",
+        "sub {r0}, rdx",
+        "sub {u0}, {r1}",
+        "sbb {r0}, {t}",
+        // r1:t = r0:u0 + d, kept when r0 >= q0; otherwise r0:u0 and q + 1 (q + CF).
+        "mov {r1}, {r0}",
+        "mov {t}, {u0}",
+        "add {t}, {d0}",
+        "adc {r1}, {d1}",
+        "cmp {r0}, {q0}",
+        "cmovb {r1}, {r0}",
+        "cmovb {t}, {u0}",
+        "adc {q}, 0",
+        "mov {r0}, {t}",
+        // r1:r0 >= d (rare): q += 1, r1:r0 -= d.
+        "cmp {r0}, {d0}",
+        "mov {t}, {r1}",
+        "sbb {t}, {d1}",
+        "jb 2f",
+        "sub {r0}, {d0}",
+        "sbb {r1}, {d1}",
+        "add {q}, 1",
+        "2:",
+        inout("rdx") u2 => _,
+        r0 = inout(reg) u1 => r0,
+        u0 = inout(reg) u0 => _,
+        v = in(reg) v,
+        d1 = in(reg) d1,
+        d0 = in(reg) d0,
+        r1 = out(reg) r1,
+        q = out(reg) q,
+        q0 = out(reg) _,
+        t = out(reg) _,
+        options(pure, nomem, nostack),
+    );
+    (q, r1, r0)
+}
+
+#[inline(always)]
+fn div_3_2_limb_for<K: Rows>(
+    u2: u64,
+    u1: u64,
+    u0: u64,
+    d1: u64,
+    d0: u64,
+    v: u64,
+) -> (u64, u64, u64) {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    if K::PREFER_COMP {
+        // SAFETY: `K::PREFER_COMP` is true only for `Adx`, invoked under `bmi2,adx`.
+        return unsafe { div_3_2_limb_bmi2(u2, u1, u0, d1, d0, v) };
+    }
+    div_3_2_limb(u2, u1, u0, d1, d0, v)
+}
 // One quotient limb of (of win) / d for a normalized d with (of win) < B d, leaving the remainder
 // in win and of zero: a 3/2 step on the top three limbs against d1 d0 (v = reciprocal_3_2), and
 // a multiply-subtract on the d.len() - 2 below, whose borrow comes off the step's remainder. The
@@ -1979,7 +2058,7 @@ fn knuth_step_regs<K: Rows, const COMP: bool>(
         return (u64::MAX, nr1, nr0);
     }
 
-    let (mut q, r1, r0) = div_3_2_limb(n2, n1, n0, d1, d0, v);
+    let (mut q, r1, r0) = div_3_2_limb_for::<K>(n2, n1, n0, d1, d0, v);
     let cy = if q != 0 && !lo.is_empty() {
         unsafe {
             if COMP {
@@ -2590,7 +2669,7 @@ fn knuth_rcp_rows<K: Rows>(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u6
             continue;
         }
 
-        let (mut q, r1, r0) = div_3_2_limb(n2, n1, n0, d1, d0, v);
+        let (mut q, r1, r0) = div_3_2_limb_for::<K>(n2, n1, n0, d1, d0, v);
         let first_len = (n - head).min(m);
         let second_len = m - first_len;
         let cy = if q != 0 && m != 0 {
@@ -3196,13 +3275,69 @@ fn nr_rcp_attempt_static<const N: usize>(d: &[u64], rcp: &mut [u64]) -> bool {
 // limb. Each step divides r B + u0 (u0 the next limb of buf << s): q1 q0 = v r + (r + 1) B + u0,
 // rem = u0 - q1 d mod B, one fix when rem > q0 and a rare one when rem >= d. Only rem carries, and
 // q1 d = (r + 1) d + c d + h d (h = hi(v r), c its carry) leaves only h d after the multiply.
-#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "bmi2")))]
 #[inline(always)]
-pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
+unsafe fn div_prim_asm_base(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
     let len = buf.len();
+    if s == 0 {
+        asm!(
+            "2:",
+            "mov {u0}, [{p}]",
+            // q1 q0 = v r + (r + 1) B + u0, with v r in rdx rax, and r = u0 - (r + 1) d beside it.
+            "mov rax, {v}",
+            "mul {r}",
+            "mov {t}, {r}",
+            "imul {t}, {d}",
+            "lea {q}, [{r} + 1]",
+            "mov {r}, {u0}",
+            "sub {r}, {d}",
+            "sub {r}, {t}",
+            "mov {t}, {q}",
+            "add rax, {u0}",
+            "mov {u0}, 0",
+            "cmovc {u0}, {d}",
+            "adc {t}, rdx",
+            // rem = r - c d - h d = u0 - q1 d
+            "sub {r}, {u0}",
+            "mov {u0}, rdx",
+            "imul {u0}, {d}",
+            "sub {r}, {u0}",
+            // rem > q0: q1 -= 1, rem += d
+            "lea {u0}, [{r} + {d}]",
+            "cmp rax, {r}",
+            "cmovb {r}, {u0}",
+            "sbb {t}, 0",
+            // rem >= d: q1 += 1, rem -= d
+            "cmp {r}, {d}",
+            "jae 5f",
+            "4:",
+            "mov [{p}], {t}",
+            "lea {p}, [{p} - 8]",
+            "sub {n}, 1",
+            "jnc 2b",
+            "jmp 6f",
+            "5:",
+            "sub {r}, {d}",
+            "add {t}, 1",
+            "jmp 4b",
+            "6:",
+            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+            n = inout(reg) len - 1 => _,
+            r = inout(reg) r,
+            v = in(reg) v,
+            d = in(reg) d,
+            u0 = out(reg) _,
+            t = out(reg) _,
+            q = out(reg) _,
+            out("rax") _,
+            out("rdx") _,
+            options(nostack),
+        );
+        return r;
+    }
     asm!(
         "2:",
-        // u0 = (cur << s) | (nxt >> (64 - s)), with nxt = 0 below buf[0]. shld leaves cur at s = 0.
+        // u0 = (cur << s) | (nxt >> (64 - s)), with nxt = 0 below buf[0].
         "xor {nxt:e}, {nxt:e}",
         "test {n}, {n}",
         "jz 3f",
@@ -3267,10 +3402,217 @@ pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r
     );
     r
 }
+
+// BMI2 (`mulx`) counterpart of `div_prim_asm_base`, keeping `r` in `rdx` across iterations and
+// specializing the unshifted `s == 0` loop.
+// SAFETY: caller must ensure the CPU supports BMI2 (`mulx`).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn div_prim_asm_bmi2(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
+    let len = buf.len();
+    macro_rules! bmi2_div_prim_body {
+        () => {
+            concat!(
+                // r lives in rdx. q1:q0 = v*r + (r + 1)*B + u0.
+                "mulx {h}, {q0}, {v}\n",
+                "mov {t}, rdx\n",
+                "imul {t}, {d}\n",
+                "lea {q1}, [rdx + 1]\n",
+                "mov rdx, {u0}\n",
+                "sub rdx, {d}\n",
+                "sub rdx, {t}\n",
+                "add {q0}, {u0}\n",
+                "mov {u0}, 0\n",
+                "cmovc {u0}, {d}\n",
+                "adc {q1}, {h}\n",
+                // rem = u0 - (r + 1)*d - c*d - h*d = u0 - q1*d
+                "sub rdx, {u0}\n",
+                "imul {h}, {d}\n",
+                "sub rdx, {h}\n",
+                // rem > q0: q1 -= 1, rem += d
+                "lea {u0}, [rdx + {d}]\n",
+                "cmp {q0}, rdx\n",
+                "cmovb rdx, {u0}\n",
+                "sbb {q1}, 0\n",
+                // rem >= d (rare): q1 += 1, rem -= d
+                "cmp rdx, {d}\n",
+                "jae 5f\n",
+                "4:\n",
+                "mov [{p}], {q1}\n",
+                "lea {p}, [{p} - 8]\n",
+                "sub {n}, 1\n",
+                "jnc 2b\n",
+                "jmp 6f\n",
+                "5:\n",
+                "sub rdx, {d}\n",
+                "add {q1}, 1\n",
+                "jmp 4b\n",
+                "6:",
+            )
+        };
+    }
+    if s == 0 {
+        asm!(
+            "2:",
+            "mov {u0}, [{p}]",
+            bmi2_div_prim_body!(),
+            inout("rdx") r,
+            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+            n = inout(reg) len - 1 => _,
+            v = in(reg) v,
+            d = in(reg) d,
+            u0 = out(reg) _,
+            t = out(reg) _,
+            h = out(reg) _,
+            q0 = out(reg) _,
+            q1 = out(reg) _,
+            options(nostack),
+        );
+        return r;
+    }
+    asm!(
+        "2:",
+        "xor {t:e}, {t:e}",
+        "test {n}, {n}",
+        "jz 3f",
+        "mov {t}, [{p} - 8]",
+        "3:",
+        "mov {u0}, {cur}",
+        "shld {u0}, {t}, cl",
+        "mov {cur}, {t}",
+        bmi2_div_prim_body!(),
+        in("rcx") s as u64,
+        inout("rdx") r,
+        p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+        n = inout(reg) len - 1 => _,
+        cur = inout(reg) buf[len - 1] => _,
+        v = in(reg) v,
+        d = in(reg) d,
+        u0 = out(reg) _,
+        t = out(reg) _,
+        h = out(reg) _,
+        q0 = out(reg) _,
+        q1 = out(reg) _,
+        options(nostack),
+    );
+    r
+}
+
+// Pure-`core` cached BMI2 feature probe for `div_prim_asm` and `div_prim2_asm` (`mulx` needs
+// BMI2 alone, not ADX, so Haswell and Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` both use it).
+#[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "bmi2")))]
+#[inline(always)]
+fn div_bmi2_available() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    #[allow(unused_unsafe)]
+    fn probe() -> u8 {
+        let bit = if cfg!(target_env = "sgx") {
+            0
+        } else {
+            // SAFETY: x86-64 CPUs support CPUID leaf 0 and leaf 7.0 when max_leaf >= 7.
+            unsafe {
+                let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+                if max_leaf >= 7 && (core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 8)) != 0 {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        let state = 2 | bit;
+        CACHED.store(state, Ordering::Relaxed);
+        state
+    }
+    let state = CACHED.load(Ordering::Relaxed);
+    let state = if state != 0 { state } else { probe() };
+    (state & 1) != 0
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, r: u64) -> u64 {
+    #[cfg(target_feature = "bmi2")]
+    {
+        div_prim_asm_bmi2(buf, d, v, s, r)
+    }
+    #[cfg(not(target_feature = "bmi2"))]
+    {
+        #[target_feature(enable = "bmi2")]
+        unsafe fn bmi2(buf: &mut [u64], d: u64, v: u64, s: u32, r: u64) -> u64 {
+            div_prim_asm_bmi2(buf, d, v, s, r)
+        }
+        if div_bmi2_available() {
+            return bmi2(buf, d, v, s, r);
+        }
+        div_prim_asm_base(buf, d, v, s, r)
+    }
+}
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64) -> u64 {
     let len = buf.len();
+    macro_rules! aarch64_div_prim_body {
+        () => {
+            concat!(
+                // q1 q0 = v r + (r + 1) B + u0, with h the high limb of v r, and r = u0 - (r + 1) d
+                // beside the multiply.
+                "mul {q0}, {v}, {r}\n",
+                "umulh {h}, {v}, {r}\n",
+                "add {q1}, {r}, #1\n",
+                "msub {r}, {r}, {d}, {u0}\n",
+                "sub {r}, {r}, {d}\n",
+                "adds {q0}, {q0}, {u0}\n",
+                "csel {t}, {d}, xzr, cs\n",
+                "adc {q1}, {q1}, {h}\n",
+                // rem = r - c d - h d = u0 - q1 d, with h d its own mul: M1 forwards a late accumulator
+                // only from another multiply-add, so msub would multiply after r (11.6 cycles a limb
+                // against 9.9).
+                "mul {u0}, {h}, {d}\n",
+                "sub {r}, {r}, {t}\n",
+                "sub {r}, {r}, {u0}\n",
+                // rem > q0: q1 -= 1, rem += d (C is clear when q0 < rem)
+                "add {t}, {r}, {d}\n",
+                "cmp {q0}, {r}\n",
+                "csel {r}, {t}, {r}, lo\n",
+                "sbc {q1}, {q1}, xzr\n",
+                // rem >= d: q1 += 1, rem -= d
+                "cmp {r}, {d}\n",
+                "b.hs 5f\n",
+                "4:\n",
+                "str {q1}, [{p}], #-8\n",
+                "subs {n}, {n}, #1\n",
+                "b.hs 2b\n",
+                "b 6f\n",
+                "5:\n",
+                "sub {r}, {r}, {d}\n",
+                "add {q1}, {q1}, #1\n",
+                "b 4b\n",
+                "6:",
+            )
+        };
+    }
+    if s == 0 {
+        asm!(
+            "2:",
+            "ldr {u0}, [{p}]",
+            aarch64_div_prim_body!(),
+            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+            n = inout(reg) len - 1 => _,
+            r = inout(reg) r,
+            v = in(reg) v,
+            d = in(reg) d,
+            u0 = out(reg) _,
+            t = out(reg) _,
+            h = out(reg) _,
+            q0 = out(reg) _,
+            q1 = out(reg) _,
+            options(nostack),
+        );
+        return r;
+    }
     asm!(
         "2:",
         // u0 = (cur << s) | (nxt >> (64 - s)), with nxt = 0 below buf[0]. nxt shifts by 1, then
@@ -3283,41 +3625,8 @@ pub(crate) unsafe fn div_prim_asm(buf: &mut [u64], d: u64, v: u64, s: u32, mut r
         "lsr {t}, {nxt}, #1",
         "lsr {t}, {t}, {ns}",
         "orr {u0}, {u0}, {t}",
-        // q1 q0 = v r + (r + 1) B + u0, with h the high limb of v r, and r = u0 - (r + 1) d
-        // beside the multiply.
-        "mul {q0}, {v}, {r}",
-        "umulh {h}, {v}, {r}",
-        "add {q1}, {r}, #1",
-        "msub {r}, {r}, {d}, {u0}",
-        "sub {r}, {r}, {d}",
-        "adds {q0}, {q0}, {u0}",
-        "csel {t}, {d}, xzr, cs",
-        "adc {q1}, {q1}, {h}",
-        // rem = r - c d - h d = u0 - q1 d, with h d its own mul: M1 forwards a late accumulator
-        // only from another multiply-add, so msub would multiply after r (11.6 cycles a limb
-        // against 9.9).
-        "mul {u0}, {h}, {d}",
-        "sub {r}, {r}, {t}",
-        "sub {r}, {r}, {u0}",
-        // rem > q0: q1 -= 1, rem += d (C is clear when q0 < rem)
-        "add {t}, {r}, {d}",
-        "cmp {q0}, {r}",
-        "csel {r}, {t}, {r}, lo",
-        "sbc {q1}, {q1}, xzr",
-        // rem >= d: q1 += 1, rem -= d
-        "cmp {r}, {d}",
-        "b.hs 5f",
-        "4:",
-        "str {q1}, [{p}], #-8",
         "mov {cur}, {nxt}",
-        "subs {n}, {n}, #1",
-        "b.hs 2b",
-        "b 6f",
-        "5:",
-        "sub {r}, {r}, {d}",
-        "add {q1}, {q1}, #1",
-        "b 4b",
-        "6:",
+        aarch64_div_prim_body!(),
         s = in(reg) s as u64,
         ns = in(reg) 63 - s as u64,
         p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
@@ -3391,9 +3700,9 @@ pub fn div_prim(buf: &mut [u64], prim: u64) -> u64 {
 // chain), which needs a fourteenth register: v and d0 wait in xmm registers. aarch64 splits q into
 // h + r1 + c (h = hi(v r1), c the carry into it), so r1 d and c d come off the chain while v r1
 // multiplies and only h d waits on h: 12.2 cycles a limb on M1 against 13.2 for q d after q.
-#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "bmi2")))]
 #[inline(always)]
-pub(crate) unsafe fn div_prim2_asm(
+unsafe fn div_prim2_asm_base(
     buf: &mut [u64],
     d1: u64,
     d0: u64,
@@ -3403,16 +3712,86 @@ pub(crate) unsafe fn div_prim2_asm(
     mut r0: u64,
 ) -> u128 {
     let len = buf.len();
+    if s == 0 {
+        asm!(
+            "2:",
+            "mov {u0}, [{p}]",
+            // q q0 = v r1 + (r1 r0), in rdx rax.
+            "movq rax, {v}",
+            "mul {r1}",
+            "add rax, {r0}",
+            "adc rdx, {r1}",
+            // C = (r0 - q d1) u0 - q d0 in r1 c0; A = C - d in r0 u0.
+            "mov {r1}, {r0}",
+            "mov {c0}, {u0}",
+            "sub {u0}, {d0}",
+            "sbb {r0}, {d1}",
+            "mov {q}, rdx",
+            "mov {t}, rax",
+            "mov rax, {d0}",
+            "mul rdx",
+            "mov {x}, {d1}",
+            "imul {x}, {q}",
+            "sub {r0}, {x}",
+            "sub {r1}, {x}",
+            "sub {u0}, rax",
+            "sbb {r0}, rdx",
+            "sub {c0}, rax",
+            "sbb {r1}, rdx",
+            // A and q + 1 (q + CF) when A's top limb is below q0, else C and q.
+            "cmp {r0}, {t}",
+            "cmovb {r1}, {r0}",
+            "cmovae {u0}, {c0}",
+            "adc {q}, 0",
+            "mov {r0}, {u0}",
+            // r1 r0 >= d, which needs r1 >= d1: q += 1, r1 r0 -= d
+            "cmp {r1}, {d1}",
+            "jae 7f",
+            "4:",
+            "mov [{p}], {q}",
+            "lea {p}, [{p} - 8]",
+            "sub {n}, 1",
+            "jnc 2b",
+            "jmp 6f",
+            "7:",
+            "ja 5f",
+            "cmp {r0}, {d0}",
+            "jb 4b",
+            "5:",
+            "sub {r0}, {d0}",
+            "sbb {r1}, {d1}",
+            "add {q}, 1",
+            "jmp 4b",
+            "6:",
+            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+            n = inout(reg) len - 1 => _,
+            r1 = inout(reg) r1,
+            r0 = inout(reg) r0,
+            v = in(xmm_reg) v,
+            d0 = in(reg) d0,
+            d1 = in(reg) d1,
+            u0 = out(reg) _,
+            t = out(reg) _,
+            q = out(reg) _,
+            c0 = out(reg) _,
+            x = out(reg) _,
+            out("rax") _,
+            out("rdx") _,
+            options(nostack),
+        );
+        return ((r1 as u128) << 64) | r0 as u128;
+    }
     asm!(
         "2:",
-        // u0 = ([p] << s) | ([p - 8] >> (64 - s)), with 0 below buf[0]. shld leaves [p] at s = 0.
+        // u0 = (cur << s) | (nxt >> (64 - s)), caching `cur` in an xmm register to stay at 13 GPRs.
         "xor {t:e}, {t:e}",
         "test {n}, {n}",
         "jz 3f",
         "mov {t}, [{p} - 8]",
         "3:",
-        "mov {u0}, [{p}]",
+        "movq {u0}, {cur}",
         "shld {u0}, {t}, cl",
+        "movq {cur}, {t}",
         // q q0 = v r1 + (r1 r0), in rdx rax.
         "movq rax, {v}",
         "mul {r1}",
@@ -3466,6 +3845,7 @@ pub(crate) unsafe fn div_prim2_asm(
         in("rcx") s as u64,
         p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
         n = inout(reg) len - 1 => _,
+        cur = inout(xmm_reg) buf[len - 1] => _,
         r1 = inout(reg) r1,
         r0 = inout(reg) r0,
         v = in(xmm_reg) v,
@@ -3482,6 +3862,201 @@ pub(crate) unsafe fn div_prim2_asm(
     );
     ((r1 as u128) << 64) | r0 as u128
 }
+
+// BMI2 (`mulx`) counterpart of `div_prim2_asm_base`: eliminates fixed-`rax` pressure so `s == 0`
+// keeps both `v` and `d0` in GPRs (zero XMMs) and `s != 0` caches `cur` directly in a GPR.
+// SAFETY: caller must ensure the CPU supports BMI2 (`mulx`).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn div_prim2_asm_bmi2(
+    buf: &mut [u64],
+    d1: u64,
+    d0: u64,
+    v: u64,
+    s: u32,
+    mut r1: u64,
+    mut r0: u64,
+) -> u128 {
+    let len = buf.len();
+    if s == 0 {
+        asm!(
+            "2:",
+            "mov {u0}, [{p}]",
+            // q:t = v * r1 + (r1, r0)
+            "mov rdx, {r1}",
+            "mulx {q}, {t}, {v}",
+            "add {t}, {r0}",
+            "adc {q}, {r1}",
+            // C = (r0 - q*d1):u0 - q*d0 in r1:c0; A = C - d in r0:u0.
+            "mov {r1}, {r0}",
+            "mov {c0}, {u0}",
+            "mov rdx, {q}",
+            "mulx {x}, rdx, {d0}",
+            "sub {u0}, {d0}",
+            "sbb {r0}, {d1}",
+            "sub {u0}, rdx",
+            "sbb {r0}, {x}",
+            "sub {c0}, rdx",
+            "sbb {r1}, {x}",
+            "mov {x}, {d1}",
+            "imul {x}, {q}",
+            "sub {r0}, {x}",
+            "sub {r1}, {x}",
+            // A and q + 1 if A_hi < q0, else C and q.
+            "cmp {r0}, {t}",
+            "cmovb {r1}, {r0}",
+            "cmovae {u0}, {c0}",
+            "adc {q}, 0",
+            "mov {r0}, {u0}",
+            // Rare: r1:r0 >= d -> q += 1, r1:r0 -= d.
+            "cmp {r1}, {d1}",
+            "jae 7f",
+            "4:",
+            "mov [{p}], {q}",
+            "lea {p}, [{p} - 8]",
+            "sub {n}, 1",
+            "jnc 2b",
+            "jmp 6f",
+            "7:",
+            "ja 5f",
+            "cmp {r0}, {d0}",
+            "jb 4b",
+            "5:",
+            "sub {r0}, {d0}",
+            "sbb {r1}, {d1}",
+            "add {q}, 1",
+            "jmp 4b",
+            "6:",
+            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+            n = inout(reg) len - 1 => _,
+            r1 = inout(reg) r1,
+            r0 = inout(reg) r0,
+            v = in(reg) v,
+            d0 = in(reg) d0,
+            d1 = in(reg) d1,
+            u0 = out(reg) _,
+            t = out(reg) _,
+            q = out(reg) _,
+            c0 = out(reg) _,
+            x = out(reg) _,
+            out("rdx") _,
+            options(nostack),
+        );
+        return ((r1 as u128) << 64) | r0 as u128;
+    }
+    asm!(
+        "2:",
+        "xor {t:e}, {t:e}",
+        "test {n}, {n}",
+        "jz 3f",
+        "mov {t}, [{p} - 8]",
+        "3:",
+        "mov {u0}, {cur}",
+        "shld {u0}, {t}, cl",
+        "mov {cur}, {t}",
+        // q:t = v * r1 + (r1, r0)
+        "mov rdx, {r1}",
+        "movq {x}, {v}",
+        "mulx {q}, {t}, {x}",
+        "add {t}, {r0}",
+        "adc {q}, {r1}",
+        // C = (r0 - q*d1):u0 - q*d0 in r1:c0; A = C - d in r0:u0.
+        "mov {r1}, {r0}",
+        "mov {c0}, {u0}",
+        "movq {x}, {d0}",
+        "sub {u0}, {x}",
+        "sbb {r0}, {d1}",
+        "mov rdx, {q}",
+        "mulx {x}, rdx, {x}",
+        "sub {u0}, rdx",
+        "sbb {r0}, {x}",
+        "sub {c0}, rdx",
+        "sbb {r1}, {x}",
+        "mov {x}, {d1}",
+        "imul {x}, {q}",
+        "sub {r0}, {x}",
+        "sub {r1}, {x}",
+        // A and q + 1 if A_hi < q0, else C and q.
+        "cmp {r0}, {t}",
+        "cmovb {r1}, {r0}",
+        "cmovae {u0}, {c0}",
+        "adc {q}, 0",
+        "mov {r0}, {u0}",
+        // Rare: r1:r0 >= d -> q += 1, r1:r0 -= d.
+        "cmp {r1}, {d1}",
+        "jae 7f",
+        "4:",
+        "mov [{p}], {q}",
+        "lea {p}, [{p} - 8]",
+        "sub {n}, 1",
+        "jnc 2b",
+        "jmp 6f",
+        "7:",
+        "movq {x}, {d0}",
+        "ja 5f",
+        "cmp {r0}, {x}",
+        "jb 4b",
+        "5:",
+        "sub {r0}, {x}",
+        "sbb {r1}, {d1}",
+        "add {q}, 1",
+        "jmp 4b",
+        "6:",
+        in("rcx") s as u64,
+        p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+        n = inout(reg) len - 1 => _,
+        cur = inout(reg) buf[len - 1] => _,
+        r1 = inout(reg) r1,
+        r0 = inout(reg) r0,
+        v = in(xmm_reg) v,
+        d0 = in(xmm_reg) d0,
+        d1 = in(reg) d1,
+        u0 = out(reg) _,
+        t = out(reg) _,
+        q = out(reg) _,
+        c0 = out(reg) _,
+        x = out(reg) _,
+        out("rdx") _,
+        options(nostack),
+    );
+    ((r1 as u128) << 64) | r0 as u128
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) unsafe fn div_prim2_asm(
+    buf: &mut [u64],
+    d1: u64,
+    d0: u64,
+    v: u64,
+    s: u32,
+    r1: u64,
+    r0: u64,
+) -> u128 {
+    #[cfg(target_feature = "bmi2")]
+    {
+        div_prim2_asm_bmi2(buf, d1, d0, v, s, r1, r0)
+    }
+    #[cfg(not(target_feature = "bmi2"))]
+    {
+        #[target_feature(enable = "bmi2")]
+        unsafe fn bmi2(
+            buf: &mut [u64],
+            d1: u64,
+            d0: u64,
+            v: u64,
+            s: u32,
+            r1: u64,
+            r0: u64,
+        ) -> u128 {
+            div_prim2_asm_bmi2(buf, d1, d0, v, s, r1, r0)
+        }
+        if div_bmi2_available() {
+            return bmi2(buf, d1, d0, v, s, r1, r0);
+        }
+        div_prim2_asm_base(buf, d1, d0, v, s, r1, r0)
+    }
+}
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]
 pub(crate) unsafe fn div_prim2_asm(
@@ -3494,75 +4069,107 @@ pub(crate) unsafe fn div_prim2_asm(
     mut r0: u64,
 ) -> u128 {
     let len = buf.len();
+    macro_rules! aarch64_div_prim2_body {
+        () => {
+            concat!(
+                // h q0 = v r1, and r1 d's low two limbs in a1 a0 beside it. madd would wait for a1
+                // before multiplying, as M1 forwards a late accumulator only from another multiply-add.
+                "mul {q0}, {v}, {r1}\n",
+                "umulh {h}, {v}, {r1}\n",
+                "mul {a0}, {r1}, {d0}\n",
+                "umulh {a1}, {r1}, {d0}\n",
+                "mul {a2}, {r1}, {d1}\n",
+                "add {a1}, {a1}, {a2}\n",
+                // q0 += r0 with carry c, q = h + r1 + c, and c d in c1 t.
+                "adds {q0}, {q0}, {r0}\n",
+                "adc {q}, {h}, {r1}\n",
+                "csel {t}, {d0}, xzr, cs\n",
+                "csel {c1}, {d1}, xzr, cs\n",
+                // r0 u0 = (r0 u0) - d - r1 d - c d
+                "subs {u0}, {u0}, {d0}\n",
+                "sbc {r0}, {r0}, {d1}\n",
+                "subs {u0}, {u0}, {a0}\n",
+                "sbc {r0}, {r0}, {a1}\n",
+                "subs {u0}, {u0}, {t}\n",
+                "sbc {r0}, {r0}, {c1}\n",
+                // r0 u0 -= h d, the remainder for q + 1, and c1 t = r0 u0 + d, the one for q.
+                "mul {a0}, {h}, {d0}\n",
+                "umulh {a1}, {h}, {d0}\n",
+                "mul {a2}, {h}, {d1}\n",
+                "add {a1}, {a1}, {a2}\n",
+                "subs {u0}, {u0}, {a0}\n",
+                "sbc {r0}, {r0}, {a1}\n",
+                "adds {t}, {u0}, {d0}\n",
+                "adc {c1}, {r0}, {d1}\n",
+                // r0 u0 and q + 1 when r0 < q0, else c1 t and q.
+                "cmp {r0}, {q0}\n",
+                "csel {r1}, {r0}, {c1}, lo\n",
+                "csel {r0}, {u0}, {t}, lo\n",
+                "cinc {q}, {q}, lo\n",
+                // r1 r0 >= d, which needs r1 >= d1: q += 1, r1 r0 -= d
+                "cmp {r1}, {d1}\n",
+                "b.hs 5f\n",
+                "4:\n",
+                "str {q}, [{p}], #-8\n",
+                "subs {n}, {n}, #1\n",
+                "b.hs 2b\n",
+                "b 6f\n",
+                "5:\n",
+                "b.hi 7f\n",
+                "cmp {r0}, {d0}\n",
+                "b.lo 4b\n",
+                "7:\n",
+                "subs {r0}, {r0}, {d0}\n",
+                "sbc {r1}, {r1}, {d1}\n",
+                "add {q}, {q}, #1\n",
+                "b 4b\n",
+                "6:",
+            )
+        };
+    }
+    if s == 0 {
+        asm!(
+            "2:",
+            "ldr {u0}, [{p}]",
+            aarch64_div_prim2_body!(),
+            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
+            n = inout(reg) len - 1 => _,
+            r1 = inout(reg) r1,
+            r0 = inout(reg) r0,
+            v = in(reg) v,
+            d1 = in(reg) d1,
+            d0 = in(reg) d0,
+            u0 = out(reg) _,
+            t = out(reg) _,
+            q = out(reg) _,
+            q0 = out(reg) _,
+            h = out(reg) _,
+            a0 = out(reg) _,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            c1 = out(reg) _,
+            options(nostack),
+        );
+        return ((r1 as u128) << 64) | r0 as u128;
+    }
     asm!(
         "2:",
-        // u0 = ([p] << s) | ([p - 8] >> (64 - s)), with 0 below buf[0]. The lower limb shifts by
-        // 1, then 63 - s, as a register shift by 64 is one by 0.
-        "mov {t}, xzr",
+        // u0 = (cur << s) | (nxt >> (64 - s)), caching `cur` across iterations (1 load per limb).
+        "mov {a0}, xzr",
         "cbz {n}, 3f",
-        "ldr {t}, [{p}, #-8]",
+        "ldr {a0}, [{p}, #-8]",
         "3:",
-        "ldr {u0}, [{p}]",
-        "lsl {u0}, {u0}, {s}",
-        "lsr {t}, {t}, #1",
+        "lsl {u0}, {cur}, {s}",
+        "lsr {t}, {a0}, #1",
         "lsr {t}, {t}, {ns}",
         "orr {u0}, {u0}, {t}",
-        // h q0 = v r1, and r1 d's low two limbs in a1 a0 beside it. madd would wait for a1 before
-        // multiplying, as M1 forwards a late accumulator only from another multiply-add.
-        "mul {q0}, {v}, {r1}",
-        "umulh {h}, {v}, {r1}",
-        "mul {a0}, {r1}, {d0}",
-        "umulh {a1}, {r1}, {d0}",
-        "mul {a2}, {r1}, {d1}",
-        "add {a1}, {a1}, {a2}",
-        // q0 += r0 with carry c, q = h + r1 + c, and c d in c1 t.
-        "adds {q0}, {q0}, {r0}",
-        "adc {q}, {h}, {r1}",
-        "csel {t}, {d0}, xzr, cs",
-        "csel {c1}, {d1}, xzr, cs",
-        // r0 u0 = (r0 u0) - d - r1 d - c d
-        "subs {u0}, {u0}, {d0}",
-        "sbc {r0}, {r0}, {d1}",
-        "subs {u0}, {u0}, {a0}",
-        "sbc {r0}, {r0}, {a1}",
-        "subs {u0}, {u0}, {t}",
-        "sbc {r0}, {r0}, {c1}",
-        // r0 u0 -= h d, the remainder for q + 1, and c1 t = r0 u0 + d, the one for q.
-        "mul {a0}, {h}, {d0}",
-        "umulh {a1}, {h}, {d0}",
-        "mul {a2}, {h}, {d1}",
-        "add {a1}, {a1}, {a2}",
-        "subs {u0}, {u0}, {a0}",
-        "sbc {r0}, {r0}, {a1}",
-        "adds {t}, {u0}, {d0}",
-        "adc {c1}, {r0}, {d1}",
-        // r0 u0 and q + 1 when r0 < q0, else c1 t and q.
-        "cmp {r0}, {q0}",
-        "csel {r1}, {r0}, {c1}, lo",
-        "csel {r0}, {u0}, {t}, lo",
-        "cinc {q}, {q}, lo",
-        // r1 r0 >= d, which needs r1 >= d1: q += 1, r1 r0 -= d
-        "cmp {r1}, {d1}",
-        "b.hs 5f",
-        "4:",
-        "str {q}, [{p}], #-8",
-        "subs {n}, {n}, #1",
-        "b.hs 2b",
-        "b 6f",
-        "5:",
-        "b.hi 7f",
-        "cmp {r0}, {d0}",
-        "b.lo 4b",
-        "7:",
-        "subs {r0}, {r0}, {d0}",
-        "sbc {r1}, {r1}, {d1}",
-        "add {q}, {q}, #1",
-        "b 4b",
-        "6:",
+        "mov {cur}, {a0}",
+        aarch64_div_prim2_body!(),
         s = in(reg) s as u64,
         ns = in(reg) 63 - s as u64,
         p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
         n = inout(reg) len - 1 => _,
+        cur = inout(reg) buf[len - 1] => _,
         r1 = inout(reg) r1,
         r0 = inout(reg) r0,
         v = in(reg) v,

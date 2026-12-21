@@ -1245,3 +1245,144 @@ fn test_nr_shared_spectrum_leading_zeros_guard_adversarial() {
         assert_rcp_precision(&format!("nr_rcp_shared_dyn r={r} sh={sh}"), &got, &exact);
     }
 }
+
+// OPT-DIV-09/10 x86-64 BMI2 (`mulx`) runtime verification: whenever CPUID reports BMI2 (bit 8 of
+// leaf 7.0 EBX — e.g. native Haswell+ OR Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1`, even without
+// ADX!), directly executes `div_3_2_limb_bmi2`, `div_prim_asm_bmi2` (`s == 0` and `s != 0`), and
+// `div_prim2_asm_bmi2` (`s == 0` and `s != 0`) and checks bit-exact parity against portable refs.
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[test]
+fn test_x86_bmi2_div_kernels_parity() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    #[allow(unused_unsafe)]
+    let has_bmi2 = unsafe {
+        let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+        max_leaf >= 7 && (core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 8)) != 0
+    };
+    #[cfg(not(target_feature = "bmi2"))]
+    assert_eq!(div_bmi2_available(), has_bmi2);
+    if !has_bmi2 {
+        return;
+    }
+
+    #[target_feature(enable = "bmi2")]
+    unsafe fn run_div_3_2(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, v: u64) -> (u64, u64, u64) {
+        div_3_2_limb_bmi2(u2, u1, u0, d1, d0, v)
+    }
+    #[target_feature(enable = "bmi2")]
+    unsafe fn run_div_prim(buf: &mut [u64], d: u64, v: u64, s: u32, r: u64) -> u64 {
+        div_prim_asm_bmi2(buf, d, v, s, r)
+    }
+    #[target_feature(enable = "bmi2")]
+    unsafe fn run_div_prim2(
+        buf: &mut [u64],
+        d1: u64,
+        d0: u64,
+        v: u64,
+        s: u32,
+        r1: u64,
+        r0: u64,
+    ) -> u128 {
+        div_prim2_asm_bmi2(buf, d1, d0, v, s, r1, r0)
+    }
+
+    let mut rng = StdRng::seed_from_u64(0xB12_D109);
+    let edges = [0u64, 1, 2, (1 << 63) - 1, 1 << 63, u64::MAX - 1, u64::MAX];
+
+    // 1. div_3_2_limb_bmi2: edges + random + exact/rare rem >= d triggers.
+    for case in 0..5_000usize {
+        let d1 = if case < 49 {
+            edges[case / 7]
+        } else {
+            rng.gen()
+        } | (1 << 63);
+        let d0 = if case < 49 {
+            edges[case % 7]
+        } else {
+            rng.gen()
+        };
+        let d = ((d1 as u128) << 64) | d0 as u128;
+        let top = match case % 4 {
+            0 => 0,
+            1 => d - 1,
+            2 => d / 2,
+            _ => rng.gen::<u128>() % d,
+        };
+        let u0 = edges.get(case % 10).copied().unwrap_or_else(|| rng.gen());
+        let (u2, u1) = ((top >> 64) as u64, top as u64);
+        let v = reciprocal_3_2(d1, d0);
+        let got = unsafe { run_div_3_2(u2, u1, u0, d1, d0, v) };
+        let want = div_3_2_limb_portable(u2, u1, u0, d1, d0, v);
+        assert_eq!(got, want, "div_3_2_limb_bmi2 case={case}");
+    }
+
+    // 2. div_prim_asm_bmi2: s = 0..64, len = 1..65.
+    for s in 0..64u32 {
+        let d_raw = (1u64 << (63 - s)) | (rng.gen::<u64>() & ((1u64 << (63 - s)) - 1));
+        let dn = d_raw << s;
+        let v = reciprocal_2_1(dn);
+        for len in [1usize, 2, 3, 4, 7, 16, 65] {
+            for pat in 0..3u64 {
+                let mut a: Vec<u64> = match pat {
+                    0 => vec![u64::MAX; len],
+                    1 => (0..len)
+                        .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                        .collect(),
+                    _ => (0..len).map(|_| rng.gen()).collect(),
+                };
+                let mut b = a.clone();
+                let r_init = match pat {
+                    0 => dn - 1,
+                    1 => 0,
+                    _ => rng.gen::<u64>() % dn,
+                };
+                let got_r = unsafe { run_div_prim(&mut a, dn, v, s, r_init) };
+                let want_r = div_prim_asm_portable(&mut b, dn, v, s, r_init);
+                assert_eq!(
+                    (got_r, &a),
+                    (want_r, &b),
+                    "div_prim_asm_bmi2 s={s} len={len} pat={pat}"
+                );
+            }
+        }
+    }
+
+    // 3. div_prim2_asm_bmi2: s = 0..64, len = 1..65 (including full 128-bit r1 != 0 and dn - 1).
+    for s in 0..64u32 {
+        let d_raw = (1u128 << (127 - s)) | (rng.gen::<u128>() & ((1u128 << (127 - s)) - 1));
+        let dn = d_raw << s;
+        let (d1, d0) = ((dn >> 64) as u64, dn as u64);
+        let v = reciprocal_3_2(d1, d0);
+        for len in [1usize, 2, 3, 4, 7, 16, 65] {
+            for pat in 0..3u64 {
+                let mut a: Vec<u64> = match pat {
+                    0 => vec![u64::MAX; len],
+                    1 => (0..len)
+                        .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                        .collect(),
+                    _ => (0..len).map(|_| rng.gen()).collect(),
+                };
+                let mut b = a.clone();
+                let r_init = match pat {
+                    0 => dn - 1,
+                    1 => {
+                        if d0 != 0 {
+                            (d1 as u128) << 64
+                        } else {
+                            0
+                        }
+                    }
+                    _ => rng.gen::<u128>() % dn,
+                };
+                let (r1, r0) = ((r_init >> 64) as u64, r_init as u64);
+                let got_r = unsafe { run_div_prim2(&mut a, d1, d0, v, s, r1, r0) };
+                let want_r = div_prim2_asm_portable(&mut b, d1, d0, v, s, r1, r0);
+                assert_eq!(
+                    (got_r, &a),
+                    (want_r, &b),
+                    "div_prim2_asm_bmi2 s={s} len={len} pat={pat}"
+                );
+            }
+        }
+    }
+}
