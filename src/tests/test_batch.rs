@@ -3725,3 +3725,49 @@ fn test_batch_sound_scratch_small_miri() {
     assert_eq!(w0.len(), win_lens[0]);
     assert_eq!(w1.len(), win_lens[1]);
 }
+
+#[test]
+fn test_batch_direct_bit_shifted_and_cancellation() {
+    let a = [u64::MAX, u64::MAX, u64::MAX];
+    let b = [u64::MAX, u64::MAX, u64::MAX];
+    let d = [u64::MAX, u64::MAX, u64::MAX];
+    let ins = [&a[..], &b[..], &d[..]];
+
+    // Shared bit-shifted first terms (both positive and negative), exact cancellation of carry,
+    // and peer outputs reading unshifted `a*b` before `shl_buf`.
+    for &(sh0, neg0, sh1, neg1) in &[
+        (1, false, 3, false),
+        (63, false, 1, true),
+        (63, true, 65, false),
+        (65, false, 129, true),
+    ] {
+        let mut f0 = Form::<3>::zero();
+        f0.set(0, 1, Coef { sh: sh0, neg: neg0 });
+        f0.set(
+            0,
+            2,
+            Coef {
+                sh: sh0,
+                neg: !neg0,
+            },
+        );
+        let mut f1 = Form::<3>::zero();
+        f1.set(0, 1, Coef { sh: sh1, neg: neg1 });
+        f1.set(1, 2, Coef { sh: 2, neg: false });
+        let forms = [f0, f1];
+        let (got_d, _) = run_on(batch_out_lens(&ins, &forms), |outs| {
+            (batch_mul_terms_dyn(ins, &forms, outs), ())
+        });
+        assert_outputs(&got_d, &ins, &forms, "direct bit-shifted dyn");
+
+        let (got_s, _) = run_on(batch_out_lens(&ins, &forms), |outs| {
+            (batch_mul_static::<32, 3, 2>(ins, &forms, outs).unwrap(), ())
+        });
+        assert_outputs(&got_s, &ins, &forms, "direct bit-shifted static");
+
+        // Exact tight length on output 0 (0 limbs needed after cancellation, use tight_lens.max(6)).
+        let tight = batch_tight_lens(&ins, &forms).map(|l| l.max(6));
+        let (got_t, _) = run_on(tight, |outs| (batch_mul_terms_dyn(ins, &forms, outs), ()));
+        assert_outputs(&got_t, &ins, &forms, "direct bit-shifted tight");
+    }
+}

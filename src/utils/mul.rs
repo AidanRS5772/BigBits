@@ -8938,14 +8938,81 @@ fn batch_finalize_outputs<const O: usize>(
     })
 }
 
+// Extends `batch_direct` for `batch_terms`: prefers a whole-limb fresh output, then allows a
+// bit-shifted fresh output when `from == 0` (peer outputs read before `shl_buf`).
+#[inline(always)]
+fn batch_direct_in_terms<const O: usize>(
+    uses: &[Option<(Coef, usize)>; O],
+    fresh: &[bool; O],
+    from: usize,
+) -> Option<usize> {
+    batch_direct(uses, fresh, from).or_else(|| {
+        if from == 0 {
+            (0..O).find(|&k| fresh[k] && matches!(uses[k], Some((_, 0))))
+        } else {
+            None
+        }
+    })
+}
+
+trait BatchProdBuf {
+    fn cap(&self) -> usize;
+    fn ensure(&mut self, len: usize) -> &mut [u64];
+}
+
+#[cfg(feature = "std")]
+struct DynProdBuf {
+    cap: usize,
+    guard: Option<DynScratch>,
+}
+
+#[cfg(feature = "std")]
+impl BatchProdBuf for DynProdBuf {
+    #[inline(always)]
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
+    #[inline(always)]
+    fn ensure(&mut self, len: usize) -> &mut [u64] {
+        let cap = self.cap;
+        let guard = self
+            .guard
+            .get_or_insert_with(|| DynScratch::acquire_for(cap));
+        guard.get_init(len)
+    }
+}
+
+struct StaticProdBuf<'a> {
+    buf: &'a mut [MaybeUninit<u64>],
+    inited: usize,
+}
+
+impl BatchProdBuf for StaticProdBuf<'_> {
+    #[inline(always)]
+    fn cap(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline(always)]
+    fn ensure(&mut self, len: usize) -> &mut [u64] {
+        if len > self.inited {
+            init_zero(&mut self.buf[self.inited..len]);
+            self.inited = len;
+        }
+        // SAFETY: `0..self.inited` is initialized and `len <= self.inited`.
+        unsafe { assume_init_mut(&mut self.buf[..len]) }
+    }
+}
+
 // The outputs `which` selects, term by term: each product once, made in the first output that
-// can take it as its own limbs (batch_direct) or in `prod`, and added into or taken from every
-// other output that has it, at its shift. An output is two's complement under a signed top word
-// until its last term, then a magnitude. Exact where every floor is 0.
+// can take it as its own limbs (batch_direct_in_terms) or in `prod`, and added into or taken from
+// every other output that has it, at its shift. An output is two's complement under a signed top
+// word until its last term, then a magnitude. Exact where every floor is 0.
 //
 // `floor[k]` is the limb output k is computed from (BatchWindows); its limbs under it are left
 // alone. `product(a, b, from, buf)` gives x_a x_b from its limb `from` up, the lowest an output
-// reads (buf those limbs, or prod's where that is less: a static product's cap), within a few
+// reads (buf those limbs, or prod's cap where that is less: a static product's cap), within a few
 // units of that limb. A use that starts higher skips the limbs under its own floor.
 fn batch_terms<const I: usize, const O: usize>(
     inputs: &[&[u64]; I],
@@ -8954,69 +9021,79 @@ fn batch_terms<const I: usize, const O: usize>(
     outputs: &mut [&mut [u64]; O],
     which: &[bool; O],
     floor: &[usize; O],
-    prod: &mut [MaybeUninit<u64>],
+    mut prod: impl BatchProdBuf,
     product: impl Fn(usize, usize, usize, &mut [u64]),
 ) -> [bool; O] {
     // An output whose first product went in under a minus sign holds its sum negated (`flip`),
     // which spares that product a pass: its later terms go in with their signs turned.
     let (mut top, mut fresh, mut flip) = ([0i64; O], *which, [false; O]);
-    let mut prod_inited = 0usize;
+    let prod_cap = prod.cap();
     batch_for_each_pair(live, which, |a, b| {
         let full = inputs[a].len() + inputs[b].len();
         let Some((uses, from)) = batch_uses(forms, (a, b), full, which, floor) else {
             return;
         };
-        let len = (full - from).min(prod.len());
+        let len = (full - from).min(prod_cap);
         // Made in an output where its buffer has the product's limbs (an engine called alone
         // may be handed a limb less, the product's top limb being zero), at the output's
         // limb `at`.
-        let direct = batch_direct(&uses, &fresh, from).and_then(|k| {
+        let direct = batch_direct_in_terms(&uses, &fresh, from).and_then(|k| {
             let (c, _) = uses[k]?;
-            let at = from + split_sh(c.sh).0;
-            (outputs[k].len() >= at + len).then_some((k, at, c.neg))
+            let (limbs, bit) = split_sh(c.sh);
+            let at = from + limbs;
+            (outputs[k].len() >= at + len).then_some((k, at, bit, c.neg))
         });
         match direct {
-            Some((k, at, neg)) => {
-                let out = &mut *outputs[k];
-                out[floor[k]..at].fill(0);
+            Some((d, at, bit, neg)) => {
+                let out = &mut *outputs[d];
+                out[floor[d]..at].fill(0);
                 out[at + len..].fill(0);
                 product(a, b, from, &mut out[at..at + len]);
-                (fresh[k], flip[k]) = (false, neg);
+                (fresh[d], flip[d]) = (false, neg);
+                // Peer outputs `k != d` read the unshifted product before any in-place `shl_buf`.
+                for k in 0..O {
+                    if k == d {
+                        continue;
+                    }
+                    let Some((c, _)) = uses[k] else {
+                        continue;
+                    };
+                    let [made, out] = outputs.get_disjoint_mut([d, k]).expect("two outputs");
+                    batch_accumulate_into(
+                        out,
+                        &made[at..at + len],
+                        c,
+                        floor[k],
+                        from,
+                        &mut fresh[k],
+                        flip[k],
+                        &mut top[k],
+                    );
+                }
+                if bit != 0 {
+                    let end = (at + len + 1).min(outputs[d].len());
+                    top[d] += shl_buf(&mut outputs[d][at..end], bit) as i64;
+                }
             }
             None => {
-                if len > prod_inited {
-                    init_zero(&mut prod[prod_inited..len]);
-                    prod_inited = len;
+                let buf = prod.ensure(len);
+                product(a, b, from, buf);
+                for k in 0..O {
+                    let Some((c, _)) = uses[k] else {
+                        continue;
+                    };
+                    batch_accumulate_into(
+                        outputs[k],
+                        buf,
+                        c,
+                        floor[k],
+                        from,
+                        &mut fresh[k],
+                        flip[k],
+                        &mut top[k],
+                    );
                 }
-                // SAFETY: `prod[..len]` is initialized (`len <= prod_inited`).
-                product(a, b, from, unsafe { assume_init_mut(&mut prod[..len]) });
             }
-        }
-        for k in 0..O {
-            let Some((c, _)) = uses[k].filter(|_| direct.map(|d| d.0) != Some(k)) else {
-                continue;
-            };
-            let (made, out) = match direct {
-                Some((d, at, _)) => {
-                    let [made, out] = outputs.get_disjoint_mut([d, k]).expect("two outputs");
-                    (&made[at..at + len], &mut **out)
-                }
-                None => (
-                    // SAFETY: `prod[..len]` is initialized (`len <= prod_inited`).
-                    unsafe { assume_init_ref(&prod[..len]) },
-                    &mut *outputs[k],
-                ),
-            };
-            batch_accumulate_into(
-                out,
-                made,
-                c,
-                floor[k],
-                from,
-                &mut fresh[k],
-                flip[k],
-                &mut top[k],
-            );
         }
     });
     batch_finalize_outputs(outputs, which, floor, &fresh, &flip, &top)
@@ -9035,7 +9112,10 @@ fn batch_terms_dyn<const I: usize, const O: usize>(
     floor: &[usize; O],
 ) -> [bool; O] {
     let most = 2 * inputs.iter().map(|x| x.len()).max().unwrap_or(0);
-    let mut guard = DynScratch::acquire_for(most);
+    let prod = DynProdBuf {
+        cap: most,
+        guard: None,
+    };
     let product = |a: usize, b: usize, from: usize, prod: &mut [u64]| {
         let (x, y) = (inputs[a], inputs[b]);
         if from == 0 {
@@ -9051,16 +9131,7 @@ fn batch_terms_dyn<const I: usize, const O: usize>(
             };
         }
     };
-    batch_terms(
-        inputs,
-        forms,
-        live,
-        outputs,
-        which,
-        floor,
-        guard.get_uninit(most),
-        product,
-    )
+    batch_terms(inputs, forms, live, outputs, which, floor, prod, product)
 }
 
 // batch_terms on sqr_static and mul_static, a product made in its output or in a buffer of N
@@ -9073,7 +9144,11 @@ fn batch_terms_static<const N: usize, const I: usize, const O: usize>(
     outputs: &mut [&mut [u64]; O],
     which: &[bool; O],
 ) -> [bool; O] {
-    let mut prod = StaticScratch::<N>::new();
+    let mut scratch = StaticScratch::<N>::new();
+    let prod = StaticProdBuf {
+        buf: scratch.get_uninit(N),
+        inited: 0,
+    };
     let product = |a: usize, b: usize, _: usize, prod: &mut [u64]| {
         let top = if a == b {
             sqr_static::<N>(inputs[a], prod)
@@ -9082,16 +9157,7 @@ fn batch_terms_static<const N: usize, const I: usize, const O: usize>(
         };
         debug_assert_eq!(top, 0, "a product longer than N limbs");
     };
-    batch_terms(
-        inputs,
-        forms,
-        live,
-        outputs,
-        which,
-        &[0; O],
-        prod.get_uninit(N),
-        product,
-    )
+    batch_terms(inputs, forms, live, outputs, which, &[0; O], prod, product)
 }
 
 /// Dynamic batch entry: `outputs[k] = |forms[k](inputs)|`, returning each output's sign (`true` = negative).
