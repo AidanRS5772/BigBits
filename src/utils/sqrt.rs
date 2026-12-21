@@ -13,8 +13,8 @@ use crate::utils::{
     mul::sqr_static,
     rows_dispatch,
     utils::{
-        add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, mul_u64, shl_buf, shr_buf,
-        sub_buf,
+        add_buf, add_mul, add_prim, buf_len, cmp_buf, combine_u64, dec_buf, mul_u64, shl_buf,
+        shr_buf, sub_buf,
     },
     Rows, StaticScratch,
 };
@@ -674,18 +674,6 @@ fn zimmermann_sqrt_entry<B: SqrtBackend>(
             && output != SqrtOutput::ApproxRoot
             && (output != SqrtOutput::Root || numerator[lo..].iter().all(|&limb| limb == 0))
         {
-            let mut finish = |rem: &mut [u64], s_lo_sqr: &mut [u64]| {
-                let overflow = backend.sqr(&s[..lo], s_lo_sqr);
-                debug_assert_eq!(overflow, 0, "Zimmermann low square exceeded its buffer");
-                let too_big = if output == SqrtOutput::Root {
-                    cmp_buf(rem, s_lo_sqr).is_lt()
-                } else {
-                    correct_sqrt(rem, s, s_lo_sqr)
-                };
-                if too_big {
-                    dec_buf(s);
-                }
-            };
             if p > lo {
                 x.copy_within(..hi + 1, lo);
                 x[..lo].fill(0);
@@ -693,11 +681,35 @@ fn zimmermann_sqrt_entry<B: SqrtBackend>(
                 x.copy_within(..s_len + 1 - p, p);
                 x[..p].fill(0);
             }
-            if x_len >= s_len + 2 * lo + 1 {
-                let (rem, s_lo_sqr) = x[..s_len + 2 * lo + 1].split_at_mut(s_len + 1);
-                finish(rem, s_lo_sqr);
+            if saturated {
+                // `s_lo = B^lo - 1`, so `s_lo^2 = B^(2*lo) - 2*B^lo + 1 < B^s_len <= rem`.
+                // Subtract in place in O(lo) with no square scratch or `sqr` call.
+                let rem = &mut x[..s_len + 1];
+                let b1 = dec_buf(&mut rem[2 * lo..]);
+                let c2 = add_prim(&mut rem[lo..], 2);
+                let b3 = dec_buf(rem);
+                debug_assert!(!b1 && !c2 && !b3, "saturated remainder out of range");
             } else {
-                B::with_square_scratch(2 * lo, |s_lo_sqr| finish(&mut x[..s_len + 1], s_lo_sqr));
+                let mut finish = |rem: &mut [u64], s_lo_sqr: &mut [u64]| {
+                    let overflow = backend.sqr(&s[..lo], s_lo_sqr);
+                    debug_assert_eq!(overflow, 0, "Zimmermann low square exceeded its buffer");
+                    let too_big = if output == SqrtOutput::Root {
+                        cmp_buf(rem, s_lo_sqr).is_lt()
+                    } else {
+                        correct_sqrt(rem, s, s_lo_sqr)
+                    };
+                    if too_big {
+                        dec_buf(s);
+                    }
+                };
+                if x_len >= s_len + 2 * lo + 1 {
+                    let (rem, s_lo_sqr) = x[..s_len + 2 * lo + 1].split_at_mut(s_len + 1);
+                    finish(rem, s_lo_sqr);
+                } else {
+                    B::with_square_scratch(2 * lo, |s_lo_sqr| {
+                        finish(&mut x[..s_len + 1], s_lo_sqr)
+                    });
+                }
             }
         }
     });
@@ -766,6 +778,15 @@ pub(crate) fn sqrt_only_dyn_at_top_wrap(
     stage_from: usize,
 ) {
     sqrt_dyn_output(x, s, SqrtOutput::Root, top_only_from, stage_from);
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn sqrt_zimmermann_classic_at_leaf(x: &mut [u64], s: &mut [u64], leaf: usize) {
+    let knobs = SqrtKnobs { top: leaf, leaf };
+    let mut backend = DynBackend::new(usize::MAX, usize::MAX);
+    normalized(x, s, SqrtOutput::RootRem, |x, s| {
+        backend.run_zimmermann(x, s, SqrtOutput::RootRem, knobs);
+    });
 }
 
 /// Computes the exact root and remainder of `X = x * B^(2 * s.len() - x.len())`, where `B = 2^64`:

@@ -3,8 +3,8 @@ use crate::tuning::{k, resolved};
 use crate::utils::sqrt::{
     binom_sqrt, sqrt_approx_dyn, sqrt_approx_dyn_at, sqrt_approx_static, sqrt_dyn, sqrt_dyn_at,
     sqrt_only_dyn, sqrt_only_dyn_at, sqrt_only_dyn_at_top_wrap, sqrt_only_static, sqrt_static,
-    zimmerman_sqrt_approx_dyn, zimmerman_sqrt_approx_static, zimmerman_sqrt_dyn,
-    zimmerman_sqrt_only_dyn, zimmerman_sqrt_only_static, zimmerman_sqrt_static,
+    sqrt_zimmermann_classic_at_leaf, zimmerman_sqrt_approx_dyn, zimmerman_sqrt_approx_static,
+    zimmerman_sqrt_dyn, zimmerman_sqrt_only_dyn, zimmerman_sqrt_only_static, zimmerman_sqrt_static,
 };
 use crate::utils::utils::{add_buf, cmp_buf, dec_buf, eq_buf, inc_buf, sub_buf};
 #[cfg(feature = "tune")]
@@ -1071,6 +1071,95 @@ fn test_sqrt_carried_reciprocal_structured_roots() {
         }
         for x in cases {
             assert_carried_roots(&x, k);
+        }
+    }
+}
+
+#[test]
+fn test_zimmermann_saturated_low_square_edges() {
+    // 1. Direct `lo == 1` (`s_len = 3, 4`) and `lo == 2` (`s_len = 4` padded `x_len = 5`,
+    // `s_len = 5, 6`) saturated stages via classic Zimmermann at `leaf = 3`.
+    for s_len in 3usize..=8 {
+        for x_len in s_len + 1..=2 * s_len {
+            let lo = ((s_len - 1) / 2).max(s_len - x_len / 2);
+            let hi = s_len - lo;
+            let x_lo = x_len - 2 * hi;
+
+            // All-ones saturates every stage.
+            let ones = vec![u64::MAX; x_len];
+            let mut work = ones.clone();
+            let mut root = vec![0u64; s_len];
+            sqrt_zimmermann_classic_at_leaf(&mut work, &mut root, 3);
+            let mut ref_work = ones.clone();
+            let mut ref_root = vec![0u64; s_len];
+            binom_sqrt(&mut ref_work, &mut ref_root);
+            assert_eq!(root, ref_root, "lo={lo} s_len={s_len} x_len={x_len} ones");
+            assert_eq!(
+                work, ref_work,
+                "lo={lo} s_len={s_len} x_len={x_len} ones rem"
+            );
+
+            // Minimal normalized `s_hi = 2^(64*hi - 1)` with remainder `2*s_hi` (`rem == B^s_len`),
+            // testing both zero low limbs (`X_mid = X_low = 0`) and `u64::MAX` low limbs.
+            let mut s_hi_min = vec![0u64; hi];
+            s_hi_min[hi - 1] = 1 << 63;
+            let top_sat = square_plus(&s_hi_min, 2 * hi, 2);
+            for fill_lo in [0u64, 1, u64::MAX - 2, u64::MAX] {
+                let mut x = vec![fill_lo; x_len];
+                x[x_lo..].copy_from_slice(&top_sat);
+                let mut work = x.clone();
+                let mut root = vec![0u64; s_len];
+                sqrt_zimmermann_classic_at_leaf(&mut work, &mut root, 3);
+                let mut ref_work = x.clone();
+                let mut ref_root = vec![0u64; s_len];
+                binom_sqrt(&mut ref_work, &mut ref_root);
+                assert_eq!(
+                    root, ref_root,
+                    "lo={lo} s_len={s_len} x_len={x_len} min_sat"
+                );
+                assert_eq!(
+                    work, ref_work,
+                    "lo={lo} s_len={s_len} x_len={x_len} min_sat rem"
+                );
+            }
+        }
+    }
+
+    // 2. Production Zimmermann (`sqrt_static`, classic `sqrt_dyn_at(_, _, usize::MAX)`, and
+    // wrapped `sqrt_dyn`) on all-ones and stage-saturating inputs across full & padded shapes.
+    for root_len in [42usize, 43, 64, 100, 128] {
+        for x_len in [
+            root_len + 1,
+            3 * root_len / 2,
+            2 * root_len - 1,
+            2 * root_len,
+        ] {
+            let ones = vec![u64::MAX; x_len];
+            assert_zimmerman_contract(&ones, root_len);
+            assert_sqrt_only_contract::<256>(&ones, root_len);
+            let mut classic_x = ones.clone();
+            let mut classic_s = vec![0u64; root_len];
+            sqrt_dyn_at(&mut classic_x, &mut classic_s, usize::MAX);
+            let mut static_x = ones.clone();
+            let mut static_s = vec![0u64; root_len];
+            sqrt_static::<256>(&mut static_x, &mut static_s);
+            assert_eq!(classic_s, static_s);
+            assert_eq!(classic_x, static_x);
+
+            // Saturate only the top stage with random `s_hi` and arbitrary low limbs (including
+            // `rem_orig[lo] >= u64::MAX - 1` so `add_prim(&mut rem[lo..], 2)` carries).
+            let lo = ((root_len - 1) / 2).max(root_len - x_len / 2);
+            let hi = root_len - lo;
+            let x_lo = x_len - 2 * hi;
+            let mut t = rand_vec(hi, 0x9_0000 + 256 * root_len as u64 + x_len as u64);
+            t[hi - 1] |= 1 << 63;
+            let top_sat = square_plus(&t, 2 * hi, 2);
+            for fill in [0u64, u64::MAX - 1, u64::MAX] {
+                let mut x = vec![fill; x_len];
+                x[x_lo..].copy_from_slice(&top_sat);
+                assert_zimmerman_contract(&x, root_len);
+                assert_sqrt_only_contract::<256>(&x, root_len);
+            }
         }
     }
 }
