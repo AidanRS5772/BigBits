@@ -815,11 +815,36 @@ pub fn exp_static_at<const N: usize>(
     )
 }
 
+// out <- floor(b 2^-sh) < B^out.len(), exact slice shift for a == [1]. Returns its length.
+fn shr_slice(b: &[u64], sh: u64, out: &mut [u64]) -> usize {
+    let (sl, sb) = split_sh(sh);
+    if sl >= b.len() {
+        out.fill(0);
+        return 0;
+    }
+    let rem = b.len() - sl;
+    let take = rem.min(out.len());
+    out[..take].copy_from_slice(&b[sl..sl + take]);
+    out[take..].fill(0);
+    shr_buf(&mut out[..take], sb);
+    if rem > take && sb != 0 && take > 0 {
+        debug_assert_eq!(b[sl + take].checked_shr(sb as u32).unwrap_or(0), 0);
+        out[take - 1] |= b[sl + take] << (64 - sb);
+    }
+    buf_len(&out[..take])
+}
+
 // out <- floor(a b 2^-sh) < B^out.len(), never rounded up. Returns its length.
 fn mul_shr<B: TransBackend + ?Sized>(a: &[u64], b: &[u64], sh: u64, out: &mut [u64]) -> usize {
     if a.is_empty() || b.is_empty() {
         out.fill(0);
         return 0;
+    }
+    if a == [1] {
+        return shr_slice(b, sh, out);
+    }
+    if b == [1] {
+        return shr_slice(a, sh, out);
     }
     shr_prod(a.len() + b.len(), sh, out, |w| B::hi_mul(a, b, w))
 }
@@ -843,8 +868,8 @@ fn shr_window(full: usize, sh: u64, w: &[u64], out: &mut [u64]) -> usize {
 // mul_shr of a by each of two b, for the dynamic chain. Past the batch dispatcher's floor the
 // two are one batch on one transform of a, each output a window: the product's limbs from its
 // shift's whole limbs up, which is all mul_shr reads of it, and like hi_mul's never above the
-// product's own. Under the floor, mul_shr twice: the dispatcher's entry would cost more than
-// the products.
+// product's own. Under the floor, or when a is thin (schoolbook band for the kept window),
+// mul_shr twice: the dispatcher's entry and transforms would cost more than the products.
 #[cfg(feature = "std")]
 pub(crate) fn pair_shr_dyn(
     a: &[u64],
@@ -852,12 +877,16 @@ pub(crate) fn pair_shr_dyn(
     sh: [u64; 2],
     [o0, o1]: [&mut [u64]; 2],
 ) -> [usize; 2] {
+    if a == [1] {
+        return [shr_slice(b[0], sh[0], o0), shr_slice(b[1], sh[1], o1)];
+    }
     let full = b.map(|b| a.len() + b.len());
     // What is left of each product above its shift's limbs: none of one, and it is zero.
     let kept: [usize; 2] = core::array::from_fn(|i| full[i].saturating_sub(split_sh(sh[i]).0));
-    let longest = a.len().max(b[0].len()).max(b[1].len());
+    let eff_longest = kept[0].max(kept[1]);
     let none = a.is_empty() || b[0].is_empty() || b[1].is_empty() || kept.contains(&0);
-    if none || batch_floored(longest, 2, 5) {
+    let thin = k::mul::kara().pick(a.len().min(eff_longest), a.len().max(eff_longest)) == 0;
+    if none || thin || batch_floored(eff_longest, 2, 5) {
         return [
             mul_shr::<Dyn>(a, b[0], sh[0], o0),
             mul_shr::<Dyn>(a, b[1], sh[1], o1),

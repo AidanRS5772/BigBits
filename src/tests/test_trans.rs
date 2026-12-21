@@ -1059,6 +1059,26 @@ fn test_ln_pair_is_two_floored_products() {
             [64 * a.len() as u64 - 1, 7],
             &format!("all ones, l {l}"),
         );
+        // OPT-TRANS-08: `a == [1]` slice-shift fast path must be bit-identical to exact shift.
+        let (n1, d1) = (rand_vec(l, seed + 10), rand_vec(l - l / 5, seed + 11));
+        for sh in [
+            0u64,
+            1,
+            63,
+            64,
+            65,
+            64 * l as u64 - 1,
+            64 * l as u64,
+            64 * l as u64 + 7,
+        ] {
+            let want = [exact(&[1], &d1, sh), exact(&[1], &n1, sh + 13)];
+            let (mut o0, mut o1) = (vec![u64::MAX; l + 1], vec![u64::MAX; l + 1]);
+            let lens = pair_shr_dyn(&[1], [&d1, &n1], [sh, sh + 13], [&mut o0, &mut o1]);
+            assert_eq!(&o0[..lens[0]], &want[0][..], "a=[1] l={l} sh={sh} o0");
+            assert_eq!(&o1[..lens[1]], &want[1][..], "a=[1] l={l} sh={sh} o1");
+            assert!(o0[lens[0]..].iter().all(|&x| x == 0));
+            assert!(o1[lens[1]..].iter().all(|&x| x == 0));
+        }
     }
 }
 
