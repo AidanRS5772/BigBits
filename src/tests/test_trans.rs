@@ -2354,3 +2354,59 @@ fn test_ln2_combine_c_zero_and_unit() {
         }
     }
 }
+
+// Exhaustive bit-identity tests for `OPT-TRANS-16` (`Delta::extract_win` vs reference `Delta::limb`)
+// across `!below` (`sh = 0..=64`), `below` (`sh = 0`, `l0` at every position including all-zeros),
+// `base <= l0` and `base > l0`, negative and past-end `base`, and multiple window lengths.
+#[test]
+fn test_delta_extract_win_bit_identical() {
+    use crate::utils::trans::delta_extract_win_compare_for_test;
+
+    let f_rand = rand_vec(12, 0xD317_A001);
+    let f_low_zeros = {
+        let mut v = rand_vec(12, 0xD317_A002);
+        v[0..5].fill(0);
+        v
+    };
+    let f_top_only = {
+        let mut v = vec![0u64; 12];
+        v[11] = 0x8000_0000_0000_0001;
+        v
+    };
+    let f_all_zeros = vec![0u64; 8];
+    let f_single = vec![0x1234_5678_9abc_def1u64];
+
+    // `!below`: test EVERY shift `0..=64` across negative, zero, interior, and past-end `base`.
+    for (name, f) in [
+        ("rand12", &f_rand[..]),
+        ("low_zeros", &f_low_zeros[..]),
+        ("single", &f_single[..]),
+        ("all_zeros", &f_all_zeros[..]),
+    ] {
+        for sh in 0..=64u32 {
+            for base in [-20i64, -3, -1, 0, 1, 5, 11, 12, 15] {
+                for wlen in [0usize, 1, 2, 5, 16] {
+                    let (got, want) = delta_extract_win_compare_for_test(f, sh, false, base, wlen);
+                    assert_eq!(got, want, "!below {name} sh={sh} base={base} wlen={wlen}");
+                }
+            }
+        }
+    }
+
+    // `below` (`sh == 0` as guaranteed by `LnNorm`): test every `l0` position (`base < l0`,
+    // `base == l0`, `base > l0`, `l0` inside/outside `win`, and all-zeros `l0 == f.len()`).
+    for (name, f) in [
+        ("rand12_l0=0", &f_rand[..]),
+        ("low_zeros_l0=5", &f_low_zeros[..]),
+        ("top_only_l0=11", &f_top_only[..]),
+        ("all_zeros_l0=len", &f_all_zeros[..]),
+        ("single_l0=0", &f_single[..]),
+    ] {
+        for base in [-20i64, -4, -1, 0, 1, 4, 5, 6, 10, 11, 12, 15] {
+            for wlen in [0usize, 1, 2, 5, 12, 20] {
+                let (got, want) = delta_extract_win_compare_for_test(f, 0, true, base, wlen);
+                assert_eq!(got, want, "below {name} base={base} wlen={wlen}");
+            }
+        }
+    }
+}

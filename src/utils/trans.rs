@@ -964,6 +964,74 @@ impl<'a> Delta<'a> {
             (l != 0).then(|| (i, 64 * (len - 1 - i) as u64 + l.leading_zeros() as u64))
         })
     }
+
+    // Contiguous extraction of `win[k] = self.limb(base + k)` for `0 <= k < win.len()`,
+    // bit-identical to calling `self.limb` per limb.
+    fn extract_win(&self, base: i64, win: &mut [u64]) {
+        let wlen = win.len();
+        if wlen == 0 {
+            return;
+        }
+        let eff_base = base - (self.sh / 64) as i64;
+        let rem_sh = (self.sh % 64) as u8;
+        let dst_start = if eff_base < 0 {
+            ((-eff_base) as u128).min(wlen as u128) as usize
+        } else {
+            0
+        };
+        let src_start = if eff_base > 0 {
+            (eff_base as u128).min(self.f.len() as u128) as usize
+        } else {
+            0
+        };
+        let copy_len = (wlen - dst_start).min(self.f.len() - src_start);
+        win[..dst_start].fill(0);
+        if copy_len > 0 {
+            win[dst_start..dst_start + copy_len]
+                .copy_from_slice(&self.f[src_start..src_start + copy_len]);
+        }
+        win[dst_start + copy_len..].fill(0);
+        if rem_sh != 0 {
+            shl_buf(win, rem_sh);
+            if let Some(&prev) = usize::try_from(eff_base - 1)
+                .ok()
+                .and_then(|idx| self.f.get(idx))
+            {
+                win[0] |= prev >> (64 - rem_sh);
+            }
+        }
+        if let Some(l0) = self.l0 {
+            debug_assert_eq!(self.sh, 0);
+            if base > l0 as i64 {
+                for v in win.iter_mut() {
+                    *v = !*v;
+                }
+            } else {
+                let rel = (l0 as i64 - base) as usize;
+                if rel < wlen {
+                    win[rel] = win[rel].wrapping_neg();
+                    for v in &mut win[rel + 1..] {
+                        *v = !*v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn delta_extract_win_compare_for_test(
+    f: &[u64],
+    sh: u32,
+    below: bool,
+    base: i64,
+    wlen: usize,
+) -> (Vec<u64>, Vec<u64>) {
+    let d = Delta::new(f, sh, below);
+    let mut got = vec![0xDEAD_BEEF_CAFE_BABEu64; wlen];
+    d.extract_win(base, &mut got);
+    let want: Vec<u64> = (0..wlen).map(|i| d.limb(base + i as i64)).collect();
+    (got, want)
 }
 
 // X = 2^(64m) x, x a fixed-point number whose top limb is its integer part: x trimmed, e = ⌊log2 X⌋, and δ = |u - 1| for u = X 2^-e,
@@ -1487,9 +1555,7 @@ fn ln_reduced_norm(
         }
         let win = &mut win[..pe + 3];
         let base = it as i64 + 1 - win.len() as i64;
-        for (i, l) in win.iter_mut().enumerate() {
-            *l = src.limb(base + i as i64);
-        }
+        src.extract_win(base, win);
         let my = (src.f.len() - 1 - it) as u64;
         Some((pe, entry(win, my, below, &mut ent[..pe]) as usize))
     };
