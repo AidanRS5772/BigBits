@@ -105,15 +105,18 @@ the steps from b2 on need about l/2 fewer.
 **Free and replaced iterations.**
 
 - The first pair is formed directly: a1 = (θ2² + θ3²)/2 = (θ2 + θ3)²/2 − θ2θ3 and b1 = θ2θ3, one
-  square and one product in place of two squares, a product and a root. (Past the batch
-  dispatcher's floor the dynamic logarithm takes the left-hand form instead: θ2θ3 and θ2² + θ3²
-  are one batch of two inputs and two outputs, four transforms. `trans.md`, "The theta–AGM
-  logarithm".)
+  `hi_sqr` (`sqr_shr`, `OPT-TRANS-11`) and one `hi_mul` in place of two squares, a product and a
+  root. From swept `ln.dyn_agm_first_batch` (`224` limbs on M1; `ln` v9) upward, the dynamic
+  logarithm runs the left-hand form as one `batch_mul_dyn` of two inputs and two windowed outputs
+  (four transforms, `trans.md`, "The theta–AGM logarithm").
+- `agm_core` carries squares across iterations via `hi_sqr`, narrows the working frame as
+  `a_k / b_k` shrinks (`OPT-TRANS-12`), and computes arithmetic means in place with `avg_asm`
+  (`OPT-TRANS-17`).
 - The AGM ends in the closed-form series of its limit,
   AGM(m + D, m − D) = m·(1 − u/4 − 5u²/64 − 11u³/256 − …), u = (D/m)², whose zeroth term is the old
-  final (a_n + b_n)/2. Each step before it doubles the gap, so ending j steps early takes about
-  2^(j−1)…2^j − 1 terms. `agm_dyn` ends 3 roots early and `agm_static` 2
-  (`agm.<dyn|static>_tail_terms`).
+  final (a_n + b_n)/2. Dynamic AGM evaluates `agm_tail` with Paterson–Stockmeyer (`B = 3`) for
+  `terms >= 6` (`OPT-TRANS-13`, moving M1 `agm.dyn_tail_terms` to `16`); `agm_static` keeps
+  Horner (`agm.static_tail_terms = 4`).
 - **Geometric means from half the product.** √(a·b) to ⌈t/2⌉ limbs needs only the product's top
   ⌈t/2⌉ + 2 limbs; reading them as padded moves the root by under 2^-33 units. Each step's buffers
   then fit out.len() + 2 limbs, which lets the static AGM run at N ≈ g + 2.
@@ -214,25 +217,21 @@ in-order path; each count's time over the best's, and the series' (`ln_dyn_at`) 
   Both counts read **5**: the one-thread one alone within the band at 1,024 and 4,096 limbs,
   the pool's the highest of the counts within 0.16% of the best. A pool's 10 to 12 would be
   read only by a caller of `ln_agm_dyn_at`, which names its own count.
-- *One thread past theta's plan gate runs the `PARALLEL` plan in order*, which the gate takes
-  from the frame alone so that an op-by-op run gives the same bits threaded or not. At 5 the two
-  plans are one. Past 5 the least-work plan is the cheaper in order: by levels at 4,000 limbs
-  theta takes 0.96 of the parallel plan's time at T = 6, 0.85 at 8, 0.82 at 10 and 0.80 at 12.
-  With it, 8 would read about 0.997 of 5's logarithm at 4,096 limbs and 10 about 1.005 (the two
-  measurements put together, not run): the count is flat from 5 to 10 on one thread. Now that the
-  in-order path's bits are the batch's anyway, it could take `SERIAL`: proposed, not built, and
-  worth nothing while the count is 5.
+- *One thread past theta's plan gate*: since `theta` v4 (`OPT-TRANS-14`, 2026-12-21), 1-thread
+  `ThetaMode::Auto` routes directly to `SERIAL` rather than running `PARALLEL` in order (saving
+  4–20% of theta for `T >= 6`), and batched level evaluation (`Theta::levels`) is gated by swept
+  `theta.dyn_levels_limbs` (`480` on M1).
 - *The series is ahead at 128 and 256 limbs on one thread* (0.89 of the AGM's time on this X),
-  where `ln.dyn_agm_limbs` = 32 sends the call to the AGM: section `ln`'s cutoff, for its retune.
+  which `ln_pick.net` now resolves directly.
 
 The table of 2026-11-07 above predates the tuner. On 2026-12-19 (`ln` v8 + `ln_pick` v1),
 dynamic dispatch moved from the two 1D cutoffs (`ln.dyn_agm_limbs` and `ln.dyn_agm_par_until`) to
 a 2-way neural network `ln_pick.net` (`(10, 24, 4)` over output precision, octave, `lead`,
 cancellation, estimated series/AGM work, and pool-gated thread count; exact powers of two and
-`lead >= P / 3` stay on Series). That eliminated the multi-dimensional 1D crossover error
-(mean unseen loss dropped from 6.47% / 8.90% by time to 0.07% / 0.04% by time, with 0.00%
-extrapolation loss past 2,048 limbs). At the same time `ln.dyn_agm_par_terms` was decoupled from
-dispatch to fire whenever `theta_dyn` actually runs its parallel plan (`threads > 1` and
-`agm_g + 1 >= theta.dyn_par_limbs`), letting `tune_ln` sweep it cleanly at parallel theta frames
-(12 on M1; serial `ln.dyn_agm_terms` = 5). `ln_static` keeps its single-thread `ln_agm_serial`
-rule (`ln.static_agm_limbs`).
+`lead >= P / 3` stay on Series). On 2026-12-21 (`ln` v9), `OPT-TRANS-09` strengthened `ln_series`
+argument reduction via `u' * exp(z)` (pure-`core` 52-bit `neg_ln_half_to_one`), bringing
+`ln_series` and `ln_agm` into close contention across `o = 17..4096`; in the 2026-12-21 thorough
+M1 retune, `ln.dyn_agm_terms = 6`, `ln.dyn_agm_par_terms = 12`, `ln.dyn_agm_first_batch = 224`,
+and `ln_pick.net` read `0.54%` unseen mean / `1.20%` time-weighted (passing its end-to-end gate
+and approved under Rule 4; `ln_dyn` overall improved −20.5% pooled / −22.5% 1-thread vs `2f859fa`).
+`ln_static` keeps its single-thread `ln_agm_serial` rule (`ln.static_agm_limbs`).

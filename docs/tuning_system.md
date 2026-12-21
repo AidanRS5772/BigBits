@@ -1,8 +1,9 @@
 # Tuning system
 
-How BigBits' performance constants are declared, read, measured and stored. **Status:** Phases 0–2
-are built and tuned on the M1 (`presets/aarch64.toml`); the x86 preset is still to be run on the
-i7. Phases 3 and 4 (the user-facing driver, runtime loading) wait until the crate ships.
+How BigBits' performance constants are declared, read, measured and stored. **Status:** Phases 0–3
+are built and tuned on the M1 (`presets/aarch64.toml`, thoroughly retuned 2026-12-21; `cargo-bigbits`
+user driver landed 2026-12-15); the x86 preset and native x86-64 verification wait on the i7
+([x86_native_handoff.md](x86_native_handoff.md)). Phase 4 (runtime loading) waits until needed.
 `tuning_implementation.md` is the record of how it got here and what is left.
 
 Two parts are rules for anyone who adds or changes a knob: [Invariants](#invariants) and
@@ -21,9 +22,11 @@ Two parts are rules for anyone who adds or changes a knob: [Invariants](#invaria
    change invalidates only the sections it touches.
 4. **Layered values, resolved at build time.** `build.rs` starts from the schema's defaults, then
    the target's preset, then the machine's own file. A partial file is normal.
-5. **Dispatch.** A decision over one number is a measured cutoff. A dispatcher over several inputs
-   compares fitted runtime equations per call, and reads a small measured table where that
-   comparison would cost more than 5% of the call.
+5. **Dispatch.** A decision over one number is a measured cutoff (`Kind::Sweep`). A multi-input or
+   thread-dependent dispatcher uses a small neural network (`Kind::Net`, trained by
+   `tuner/council.rs`, pure `core` inference in `utils::net`) and reads a small measured table
+   (`Kind::Table`) or pre-NN floor where network evaluation would cost more than 5% of the call.
+   No fitted-equation sections remain (`MulEq`, `DivEq`, and `fit.rs` are purged).
 
 ## Goals and non-goals
 
@@ -40,14 +43,14 @@ approximate contracts (different tunings pick different algorithms, which agree 
 - **Knob.** A value that affects only speed: a cutoff, an equation's constant, a parallel gate, an
   algorithm parameter, a dispatcher's table. Written `section.name`.
 - **Section.** Knobs tuned together that go stale together. The unit of the tuner, the file and
-  versioning: `base`, `fft`, `ntt`, `mul`, `mul_pick`, `mul_static_pick`, `mul_floors`, `mid_pick`,
-  `mid_static_pick`, `bnm1_pick`, `batch_pick`, `batch_static_pick`, `batch`, `div`, `bz_top_pick`,
-  `div_pick`, `div_small`, `sqrt`, `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`,
-  `exp`, `ln`.
+  versioning (27 schema sections: 26 tunable plus `consts`): `base`, `fft`, `ntt`, `mul`,
+  `mul_pick`, `mul_static_pick`, `mul_floors`, `mid_pick`, `mid_static_pick`, `bnm1_pick`,
+  `batch_pick`, `batch_static_pick`, `batch`, `div`, `bz_top_pick`, `div_pick`, `div_small`,
+  `sqrt`, `bin_split`, `rect_len`, `series`, `consts`, `theta`, `agm`, `exp`, `ln`, `ln_pick`.
 - **Fixed constant.** A soundness limit, guard, capacity or policy: a plain `const`, never tuned.
-- **Kind.** How a knob's value is decided: `Sweep` (a one-input decision timed directly), `Model`
-  (a constant of a fitted runtime equation), `Table` (a dispatcher's measured table), `Interim` (an
-  old `mod.rs` constant not yet measured by the tuner).
+- **Kind.** How a knob's value is decided: `Sweep` (a one-input decision timed directly), `Net`
+  (a dispatch network's weights trained by `tuner/council.rs`), `Table` (a dispatcher's measured
+  table), `Interim` (an old `mod.rs` constant not yet measured by the tuner).
 - **Dispatcher.** A place that chooses among algorithms. **Predicate:** a pure function from a
   call's shape and explicit knob values to an algorithm. **Forced entry:** a function that runs one
   algorithm regardless of dispatch.
@@ -83,9 +86,9 @@ approximate contracts (different tunings pick different algorithms, which agree 
 6. **Every knob that chooses between algorithms has a pure predicate** that takes the knob values as
    arguments; the public dispatcher calls it with the accessor values. So the choice for any shape
    and any knob values can be computed without running it, and it is always the choice that ships.
-7. **Read knobs once per call where the read is hot, and pass them down** (`DivCutoffs`,
-   `SplitCutoffs`, `SqrtKnobs`, `MulEq`). A read at each level of a recursion is fine; a read inside
-   a limb loop is not.
+7. **Read knobs once per call where the read is hot, and pass them down** (`MulPickKnobs`,
+   `DivKnobs`, `DivCutoffs`, `SplitCutoffs`, `SqrtKnobs`). A read at each level of a recursion is
+   fine; a read inside a limb loop is not.
 8. **Tests read accessors, not literal values.** A test that straddles a boundary must still
    straddle it under any preset. A count-style test pins what it depends on (explicit cutoffs
    through `_at` entries, a parallel gain of 0), never the values a preset happens to hold.
@@ -122,9 +125,9 @@ src/tuning/
   tuner/                       (tune builds only)
     mod.rs                     the command line and the tune loop
     measure.rs                 timing; levels; fast-core selection
-    design.rs                  where a fit's shapes go
-    fit.rs                     SVD fits on relative error; a form's analysis
-    net.rs                     dispatch networks: the trainer, a council, its vote and copy
+    design.rs                  low-discrepancy shape sampling (R2/R3 sequences)
+    council.rs                 active-learning council trainer shared by all 12 pick networks
+    net.rs                     dispatch networks: L1-tiled flat MLP trainer, council, vote and copy
     sweep.rs                   one-input sweeps and the tie band
     tables.rs, dispatch.rs     the one builder every table is measured by; the rule's check
     check.rs, check_items.rs   the end-to-end gate and its workloads
@@ -135,8 +138,8 @@ examples/tune.rs               fn main() { big_bits::tuning::cli() }
 ```
 
 `build.rs` and the crate both bring in the shared files with `#[path]`, so there is one source of
-truth and no build dependency; those files use only `core`/`std`. Equations and their parts live
-next to their algorithms in `src/utils/` (invariant 12).
+truth and no build dependency; those files use only `core`/`std`. (`tuner/fit.rs` was deleted in
+Wave 2B `5c28523` once all fitted-equation sections were replaced by pick networks.)
 
 ### The schema
 
@@ -269,11 +272,10 @@ in force, since the gate's "before" is whatever the build resolves.
 
 ```
 cargo tune tune [SECTION ...] [--level quick|normal|thorough] [--out FILE] [--write-preset]
-                [--threads N] [--no-gate] [--analyze] [--tables] [--share X]
+                [--threads N] [--no-gate] [--tables] [--share X]
 cargo tune-gpu tune [SECTION ...] [--level quick|normal|thorough] [...]   # built with `tune,gpu`
 cargo tune check [--file FILE] [SECTION ...] [--level L]
 cargo tune dispatch [--level L] [--share X]
-cargo tune equations [--level L]
 cargo tune division [--level L] [--out FILE]
 cargo tune mul --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
 cargo tune mul-static --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
@@ -286,25 +288,25 @@ cargo tune division --net [--level L] [--analyze] [--timings FILE] [--collect FI
 cargo tune bz-top --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
 cargo tune series --net [--level L] [--analyze] [--timings FILE] [--collect FILE] [--set 'PATH=VALUE;...']
 cargo tune rect --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
+cargo tune ln --net [--level L] [--analyze] [--timings FILE] [--collect FILE]
 cargo tune list [SECTION]
 cargo tune status [--file FILE]
 ```
 
-- **`tune`** measures the named sections (all, in order, when none are named): each section's
-  sweeps and fits, then its tables, then mul's fits again on the shapes its table leaves and the
-  series' network, then the end-to-end gate. `--tables` measures only the tables (after a layout change). `--analyze` prints
-  each fit's form analysis: for whoever writes an equation, never for tuning a machine. `--share X`
-  runs under another number than the rule's 5%.
+- **`tune`** measures the named sections (all 26 registered tunable sections, in dependency order,
+  when none are named): each section's sweeps, dispatch tables, and pick networks, followed by the
+  end-to-end gate. `--tables` measures only the tables of the named sections (after a layout
+  change). `--share X` overrides the 5% table rule for the run. Unknown options and `--threads 0`
+  are rejected (`BUG-TUNING-03`, `BUG-TUNING-14`).
 - **`check`** is the gate alone: public calls timed under FILE's values and under the layers below.
-- **`dispatch`** checks the table rule: for each dispatcher, on indices its table hands on (to
-  its equations, or division's and the series' to their networks), what the decision costs against the call. Exits non-zero past 1.25× the share. Every
-  tune ends with the same lines.
-- **`equations`** reports the measured time lost by the equations' picks and by `mul_dyn`, on
-  shapes no tune fits (`design::UNSEEN`); **`division`** the same for its network's picks and
-  the division entries, and BZ's top block by its equations and by the static rule
-  (`--refit`: Knuth's and BZ's fitted now, to the half not held out). The series has no
-  equations since 2026-12-01 (rect's block length is a network's): `series` takes `--net`, and
-  `--set` runs it under other knob values.
+- **`dispatch`** checks the table rule for `mul_dyn`, `sqr_dyn`, `div_dyn`, `div_rem_dyn`, and
+  `series_eval_dyn` on indices where each decides past its table (at most 5%, or `--share X`, of
+  the call). Exits non-zero past 1.25× the share. Every tune ends with the same lines.
+- **`division`** times Knuth, BZ, and NR forced over quotient and divisor widths for `div_dyn` and
+  `div_rem_dyn`, writing timings to `FILE` and reporting measured time lost by `div_pick.net`, the
+  entries, and `bz_top_pick.net`. (`cargo tune equations` and `tune --analyze` were removed with
+  `fit.rs` in Wave 2B `5c28523`; `--analyze` remains on all 12 `<cmd> --net` subcommands for
+  input-group ablation analysis.)
 - **`series --net`** trains the series' pick network at the level's range and reports it against
   the live dispatch (`sections/series_net.rs`; `nn_dispatch.md`, "The build"): what a tune of
   the section does last, run alone, and it writes no knob. Its timed set grows until the council of networks picks
@@ -441,9 +443,9 @@ The tuner runs in the release profile, as that is what ships, and asks for the f
    the FFT batch's one-thread fit and the two floors' sweeps take batches with windows beside
    those in full, each fit on the engine alone as a pick would run it, on the cut inputs
    (`mul.md`, "Windows").
-6. *Which terms a form needs is the developer's question, never a tune's.* `--analyze` prints every
-   constant against its standard error and its share of the time, and how each form short of some
-   terms holds out. A tune only ever fits the form the equation has.
+6. *Which inputs a network needs is the developer's question, never a tune's.* `<cmd> --net --analyze`
+   prints input-group ablation metrics on collected timings; pruning is the user's call. (The
+   historical SVD fit pipeline `fit.rs` was deleted in Wave 2B `5c28523`.)
 
 **Acceptance.** A fit is accepted at a held-out relative rms ≤ 5% (`fit::ACCEPT_RMS`) **at the
 thorough level**, and a form that meets it there is final (the user, 2026-11-16). Quick and normal
@@ -526,30 +528,19 @@ user's shape the section (2026-12-03):
 - **Untuned, the crate's preset runs.** `ntt.threads` is 0 by default, and then nothing else in
   the section is read: every call gets `Tuning::preset(width)` for the pool's width, as it is.
   That is what x86 and the M1 run on until a tune of the section.
-- **The section holds only what a tune here can time.** Five of the crate's fields:
-
-  | Knob | The crate's field | Valid | How it is tuned |
-  |---|---|---|---|
-  | `threads` | none: the pool's width the values were swept at | any (0: untuned) | recorded by the tuner |
-  | `load_top_from` | `load_top_from` | ≥ 2 | `param_sweep` on one thread (the pool's floor out of reach), over every load |
-  | `pool_from` | `pool_from` | any | `roof_sweep_whole` over the loads' works: each load with the floor just past its work against the floor at it, in two readings (below) |
-  | `split_from` | `split_from` | any | `param_sweep` over the loads at or past the floor just kept |
-  | `cut_light_least`, `cut_light_count` | `cut_light` (`Cut`) | ≥ 1 | the same |
-
-  The valid ranges are the crate's own clamps, so every valid value reaches its field as it is
-  (`test_ntt_knob_ranges_are_the_crates_clamps`). A knob is a number where the crate's field
-  is an `Option`: the section always passes `Some`, and a floor nothing reaches is a large
-  value. The other eleven stay the preset's, each for its reason: `pool_from64`, `wide`,
-  `trip`, `turn64` and `leaf_roots64` act at the 60-bit primes or the tier boundary, past
-  what a tune can time (millions of limbs); no plan reads `line`; the five `device_*` are the
-  GPU's, which BigBits does not build. `test_ntt_knobs_cover_the_crates_fields` holds the two
-  lists to `Tuning::NAMES`: a field the crate adds fails it until someone says which it is.
+- **The section (`ntt` v2, `utils::NttKnobs`) exposes 15 knobs**: `threads` (0: untuned), CPU
+  knobs (`load_top_from`, `pool_from`, `pool_from64`, `split_from`, `cut_light_least`,
+  `cut_light_count`, `chunk_from`, `wide`, `trip`), and optional GPU knobs (`device_from`,
+  `device_group`, `device_wide`, `device_native64`, `device_spec_from`, swept only under
+  `--features gpu` via `cargo tune-gpu`). `turn64`, `leaf_roots64`, `line`, and `device_memory64`
+  stay the crate's preset. The valid ranges mirror the crate's own clamps
+  (`test_ntt_knob_ranges_are_the_crates_clamps`), and `test_ntt_knobs_cover_the_crates_fields`
+  holds the two lists to `Tuning::NAMES`.
 - **The crate's presets are a row a width, and a knob is one value**, so the section records
   the width it was tuned at. At run time (`utils::NttKnobs::at`): on a pool of that width the
-  four pool fields are the section's; at another width the crate's row for that width stands
-  (a file tuned on 8 threads says nothing of 12); `load_top_from`, which no width changes, is
-  the section's on any; a pool of one thread is the crate's one-thread row, which has no
-  floor. `Kind::Sweep`, `Threads::Pool` (but `load_top_from`, one thread's).
+  pool-width-specific fields are the section's; at another width the crate's row for that width
+  stands; width-independent CPU fields (`load_top_from`, `chunk_from`, `wide`) apply on every
+  width; a pool of one thread uses the crate's one-thread row, which has no pool floor.
 - **A static call is one thread's, always** (`utils::ntt_tuning_static`, `NttKnobs::at(1)`): the
   crate's one-thread row under the section's `load_top_from`. It never asks rayon its width,
   and a tuning handed to a static `*_at` entry has its pool floors and its device taken off
@@ -601,40 +592,43 @@ recorded `mul:` hash; it has no `[ntt]` and so runs the crate's M1 rows
 | Gate allowance (`Level::gate`) | 3% | 2% | 1% |
 | Fit shapes (`Level::fit_shapes`) | 1× | 2× | 4× |
 
-A full thorough tune of the M1 takes about 36 minutes.
+A full thorough `cpu,exact` tune of the M1 across all 26 tunable sections takes about 2 hours 6
+minutes (`presets/aarch64.toml`, 2026-12-21).
 
 ### The tuner's code
 
 - A section's tuner is a `sections::SectionTuner`: its first phase, its tables as (knob key,
   measurement), its second phase. The tune loop names no section, so a section that gains a table
-  or a second phase is a line of `sections::SECTIONS`.
-- Every fit is made by `fit::fit_named`; its worst shape is `Fit::worst`.
+  or a second phase is a line of `sections::SECTIONS`. All 12 `--net` CLI subcommands are
+  declaratively registered in `sections::NETS`.
 - `tables::measure(level, spec, eps)` builds any table from a `Spec`; `tables::pick_at` is a row's
   pick at a size.
 - A harness's time comes off a probe's through `measure::less_harness`; a developer's TSV is written
   by `measure::dump`.
 - A dispatch network is trained by `net::Mlp::train` on `net::Samples` (inputs, soft labels, what
-  can run), always from a seed: the same samples give the same weights. `net::council` is eight
-  from eight seeds, `net::split` where they pick differently, `net::copy` one network trained
-  toward their vote, and `Mlp::weights` the layout the run-time network reads
-  (`utils::net::pick`; the inputs' scaling folded into the first layer). A section's network is
-  a `Kind::Net` knob, written by its second phase with its verdict as evidence
-  (`series::tune_late`, `series_net::report`). An input that does not vary over the samples gets zero
-  weights (`Mlp::flat`). `examples/nn_check.rs` holds the trainer to the exploration's Python.
+  can run), using L1-tiled flat row-major kernels, shared `PreparedSamples`, and 3-stage
+  conservative restart pruning (`OPT-TUNING-06`), always from a seed: the same samples give the
+  same weights. `net::council` trains eight members from eight seeds, `net::split` finds where they
+  pick differently, `net::copy_hidden` distills eight student copies in parallel minimizing
+  `KL(vote || copy)`, and `Mlp::weights` emits the layout the run-time network reads
+  (`utils::net::pick`; the inputs' scaling folded into the first layer). `tuner/council.rs`
+  unifies the active-learning loop and `Stack::threads_input` across all 12 networks
+  (`CLN-TUNING-03`). An input that does not vary over the samples gets zero weights (`Mlp::flat`).
+  `examples/nn_check.rs` holds the trainer to the exploration's Python.
 - Division's probes are built by `numerator`, `placed_divisor` and `copy_probe`: keep each site's
   order of allocation, as division's timings follow where its buffers lie.
 - The gate's item sections are `check::ITEM_SECTIONS`.
 - **Comments in `src/tuning` are terse on purpose**: what a thing is and the one reason that would
   stop a wrong change. History, quotes and past runs' numbers belong in the docs.
 - Left on purpose: the schema's unread fields (`Knob::threads`, `search`, `Kind::Model`'s `work`,
-  step functions), the `KEPT` thread-locals between a section's two phases, `check::exact` by item
-  name, a fit's REJECTED/NOISY counted from its evidence's text.
+  step functions), `check::exact` by item name, a network's REJECTED/NOISY counted from its
+  evidence's text.
 
 **Section `fft` (`sections/fft.rs`, `utils::FftKnobs`)** tunes `bigbits_fft::Tuning`'s five
 multithreading knobs (`par_fft_grain`, `par_fft_from`, `par_pair_from`, `par_linear_from`,
 `par_chunk_from`) through BigBits' dynamic FFT entries (`fft_entry_dyn`, `fft_sqr_entry_dyn`,
-`fft_mid_mul_dyn`, `fft_sqr_mod_bnm1_dyn`, `fft_batch_mul`) with both back-to-back and pool-asleep
-(`200 us`) roof sweeps, stamping `fft.enabled = true`. Untuned (`fft.enabled = false`), BigBits
+`fft_mid_mul_dyn`, `fft_sqr_mod_bnm1_dyn`, `fft_batch_mul`) under the warm least-mean-loss policy
+(`cutoff_sweep_whole`), stamping `fft.enabled = true`. Untuned (`fft.enabled = false`), BigBits
 uses `bigbits_fft::Tuning::preset(pool_width())` directly. Static entries always run `FFT_ONE`.
 
 **Section `ntt` v2 (`sections/ntt.rs`, `utils::NttKnobs`)** tunes `bigbits_ntt::Tuning`'s CPU
@@ -646,30 +640,30 @@ workloads that exercise `Product`, `SpectrumPlan::gpu32`/`gpu64`, and `Convoluti
 ### Section dependencies and order
 
 ```
-base, fft, ntt ─► mul ─► mul_pick, mul_static_pick, mid_pick, mid_static_pick, bnm1_pick
-                   ├─► batch ─► batch_pick, batch_static_pick
-                   ├─► div ─► div_pick, bz_top_pick ─► sqrt ───────────┐
-                   │                                                    ▼
-                   └─► bin_split ─► rect_len ─► series ─► consts ─► exp, ln
-                                      sqrt, div, mul ─► agm ─► ln
-                                      batch, mul ──────► theta ─► ln
+base, fft, ntt ─► mul ─► mul_pick, mul_static_pick ─► mul_floors ─► bnm1_pick
+                   │      │                             │
+                   │      ├─► mid_pick, mid_static_pick │
+                   │      ├─► batch_pick, batch_static_pick ─► batch
+                   │      └─► div ─► bz_top_pick ─► div_pick ─► div_small ─► sqrt ────┐
+                   │                                                                   ▼
+                   └─► bin_split ─► rect_len ─► series ─► (consts) ─► exp, ln ─► ln_pick
+                                      sqrt, div, mul ─► agm ─────────► ln
+                                      batch, mul ──────► theta ──────► ln
 ```
 
-The tuner runs all 23 registered sections in dependency order: `base`, `fft`, `ntt`,
-`mul`, `mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch`,
-`batch_pick`, `batch_static_pick`, `div`, `div_pick`, `bz_top_pick`, `sqrt`, `bin_split`,
-`rect_len`, `series`, `theta`, `agm`, `exp`, `ln`. (`consts` has no tuner.) `fft` and `ntt` come
-before `mul` so every multiplication-stack cutoff and pick network sees the tuned transform crates.
-lengths. `consts` has no tuner (its gates stay at their defaults). A section's fits read the
-equations of the sections above it (division's on mul's), so tune upstream first and retune
-downstream after an upstream change; the upstream hash records which values a section saw.
-`batch` is upstream of `bin_split`, `series`, `consts`, `exp` and `ln` since 2026-11-17, when
-those merges began to ask it for shared transforms, and of `theta` since 2026-11-20, whose
-in-order path runs a level a batch. Its own fits and sweeps take its callers' batches beside
-its synthetic family (`sections/batch.rs`, `CALLERS`: a BBP and a Hyper merge with P fused,
-ln's chain pair, the AGM's first step, a round of rect's powers, a group of a theta level,
-each with its kernel's own forms, counts and windows, and in a fit only where its caller
-hands it over), and the same batches are gate items.
+The tuner runs all 26 registered sections in dependency order (`sections::SECTIONS`): `base` (v5),
+`fft` (v1), `ntt` (v2), `mul` (v23), `mul_pick` (v1), `mul_static_pick` (v1), `mul_floors` (v1),
+`mid_pick` (v1), `mid_static_pick` (v1), `bnm1_pick` (v1), `batch_pick` (v1), `batch_static_pick`
+(v1), `batch` (v11), `div` (v12), `bz_top_pick` (v1), `div_pick` (v1), `div_small` (v1),
+`sqrt` (v2), `bin_split` (v5), `rect_len` (v1), `series` (v12), `theta` (v4), `agm` (v2),
+`exp` (v5), `ln` (v9), `ln_pick` (v1). (`consts` v3 has no tuner; its cache parallel gates stay at
+their defaults.) `fft` and `ntt` come before `mul` so every multiplication-stack cutoff and pick
+network sees the tuned transform crates; `mul_floors`, `batch`, and `div_small` sit downstream of
+their pick networks so their floors and tables measure the tuned networks. The upstream hash
+records which resolved values each section saw.
+`batch` is upstream of `bin_split`, `series`, `consts`, `exp`, `ln`, and `theta`; its sweeps and
+`batch_pick` include its callers' batches (BBP/Hyper fused merges, ln's chain pair, AGM's first
+step, rect's power rounds, theta level groups) alongside the synthetic family.
 
 ### Validation
 
@@ -704,17 +698,6 @@ Never knobs (invariant 3). A tuning file can't reach them.
 | `THETA_STATIC_SLOTS`, `RECT_MAX_M`, `GROUP_MAX`, `THETA_MAX_TERMS`, `MAX_VALUES` | Capacities: array lengths and compile-time asserts |
 | `HI_MUL_GUARD_LIMBS`, `EXP_RED_GUARD_BITS` and the guard limbs throughout; `AGM_TAIL` | Accuracy |
 
-Fixed per architecture, checked by validation runs:
-
-- **`FFT_ODD_COST`** (beside `FFT_ODD_PARTS` in `mul.rs`): the FFT's per-point cost for each odd
-  part, relative to a power of two. AArch64: the NEON medians (1.00, 1.00, 1.21, 1.18, 1.21 for
-  o = 1, 3, 5, 7, 9). x86-64: unmeasured, 1.0; measure it with `benches/probes/fft_sizes.rs`
-  (`sizes` mode) before the x86 preset. Changing it changes what `mul.fft_scale` means, so it bumps
-  mul's version.
-- **`FFT_ODD_PARTS`** feeds const-evaluated sizes and the fold primes: it changes only with a
-  soundness review.
-- The FFT limits and fold trigger were validated on NEON only; each target needs its own run.
-
 ## Adding or changing a knob
 
 1. **Declare** it in `schema.rs` with `old`, a default, valid and search ranges, kind, threads,
@@ -722,9 +705,10 @@ Fixed per architecture, checked by validation runs:
    keep it wide and let the random-knob test narrow it.
 2. **Read it** through its accessor, once per call where hot (invariant 7), behind a pure predicate
    if it chooses an algorithm (invariant 6).
-3. **Tune it** in `tuner/sections/<name>.rs`: a sweep for one input; for a dispatcher over several,
-   an equation next to the algorithm, a fit, and, if the decision is dear at small sizes, a table
-   registered in `sections::SECTIONS` and `dispatch::TABLES`.
+3. **Tune it** in `tuner/sections/<name>.rs`: a sweep for one input (`Kind::Sweep`); for a
+   multi-input dispatcher, a pick network (`Kind::Net`, registered in `sections::NETS` and trained
+   via `tuner/council.rs`), plus a measured table (`Kind::Table`) registered in
+   `sections::SECTIONS` and `dispatch::TABLES` where the decision costs more than 5% of small calls.
 4. **Bump** the section's version (invariant 10).
 5. **Test**: `cargo test --lib`, `cargo test --lib --features tune`, and the Rosetta run under
    defaults. Add the knob's shapes to the section's `random_knob_check`.
@@ -826,8 +810,8 @@ cargo build --release              # big_bits rebuilds with the tuned values
 
 - **How finely presets are keyed.** `build.rs` sees the architecture and OS, not the CPU model.
   Decide once a third machine has measured.
-- **`FFT_RESIDUE_CHECK` as a cargo feature.**
-- **The x86 preset**, and `FFT_ODD_COST` for x86-64.
+- **The x86 preset** (`presets/x86_64.toml`) and native verification of the 11 queued x86-64
+  optimizations ([x86_native_handoff.md](x86_native_handoff.md)).
 
 ## Precedents
 

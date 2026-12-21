@@ -26,11 +26,11 @@ scripts/no_std.sh [--release]                 # the build without std (warnings 
                                               # dependencies, tests/no_std.rs on both builds
 cargo no-std                                  # tests/no_std.rs against the build without std alone
 
-cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables] [--analyze]
+cargo tune tune [SECTION...] [--level quick|normal|thorough] [--write-preset] [--tables]
 cargo tune-gpu tune [SECTION...] [--level quick|normal|thorough]   # tuner built with `tune,gpu`
-cargo tune check | dispatch | equations | division | series --net | list | status
+cargo tune check | dispatch | division | list | status
 cargo tune mul --net | mul-static --net | mid --net | mid-static --net | bnm1 --net | bz-top --net
-cargo tune batch --net | batch-static --net | division --net | series --net | rect --net
+cargo tune batch --net | batch-static --net | division --net | series --net | rect --net | ln --net
 #   all `--net` commands take [--level L] [--analyze] [--timings FILE] | [--collect FILE]
 #   the tuner: release profile, `tune` feature. Full reference: docs/tuning_system.md
 
@@ -81,14 +81,15 @@ scripts/net_batch.sh   a pick network's unattended timing steps (mul, mul-static
 | `docs/mul.md` | products, squares, high/middle products, batched products, Karatsuba, FFT, NTT, the residue verifier |
 | `docs/fft_precision.md` | `bigbits-fft` soundness, build-time `fft-verify-{40..200}` tiers (default `Exact`), `SpectrumPlan` limits, historical rustfft notes |
 | `docs/div.md` | division and reciprocal contracts, Knuth/BZ/NR, the reciprocal carry, dispatch (tables, `div_pick.net`, `bz_top_pick.net`) |
-| `docs/sqrt.md` | binomial and Zimmermann roots, the wrapped remainder |
+| `docs/sqrt.md` | binomial and Zimmermann roots, balanced split, wrapped remainder, reciprocal carry |
 | `docs/series.md` | series kinds, binary splitting, Horner, rect, the series dispatcher: its table, its pick network, and rect's block length network |
 | `docs/trans.md` | exp, ln, theta, the AGM, the constant caches |
 | `docs/ln_agm.md` | the theta–AGM logarithm's mathematics |
 | `docs/tuning_system.md` | knobs, accessors, `build.rs`, `[meta] features`, the tuner, invariants, validation; `fft` and `ntt` (CPU+GPU) crate tuning sections |
 | `docs/tuning_implementation.md` | status, what is left, the x86 handoff, everything already tried |
-| `docs/scratch.md` | `DynScratch` and `StaticScratch`: contracts, guard sizes (`Fft*Scratch`, 13-row `NttScratch`), zero-reliant code, the debug fill, static stack depth |
-| `docs/parallel.md` | the pool (rayon): `set_threads`, `pool_width`, `join` and its one-thread rule, `in_section`, `FftKnobs`/`NttKnobs`, **"Without std"** (`core` static family, `bigbits-fft` + `bigbits-ntt`, static NNs) |
+| `docs/x86_native_handoff.md` | native x86-64 verification, benchmark queue (11 Rosetta/asm-verified optimizations), and `presets/x86_64.toml` tuning runbook |
+| `docs/scratch.md` | `DynScratch` (`get_uninit` / high-water `get_init`) and `StaticScratch` (`MaybeUninit<u64>`): contracts, guard sizes (`Fft*Scratch`, 13-row `NttScratch`), zero-reliant code, debug poison, Miri checks, static stack depth |
+| `docs/parallel.md` | the pool (rayon): `set_threads`, `pool_width`, `THREAD_FLAGS`, `join` and its one-thread rule, `in_section`, `FftKnobs`/`NttKnobs`, aligned `*_net_pool`, **"Without std"** (`core` static family, portable/`not(miri)` fallbacks, `bigbits-fft` + `bigbits-ntt`, static NNs) |
 | `docs/tests.md` | what each test file covers and its oracle |
 | `docs/fixed_bugs.md` | root causes of past wrong-result bugs and their regression tests |
 | `docs/ntt_integration.md` | `bigbits-ntt` integration (`e9df366`), resolved API gaps, opt-in `gpu` feature (`Product` + `SpectrumPlan` + `Convolution` GPU paths with silent CPU fallback), `NttKnobs` v2 |
@@ -103,32 +104,41 @@ harnesses still run in a worktree at `faa9971`.
 
 - Buffers are little-endian `u64` limbs. Operands are trimmed; divisors nonzero.
 - **Dynamic** entries (`*_dyn`) take pooled scratch from `DynScratch` (`utils/mod.rs`, a
-  thread-local RAII pool). **Static** entries (`*_static<N>`) take `StaticScratch<N, K, E, C>` (C·K·N + E
-  uninitialised limbs in the caller's frame) and assume every input and output has at most N limbs:
-  behaviour past that is out of contract, not a bug. A static entry whose N is too small returns
-  `CapacityError { min_n }` before touching its output.
+  thread-local RAII pool of `MaybeUninit<u64>` buffers with high-water `init_len` tracking for O(1)
+  warm `get_init`/`get_splits_init` reuse). **Static** entries (`*_static<N>`) take
+  `StaticScratch<N, K, E, C>` (C·K·N + E `MaybeUninit<u64>` limbs in the caller's frame via
+  `get_uninit`/`get_splits_uninit`/`rows_uninit`) and assume every input and output has at most N
+  limbs: behaviour past that is out of contract, not a bug. A static entry whose N is too small
+  returns `CapacityError { min_n }` before touching its output.
 - **Static code is `core` alone, on one thread** (the user, 2026-12-03: it exists for callers
   without `std`). A static entry and everything it calls names nothing from `std`, rayon or
   `DynScratch`, starts no thread, and holds no `cfg(feature = "std")`: it is the same code, and
   gives the same limbs, in a build with the `std` feature and in one without. All of its depth
   is on its caller's stack. An item only the dynamic family uses carries
   `#[cfg(feature = "std")]` where it stands; where shared code must part the two it does so by
-  a type or a trait's default (`Node::fork`, `SeriesNode::decide`, `sqrt::Wrap`),
-  never by a `cfg` or a run-time test. Speed is given up where this needs it
-  (`docs/parallel.md`, "Without std").
-- **Neither scratch is zeroed.** A kernel writes a scratch limb before reading it; a static function
-  fills wherever its dynamic twin does. Debug builds fill static scratch with a pattern, and
-  `test_static_scratch.rs` requires every static entry's output to ignore it (`docs/scratch.md`).
+  a type or a trait's default (`Node::fork`, `SeriesNode::decide`, `div::DivBackend`,
+  `sqrt::SqrtBackend`), never by a `cfg` or a run-time test. Speed is given up where this needs it
+  (`docs/parallel.md`, "Without std"). Non-x86/non-AArch64 targets and Miri run portable
+  `#[cfg(not(miri))]`-gated pure-Rust fallbacks (`wasm32-wasip1 --no-default-features` compiles
+  cleanly; Miri Stacked & Tree Borrows verify the scratch and aliasing contracts).
+- **Neither scratch is zeroed.** `get_uninit` returns `&mut [MaybeUninit<u64>]` and `DynScratch::get_init`
+  returns `&mut [u64]` with unspecified contents (O(1) warm reuse in release when `n <= init_len`),
+  so every kernel writes a scratch limb before reading it. Debug builds poison both `get_uninit` and
+  `get_init` (`static_scratch_poison`), and `test_static_scratch.rs` requires every static entry's
+  output to ignore it (`docs/scratch.md`).
 - **Dynamic parallel sections run on rayon's global pool**, and a two-way split is `utils::join`,
   never `rayon::join`: it runs in turn on one thread and marks its branches. Any other construct
   (`par_iter`, a scope's spawn) wraps each task in `utils::section` and checks the thread count
   itself. A gate asks `utils::in_section()`, never `rayon::current_thread_index()`
-  (`docs/parallel.md`). `bigbits-ntt` alone places its own work: a dynamic plan's call past its
-  tuning's floor runs on the pool and splits there by a `join` of its own, with the one-thread
-  rule and no mark. A run of its calls (a middle product, a batch) is entered on the pool once
-  by `utils::on_pool`, which is no section. A static entry's plan gets a tuning with no pool
-  floor (`utils::ntt_tuning_static`; `ntt_off_pool` for one a test passes) and runs where it
-  is called.
+  (`docs/parallel.md`); `THREAD_FLAGS: Cell<u8>` combines the member and section bits in one TLS
+  slot and short-circuits nested `section()` calls. `bigbits-ntt` places its own work: a dynamic
+  plan's call past its tuning's floor runs on the pool and splits there by a `join` of its own,
+  with the one-thread rule and no mark; multi-call spectrum sequences (middle products and batches)
+  enter the pool once via `bigbits_ntt::SpectrumPlan::scope(ops, ...)`. Pool-width proxies
+  (`*_net_pool`, `SERIES_NET_POOL_FROM = 128`, `pi_serial_no_pool`, `theta_serial_no_pool`) align
+  with the engines' calm floors so small dynamic calls never start rayon. A static entry's plan
+  gets a tuning with no pool floor (`utils::ntt_tuning_static`; `ntt_off_pool` for one a test
+  passes) and runs where it is called.
 - A product or quotient into an exactly sized output returns its overflow limb; a wider output
   stores it and returns 0.
 - Exact operations give the same bits under every tuning. Approximate ones (series, exp, ln, AGM,
@@ -153,19 +163,22 @@ harnesses still run in a worktree at `faa9971`.
 
 - **`mul.rs`** — schoolbook (the asm rows in `utils.rs` and `#![no_std]` output-strip SIMD engines
   in inline `mod strips`: AArch64 NEON 28-bit `STRIP28_MAX_S = 112`, x86-64 AVX2 28-bit `STRIP28_MAX_S = 112`,
-  and AVX2+FMA 48-bit 5-op split `STRIP48_MAX_S = 96`, exact under all 4 IEEE 754 rounding modes,
-  `#[inline(never)]` ~3–4.6 KB panel frames, off by default via `BASE_NEVER = 1 << 30` until tuned; fixed tiny
-  `N = 1..=4` products and `N = 1..=3` squares, copy-free `s = 1, 2` thin products, four-row
-  `Rows::add4` pass, doubled-multiplier squares, row-based `mid_mul_buf`, all governed by section
-  `base` v5) → Karatsuba → Toom-3 (`mul.toom3_leaf`,
-  `mul.toom3_sqr_leaf`) → FFT (`bigbits-fft`, both dynamic and static `no_std`; `rustfft` removed)
-  → NTT (`bigbits-ntt`, CPU and optional `--features gpu`). All multi-input / thread-dependent
-  dispatchers are neural networks (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`,
-  `bnm1_pick`, `batch_pick`, `batch_static_pick`; `MulEq` purged). Also squares, high products
-  (`hi_*`), middle products (`long[2n−1] × short[n] → out[n]`, FFT and NTT in both dynamic and
-  static), squares mod B^m − 1 (`sqr_mod_bnm1_dyn`: SqrFold, cyclic FFT, or cyclic NTT via
-  `bigbits_ntt::Convolution`), and batched quadratic forms (`batch_mul_dyn`, `batch_mul_static<N>`,
-  with FFT and NTT engines in both dynamic and static). FFT full products/squares run under
+  and AVX2+FMA 48-bit 5-op split `STRIP48_MAX_S = 114` with continuous streaming for `al > max_s`,
+  exact under all 4 IEEE 754 rounding modes, `#[inline(never)]` ~3–4.6 KB frames, off by default via
+  `BASE_NEVER = 1 << 30` until tuned; fixed tiny `N = 1..=4` products and `N = 1..=3` squares,
+  copy-free `s = 1, 2` thin products, four-row `Rows::add4` pass, doubled-multiplier squares,
+  row-based and 4-row `mid_mul_buf_four_rows`, all governed by section `base` v5) → Karatsuba →
+  Toom-3 (`mul.toom3_leaf`, `mul.toom3_sqr_leaf`, leaf-bounded `find_toom_3_scratch_at`) → FFT
+  (`bigbits-fft`, both dynamic and static `no_std`; `rustfft` removed) → NTT (`bigbits-ntt`, CPU
+  and optional `--features gpu`). All multi-input / thread-dependent dispatchers are neural networks
+  (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch_pick`,
+  `batch_static_pick`; `MulEq` purged) with aligned `*_net_pool` proxies and lazy `*PickKnobs::read()`.
+  Also squares, low products (`lo_mul_{buf,dyn,static}`), high products (`hi_*`), middle products
+  (`long[2n−1] × short[n] → out[n]`, FFT and NTT in both dynamic and static), products/squares mod
+  B^m − 1 (`mul_mod_bnm1_{dyn,static}`, `sqr_mod_bnm1_dyn`: SqrFold, cyclic FFT, or cyclic NTT via
+  `bigbits_ntt::Convolution`), Spectrum-reusing NR helpers (`nr_{rcp,quo}_shared_dyn`), and batched
+  quadratic forms (`batch_mul_dyn`, `batch_mul_static<N>`, compact 16 B `LiveTerm`, FFT and NTT
+  engines in both dynamic and static). FFT full products/squares run under
   compile-time `utils::FFT_VERIFICATION` (`Verification::Exact` by default, or `fft-verify-{40..200}`)
   and transparently reroute to the NTT if verification fails (`FftError::VerificationFailed`) or an
   operand exceeds `fft_product_allowed`; middle/cyclic/batch FFTs use `bigbits_fft::limb::SpectrumPlan`
@@ -186,50 +199,65 @@ harnesses still run in a worktree at `faa9971`.
   `SpectrumPlan::gpu32`/`gpu64` / `Convolution::gpu32`/`gpu64` (`ntt.device_spec_from`) with silent
   CPU fallback. Without `std` it has no pool, no cache, no dependency, and lent-table plans only.
   BigBits tunes it through section `ntt` v2 (`utils::NttKnobs`). `../bigbits-ntt` is read-only.
-- **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth,
-  Burnikel–Ziegler and Newton–Raphson. A call is preflight, dispatch, then a prepared driver; NR
-  falls back to BZ and the reciprocal to Knuth for correctness. `RcpCarry` shares a reciprocal
-  across divisions by growing prefixes of one divisor.
-- **`sqrt.rs`** — binomial below each output mode's cutoff, Zimmermann's recursion above; exact
-  root and remainder, exact root only, and approximate. Large dynamic stages form their remainder
-  from one square mod B^m − 1 and carry a reciprocal up the recursion.
-- **`series.rs`** — general evaluators for BBP, Engel and Hyper series: reverse Horner, rectangular
-  splitting, binary splitting (a dynamic merge past the batch dispatcher's floor is one batch, P's
-  two products fused in one output beside Q and R; under it, its own products). Rect's powers
-  skip their zero low limbs, and the dynamic ones past that floor come in rounds of up to four
-  on the batch. Public entries `series_eval_dyn`/`series_eval_static` take a typed
-  context (`Bbp`, `Engel`, `Hyper`); `bin_split*` builds exact (dynamic) or truncated (static) nodes.
-  A static tree is built in turn (`Node::fork`'s default; the dynamic nodes fork on the pool).
-- **`trans.rs`** — `exp` (reduction by ln 2, bit-burst chunks, squares) and
-  `ln` (square roots, atanh chunks; or theta and the AGM — `ln_dyn` dispatches between them
-  through `ln_pick.net` in `ln_pick`), `theta_*`, `agm_*`, and inline
-  `mod theta_plan` (compile-time plans for theta's powers, placed with the logarithm/theta code).
-  The static entries sum their chunks in turn, run theta's serial plan and
-  take the AGM by the one-thread rule (`ln_agm_serial`).
-- **`consts/`** — ln 2 and π: compile-time tables to 1024 limbs, a growable cache past them.
-- **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, residues mod B^m − 1:
-  the helpers more than one module uses, plus inline `#[doc(hidden)] pub mod fmath` (the float
-  functions `core` lacks — `ln`, `log2`, `powf`, `sqrt`, `floor`, `ceil`, `round` — on `core` alone,
-  each held to `std`'s by `test_fmath.rs`: `sqrt` and rounding give `std`'s bits; `log2`, `ln`, and
-  `powf` are quick, good to 16 bits, no table, `log2` exact at powers of two and never over except by
-  rounding). Its limb loops are asm: inc and dec one loop
-  (`carry_asm`), add and sub one template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a
-  block; `add_asm`/`sub_asm` are `pub(crate)` for `mul.rs`'s `add_into`/`sub_into`), and the
-  row kernels behind `Rows` (`mod.rs`, alongside `#![no_std]` `CPUID`+`XGETBV(0)` feature detection):
-  `Base` (4-limb AArch64 asm `add_c`/`set_c`/`set_c_in_place`/`set2`/`set2_in_place`/`sub`/`add4`/`diag`,
-  4-limb staged x86-64 non-ADX asm `add_c`/`set_c`/`set_c_in_place`/`sub`) and `Adx` (8-limb x86-64
-  `mulx`/`adcx`/`adox` `add_c`/`set_c`/`set_c_in_place`/`sub`, 4-limb `set2`/`set2_in_place`,
-  `add4`, and `diag`; `double_add_sqr_diag` the Rust default). Schoolbook, the high and middle
-  products, Knuth's division, `add_mul`/`sub_mul`/`mul_set` and the tuner run them (in `mul.rs`
-  until 2026-12-07).
+- **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth
+  (including `div_prim2_into`, ring-buffer `knuth_rcp_rows`, `Rows::PREFER_COMP`, and x86-64 BMI2
+  `mulx` 1/2-limb kernels), Burnikel–Ziegler (`div_2_1` `q_hi == 0` short-circuit) and
+  Newton–Raphson (`lo_mul`/`mul_mod_bnm1` in `nr_rem_finish`, shared-spectrum `nr_{rcp,quo}_shared_dyn`).
+  A call is preflight, dispatch (aligned `div_net_pool`/`bz_top_net_pool`), then a prepared driver
+  over `DivBackend`; NR falls back to BZ and the reciprocal to Knuth for correctness. `RcpCarry`
+  shares a reciprocal across divisions by growing prefixes of one divisor.
+- **`sqrt.rs`** — binomial below each output mode's cutoff (register-only `reciprocal_2_1` seed
+  with zero `__udivti3`), Zimmermann's recursion above (`SqrtBackend`, balanced split with
+  zero-copy padded window, O(lo) saturated `s_lo = u64::MAX` subtraction); exact root and
+  remainder, exact root only, and approximate. Large dynamic `RootRem`/`Stage` stages form their
+  remainder from one square mod B^m − 1 (`sqrt` v2) and carry a reciprocal up the recursion.
+- **`series.rs`** — general evaluators for BBP, Engel and Hyper series: reverse Horner (1/2-limb
+  `mul_frac` fast paths, cached `(p, q)` pairs in `horner_bbp`), rectangular splitting (powers
+  skip zero low limbs via `prev_z`; dynamic rounds up to `RECT_ROUND = 16` with short-`x` gate
+  `p <= 1003 && p - z0 < p / 3` back to `rect_step`; static `rect_static_k` frame split for
+  `K ∈ {4, 8, 16}`), binary splitting (dynamic merges past the batch floor fuse P in one batch;
+  static `StaticPQ`/`StaticR`/`StaticHyperCtx` use `[MaybeUninit<u64>; N]` with prefix-only init).
+  Public entries `series_eval_dyn`/`series_eval_static` take a typed context (`Bbp`, `Engel`,
+  `Hyper`); `Shape` uses `u128` bit-packed `log2` and `SERIES_NET_POOL_FROM = 128` calm-pool
+  gating. A static tree is built in turn (`Node::fork`'s default; dynamic nodes fork on the pool).
+- **`trans.rs`** — `exp` (`exp` v5: `0 < X < ln 2` / `ln 2 < X < 1` fast paths, node-free
+  `exp.small_taylor_max` loop, split serial/parallel `exp.dyn_chunk_min_bits` vs
+  `exp.dyn_chunk_par_min_bits`, fused `add_shl1_buf` squaring) and `ln` (`ln` v9: stronger
+  `u' * exp(z)` reduction via pure-`core` 52-bit `neg_ln_half_to_one`, 128-by-64 `chunk_quotient`,
+  `ln.dyn_agm_first_batch` + `hi_sqr` in `agm_first_by`, `agm_core` carried `hi_sqr` + `avg_asm`,
+  `agm_tail` Paterson–Stockmeyer `B = 3`; `ln_dyn` dispatches through `ln_pick.net`), `theta_*`
+  (`theta` v4: `theta.dyn_levels_limbs`, 1-thread `Auto` → `SERIAL`, sound `SlotPool` aliasing,
+  inline `mod theta_plan`), and `agm_*`. Static entries write into caller out-slices, sum chunks
+  in turn, run `SERIAL` theta, and take `ln_agm_serial`.
+- **`consts/`** (`src/utils/consts/mod.rs`, `consts` v3) — ln 2 (3-Hyper Machin-like
+  `18 atanh(1/26) - 2 atanh(1/4801) + 8 atanh(1/8749)` with exact $n=0$ `29_100_567 / 42_003_949`)
+  and π (Chudnovsky Hyper): compile-time tables to 1024 limbs, Rayon-safe single-flight growable
+  caches (`1.25×` geometric growth capped at `PI_MAX_CACHE_LEN`) past them, and zero-copy static
+  out-slices (`ln2_static_sum`, `pi_static_sum`).
+- **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, fused `add_shl1_buf`,
+  `avg_buf`/`avg_asm`, residues mod B^m − 1: the helpers more than one module uses, plus inline
+  `#[doc(hidden)] pub mod fmath` (the float functions `core` lacks — `ln`, `log2`, `powf`, `sqrt`
+  using hardware `fsqrt`/`sqrtsd` with bit-exact portable fallback, `floor`, `ceil`, `round` — on
+  `core` alone, each held to `std`'s by `test_fmath.rs`). Its limb loops are asm on x86-64/AArch64
+  with portable `#[cfg(not(miri))]` fallbacks: inc and dec one loop (`carry_asm`), add and sub one
+  template an architecture (`aors_x86`, `aors_aarch`; 4 limbs a block; `add_asm`/`sub_asm` are
+  `pub(crate)` for `mul.rs`'s `add_into`/`sub_into`), and the row kernels behind `Rows` (`mod.rs`,
+  alongside `#![no_std]` `CPUID`+`XGETBV(0)` feature detection): `Base` (4-limb AArch64 asm
+  `add_c`/`set_c`/`set_c_in_place`/`set2`/`set2_in_place`/`sub`/`set4`/`add4`/`diag`, 4-limb staged
+  x86-64 non-ADX asm `add_c`/`set_c`/`set_c_in_place`/`sub`) and `Adx` (8-limb x86-64
+  `mulx`/`adcx`/`adox` `add_c`/`set_c`/`set_c_in_place`/`sub` with 4-limb `sub` tail, 4-limb
+  `set2`/`set2_in_place`, `set4`/`add4`, and `diag`; `double_add_sqr_diag` the Rust default).
+  Schoolbook, the high and middle products, Knuth's division, `add_mul`/`sub_mul`/`mul_set` and
+  the tuner run them (in `mul.rs` until 2026-12-07).
 - **`mod.rs`** — `CapacityError`, `Rows` trait + `rows_dispatch!`, `#![no_std]` x86-64 CPUID/XGETBV
-  feature detection, `DynScratch`/`StaticScratch`, FFT/NTT tuning helpers, and inline `pub mod net`
-  (pure `core`, available in both `std` and `no_std`: runtime dispatch network — `plog2`, `octave`,
-  `logits`, and `pick` over one hidden ReLU layer with NEON/SSE2 4-wide `layer`, picking the greatest
-  logit among allowed algorithms so any finite weights are valid). Used by dynamic and static
-  multiplication-stack dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`,
-  `bnm1_pick`,
-  `batch_pick`, `batch_static_pick`), `div_pick`, `bz_top_pick`, `series.pick_net`, and `rect_len`.
+  feature detection, `THREAD_FLAGS`, `DynScratch`/`StaticScratch` (`MaybeUninit<u64>`), FFT/NTT
+  tuning helpers, and inline `pub mod net` (pure `core`, available in both `std` and `no_std`:
+  runtime dispatch network — `plog2`, `octave`, fused-ReLU SIMD `logits` with register-resident
+  AArch64 NEON / x86-64 AVX2+FMA / SSE2 4-wide paths, and `pick` over one hidden ReLU layer,
+  picking the greatest logit among allowed algorithms so any finite weights are valid). Used by
+  all 12 dynamic and static dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`,
+  `mid_static_pick`, `bnm1_pick`, `batch_pick`, `batch_static_pick`, `div_pick`, `bz_top_pick`,
+  `series.pick_net`, `rect_len`, `ln_pick`).
 
 `src/bit_nums/` compiles `UBitInt`, `BitInt` (both with `std` only), `UBitIntStatic<N>`,
 `BitIntStatic<N>` (whose `Display` writes from stack rows) and
@@ -295,11 +323,11 @@ Full statement and reasons: `docs/tuning_system.md`. History and what was tried:
    where reading the equations costs more than 5% of the call (`tables::SHARE`, the user's number).
    Tables stay small (about 200 change points; mean loss under 2%, time-weighted under 3%). Don't
    add a guard, table or shortcut computed from the equations: propose it.
-3. **A fit is accepted at a held-out relative rms ≤ 5% at the thorough level**, on the shapes its
+3. **A fit is accepted at a held-out relative rms ≤ 5% at the thorough level** (historical rule
+   for fitted equations; no fitted-equation sections remain since 2026-12-15), on the shapes its
    equation is read for, and a form that meets it there is final. Quick and normal fit fewer
    shapes and aren't the standard. Effort goes into more shapes scattered over the area, not
-   tighter samples. A term that solves negative is dropped, not a rejection. Which terms a form
-   needs is developer analysis (`--analyze`), never part of a tune.
+   tighter samples. A term that solves negative is dropped, not a rejection.
 4. **A rejected fit: stop and ask, once.** Report the fit, its equation and its rms, propose a form,
    wait. Changing an equation's terms is the user's call. A model already revised once that still
    misses is accepted, marked NOISY and recorded under "Marked problems".
@@ -417,16 +445,13 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   (`docs/scratch.md`, "Stack depth"). `ln_static_at::<16600>`, `ln_agm_static_at::<16600, 6>`
   at 16384 output limbs and `exp_static::<16600>` at 16592, which overflowed a forked worker's
   stack whatever the caller's, run on a stack that holds 16 MB (no workers now).
-- Static Hyper binary splitting can panic in `hi_mul_shifted` when an R product is zero.
-- `ln_dyn_at` (the series path) trips `ratio_to_fraction_dyn`'s "finalize expects S < 1" debug
-  assertion for X = 1 + δ with a multi-bit δ far below 1, from about 150 output limbs.
 - Products and squares haven't been swept with worst-case operands on the 2^19-digit FFT transform;
   AVX2 is unmeasured for FFT soundness on a real CPU (the batch alone has been swept under
   Rosetta's AVX2: `docs/fft_precision.md`).
 - **Karatsuba cuts an unbalanced product by its own recursion since 2026-12-04** (the user's
   rewrite of `karatsuba_core`: a split at ⌊l/2⌋, a Karatsuba level from s = half + 2, the long
-  side alone cut under it; `chunking_karatsuba` is gone). Retuned on AArch64 in the 2026-12-19
-  `presets/aarch64.toml` pass below; x86-64 still runs on defaults until its tune. An
+  side alone cut under it; `chunking_karatsuba` is gone). Retuned on AArch64 in `presets/aarch64.toml`;
+  x86-64 still runs on defaults until its tune (`docs/x86_native_handoff.md`). An
   unbalanced product's scratch is about s·log2(l/s) + 2s (chunking's about 4s).
   **`karatsuba_mul` has no scratch-short fallback since 2026-12-07**, and since 2026-12-08 its
   sizing bounds the need under every valid `mul.kara` (it reads no table: every product of
@@ -436,51 +461,42 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   removed" and "Karatsuba's scratch sized for every table". The square
   (`karatsuba_sqr_core`) takes the product's balanced split since 2026-12-07 ("Karatsuba's
   square in line with the product").
-- **Multiplication-stack integration, NN dispatchers, & `presets/aarch64.toml` thorough tune
-  (2026-12-15 to 2026-12-19)**:
+- **Audit implementation, NN dispatchers, & `presets/aarch64.toml` thorough tune
+  (2026-12-15 to 2026-12-21)**:
   `bigbits-fft` (`043f171`, removing `rustfft`), upgraded `bigbits-ntt` (`e9df366`, with opt-in `gpu`),
-  static `no_std` FFT, Toom-3 dispatch, and all 12 NN dispatchers (`mul_pick`, `mul_static_pick`,
+  static `no_std` FFT, Toom-3 dispatch, all 12 NN dispatchers (`mul_pick`, `mul_static_pick`,
   `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`, `bz_top_pick`,
-  `div_pick`, `series.pick_net`, `rect_len`, `ln_pick`) are live with `MulEq` and `DivEq` purged
-  (`base` v5, `fft` v1, `ntt` v2, `mul` v23 with `sqr_small`, `mul_floors` v1, `batch` v11,
-  `div` v12, `div_small` v1, `ln` v8, `ln_pick` v1).
-  On 2026-12-19 `presets/aarch64.toml` was thoroughly retuned on the M1 with default `cpu,exact`
-  features across all 26 tunable sections (0 dropped, 0 edges, 0 build/status warnings,
-  `cargo tune check 0.8991 [0.8968, 0.9014]` over 300 workloads; 10/12 NNs accepted, `rect_len`
-  and `series.pick_net` marked REJECTED near bar but outperforming prior defaults end-to-end),
-  and all 12 `src/tuning/*_net.in` defaults were refreshed from that tune
-  (`docs/tuning_implementation.md`).
+  `div_pick`, `series.pick_net`, `rect_len`, `ln_pick`) with `MulEq`/`DivEq` purged, plus Waves 1–4
+  soundness (`MaybeUninit<u64>` scratch, Miri & portable fallbacks, `SlotPool`, Rayon-safe `consts`)
+  and algorithmic optimizations are live (`base` v5, `fft` v1, `ntt` v2, `mul` v23, `mul_floors` v1,
+  `batch` v11, `div` v12, `div_small` v1, `sqrt` v2, `consts` v3, `theta` v4, `exp` v5, `ln` v9,
+  `ln_pick` v1).
+  On 2026-12-21 `presets/aarch64.toml` was thoroughly retuned on the M1 (`cpu,exact`, 2h 06m 07s +
+  3m 51s cool `ln_pick` rerun; 0/26 dropped, 0 rejected/noisy fits, 0 edges, 0.085% unsettled sweep
+  samples, 0 `status` warnings; `cargo tune check`: `0.8613 [0.8581, 0.8644]` vs defaults; all 12
+  `src/tuning/*_net.in` defaults synced; 9/12 NNs accepted, `rect_len` 1.52%/1.68%,
+  `series.pick_net` 0.36%/1.53%, and `ln_pick` 0.54%/1.20% user-approved under Rule 4). Grand
+  end-to-end `tuning_bias --compare` (`2f859fa` vs `893a8af`, 300 workloads): **`0.9187` (−8.13%)
+  pooled / `0.9197` (−8.03%) 1-thread** (`docs/tuning_implementation.md`).
 - **Remaining dispatch & x86 notes**:
-  - `cargo tune dispatch` on `presets/aarch64.toml` passes `sqr_dyn`, `div_rem_dyn`, and
-    `series_eval_dyn`, with two known small-shape gaps: 6 `mul_dyn` indices at `46..60` (under
-    `base.simd_mul_min = BASE_NEVER`, 2-way `mul.kara` opens to `mul_pick.net` at `s = 35..49`)
-    and 2 `div_dyn` indices (`q = 2, 4` at `d = 96`, sitting in `div_small`'s `91 -> 99` octave
-    step just above `div.bz = 91`).
   - `batch_mul_dyn` still spends ~0.13 µs under its floors (`batch.terms_to`, `batch.sparse_to`)
     and 0.3–0.5 µs past them (`cargo tune dispatch` does not check it), and `batch_pick.net` is
     only trained on the callers' form sets.
   - Non-net scalar/table schema defaults in `src/tuning/schema.rs` (used on untuned x86-64) remain
-    the older M1 defaults while the 12 `*_net.in` defaults carry the 2026-12-19 M1 `cpu,exact`
-    weights; x86-64 still needs its own `presets/x86_64.toml` tune (`docs/tuning_implementation.md`,
-    "The x86 handoff").
-  - No fitted-equation sections remain (`MulEq`, `DivEq`, `series` and `batch` equations are all
-    replaced by measured tables and the 12 NN dispatchers).
-- The batch in its callers (2026-11-19/20: a dynamic merge with P fused, a route with a
-  component's products apart, ln's chain pair, the AGM's first step, theta a level a batch,
-  rect's powers in rounds), tuned, against master: the gate's series 0.98, `exp_dyn` 0.88 to
-  0.93 on one thread, BBP and balanced Hyper trees 0.76 to 0.96, `ln2_dyn` 0.92 to 1.01,
-  nothing changed in any output. **What is slower is listed with its cause and a proposed
-  fix in `docs/tuning_implementation.md`, "What is left", 19**: rect with a short x on a
-  frame to 1,000 limbs (1.04 to 1.16, its rounds), `pi_dyn` at 1,500 limbs on one thread
-  (1.10), and the AGM's first step and theta's levels at 100 to 300 limbs (1 to 3% of `ln`).
-  None of it is being built (the user, 2026-11-20).
+    the older defaults while the 12 `*_net.in` defaults carry the 2026-12-21 M1 `cpu,exact`
+    weights; x86-64 still needs its own `presets/x86_64.toml` tune and native benchmarking of 11
+    queued x86-64 assembly/SIMD optimizations (`docs/x86_native_handoff.md`).
+  - No fitted-equation sections remain (`MulEq`, `DivEq`, `fit.rs`, and `series`/`batch` equations
+    are all purged and replaced by measured tables and the 12 NN dispatchers).
+- Wave 4A (2026-12-21) resolved the batch-caller regressions previously listed in
+  `docs/tuning_implementation.md`, "What is left", items 5, 16, 18, and 19 (`e`–`i`): short-`x`
+  rect rounds are gated back to `rect_step` (`p <= 1003 && p - z0 < p / 3`), the AGM's first step
+  is gated by `ln.dyn_agm_first_batch`, theta's batched levels are gated by `theta.dyn_levels_limbs`
+  with 1-thread `Auto` taking `SERIAL`, and `exp`'s parallel chunk width is split behind
+  `exp.dyn_chunk_par_min_bits`.
 - On a frame past the batch's floor dynamic theta's and rect's last bits follow the pool: a
   window's low bits are the engine's the dispatcher picks, which reads the thread count
   (`docs/trans.md`, `docs/series.md`).
-- The series' decision past its table is its network's (and, where it picks rect, its length's
-  network, from the same inputs). The thorough tune of 2026-11-30 read it at 2.6%
-  of a call on average, past 5% at 12 indices, BBP series in frames of 2 to 4 limbs that the
-  table hands on (`docs/series.md`).
 - `ln_dyn` dispatches between the argument-reduced series and the theta–AGM logarithm through
   neural network `ln_pick.net` (section `ln_pick`, `(10, 24, 4)` over size, octave, `lead`,
   cancellation, estimated work, and pool-gated thread count; exact powers of two and `lead >= P/3`
@@ -488,20 +504,8 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   its parallel plan (`threads > 1` and `agm_g + 1 >= theta.dyn_par_limbs`) and `ln.dyn_agm_terms`
   otherwise (`docs/ln_agm.md`, `docs/nn_dispatch.md`). `ln_static` keeps its single-thread
   `ln_agm_serial` (`ln.static_agm_limbs`) rule.
-- **Division's network** (2026-12-01): `src/tuning/div_pick_net.in` is the equations'
-  copy (`--teach` before NR's equations were purged: it picks as they did on 97.6% of held-out
-  shapes, 0.09% of their price lost), and x86 runs on it. Its thorough runs
-  (2026-12-02, `scripts/net_batch.sh div ...`): the tune's copy 0.21% on the unseen, 0.15% by
-  time, ACCEPTED (the default 0.26%); against `c147896`, `div` 0.992 on the pool and 0.996 on one
-  thread, `sqrt` 1.001. The network's decision costs the same at every shape where the
-  equations' was nearly free at short quotients, so `div`'s tables grow against it (to divisors
-  of 558 and 664 limbs, from 38 and 108), and `div_dyn` still reads past 5% at 12 indices the
-  table hands on (q 8 and 9, 9.4%). The preset holds the tables and `[div_pick]` (the user,
-  2026-12-02; `[div]`'s other values are the 2026-11-13 tune's). The preset's `[div]` was moved from version 9
-  to 10 by hand when NR's 12 knobs went (values kept), and the six sections downstream of it had
-  their recorded `div:` hash moved with it (`docs/nn_dispatch.md`, "Division").
-- No x86 preset yet: x86 builds run on the schema's defaults, the M1's four networks among them,
-  until the i7 is tuned, which waits until the system is done on aarch64 (the user, 2026-12-01).
+- No x86 preset yet: x86 builds run on the schema's defaults (including the 12 M1 `*_net.in`
+  weights) until the i7 is verified and tuned (`docs/x86_native_handoff.md`).
 
 ## Features and build
 

@@ -50,9 +50,11 @@ binary splitting.
 ## Binary splitting
 
 Six nodes: `DynNode{BBP,Engel,Hyper}` (exact `Vec`) and `StaticNode{BBP,Engel,Hyper}<N>`
-(`[u64; N]`, low bits dropped). A leaf whose values all fit u64 runs the narrow kernel through the
+(`StaticPQ<N>`, `StaticR<N>`, and `StaticHyperCtx<N>` backed by `[MaybeUninit<u64>; N]` with
+prefix-only initialization under `OPT-SERIES-05`, avoiding full `[0; N]` zero-fills on every tree
+level; low bits dropped). A leaf whose values all fit u64 runs the narrow kernel through the
 `Narrow<S>` view; any other leaf runs a wide kernel, one term a step (`mul_prim2`, two-limb
-carries).
+carries). Hyper leaves skip computing `R` when `last` is true (`need_r = !last`, `OPT-SERIES-06`).
 
 **The tree rule.** A tree splits `[a, b)` while it has more than `Node::leaf_terms()` terms and
 `Node::limbs` (an O(1) estimate of the node's largest part, capped at N for static nodes) is at
@@ -91,12 +93,12 @@ engine: `mul.md`, "Batched products"). Past the batch dispatcher's floor a merge
 | Hyper, a right child with no R (`hyper_last_forms`) | lp, lq, lr, rp, rq | P, Q | 7 (9) |
 | Engel (`engel_forms`) | lp, lq, rq | lp·rq·2^sh, Q = lq·rq; the merge adds rp | 5 (6) |
 
-- *The engine decides.* The dispatcher takes the fused batch on shared transforms, the
-  merge's products apart on the transforms they share, or term by term, by its own equations,
-  and its engines run on the pool behind their own gates (`mul.md`, "The pick", "Products
-  apart"). The merge has no choice of its own past the floor and no sum of its own for BBP
-  and Hyper: P comes back whole with its sign. Engel's rp is no product, so its merge still
-  adds it (`p_sum`).
+- *The engine decides.* The dispatcher (`batch_pick.net`, replacing `BatchEq` since 2026-12-01)
+  takes the fused batch on shared transforms, the merge's products apart on the transforms they
+  share, or term by term, and its engines run on the pool behind their own gates (`mul.md`, "The
+  pick", "Products apart"). The merge has no choice of its own past the floor and no sum of its
+  own for BBP and Hyper: P comes back whole with its sign. Engel's rp is no product, so its merge
+  still adds it (`p_sum`).
 - *One transform size a fused merge.* A fused component's transforms are all sized for its
   longest shifted term, which is P. So fusing trades an inverse transform for size: by
   transform points it gains where the shift is small beside Q's bits a term and loses where
@@ -105,10 +107,10 @@ engine: `mul.md`, "Batched products"). Past the batch dispatcher's floor a merge
   apart, each on an inverse of its own at the longest product's length ("Measured", below).
 - *Under the floor* (`merge_floored`: `batch_floored` on the parts' longest, the forms' terms
   and transforms, which reads two knobs and no limb) a merge multiplies each product on its own
-  and sums P itself (`dyn_merge_own`, `dyn_p`), as every merge did before the batch. The
-  dispatcher's entry costs 0.13 µs, which is a third of a merge of 16-limb parts. A merge's
-  forms all have at most half as many terms as transforms, so the floor is `batch.sparse_to`
-  (129 limbs on the M1).
+  and sums P itself (`dyn_merge_own`, `dyn_p`, using `DynScratch` for `u` and an empty-operand
+  fast path under `OPT-SERIES-06`). The dispatcher's entry costs 0.13 µs, which is a third of a
+  merge of 16-limb parts. A merge's forms all have at most half as many terms as transforms, so
+  the floor is `batch.sparse_to` (132 limbs in the 2026-12-21 M1 preset).
 - *A node's bits are what they were:* each part is exact on every route.
 
 **Measured** (M1, 2026-11-19, against master `3ddf9bb`, whose merges shared their plain
@@ -254,35 +256,49 @@ Consecutive terms whose ∏q fits the group budget share one division (`group`, 
 one division by Q = ∏q. The budget is 64 bits per accumulator limb past the single-term layout,
 capped at 128 (`group_budget`); a group takes at least one term and at most `GROUP_MAX` = 32, and
 stops early if p·Q would pass u128. Dynamic Horner always allocates the wide accumulator for the
-128-bit budget; static does when N has room (`horner_room`). For x ≠ 1, x is normalized once
-(`normalize`) and its products are `hi_mul` windows (`mul_frac`), with k − bits(x) as the frame's
-shift. Grouping made Horner 3× faster at 16 limbs and 6–12× from 64 to 1024.
+128-bit budget; static does when N has room (`horner_room`). `horner_bbp` caches `(p, q)` pairs
+across each group (`OPT-SERIES-09`). For x ≠ 1, x is normalized once (`normalize`) and its
+products are `hi_mul` windows (`mul_frac`, with in-place 1- and 2-limb fast paths and a fused
+`r * x0` step in `horner_hyper`, `OPT-SERIES-03`, speeding 2-limb `x` by up to 46.4%), with
+k − bits(x) as the frame's shift. Grouping made Horner 3× faster at 16 limbs and 6–12× from 64 to
+1024.
 
 **Rect** (Hyper with x of two or more limbs, narrow coefficients only) precomputes x'^1..x'^m at
 len + 3 limbs and records each power's zero low limbs (`low_zeros`), which its products and term
 adds skip. Per block of m terms: one high product by a power, then Horner's scalar steps adding
-p(n)·x'^(i+1). Static rect keeps at most `RECT_MAX_M` = 16 powers on its stack.
+p(n)·x'^(i+1). Static rect keeps at most `RECT_MAX_M` = 16 powers on its stack, dispatching
+`rect_static_m` to `#[inline(never)] rect_static_k<N, K, S>` (`K ∈ {4, 8, 16}`, `OPT-SERIES-08`,
+cutting stack frames by 63% for `K = 4` and 42% for `K = 8`).
 
 ### Rect's powers
 
 A power of j x-lengths short of the frame of p = len + 3 limbs has the rest of the frame as zero
 low limbs, and every product that makes a power is on its operands' limbs past them (since
 2026-11-20, the user's say: "skip zeros and fully use the batch multiplier"; before, each power
-was a copy of the last and a high product of all p of its limbs by x').
+was a copy of the last and a high product of all p of its limbs by x'). Both `rect_step` and
+`rect_round` pass `prev_z` and skip `p - full` trailing zero limbs directly (`OPT-SERIES-09`,
+cutting short-`x` step cost roughly in half).
 
 - **A step of the chain** (`rect_step`): x'^(j+1) from x'^j by x'. While the product fits the
   frame it is whole and exact, written above the limbs it leaves zero; past that it is a high
   product a limb lower in `tmp`, that limb dropped. Every power of the static kernel
-  (`rect_powers`), and of the dynamic one under the batch dispatcher's floor.
+  (`rect_powers`), of the dynamic one under the batch dispatcher's floor, and of short-`x` dynamic
+  frames (`OPT-SERIES-07p2`, below).
 - **A round on the batch** (`rect_powers_dyn`, `rect_round`; dynamic only): from x'^1..x'^j the
-  next n = min(j, `RECT_ROUND` = 4, what is left) powers are x'^j by each of x'^1..x'^n, n
-  products with x'^j in common. That is one `batch_mul_dyn` of n + 1 inputs and n outputs
-  (`rect_forms`; x'^j's own square where n = j): 2n + 1 transforms where n steps take 3n, and on
-  a pool side by side. An output longer than the frame is a window of the frame's limbs and one
-  under them, in pooled scratch, its low limb dropped as a step drops its own; a shorter one is
-  exact, in the power's row. A round of one is a step, and so is a round whose x'^j has no more
-  limbs than the floor (`batch_floored(limbs, n, 2n + 1)`: the caller keeps its own products
-  where the batch would go term by term unpriced).
+  next n = min(j, `RECT_ROUND` = 16, what is left) powers are x'^j by each of x'^1..x'^n using
+  doubling stages `O ∈ {2, 3, 4, 8, 16}` (`rect_round::<9, 8>` and `rect_round::<17, 16>` added in
+  `OPT-SERIES-07p1`), n products with x'^j in common. That is one `batch_mul_dyn` of n + 1 inputs
+  and n outputs (`rect_forms`; x'^j's own square where n = j): 2n + 1 transforms where n steps
+  take 3n, and on a pool side by side. An output longer than the frame is a window of the frame's
+  limbs and one under them, in pooled scratch, its low limb dropped as a step drops its own; a
+  shorter one is exact, in the power's row.
+- **Short-`x` gate (`OPT-SERIES-07p2`)**: when `p <= RECT_SHORT_X_MAX_FRAME` (`1003`, i.e. output
+  frames `<= 1000` limbs) and `p - z0 < p / 3` (`x1.len() < p / 3`), `rect_powers_dyn` bypasses
+  `rect_round` and stays on `rect_powers_chain`/`rect_step`, resolving the 3–16% short-`x`
+  regression recorded below (12.1%–78.4%, up to 4.63× faster on short-`x` shapes with zero
+  regressions on wide-`x` or large-frame controls). Elsewhere, a round of one or a round whose
+  x'^j has no more limbs than the floor (`batch_floored(limbs, n, 2n + 1)`) falls back to
+  `rect_step`.
 
 **The bound.** A step loses under a unit of the frame, so the chain's power k is at most k − 1
 units under x'^k. A round's power j + i is under by its operands' losses, a unit for the cut, and
@@ -352,15 +368,15 @@ The same series as `series_eval_dyn` takes it (rect at each, the block length it
   faster; two are slower in both, `geo56 w256 t256 x4096` (1.10, 1.11) and `fact w500 t2000
   x512` (1.05, 1.06). exp's and ln's 48 read 0.998, none 2% slower.
 
-Whether a round should be taken only where it is priced under its steps (both prices exist:
-the high product's and the batch's) is the user's decision: `tuning_implementation.md`, "What
-is left", 18. Nothing was tuned for this: `series` is still version 9, its prices fitted to
-the powers before, and its bump waits for the retune.
+*(Resolved 2026-12-21 by `OPT-SERIES-07p2`: `rect_powers_dyn` now gates `p <= 1003 && p - z0 < p / 3`
+back to `rect_powers_chain`/`rect_step`, eliminating the short-`x` losses above.)*
 
 **Eligibility** (`SeriesNode::eligible`, one O(t) pass → `Eligible { horner, rect }`; binary
 splitting always can): both need Hyper's r(n) ≤ q(n) and k ≥ bits(x). Static nodes need
-out.len() + 3 ≤ N for narrow kernels and out.len() + 4 ≤ N for wide Horner. `const RECT` is true
-only for the Hyper nodes.
+out.len() + 3 ≤ N for narrow kernels and out.len() + 4 ≤ N for wide Horner; `OPT-SERIES-01`
+eliminated dead `fits_u64` scans, added O(1) `StaticNode::eligible` fast paths, and skips
+`eligible` when `series.small` already picks `BinSplit`. `const RECT` is true only for the Hyper
+nodes.
 
 ## Dynamic dispatch
 
@@ -375,12 +391,17 @@ only for the Hyper nodes.
    network otherwise, so any valid table is correct; rect's block length under a table pick is
    its network's ("Rect's block length", below). The default table hands everything on.
 2. **The pick network** `series.pick_net` (`Shape::decide_at(ok, net, len_net, threads)`, since
-   2026-11-23): the shape's 26 inputs (`Shape::inputs`, named by `Shape::INPUTS` in ten groups,
-   `INPUT_GROUPS`) to 32 ReLU units to a logit an algorithm (`utils::net::pick`), and the pick
+   2026-11-23): `CoreShape`/`Shape` reuse midpoint `qb`/`rb`, skip Hyper `r` on BBP/Engel, and
+   compute `u128` logarithms via IEEE-754 bit-packing (`OPT-SERIES-02`, −36% to −53% `Shape`
+   overhead). The shape's 26 inputs (`Shape::inputs`, named by `Shape::INPUTS` in ten groups,
+   `INPUT_GROUPS`) feed 32 ReLU units to a logit per algorithm (`utils::net::pick`), and the pick
    is the greatest logit among the algorithms that can sum the range. The mask is outside the
    network, so any finite weights are a valid value: a wrong network is slow, never wrong. The
-   thread count is an input (`rayon::current_num_threads()` where the call is: 1 in a pool of
-   one). When the pick is rect its block length is `rect_len.net`'s, from the same inputs.
+   thread count is pool-gated by `SERIES_NET_POOL_FROM = 128` (`BUG-TUNING-04`: `pool_width()` is
+   queried only when `max(len, p) >= 128` for `decide_net` or `len >= 128` for `rect_net_len`,
+   keeping small dynamic series off rayon). When the pick is rect its block length is
+   `rect_len.net`'s, from the same inputs (zero-copy `&x[3..]` dropping the three constant family
+   flags, 23 inputs).
    The inputs: the kind as three flags; the terms, the frame's limbs and its zero limbs; the two
    shifts; x's bits and limbs; q's, r's and p's bits and the two mean logarithms; q's logarithm
    at the range's two Gauss points, the bits of its product, whether the first q is 1; the
@@ -444,8 +465,9 @@ hold.
 - Otherwise the old model: `Work`, each algorithm's primitive counts (division limbs, scalar-pass
   limbs × scalar limbs², product work, terms, kernel calls, N-array limbs zero-filled or moved),
   times the six shared `series.ns_*` prices (`SeriesModel`). The fill counts are as fitted: since
-  2026-11-17 Horner's and rect's buffers and finalize's two are uninitialised stack scratch, so
-  the model charges fills that no longer happen (nodes' arrays are still filled and moved). See
+  2026-11-17 Horner's and rect's buffers and finalize's two are uninitialised stack scratch, and
+  since `OPT-SERIES-05` `StaticPQ`/`StaticR`/`StaticHyperCtx` also store `[MaybeUninit<u64>; N]`
+  with prefix-only initialization, so the static model still charges legacy fills. See
   `tuning_implementation.md`, "What is left". Product work is `mul::mul_work`,
   schoolbook limb products along `mul_static`'s tiers, each tier scaled at the crossover that
   selects it so it never jumps. Rect's block length is `rect_best`; the first candidate stands when
@@ -492,16 +514,13 @@ council").
 
 ## Known issues and open items
 
-- Static Hyper binary splitting can panic in `hi_mul_shifted` when an R product is zero (r(n) = 0
-  with enough terms to merge).
-- Rect's block length network (`rect_len.net`, 2026-12-01) loses 1.46% on unseen series (0.92%
-  of their time), short of rule 3's 1% on the mean and kept on the user's word; its default is a
-  replay of the test's timings. The stack's own thorough tune (2026-12-02) reads the same, 1.57%,
-  no better than the default, and the series' table and network retuned under its lengths
-  (0.48%) take the series to 0.955 end to end; both are in the preset since 2026-12-02 (the
-  user's word; `nn_dispatch.md`, "Rect's block length").
-- `series.pick_net`'s default is the clean thorough run's copy of 2026-11-30; the preset's
-  `[series]` is that day's final thorough tune: `nn_dispatch.md`, "The build".
+- Both `rect_len.net` (`23-32-20`, `1.52%` unseen mean / `1.68%` time-weighted against `1.5% / 1%`)
+  and `series.pick_net` (`26-32-3`, `0.36%` unseen mean / `1.53%` time-weighted against `1% / 1%`)
+  are marked Rule-4 REJECTED in the 2026-12-21 thorough M1 retune (`presets/aarch64.toml` and
+  `src/tuning/*_net.in`), passed their end-to-end gates, and were approved by the user
+  (`tuning_implementation.md`, `nn_dispatch.md`).
+- *(Fixed in `BUG-SERIES-03`)* Static Hyper binary splitting with zero `r(n)` leaves/merges no
+  longer panics in `hi_mul_shifted` (`fixed_bugs.md`).
 - A holonomic (matrix) node for joint sin/cos and other D-finite functions is sketched in
   `holonomic_series.md`.
 

@@ -17,7 +17,10 @@ and never asks the pool its width, so it never starts it. Static code is what a 
 | `section(f)` | runs `f` marked as a branch of a parallel section, on whichever thread takes it |
 | `in_section()` | doc-hidden: whether a section started here would be nested in another |
 | `join2(par, a, b)` | `join` behind a gate |
-| `on_pool(f)` | crate: `f` on the pool, entered once, for a run of NTT plan calls (below); no section and no mark |
+
+`THREAD_FLAGS: Cell<u8>` (`OPT-MOD-04`) merges `FLAG_MEMBER` and `FLAG_SECTION` into a single
+thread-local byte: `in_section()` checks both bits in one read, and nested `section()` calls
+short-circuit without writing TLS or constructing a drop guard.
 
 Two rules keep these true:
 
@@ -26,27 +29,28 @@ Two rules keep these true:
   place their own work under the `Tuning` BigBits passes (`utils::ntt_tuning` / `utils::fft_tuning`,
   using `pool_width()`, with calm-threshold guards `NttKnobs::calm` / `FftKnobs::calm_points` so
   small calls pass single-threaded `NTT_ONE` / `FFT_ONE` without touching rayon). Dynamic NN
-  dispatchers (`mul_pick`, `mid_pick`, `bnm1_pick`, `batch_pick`) likewise only query `pool_width()`
-  above the calm floors so small dynamic calls never start rayon's pool. Static entries always pass
+  dispatchers (`mul_pick`, `mid_pick`, `bnm1_pick`, `batch_pick`, `div_pick`, `bz_top_pick`,
+  `series.pick_net`, `rect_len`, `ln_pick`) likewise gate `pool_width()` behind aligned pool-width
+  proxies (`*_net_pool`, `SERIES_NET_POOL_FROM = 128`, sharing the engines' exact argument helpers
+  under `BUG-MUL-03`, `BUG-DIV-01/02`, `BUG-TUNING-04`) so small dynamic calls never start rayon's
+  pool (`tests/pi_serial_no_pool.rs`, `tests/theta_serial_no_pool.rs`). Static entries always pass
   `ntt_tuning_static()` / `fft_tuning_static()`, which disable all parallelism.
-- **A run of plan calls is entered on the pool once** (`utils::on_pool`). A product is one call
-  of the crate, which hands itself over. A middle product is four (two forward transforms, a
-  pointwise product, the band back) and a batch more, and from outside the pool each one past
-  the floor would be handed over and waited for on its own. Where a transform's work reaches the
-  floor (`mul::ntt_spectra_pooled`), `mul::ntt_placed` runs the whole sequence under `on_pool`:
-  where it is on a pool thread or a pool of one, else inside one `rayon::scope`. It reads
-  `rayon::current_thread_index()` because it asks where it is, not whether it is nested: it is
-  no gate, starts no section and sets no mark, and a batch's stages inside it are
-  `each_task`'s, which do.
-  A static middle product or batch runs the same sequence where it is called
-  (`ntt_mid_static`, `ntt_batch_static`: no `ntt_placed`).
+- **A multi-call NTT spectrum sequence enters the pool once via `bigbits_ntt::SpectrumPlan::scope`.**
+  A product is one call of `bigbits-ntt`, which places itself. A dynamic middle product
+  (`ntt_mid_mul_dyn_impl`, `plan.scope(3, ...)`) or batch (`ntt_batch_dyn`, `plan.scope(ops, ...)`)
+  uses the crate's `SpectrumPlan::scope` (introduced in `bigbits-ntt` `e9df366`, replacing the old
+  `utils::on_pool`, `mul::ntt_placed`, and `mul::ntt_spectra_pooled`) so the sequence enters rayon
+  at most once when its combined work reaches the tuning's pool floor. Inside a batch's scope,
+  `mul::each_task` runs the forward transforms and output tasks side by side. A static middle
+  product or batch runs the same sequence on the calling thread (`ntt_mid_static`,
+  `ntt_batch_static`, no scope).
 - **Any other construct wraps each task in `section` and checks the thread count itself.** There
   are four: `for_each_slot`'s `par_iter` (exp's and ln's chunks, behind `chunks_par`, which
   reads the thread count), `theta_flow_dyn`'s `rayon::scope` (behind the plan's worker count),
   `pi_build`'s `in_place_scope` (which spawns only on two or more threads) and `mul::each_task`'s
-  `in_place_scope` (a batch engine's stage, behind `batch.fft_par` or, on the NTT, where a
-  transform's work reaches the tuning's `pool_from`: the caller and a helper for each task past
-  the first take tasks from one queue, each as a branch; on one thread they run in turn).
+  `in_place_scope` (a batch engine's stage, behind `FftKnobs` / `fft.par_pair_from` on the FFT or
+  `NttKnobs` / `pool_from` on the NTT: the caller and a helper for each task past the first take
+  tasks from one queue, each as a branch; on one thread they run in turn).
 
 A gate that needs to know whether it is nested asks `in_section()`, never
 `rayon::current_thread_index()`.
@@ -113,13 +117,11 @@ The batch engines' stages (merged 2026-11-19) were an `in_place_scope` that read
 under `RAYON_NUM_THREADS=1` the caller worked beside the lone worker, two threads in a mode that
 is to have one (CPU time 1.2 times the wall time over the batch's `tuning_bias` items). They run
 in turn now (0.99), which takes a batch past its pool gate 1.3 to 1.6 times as long as it took
-on those two threads. The dispatcher's pick priced such a batch by its pooled equation on one
-thread until 2026-11-19. It now prices each engine as it will run: past a gate by the pooled
-equation only on a pool with a second thread, which it asks only when a shape is past a gate,
-as the engines do before they run side by side (`batch_decide`; a batch
-under the gates never starts the pool). It came with the batch's third way, whose short
-transforms the pooled equation priced far under their time in turn (`mul.md`, "Products
-apart"). The products' own equations still read no thread count.
+on those two threads. Historically the batch's old equations priced a pooled batch on one
+thread until 2026-11-19; today all multi-input dynamic dispatchers (`mul_pick`, `mid_pick`,
+`bnm1_pick`, `batch_pick`, `div_pick`, `bz_top_pick`, `series.pick_net`, `rect_len`, `ln_pick`)
+take pool-gated `log2_threads` and train on both one thread and the global pool, only calling
+`pool_width()` when their aligned `*_net_pool` proxy holds so calm calls never start rayon.
 
 ## Without std
 
@@ -150,7 +152,8 @@ the tuning's schema and file format. `fft-verify-{40,80,120,160,200}` work in bo
   |---|---|---|---|
   | the series' tree (`series::Node`) | `Node::fork` | the default: the two halves in turn | `pool_fork` (`join2` behind `SplitCutoffs::splits`) |
   | the series' entry (`SeriesNode::decide`) | the node's own `decide` | `Shape::decide_model`, the cost model | `Shape::decide_net`, the table and the networks |
-  | Zimmermann's root (`sqrt::Wrap`) | the wrapped remainder | `NoWrap` | `DynWrap { from }`: pooled scratch and `sqr_mod_bnm1_dyn` |
+  | prepared division (`div::DivBackend`) | `DivBackend` trait | `StaticBackend<N>` (`StaticScratch`, classic NR) | `DynBackend` (`DynScratch`, `RcpCarry`, shared-spectrum NR) |
+  | Zimmermann's root (`sqrt::SqrtBackend`) | `SqrtBackend` trait | `StaticBackend<N>` (default `with_stage`: classic) | `DynBackend` (`with_stage`: pooled scratch + `sqr_mod_bnm1_dyn`) |
   | `exp_reduced` | `par: fn(&[u64], u64, usize) -> bool` | never | `chunks_par` |
   | `Series` | `type Dyn`, `dyn_ctx` | absent | the dynamic context |
 
@@ -162,26 +165,34 @@ What a static entry does where it forked:
   (`ln_agm_serial`), which it never did on a machine with several cores.
 - **theta**: the least-work plan (`SERIAL`) under `Auto`. A forced shortest-path plan
   (`ThetaMode::Parallel`) still runs, in order, to the same bits.
-- **ln 2 and π past their tables**: the four shares, and the series and the root, in turn.
+- **ln 2 and π past their tables**: the three Machin-like Hyper shares (`ln2_static_sum`), and
+  the series and the root (`pi_static_sum`), in turn, writing directly into caller out-slices.
 - **The FFT and NTT**: `fft_tuning_static()` (`FFT_ONE`) and `ntt_tuning_static()` (one thread's
   preset under `load_top_from`), with no pool floors and zero rayon calls. A static `*_at` entry
   handed any tuning strips its pool/device floors (`fft_off_pool`, `ntt_off_pool`).
-- **Static NN dispatchers**: `utils::net` (`plog2`, `octave`, `logits`, `pick` with SSE2 on x86-64)
-  is pure `core`, so `mul_static`, `sqr_static`, `mid_mul_static`, and `batch_mul_static` evaluate
-  their pick networks (`mul_static_pick.net`, `mid_static_pick.net`, `batch_static_pick.net`)
-  identically in `std` and `no_std`.
+- **Static NN dispatchers**: `utils::net` (`plog2`, `octave`, fused-ReLU SIMD `logits` with NEON /
+  x86-64 AVX2+FMA / SSE2 / portable paths, `pick`) is pure `core`, so `mul_static`, `sqr_static`,
+  `mid_mul_static`, and `batch_mul_static` evaluate their pick networks (`mul_static_pick.net`,
+  `mid_static_pick.net`, `batch_static_pick.net`) identically in `std` and `no_std`.
+- **Portable & `#[cfg(not(miri))]` fallbacks (`BUG-UTILS-01`)**: every inline-assembly and
+  arch-intrinsic kernel in `utils.rs`, `mul.rs`, `div.rs`, and `mod.rs` (`add_asm`, `sub_asm`,
+  `carry_asm`, `Rows`, `div_prim_asm`, `div_prim2_asm`, `div_3_2_limb`, Toom-3 limb kernels,
+  `net::logits`, `fmath::sqrt`, CPU feature detection) is gated with `#[cfg(not(miri))]` and backed
+  by a pure-Rust fallback. Non-x86/non-AArch64 targets (`wasm32-wasip1 --no-default-features`)
+  compile cleanly on `core`, and nightly Miri executes the pure-Rust fallbacks under both Stacked
+  and Tree Borrows to check `MaybeUninit<u64>` scratch and aliasing contracts directly.
 
 What stands in for `std`:
 
 - **`utils::utils::fmath`** (in `utils/utils.rs`): `ln`, `log2`, `powf`, `sqrt`, `ceil`, `floor`, `round` on `core`
-  (stable `core` has none of them), with a stated error: `sqrt` and the rounding `std`'s
-  bits; `log2`, `ln` and `powf` quick, good to 16 bits and with no table (the exponent off
-  the bits, a polynomial in the mantissa: `log2` 3.6 ns a call on the i7 where `std`'s is
-  5.1, `powf` 15.9 where `std`'s is 16.1). `log2` is never over the true value but by
-  rounding. Every static cost model reads them, in both builds, and so do the three float
-  bounds both families read (exp's tail, from a table of it made at compile time under 1,024
-  terms; ln's root count; the AGM's gate), none of which an error on that side can make
-  wrong. `scripts/fmath_fit.py` makes the polynomials.
+  (stable `core` has none of them), with a stated error: `sqrt` (hardware `fsqrt` on AArch64 /
+  `sqrtsd` on x86-64 with a bit-exact portable fallback, `OPT-UTILS-06`) and the rounding give `std`'s
+  bits; `log2`, `ln` and `powf` (with `powf(±0.0, NaN) -> NaN`, `BUG-UTILS-02`) are quick, good to
+  16 bits and with no table (`log2` is never over the true value but by rounding). Every static
+  cost model reads them, in both builds, and so do the three float bounds both families read (exp's
+  tail, from a table made at compile time under 1,024 terms; ln's root count and `neg_ln_half_to_one`
+  via `fmath::sqrt`; the AGM's gate), none of which an error on that side can make wrong.
+  `scripts/fmath_fit.py` makes the polynomials.
 - **`utils::adx_available`**: true at compile time in a build with `bmi2` and `adx`, else CPUID
   leaf 7, once, kept in an atomic (`std`'s macro is not in `core`).
   `test_adx_is_found_as_std_finds_it` holds it to `is_x86_feature_detected!`.
@@ -212,8 +223,10 @@ has what each entry takes; exp and ln take about 120 N limbs.
 
 `tests/static_no_pool.rs` holds the other half in a build that has rayon: after the large
 static entries run, the NTT's under a tuning with every floor at 0, the global pool can still
-be built. Not run: a target with no operating system (`x86_64-unknown-none`,
-`aarch64-unknown-none`), which this machine has not installed.
+be built; `tests/pi_serial_no_pool.rs` and `tests/theta_serial_no_pool.rs` hold the same invariant
+for serial/small dynamic `pi_dyn` and `theta_dyn`. Portable `no_std` compilation is checked on
+`wasm32-wasip1 --no-default-features` (bare-metal `*-unknown-none` targets remain unchecked on this
+host).
 
 **What it cost**, the tree before against the tree now (x86-64, the i7, 6 cores and 12
 threads; `tuning_bias --compare`, the outputs' hashes unchanged in all 282 items). A thread

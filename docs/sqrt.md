@@ -19,43 +19,64 @@ cutoff explicitly (`usize::MAX`: classic stages everywhere).
 
 ## Structure
 
-- `binom_sqrt_core` is the binomial root (one `knuth_est` per root limb, quadratic).
-- `zimmerman_sqrt_entry` runs one Zimmermann stage: the top one in each output mode, and, as
+- `binom_sqrt_core` is the binomial root (one `knuth_est` per root limb, quadratic). Wave 3B
+  (`OPT-SQRT-03`, `OPT-SQRT-04`) hoisted a single `rows_dispatch` across the loop, skipped
+  even-quotient work in `binom_knuth_step`, inlined 128-bit `s_sqr` with a fast remainder check,
+  and replaced the `__udivti3` seed with register-only `reciprocal_2_1`, reusing `v1` in
+  `reciprocal_3_2_from_2_1` and a register-only 192-bit correction (zero `__udivti3` calls;
+  −10.5% to −25.1% on `limbs = 2..40`).
+- `zimmermann_sqrt_entry` runs one Zimmermann stage: the top one in each output mode, and, as
   `SqrtOutput::Stage`, every recursive one, which leaves x above the remainder unspecified.
   `zimmermann_sqrt_core` is the leaf check in front of it. Both are shared by the two allocation
-  models through division and square callbacks. `normalized` is every top level's normalization,
-  one-limb roots included; `sqrt_denormalization` returns at once when the shift is 0.
-- A stage: one recursive root of the high half, a division by it, a square of the low root, and a
-  linear correction. Only the top stage can skip work: root-only output returns before the low
-  square when the remainder's high limbs already decide the correction (usual on random inputs), and
-  the approximate output divides quotient-only and has no square. Every recursive stage needs its
-  exact remainder.
-- Knobs (section `sqrt`): `leaf` (the recursive leaf, shared by both models), six top-level
+  models through the `SqrtBackend` trait (`StaticBackend<N>` and `DynBackend<'a>`, replacing the
+  earlier closure callbacks and `Wrap` marker). `StaticBackend::with_square_scratch` is isolated
+  behind `#[inline(never)]` so unpadded recursive stages keep constant stack frames up to large N.
+  `normalized` is every top level's normalization, one-limb roots included; `sqrt_denormalization`
+  guards `d == 0`, uses `sub_prim`, and tightens `shr_buf` to `s_len + 1` (`OPT-SQRT-06`).
+- A stage takes a balanced split `lo = max((s - 1) / 2, s - x / 2)` with a zero-copy in-place
+  numerator window on padded inputs (`p <= lo`, `OPT-SQRT-01`, −4.4% to −20.0% on padded shapes):
+  one recursive root of the high half, a division by it, a square of the low root (or an `O(lo)`
+  in-place subtraction with no square scratch when `s_lo = u64::MAX` saturates, `OPT-SQRT-05`,
+  up to 3.67× faster on all-ones inputs), and a linear correction. Only the top stage can skip work:
+  root-only output returns before the low square when the remainder's high limbs already decide the
+  correction (usual on random inputs), and the approximate output divides quotient-only and has no
+  square. Every recursive stage needs its exact remainder.
+- Knobs (section `sqrt` v2): `leaf` (the recursive leaf, shared by both models), six top-level
   cutoffs (`<dyn|static>_<rem|only|approx>`), `dyn_wrapped_rem`, `dyn_rcp_carry`. The top cutoff
-  and the leaf are read once per call into a `SqrtKnobs` that the recursion passes down (the two
-  dynamic-only knobs are read by `sqrt_dyn_output` alone), and `sqrt_alg(root_len, cutoff)`
-  is the pure predicate for the top level and for a stage. **Every cutoff is at least 3**:
-  Zimmermann's split takes (s.len() − 1)/2 low root limbs, which is none for a root of 1 or 2.
+  and the leaf are read once per call into a `SqrtKnobs` via `SqrtBackend::knobs` (`SqrtKnobs::read`)
+  and passed down the recursion (the two dynamic-only knobs are read by `sqrt_dyn_output` alone),
+  and `sqrt_alg(root_len, cutoff)` is the pure predicate for the top level and for a stage. **Every
+  cutoff is at least 3**: Zimmermann's split takes `(s.len() - 1) / 2` low root limbs, which is
+  none for a root of 1 or 2.
 
 ### The wrapped remainder (dynamic only)
 
-A stage's remainder R = X − s² lies in [−(2s − 1), 2s]. Dynamic stages of at least
-`sqrt.dyn_wrapped_rem` root limbs whose m = `bnm1_size(k + 1)` is at most `bigbits_ntt::SpectrumPlan::MAX_LEN64`
-form it from residues mod B^m − 1: they fold X before the child overwrites its top half
-(`fold_mod_bnm1`, then a limb rotation for a padded top), divide quotient-only, square s once with
-`sqr_mod_bnm1_dyn`, and read R's sign from the residue's top bit. That drops NR division's whole
-q·s′ remainder product. Roots and remainders are bit-identical to the classic stages'. Recursive
-stages take it in every output mode; at the top only the root-and-remainder output does.
+A stage's remainder R = X − s² lies in [−(2s − 1), 2s]. Dynamic `RootRem` and `Stage` stages of at
+least `sqrt.dyn_wrapped_rem` root limbs whose m = `bnm1_size(k + 1)` is at most
+`bigbits_ntt::SpectrumPlan::MAX_LEN64` form it from residues mod B^m − 1: `DynBackend::fold` folds
+X directly at the rotated padding offset `p = 2·s_len − x.len()` (`OPT-SQRT-06`, removing the
+separate `rotate_right` pass) before the child overwrites its top half, divides quotient-only,
+squares s once with `sqr_mod_bnm1_dyn`, and reads R's sign from the residue's top bit. That drops
+NR division's whole q·s′ remainder product. Roots and remainders are bit-identical to the classic
+stages'. Recursive stages take it in every output mode; at the top only `RootRem` does.
 
-The recursion is one function for both families, generic over a marker (`Wrap`, as `Rows` is for
-the kernels): `DynWrap { from }` folds and finishes as above, with pooled scratch, and exists
-only with `std`; `NoWrap` folds nothing, so a static root keeps classic stages and its code
-names no `DynScratch` (a static version needs a cyclic NTT square).
+- **Why `SqrtOutput::Root` stays classic (`sqrt` v2; `OPT-SQRT-02` reverted):** a Wave 4A prototype
+  tested top-stage wrapped remainders for `sqrt_only_dyn` behind `sqrt.dyn_only_wrapped_rem`, but
+  Wave 3B's `OPT-DIV-01` (`lo_mul` + cyclic `mul_mod_bnm1` in `nr_rem_finish`) had already cut
+  classic `nr_rem_finish` down to ~1.5s transform work vs. wrapped `sqr_mod_bnm1_dyn`'s ~2.0s.
+  Wrapped `Root` regressed +1.9% to +6.3% across 512..4096 limbs and was reverted (`3679ef5`),
+  keeping `sqrt` at version 2.
+
+The recursion is one function for both families, generic over `SqrtBackend`: `DynBackend::with_stage`
+uses continuation-passing style (CPS, `BUG-SQRT-01`) so both `MaybeUninit<u64>` splits of one
+`DynScratch` stay live across the child stage and exists only with `std`; `StaticBackend<N>` keeps
+the default `with_stage` (classic stages, naming no `DynScratch`).
 
 Wrapped ÷ classic: 0.93 at 2084 limbs, 0.88 at 4164, 0.85 at 16644; a stage of a few hundred
 limbs loses, since its wrapped square is an FFT where the classic half-size square is Karatsuba.
-`sqrt.dyn_wrapped_rem` is its own sweep (438 on the M1, default 341) and does not follow
-`mul.sqr_bnm1_fft`: following it to 81 made `sqrt_dyn` 40% slower at 200 limbs.
+`sqrt.dyn_wrapped_rem` is its own sweep (`149` in the 2026-12-21 M1 preset, default 341) and does
+not follow cyclic-square thresholds directly (following the old `mul.sqr_bnm1_fft` cutoff to 81
+once made `sqrt_dyn` 40% slower at 200 limbs).
 
 ### The reciprocal carry (dynamic only)
 
@@ -89,8 +110,8 @@ to 0.922.
   build everything with `-C llvm-args=-align-all-functions=6 -C
   llvm-args=-align-all-nofallthru-blocks=6`.
 - `benches/probes/zimmermann_stages.rs` pastes this file's text (with a
-  `pub use big_bits::{tuning, utils}` shim), so it depends on `zimmerman_sqrt_entry`'s argument
-  list, `DynWrap`, `SqrtKnobs::dyn_read`, `dyn_div`, `static_div` and `sqrt_denormalization`.
+  `pub use big_bits::{tuning, utils}` shim), so it depends on `zimmermann_sqrt_entry`'s argument
+  list, `SqrtBackend`, `SqrtKnobs::read`, and `sqrt_denormalization`.
 
 ## Where the time goes
 
@@ -105,15 +126,12 @@ the multiply-subtract and add/subtract rows 94% at 1024.
 - **Forcing NR lower than dispatch does not pay**, carry or no carry: NR with a remainder costs
   1.2–1.6× BZ/Knuth below about 1536 limbs, and a lower wrapped cutoff pays for a whole-root square.
   The one gain (the top of a small `sqrt_approx_dyn`, 110–250 limbs, up to 9%) was `div_dyn`'s
-  crossover, which the fitted equations decide now.
-- **A saturated low root** (all-ones inputs saturate at every level) has the known square
-  (B^k − 1)² = B^(2k) − 2B^k + 1. Building it directly took 47–90% off such roots in a probe.
-- **Large roots** follow the FFT limits: past the 2^19-digit transform a root's products are NTT.
-  Letting the FFT run further read 0.26× at 1M limbs in a scratch copy, but that needs a check that
-  holds past 2^48 (`fft_precision.md`).
+  crossover, which `div_pick.net` decides now.
+- **Large roots** follow the FFT limits: past `bigbits-fft`'s `Exact` reach a root's products are
+  NTT (or opt into a probabilistic `fft-verify-*` tier, `fft_precision.md`).
 - **A cached reciprocal of the leading root limb** for binomial roots below 64 limbs: 3–4× on the
   estimate chain in `benches/probes/binom_sqrt_reciprocal.rs`. The Knuth rewrite's table-based 2/1
-  reciprocal has since taken most of this.
+  reciprocal and `OPT-SQRT-04`'s `reciprocal_2_1` seed have since taken most of this.
 
 Harnesses that still run: `benches/binom_sqrt_profile.rs` (with `binom_sqrt_sampler.c` and
 `scripts/python/profile_binom_sqrt.py`, `compare_binom_sqrt.py`, `verify_binom_sqrt.py`), the

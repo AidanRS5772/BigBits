@@ -16,20 +16,31 @@ one is what a build without it has, on `core` and one thread (`parallel.md`, "Wi
 |---|---|---|
 | Product | `mul_dyn` (`mul_vec`) | `mul_static<N>` (`mul_arr<N>`) |
 | Square | `sqr_dyn` (`sqr_vec`) | `sqr_static<N>` (`sqr_arr<N>`) |
+| Low product | `lo_mul_dyn` (`lo_mul_buf`) | `lo_mul_static<N>` (`lo_mul_buf`) |
 | High product | `hi_mul_dyn`, `hi_sqr_dyn` | `hi_mul_static`, `hi_sqr_static` |
 | Middle product | `mid_mul_dyn` (`fft_mid_mul_dyn`, `ntt_mid_mul_dyn`) | `mid_mul_static` (`fft_mid_mul_static`, `ntt_mid_mul_static`) |
-| Square mod B^m − 1 | `sqr_mod_bnm1_dyn` (`fft_sqr_mod_bnm1_dyn`, `ntt_sqr_mod_bnm1_dyn`) | none |
+| Product / square mod B^m − 1 | `mul_mod_bnm1_dyn`, `sqr_mod_bnm1_dyn` (`fft_sqr_mod_bnm1_dyn`, `ntt_sqr_mod_bnm1_dyn`) | `mul_mod_bnm1_static<N>` |
+| NR shared-spectrum steps | `nr_rcp_shared_dyn`, `nr_quo_shared_dyn` | none |
 | Batch of quadratic forms | `batch_mul_dyn` (`fft_batch_mul`, `ntt_batch_mul_dyn`) | `batch_mul_static<N>` (`fft_batch_mul_static<N>`, `ntt_batch_mul_static<N>`) |
 
 - **Overflow.** A product into `out` of l + s − 1 limbs returns the top limb. A wider `out` stores
   it and zero-fills the tail, and the call returns 0. Division follows the same convention.
 - **High products** compute a limb window of the product. `hi_mul_buf`/`hi_sqr_buf` are within a few
-  ulps. Above `mul.<dyn|static>_partial_<mul|sqr>` the guarded truncated product takes the operands'
-  top `out.len()` limbs plus `HI_MUL_GUARD_LIMBS` = 2 below them (error at most 1 ulp; with no guard
-  the whole low limb is wrong, which broke NR's reciprocal from R = 727). The guard limbs' terms are
-  linear `add_mul` passes (`hi_guarded_window`), so the core product keeps its unguarded size: one
-  limb past a transform size can cost 2×. The static guard is clamped so the split paths' low
-  buffers fit N; windows from `out.len() = N − 1` are exact, which static `series` merges rely on.
+  ulps. Above `mul_floors.<dyn|static>_partial_<mul|sqr>` the guarded truncated product takes the
+  operands' top `out.len()` limbs plus `HI_MUL_GUARD_LIMBS` = 2 below them (error at most 1 ulp;
+  with no guard the whole low limb is wrong, which broke NR's reciprocal from R = 727). The guard
+  limbs' terms are linear `add_mul` passes (`hi_guarded_window`, with `hi_sqr_guarded_window`
+  specialized to two `add_mul` passes plus `sqr_fixed_2`, `OPT-MUL-07`), so the core product keeps
+  its unguarded size: one limb past a transform size can cost 2×. The static guard is clamped so
+  the split paths' low buffers fit N; windows from `out.len() = N − 1` are exact, which static
+  `series` merges rely on.
+- **Low products (`lo_mul_{buf,dyn,static}`) and cyclic products (`mul_mod_bnm1_{dyn,static}`)**
+  support division's `nr_rem_finish` (`OPT-DIV-01`): `lo_mul_buf` computes only columns `< out.len()`,
+  `lo_mul_{dyn,static}` dispatch between `lo_mul_buf` and full-product truncation with shrunk
+  scratch, and `mul_mod_bnm1_{dyn,static}` compute `a * b mod (B^m - 1)` via cyclic FFT/NTT
+  (falling back to product + fold). `nr_rcp_shared_dyn` and `nr_quo_shared_dyn` reuse a single
+  forward FFT/NTT `Spectrum` of `d` or `x` across the middle and high products of a dynamic
+  Newton step (`OPT-DIV-04`).
 - **Middle products** take exactly `long[2n−1] × short[n] → out[n]`; callers materialize any low zero
   padding. `ntt_mid_mul_static` is `ntt_mid_mul_dyn` on stack scratch, bit-identical to it, while
   its plan fits the guard (`static_mid_ntt_lens`): a short operand to N / 2 + 3 limbs by the
@@ -115,54 +126,71 @@ masking `CyclicFft` by `m <= FFT_BNM1_16BIT_CUTOFF` (14,336).
   Terms / FftShared / NttShared), masking `FftShared` by `fft_batch_sound` + `FftBatchTables`/`Spectrum`
   capacity and `NttShared` by `ntt_batch_sound` + `ntt_batch_static_runs`.
 
-`mul.kara` on the M1: Karatsuba from 44 limbs for squares and 49 at l = 4s; every row from s = 61
-is Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` boundary. A preset
+`mul.kara` on the M1 (2026-12-21 thorough `presets/aarch64.toml`, with `base.simd_mul_min = 21`
+active): Karatsuba from 69 limbs for squares and 90 at l = 4s; every row from s = 111 is
+Karatsuba. The schema default is the old `is_school_at(l, s, 63, 52.0)` boundary. A preset
 replaces it, so **tests must find boundaries with `is_school`, never from default values**.
 `karatsuba_mul` has no fallback where its scratch is too short (since `c73c96d`, 2026-12-07).
-`mul.chunking_karatsuba` and `mul.karatsuba` scale `mul_work` (the static series model's product count).
+`mul.chunking_karatsuba` and `mul.karatsuba` scale `mul_work` (the static series model's product
+count). Dispatch hot paths defer `*PickKnobs::read()` past small fast-paths, keep NN pickers
+`#[inline(never)]`, reuse `FftProduct` plans between `mul_net_inputs` and `fft_dyn`, pass pre-read
+`FftKnobs`/`NttKnobs`, and thread `Table2`/cutoffs through Karatsuba and Toom-3 recursion
+(`OPT-MUL-01`, `OPT-MUL-08`, `OPT-TUNING-03`). All six multiplication-stack `*_net_pool` proxies
+(`mul`, `mid`, `bnm1`, `batch`, plus `div`/`bz_top`) share the live engines' exact argument helpers
+(`BUG-MUL-03`).
 
 **Schoolbook basecase and linear rows (`utils.rs`, `mul::strips`, section `base` v5).** Every scalar
 row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set_c_in_place`, `set2`,
 `set2_in_place`, `sub`, `set4`, `add4`, `diag`) lives in `utils.rs`, since Knuth's division and
 `add_mul`/`sub_mul`/`mul_set` run them too (`mul.rs` depends on `utils.rs`, never the other way):
 - **x86-64 with ADX (`Adx`):** 8-limb `mulx`/`adcx`/`adox` loops for `add_c`, `set_c`/`set_c_in_place`,
-  and `sub` (with swapped CF/OF chains in `sub`), 4-limb rolling 2-row `set2`/`set2_in_place`
-  (private `adx_set2_row`, zero-spill 12-GPR single-pass, backing `mul_prim2` and `mul_buf` `s = 2`),
-  four-row write-only `set4` and accumulating `add4` (`adx_row4_impl!`), and 8-limb `diag` (using
-  `dec rcx; adox {b}, {b}; jnz` to restore `OF` without `jrcxz` in the hot loop). `mul_col` uses an
-  8-limb dual-chain `mulx`/`adcx`/`adox` dot product (`mul_col_adx`, `len >= 24`) while short-window
-  column loops keep a leaf `mul`/`add`/`adc` fast path. Runtime detection in `utils/mod.rs` uses
-  `#![no_std]` `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and AVX2+FMA).
-- **x86-64 without ADX (`Base`):** 4-limb staged `mul`/`add`/`adc` loops for `add_c`,
-  `set_c`/`set_c_in_place` (private `x86_base_set_row`), and `sub`; Rust defaults for
-  `set2`/`set2_in_place` and `diag` (`double_add_sqr_diag`).
+  and `sub` (with swapped CF/OF chains and a 9-GPR 4-limb unrolled tail in `sub`, `OPT-SQRT-08`),
+  4-limb rolling 2-row `set2`/`set2_in_place` (private `adx_set2_row`, zero-spill 12-GPR
+  single-pass, backing `mul_prim2` and `mul_buf` `s = 2`), four-row write-only `set4` and
+  accumulating `add4` (`adx_row4_impl!`), and 8-limb `diag` (using `dec rcx; adox {b}, {b}; jnz`
+  to restore `OF` without `jrcxz` in the hot loop). `mul_col` uses an 8-limb dual-chain
+  `mulx`/`adcx`/`adox` dot product (`mul_col_adx`, lowered to `len >= 8` under `OPT-MUL-09`) while
+  non-ADX x86 uses a dual-accumulator 4-limb `mul_col` and short-window column loops keep a leaf
+  `mul`/`add`/`adc` fast path. Runtime detection in `utils/mod.rs` uses `#![no_std]`
+  `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and AVX2+FMA);
+  `rows_dispatch!` keeps `Base` out-of-line on x86-64 and calls `Adx` directly under static
+  `+bmi2,+adx` (`OPT-MOD-08`).
+- **x86-64 without ADX (`Base`):** 4-limb staged `mul`/`add`/`adc` loops (with `shr+dec/jnz` loop
+  control, `OPT-UTILS-12`) for `add_c`, `set_c`/`set_c_in_place` (private `x86_base_set_row`), and
+  `sub`; Rust defaults for `set2`/`set2_in_place`, write-only `set4` (`OPT-MOD-06`), and `diag`
+  (`double_add_sqr_diag`).
 - **AArch64 (`Base`):** 4-limb `mul`/`umulh` loops for `add_c`, live-`C` `set_c`/`set_c_in_place`
   (private `aarch64_set_row`), `set2`/`set2_in_place` (private `aarch64_set2_row`), `sub`
-  (`subs`/`sbcs`/`cinc cc`), register-rotating four-row `add4`, and `diag` (`adcs` + `extr`/`orr`).
-  `mul_col` uses a 4-limb tree reduction.
+  (`subs`/`sbcs`/`cinc cc`), write-only `set4` (`OPT-UTILS-07`) and register-rotating four-row
+  `add4` (`aarch64_row4_impl`), and `diag` (`adcs` + `extr`/`orr`). `mul_col` uses a 4-limb tree
+  reduction.
 
 Above the scalar rows, `mul_buf`, `sqr_buf`, `mid_mul_buf`, `hi_mul_buf`, and `hi_sqr_buf` implement
 the [schoolbook optimization plan](schoolbook_optimization_plan.md) behind section `base` v5 knobs:
-- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` (with `3×3` and ADX `4×4` split
-  out of line so `mul_buf` keeps a lean prologue; `bl == 1, 2` route directly to `mul_set1_buf` /
-  `mul_set2_buf`) and `sqr_fixed_2`/`sqr_fixed_3` in `sqr_buf`.
+- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` (unified pure-Rust
+  `mul_fixed_4_buf` under `OPT-MUL-09`; `3×3` and ADX `4×4` split out of line so `mul_buf` keeps a
+  lean prologue; `bl == 1, 2` route directly to `mul_set1_buf` / `mul_set2_buf`) and
+  `sqr_fixed_2`/`sqr_fixed_3` in `sqr_buf`.
 - Four-row products (`mul_buf_four_rows` via `Rows::set4`/`add4`, gated by `bl >= 4 && al <=
   base.four_row_max`, split into its own `rows_dispatch!` frame from single-row `mul_buf_single`)
   and doubled-multiplier squares (`sqr_doubled_rows` using `Rows::set4`/`add4` up to
   `four_row_max.max(16)`, gated by `4 <= n <= base.sqr_doubled_max`, split from `sqr_buf_diag_scalar`).
 - Bit-identical row-based middle product (`mid_mul_buf_by_rows`, gated by `n >= base.mid_row_min`,
-  default 16).
+  and four-row `mid_mul_buf_four_rows` via `Rows::add4` with 6-MAC corner terms for
+  `5 <= n <= base.four_row_max`, `OPT-MUL-03`).
 - **`mul::strips` in `src/utils/mul.rs`** (pure `core`, `#[inline(never)]` ~3–4.6 KB 32-byte-aligned
   frames, gated off by default via `BASE_NEVER = 1 << 30` until tuned by `cargo tune tune base`):
   AArch64 NEON 28-bit strips (`STRIP28_MAX_S = 112`), x86-64 AVX2 28-bit strips (`STRIP28_MAX_S =
-  112`), and x86-64 AVX2+FMA 48-bit 5-op split strips (`STRIP48_MAX_S = 114`, selected when
-  `base.x86_fma_strips` is true, with 2× unrolled `strip_acc`, YMM-vectorized `pack`, and explicit
-  unaligned tail copies; exact under all four IEEE 754 rounding modes). Full products and high
-  products gate strips by harmonic mean (`2*l*s/(l+s) >= base.simd_mul_min` and
-  `2*w*s/(w+s) >= base.simd_hi_min` after trimming operands to `w + HI_MUL_GUARD_LIMBS` (`w + 2`)
-  limbs); `hi_sqr_buf` runs half-triangle `hi_sqr_*_strips` above a scaled threshold
-  `min + min * 7 / 8`; full squares and middle products gate by `n >= base.simd_sqr_min` /
-  `base.simd_mid_min`. Arbitrary long lengths `l` run in fixed-size panels (`112` / `114` limbs).
+  112`, with 2× unrolled `avx2_28::strip_add`, `OPT-MUL-09`), and x86-64 AVX2+FMA 48-bit 5-op
+  split strips (`STRIP48_MAX_S = 114`, selected when `base.x86_fma_strips` is true, with 2×
+  unrolled `strip_acc`, YMM-vectorized `pack`, and explicit unaligned tail copies; exact under all
+  four IEEE 754 rounding modes). Full products and high products gate strips by harmonic mean
+  (`2*l*s/(l+s) >= base.simd_mul_min` and `2*w*s/(w+s) >= base.simd_hi_min` after trimming operands
+  to `w + HI_MUL_GUARD_LIMBS` (`w + 2`) limbs); `hi_sqr_buf` runs half-triangle `hi_sqr_*_strips`
+  above a scaled threshold `min + min * 7 / 8`; full squares and middle products gate by
+  `n >= base.simd_sqr_min` / `base.simd_mid_min`. Arbitrary long lengths `al > max_s` run through a
+  continuous sliding-window streaming loop (`OPT-MUL-02`, eliminating panel-by-panel buffer copies
+  and shrinking the strip stack frame by `2 * max_s` limbs).
 
 **High products.** `hi_mul_buf` and `hi_sqr_buf` run output strips when their harmonic-mean gate
 fires, otherwise their columns kernel up to `mul.hi_mul_row` / `mul.hi_sqr_row` limbs of window and
@@ -266,10 +294,10 @@ swept leaf thresholds `mul.toom3_leaf` and `mul.toom3_sqr_leaf` (replacing `TOOM
 `TOOM_3_SQR_GUESS`; `toom_3_entry_*` and `toom_3_sqr_entry_*` remain directly callable). Static
 dispatch guards `Toom3` against `StaticScratch::<N, 2>::LEN`.
 
-`toom_3_mul` is the dispatcher at every node: a short side under the cut (`is_toom_3`:
-`TOOM_3_GUESS`, 200 limbs, a GUESS nothing tuned, well above the M1's crossover (below, "The
-cuts on the M1"); a compile-time assert keeps it at least 5, so
-l ≥ 5 and a's last piece is nonempty) goes to `karatsuba_mul`; for s ≤ ⌊l/2⌋ it cuts the long side in two (`split_mul`,
+`toom_3_mul_at` is the dispatcher at every node: operands are trimmed via `buf_len` (with strict
+zero-tail fills on unzeroed scratch, `OPT-MUL-07`, speeding sparse inputs by 14.8%–47.8%); a short
+side under the swept leaf (`mul.toom3_leaf`, clamped at `>= 5` so l ≥ 5 and a's last piece is
+nonempty) goes to `karatsuba_mul`; for s ≤ ⌊l/2⌋ it cuts the long side in two (`split_mul`,
 shared with `karatsuba_core`), and past half it takes `toom_33` or `toom_32` at k = ⌈l/3⌉:
 a = a0 + a1 X + a2 X², X = B^k, a2 of la2 = l − 2k limbs (k − 2 to k). By shape:
 
@@ -317,15 +345,12 @@ the output's end: c3 (in Toom-(3,2), c2) can put a unit into the limb an exactly
 returns, when b's last piece is one limb (checked in a Python model over every shape to l = 59
 before it was built). The returned limb is a wrapping sum of the vinf product's own and those.
 
-**Scratch** (`find_toom_3_scratch`): a level's slots (5k + 4, 4k + 2 or s) and the most its
-products ask, recursing. As a sum's length follows its carries, the sizing reads **all three
-shapes an evaluated product can take** (the user's choice of 2026-12-05: no stand-in and no
-fallback), about 3^depth calls (depth log3(l / cut)) with Karatsuba's sizing at the leaves. On
-the default table (k + 1) × (k + 1) alone always asks the most of the three, to k = 1500 at cuts
-5, 9, 13 and 200 (measured 2026-12-05, while the cut was an argument); on the M1's, at the cut of 200, a smaller shape asks more at 22 values of k
-(by up to 77 limbs at k = 48, by up to 24 at sizes a Toom level reaches, from k = 88), where
-Karatsuba's own boundary puts (k + 1) × (k + 1) on schoolbook and (k + 1) × k on Karatsuba. A
-balanced product asks about 2.5 l; one that fits N, about 1.25 N; the static entry gives 2N.
+**Scratch** (`find_toom_3_scratch_at(l, s, leaf.max(5))`, `OPT-MUL-08`): bounds the recursion at
+the active leaf (`mul.toom3_leaf.max(5)`) rather than unconditionally recursing down to `5`, taking
+a level's slots (5k + 4, 4k + 2 or s) and the most its products ask. As a sum's length follows its
+carries, the sizing reads **all three shapes an evaluated product can take** (no stand-in and no
+fallback), with Karatsuba's knob-independent sizing at the leaves. A balanced product asks about
+2.5 l; one that fits N, about 1.25 N; the static entry gives 2N.
 
 **The square** (`toom_3_sqr`, built 2026-12-07; recursive sub-squares read `mul.sqr_small` for
 direct School / Karatsuba / Toom-3 dispatch, falling back to `mul.toom3_sqr_leaf` past the table's
@@ -367,59 +392,25 @@ and wins from about 110 (0.87 at 140), and for a balanced product wins from 60 t
 squares at a cut of 100 to 120 read 0.90 to 1.00 of their time at 200, never worse
 (`tuning_implementation.md`, "Toom-3's square on the M1").
 
-## The 16-bit FFT
+## The 16-bit FFT (`bigbits-fft`)
 
-Real FFT through `rustfft` on 16-bit digits. Details and evidence: `fft_precision.md`.
+Since 2026-12-15 all floating-point FFT multiplication is delegated to the `bigbits-fft` crate
+(`043f171`, replacing the old `rustfft` implementation; historical `rustfft` notes and soundness
+proofs live in `fft_precision.md`):
 
-- **Sizes.** `find_fft_size(n)` is the smallest 4·o·2^a ≥ n with o in {1, 3, 5, 7, 9}. rustfft's
-  NEON planner runs only 2^k and 3·2^k through radix-4; other odd parts cost 1.2–1.9× per point, and
-  sizes outside this set lose to a slightly longer cheap one.
-- **Per-thread cache.** `FFT_CACHE` holds the plans and `fft_twidles(n)`, one exact `cis` table per
-  transform size. A product keeps the cache borrowed while it runs. A batch doesn't: it takes the
-  plans and the table out as handles of their own (`FFTCache::prep_shared`), as its transforms can
-  be tasks on the pool, and a thread that waits there may run another FFT.
-- **Two layouts.** A product's operands go in as a pair, one in each component of a point
-  (`decompose`, `FFTCache::prep_mul`): one forward transform of n points for both. A single operand
-  goes in **packed**, two digits a point (`decompose_packed`, `FFTCache::prep_packed`): a forward
-  transform of n/2 points. Squares and batches take the packed layout. Either way the inverse
-  transform has n/2 points.
-- **Stages.** `decompose`/`decompose_packed` write balanced digits in [−2^15, 2^15) (`balance_limb`; an
-  operand's top digit stays unsigned, `fft_absorb_top_carry`, so no transform grows). `recombine`
-  and `sqr_recombine` turn the operands' spectra into the product's, a conjugate pair at a time.
-  `scale_and_round` multiplies by 1/n at power-of-two lengths, bit-identical to the division other
-  lengths keep, and returns the call's `FftRounding`. `fft_accumulate_signed` carries the signed
-  coefficients.
-- **SIMD forms.** The pair loops of `recombine`, `sqr_recombine` and the batch's three kernels each
-  have a scalar loop, which is also the tail of the others and the `*_standard` form the tests
-  compare against:
-
-  | Target | Step | Agreement with the scalar loop |
-  |---|---|---|
-  | AArch64 (`*_aarch`, NEON) | two conjugate pairs | a few ulps: its products are fused |
-  | x86-64 with AVX2 (`*_x86`, picked by `is_x86_feature_detected!("avx2")`) | four conjugate pairs | exact: the same operations in the same order, unfused |
-  | anything else | one pair | it is the scalar loop |
-
-  The AVX2 forms hold four values a register in the order 0, 2, 1, 3 (`load_complex4`,
-  `store_complex4` and their `_rev` forms for the descending half), since `unpack` works inside
-  each 128-bit half. They take no FMA: nothing else here asks for more than AVX2, and it keeps an
-  x86 result the same whichever of the two paths ran. `recombine`'s and `sqr_recombine`'s were
-  added 2026-11-15 (they had been scalar on x86), with every `tuning_bias` output hash of the x86
-  build unchanged by it. `decompose`, `decompose_packed` and `scale_and_round` have AVX2 forms of
-  their own.
-- **Checks.** A call whose rounding distance passes `FFT_FOLD_TRIGGER` (0.25) runs the fold check
-  (`fft_fold_agrees`) and is redone on the NTT only if that fails, outside the `FFT_CACHE` borrow.
-  Products and squares also check residues (`verify.rs`) in debug builds, and in release when
-  `FFT_RESIDUE_CHECK` is set (off: 2.55 ns per limb, 5.6–20% of the FFT). Counters:
-  `fft_reroutes()`, `fft_fold_checks()`, `fft_fold_reroutes()`, `fft_residue_reroutes()` (should
-  stay 0).
-- **Entries.** `fft_entry`, `fft_sqr_entry`, `fft_mid_mul`, `fft_sqr_mod_bnm1` are checked. The
-  crate-internal `fft_entry_checked`/`fft_sqr_entry_checked` take the fold check as a flag. The
-  doc-hidden `*_raw` entries redo nothing and return the `FftRounding` beside the result. A checked
-  entry just redoes a wrong FFT, so tests of FFT arithmetic must go through the raw entries.
-- **Limits** (`mod.rs`): `FFT_16BIT_CUTOFF` 131066 output limbs, `FFT_SQR_16BIT_CUTOFF` and
-  `FFT_MID_16BIT_CUTOFF` 65533, all on the 2^19-digit transform and the largest a compile-time
-  assert allows (a balanced coefficient stays under 2^48); `FFT_BNM1_16BIT_CUTOFF` 57344 modulus
-  limbs. They bound soundness, not only speed, and are never knobs.
+- **Products and squares**: `fft_entry_dyn` / `fft_sqr_entry_dyn` (`bigbits_fft::Product::new` on
+  cached plans under `utils::fft_tuning`, section `fft`) and `#![no_std]` `fft_entry_static<N>` /
+  `fft_sqr_entry_static<N>` (`Product::new_in` on `FftScratch<N>` under `utils::fft_tuning_static()`).
+  All run under compile-time `utils::FFT_VERIFICATION` (`Verification::Exact` by default, or
+  `fft-verify-{40,80,120,160,200}`) and transparently reroute to the NTT if verification fails
+  (`FftError::VerificationFailed`) or an operand exceeds `fft_product_allowed`.
+- **Spectrum operations**: middle products (`fft_mid_mul_dyn` / `fft_mid_mul_static<N>`), cyclic
+  squares (`fft_sqr_mod_bnm1_dyn`), and batches (`fft_batch_mul` / `fft_batch_mul_static<N>`) use
+  `bigbits_fft::limb::SpectrumPlan` and `Spectrum` (static entries via `new_in` / `cyclic_in` on
+  `FftMidScratch<N>`, `FftCyclicScratch<N>`, `FftBatchTables<N>`, `FftBatchSpectrum<N>`).
+- **Soundness limits** (`utils/mod.rs`, never knobs): `FFT_MID_16BIT_CUTOFF = 10_642`,
+  `FFT_BNM1_16BIT_CUTOFF = 14_336`, and `SpectrumPlan::is_sound` (`fft_batch_sound`). Past them
+  dispatch routes to the NTT.
 
 ## Batched products
 
@@ -438,13 +429,15 @@ They share the forms, the split of a term's shift, the pre-shift solver, the wri
 the term-by-term path. What differs is the digit a transform works in (`BatchDigits`: 16 bits on the
 FFT, a limb on the NTT) and how its soundness limit counts a term.
 
-**Live terms** (`BatchLive`). A call reads its forms once, into each output's live terms (both
-inputs nonzero) in the form's order, beside the inputs' trimmed lengths. The components, the shape,
-the solver, the equations' counts and the engines walk those few terms: a form is a grid of I²
-cells, and a call walks its terms dozens of times. A component, or the outputs a failed check
-sends back, is the same list with the other outputs left without a term (`BatchLive::only`). Term
-by term and its equation go product by product, so they read the grids, once, under a mask of
-outputs.
+**Live terms** (`BatchLive`, `LiveTerm` packed to 16 B under `OPT-MUL-04`, halving `BatchLive`
+stack size for `batch_mul_static`). A call reads its forms once into each output's live terms (both
+inputs nonzero) in the form's order, beside the inputs' trimmed lengths; `batch_solve` uses a `u64`
+bitmask, `batch_pre_shifts` hoists its invariant offset, `BatchKnobs::read()` is deferred past the
+pre-NN floors, `batch_direct_in_terms` allows direct unshifted writes + `shl_buf` when
+`from == 0 && bit != 0`, and `batch_terms_dyn` acquires `DynScratch` lazily (`OPT-MUL-04`,
+`OPT-MUL-06`). In the transform engines (`OPT-MUL-05`), `ntt_batch_accumulate` fuses into a single
+`i128` pass, `ntt_batch_gpu` uses 16-term stack chunks (eliminating per-output `Vec` allocations),
+and `fft_batch_apart` accumulates directly without a `sums` scratch buffer.
 
 ### The dispatchers
 
@@ -915,20 +908,12 @@ a division a pair; the values are the same.
 The three kernels' pair loops have NEON and AVX2 forms beside their scalar loops, as `recombine`'s
 do ([The 16-bit FFT](#the-16-bit-fft), "SIMD forms").
 
-**The bound** (`fft_batch_sound`, a soundness limit, never a knob): the transform is at most the
-square's largest (`FFT_BATCH_MAX_SIZE` = 524288 digits), and for every output the sum over its terms
-of (4·min(l_a, l_b) + 8)·2^ρ stays under `FFT_COEF_ROOM` = 2^18, on the limbs as transformed, so a
-coefficient stays under 2^48 as at the four fixed limits. T equal terms with nothing to scale stop
-near 65533/T limbs in one output; a² + 2b² near 21843. A batch outside it goes term by term whole.
-
-**Checks**, as `fft_entry`'s and per output. Past `FFT_FOLD_TRIGGER` the fold check tests the
-output's coefficients against Σ ±2^(16d + ρ)·y_a·y_b mod `FFT_FOLD_PLAIN`, on the operands as they
-were transformed, shifted and with their carried limbs (nothing wraps in a batch; `fft_fold_value`
-is the half it shares with `fft_fold_agrees`). It vouches for the transform, not for the move
-down afterwards. Debug builds or `FFT_RESIDUE_CHECK` check the written output's residues against
-the form's true shifts, which covers the move down. An output that fails either is redone
-alone, term by term, after the transforms' borrow of `FFT_CACHE` ends. A wrong output redone is
-still a right answer, so the tests assert routes, not only results.
+**The bound & checks** (`fft_batch_sound`, delegated to `bigbits_fft::limb::SpectrumPlan::is_sound`,
+a soundness limit, never a knob): `bigbits-fft` bounds the transform length and per-output term
+weight directly (returning `Err` outside its proven soundness reach, where BigBits routes term by
+term or to the NTT). Debug builds additionally assert every written batch output against the
+residue verifier (`src/tests/verify.rs`). *(Historical pre-2026-12-15 `rustfft` notes on
+`FFT_FOLD_TRIGGER` and `FFT_CACHE` live in `fft_precision.md`.)*
 
 **Writing an output.** With no move down (`fft_batch_write`, every batch whose shifts agree mod
 16) the working sum is skipped: `fft_accumulate_signed` gives the limbs and a
@@ -987,18 +972,15 @@ The primes, their sizes and the CRT are the crate's: a plan takes the fewest of 
 primes that hold the batch's bound, or its three 60-bit primes past the 30-bit ones' reach
 (`ntt_spectrum_plan`, by the tuning's `wide`, as a product chooses its tier).
 
-**On the pool** (the dynamic engine; the user's say, 2026-11-16). Where one forward transform's
-work reaches the tuning's pool floor (`ntt_spectra_pooled`: the plan's points against
-`pool_from`, or `pool_from64` on the 60-bit primes), the whole batch is entered on the pool
-once (`utils::on_pool`: the crate would hand each call over on its own from outside it), its
-operands' transforms run side by side, and then its outputs' fused sums, ways back, working sums
-and writes. Each stage is `each_task`'s, as the FFT batch's are: the thread that starts it and a
-helper for each task past the first take tasks until none is left, and inside a task the crate
-splits a transform by its own tuning. The arithmetic is exact, so the outputs are the same. The
-static engine runs its stages in turn where it is called, under one thread's tuning
-(`utils::ntt_tuning_static`), whatever its size. Under the floor nothing dynamic touches the
-pool either, and a batch `utils::ntt_tuning` knows to be under every width's floor is not asked
-the pool's width.
+**On the pool** (the dynamic engine; the user's say, 2026-11-16). The batch enters the pool at most
+once via `plan.scope(ops, |scoped| ...)` (`bigbits_ntt::SpectrumPlan::scope`, replacing the old
+`utils::on_pool` / `ntt_spectra_pooled`), running its operands' forward transforms side by side
+through `each_task` and then its outputs' fused sums, ways back, working sums and writes. Inside
+each task the crate splits a transform by its own tuning. The arithmetic is exact, so the outputs
+are the same. The static engine runs its stages in turn where it is called, under one thread's
+tuning (`utils::ntt_tuning_static`), whatever its size. Under the floor nothing dynamic touches
+the pool either, and a batch `utils::ntt_tuning` knows to be under every width's floor is not
+asked the pool's width.
 
 **Shifts.** A digit is a whole limb, so w = 64:
 
@@ -1116,9 +1098,8 @@ the first NTT's pool gates were (`mul.ntt_par_conv`, `mul.ntt_par`, `mul.ntt_par
 
 **On the pool.** A plan's call over its floor runs on the pool: where it is from one of the
 pool's threads, handed there and waited for from outside. A product is one call. A middle
-product is four and a batch more, so those are entered once (`utils::on_pool`) where a
-transform's work reaches the floor, and the calls inside run where they are. `on_pool` is not a
-parallel section and sets no mark (`parallel.md`). All of it is dynamic: a static product,
+product (`plan.scope(3, ...)`) and a batch (`plan.scope(ops, ...)`) enter the pool at most once
+through `bigbits_ntt::SpectrumPlan::scope` (`parallel.md`). All of it is dynamic: a static product,
 middle product or batch runs where it is called, and `tests/static_no_pool.rs` holds that the
 pool is not even started.
 
@@ -1126,12 +1107,11 @@ pool is not even started.
 buffers by a slope a coefficient and an extra (`Product::TABLE_SLOPE`, `SCRATCH_SLOPE`,
 `SpectrumPlan::TABLE_SLOPE32`, `SPECTRUM_SLOPE32` and their `EXTRA`s), each the target's own and
 proved at every length when the crate is built. So a product or square that fits N limbs
-always has its tables and scratch inside `NttScratch<N>` (16 N + 512 limbs on x86-64,
-16 N + 256 on AArch64; a row and a limb less since the plan writes an exactly sized output
-itself) and none is turned away: `static_ntt_fits` and its schoolbook fallback
-are gone. A product's plan really takes about 5 N words of tables and 5 N of scratch; the lines
-are what the crate guarantees, and the guard is their size. The static middle product's guard
-(`NttMidScratch<N>`, 18 N + 648 on x86-64, 18 N + 392 on AArch64) holds a plan of N + 8 coefficients by the lines and
+always has its tables and scratch inside `NttScratch<N>` (13 N + 160 limbs on x86-64,
+13 N + 128 on AArch64 in `bigbits-ntt` `e9df366`) and none is turned away: `static_ntt_fits` and
+its schoolbook fallback are gone. A product's plan really takes about 5 N words of tables and 5 N
+of scratch; the lines are what the crate guarantees, and the guard is their size. The static middle
+product's guard (`NttMidScratch<N>`, 18 N + 648 on x86-64, 18 N + 392 on AArch64) holds a plan of N + 8 coefficients by the lines and
 asks the plan itself past that (`static_mid_ntt_lens`), schoolbook where it doesn't fit. Static
 plans take the 30-bit primes only (`cpu32_in`), which reach far past any stack. Each entry's
 guard is in a frame of its own (`#[inline(never)]`), so a dispatcher that takes another
@@ -1221,26 +1201,17 @@ residue mod B^m − 1; tests compare those with the NTT.
   transforms on the pool, and the pre-shift solver at compile time. Components of one call run
   one after another, not on the pool, and so do term by term's products (asked on 2026-11-18,
   the user left both as they are: "What runs side by side").
-- **Transform sharing elsewhere (surveyed 2026-11-17, nothing built).** The batch engine takes
-  products that one call holds together, in full or, since 2026-11-18, as windows. Its one caller
-  is binary splitting's dynamic merges (`series.md`), in full, with P fused since 2026-11-19. What else in the
-  crate multiplies one operand more than once, and what each would need:
+- **Transform sharing elsewhere (remaining open items).** Dynamic binary-splitting merges
+  (`series.md`), ln's chain pair, the AGM's first step, theta's batched levels (`trans.md`),
+  rect's power rounds (`series.md`), and Newton-Raphson shared-spectrum steps (`nr_rcp_shared_dyn`,
+  `nr_quo_shared_dyn`, `OPT-DIV-04`) are now built. Still unbuilt:
   - *Fits as it is, once written:* a rational type's a/b ± c/d (ad ± cb and bd: the BBP merge's
     shape, with the sum inside the batch); a complex product; the matrix merges of a holonomic
     layer (`holonomic_series.md`: r³ products on 3r² transforms).
-  - *High products of one step.* theta's plan reads a value in several ops (`trans.md`, "Plans"),
-    and ln's chain multiplies one chunk by two residuals. The dispatcher's windows are the entry
-    for these (an input cut once, each output's window taken); no caller uses them yet, and
-    theta's dataflow would have to run a level at a time.
-  - *A kept transform*, for an operand multiplied again once a result is known, which no single
-    call can hold: Newton's reciprocal and quotient steps (d·x, then x·e), Burnikel-Ziegler's
-    quotient pieces by the divisor's low half (exact and full: `div_3_2`), Horner's steps by x
-    and rect's by x and its powers, ln's a² and then a·s (`ln_chunk_sum`), `powi`.
-  - *Wrapped and middle products* (`mid_mul_dyn` in Newton division, `sqr_mod_bnm1_dyn` in the
-    square root): a shared transform would have to be of their length and wrap as they do.
-  - *Static nodes' merges*: the dynamic merges' pairs, each product cut at an exponent, on the
-    stack (`product_at`, `hi_mul_norm`); `batch_mul_static` has full products only, until it
-    takes the windows' layer.
+  - *A kept transform* across sequential dependent steps outside NR: Burnikel-Ziegler's quotient
+    pieces by the divisor's low half (`div_3_2`), Horner's steps by x and rect's by x and its
+    powers, ln's a² and then a·s (`ln_chunk_sum`), `powi`.
+  - *Static nodes' merges*: `batch_mul_static` handles full products only, until it takes windows.
 - **Thread-aware FFT/NTT dispatch.** The FFT runs on one thread and the NTT's transforms on the pool.
   Past 2^19 digits the 8-thread NTT ties or wins at some sizes, so raising a limit needs this as
   well as a new answer to the 2^48 bound.

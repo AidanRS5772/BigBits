@@ -32,32 +32,46 @@ Operands must be trimmed and `d` nonzero. Let M = `div_quotient_len(n.len(), d.l
 Each standard call validates and prepares operands (`division_preflight`), dispatches on the logical
 quotient width q = M + 1 and the effective divisor width d (after its exact low-zero limb factor),
 then runs a prepared driver (`div_prepared_*`, `div_rem_prepared_*`; reciprocals:
-`reciprocal_preflight`, `rcp_prepared_*`). Four division drivers apply operand windows, attempt NR
-and retry through BZ on failure before preparing classical storage; two reciprocal drivers own the
-NR/Knuth choice and retry. Dynamic drivers provide `DynScratch` buffers, static ones `StaticScratch`
-(`scratch.md`), cut to the same sizes.
+`reciprocal_preflight`, `rcp_prepared_*`). Prepared dynamic and static drivers share one generic
+implementation over `DivBackend` (`DynBackend` using `DynScratch::get_init`/`get_splits_init`,
+`RcpCarry`, and shared-spectrum NR; `StaticBackend<N>` using `StaticScratch` on pure `core`,
+`CLN-DIV-01..06`). Prepared drivers apply operand windows, fuse single-pass shift-copy for
+normalized numerators (`OPT-UTILS-01`/`OPT-DIV-05p3`), attempt NR, and retry through BZ on failure
+before preparing classical storage; two reciprocal drivers own the NR/Knuth choice and retry.
 Tests and benches force `DivAlg`/`RcpAlg` through the same preflight and drivers; the forced-entry
 harnesses live in `src/tests/test_div.rs` and `benches/`, never in the algorithm module.
 
-Building blocks: `div_prim`/`div_buf_of` (normalized Knuth), `div_2_1`/`div_3_2` (BZ recursion),
-and NR's `nr_err_band`/`nr_refine_rcp`/`nr_rcp_chain`/`nr_refine_quo`. Only shared arithmetic
-kernels take multiplication callbacks.
+Building blocks: `div_prim`/`div_prim2_into`/`div_buf_of` (normalized Knuth), `div_2_1`/`div_3_2`
+(BZ recursion), and NR's `nr_err_band`/`nr_refine_rcp`/`nr_rcp_chain`/`nr_refine_quo`.
 
-- **Knuth** returns its initial top estimate directly. Its upward-biased seed for NR reuses
-  `knuth_rcp_normalized` with seed 1 and an explicit increment.
+- **Knuth** returns its initial top estimate directly. Two-limb divisors take `div_prim2_into`
+  directly in prepared division (`OPT-DIV-02`, 2.01×–2.10× faster). On x86-64 with BMI2, 1- and
+  2-limb division kernels (`div_prim_asm_bmi2`, `div_prim2_asm_bmi2`) use `mulx`, cache `cur`, and
+  provide unshifted `s == 0` fast loops (`OPT-DIV-09`/`OPT-DIV-10`). `div_buf_of` gates
+  complementation on `Rows::PREFER_COMP` (`Adx` only), keeps top `(r1, r0)` in registers, and skips
+  remainder restoration when `div` discards the remainder (`OPT-DIV-06`, +11.1% on `small_16`).
+  `knuth_rcp_rows` uses a ring-buffer rotating cursor instead of `O(d)` memmoves per digit
+  (`OPT-DIV-03`, +5.0%), and NR's upward-biased seed reuses `knuth_rcp_normalized`.
 - **BZ** uses Knuth for its recursive base cases (divisors up to `div.bz`, at least 3: the 2/1 step
-  halves the divisor and Knuth needs two limbs). The top digit comes from its initial block.
-  `div_3_2` multiplies each quotient piece by the divisor's low half at the piece's significant
-  width (`buf_len`) and skips a zero piece.
+  halves the divisor and Knuth needs two limbs); `bz_depth` is closed-form via `leading_zeros`
+  (`OPT-DIV-08`). `div_2_1` short-circuits the upper `div_3_2` when `q_hi == 0` (`OPT-DIV-07`,
+  +12.4%–38.1%), and `div_3_2` multiplies each quotient piece by the divisor's low half at its
+  significant width (`buf_len`) and skips a zero piece.
 - **NR** keeps a contiguous K + 1-limb internal quotient and bridges exact-width and high-window
-  callers through temporary storage; an output with an overflow slot is a direct fast path. Attempts
-  report success or failure (`NrEstimate`: proven, needs exact correction, failed) and preserve the
-  numerator on failure; remainder correction commits only after success. The reciprocal attempt uses
-  two internal guard limbs and omits the full `d·rcp` verification product. Its work buffer and last
-  divisor window run up to 3 limbs past R; the static attempt holds them in a 4N + 16-limb guard
-  and caps its error bands at N (they are `hi_mul_static`'s operands), so static NR completes for
-  every R ≤ N (only N ≤ 3 leaves no room and retries Knuth). Static BZ pads its top block at any
-  divisor length (to N / 2 only, until 2026-11-17).
+  callers through temporary storage; an output with an overflow slot is a direct fast path.
+  `nr_quo_est` shares `d_top` between reciprocal and refinement and borrows unshifted operands when
+  `sh == 0` (`OPT-DIV-05`), uses zero-init-free `MaybeUninit` low-half reciprocal steps
+  (`OPT-DIV-08`), routes `DynBackend` refinement through shared-spectrum `nr_rcp_shared_dyn` and
+  guarded `nr_quo_shared_dyn` (`OPT-DIV-04`, +4.9%–6.6% on transform NR), and computes
+  `nr_rem_finish` via `lo_mul` (shrunk `w`-limb scratch) or cyclic `mul_mod_bnm1` at transform
+  sizes where `bnm1_size(d + 1) < d + q_low` (`OPT-DIV-01`, +3.0%–11.3% on `div_rem` NR).
+  Attempts report success or failure (`NrEstimate`: proven, needs exact correction, failed) and
+  preserve the numerator on failure; remainder correction commits only after success. The
+  reciprocal attempt uses two internal guard limbs and omits the full `d·rcp` verification product.
+  Its work buffer and last divisor window run up to 3 limbs past R; the static attempt holds them
+  in a 4N + 16-limb guard and caps its error bands at N (they are `hi_mul_static`'s operands), so
+  static NR completes for every R ≤ N (only N ≤ 3 leaves no room and retries Knuth). Static BZ
+  pads its top block at any divisor length (to N / 2 only, until 2026-11-17).
 - **Correctness fallbacks** (not performance dispatch): NR division → BZ when estimation or bounded
   correction fails; the reciprocal driver → Knuth when refinement or normalization can't produce a
   usable approximation.
@@ -98,35 +112,33 @@ Static division has no carry.
    logit among the algorithms that can take the shape (`dyn_div_pick_at`, `utils::net::pick`), so
    any weights are correct. One network for both entries, the remainder an input.
 
-**The network's inputs** (`DIV_NET_INPUTS`, 13 in seven groups): q, d and the numerator as `plog2`;
-log q − log d; the remainder; BZ's shape (whole 2/1 blocks, the top block's share of d, the levels
-from d to the leaf); NR's shape (its reciprocal's precision h + 2 against `mul.mid_floor` and
-`mul_floors.dyn_partial_mul`, where its middle and high products leave schoolbook); where q and d
-sit in their octaves; and pool-gated `log2_threads` (added 2026-12-18, `derive: 2`, querying
-`pool_width()` only when `div_net_pool(q, d, kn)` holds so small divisions never start rayon). Its
-tune, its range by level and its default are in `nn_dispatch.md`, "Division".
+**The network's inputs** (`DIV_NET_INPUTS`, 13 in seven groups): q, d and the numerator as `plog2`
+(clamped to at least 1, `BUG-DIV-04`); log q − log d; the remainder; BZ's shape (whole 2/1 blocks,
+the top block's share of d, the levels from d to the leaf); NR's shape (its reciprocal's precision
+h + 2 against `mul.mid_floor` and `mul_floors.dyn_partial_mul`, where its middle and high products
+leave schoolbook); where q and d sit in their octaves; and pool-gated `log2_threads` (querying
+`pool_width()` only when `div_net_pool(q, d, kn)` holds, aligned with the live engine argument
+helpers under `BUG-DIV-01/02` so small divisions never start rayon). `dyn_div_live` performs
+single-pass eligibility checking (`OPT-DIV-08`). Its tune, its range by level and its default are
+in `nn_dispatch.md`, "Division".
 
 **BZ's top block** uses its own neural network (`bz_top_pick.net`, 6-24-2: Knuth vs Padded,
 section `bz_top_pick`, `derive: 2`, replacing `DivEq` on 2026-12-15; `div` v12). Dynamic BZ runs a
 top block of `(q - 1) % d + 1` quotient limbs padded when `dyn_bz_top_padded` picks Padded (the
 tune-only `BZ_TOP_FORCE` overrides it for forced timings during `cargo tune bz-top --net`). The 6
 inputs are `log2_d`, `log2_top`, `fill` (`top / d`), `depth`, `octave_d`, and `log2_threads`
-(`log2_bz_leaf` and `fft_can` were pruned on 2026-12-18). `DivEq`, `div.knuth_ns_*`, and
-`div.bz_ns_*` are purged.
+(gated by aligned `bz_top_net_pool(d, kn)`; `log2_bz_leaf` and `fft_can` were pruned on
+2026-12-18). `DivEq`, `div.knuth_ns_*`, and `div.bz_ns_*` are purged.
 - **NR's equations** (`div.nr_ns_*`, `div.nr_rem_ns_*`, 12 knobs, `DivEq::nr_parts`: NR's
   products priced by tier), the second fit after the tables and `dyn_div_best` were purged on
-  2026-12-01: nothing reads them once the network picks (the series' finalize had stopped
-  pricing by `dyn_div_best` with the series' network). The preset's `[div]` was moved to version
-  10 by hand, its values kept. They are in git history before `nn_div`.
+  2026-12-01: nothing reads them once the network picks. They are in git history before `nn_div`.
 - **What the table rule cost under the equations.** An index just past a table pays up to 5% for
   its decision. The tables replaced guards computed from the equations (`div.dyn_knuth_d`), and 12
   of the division grid's 40 shapes ran 2.8% slower as a group for it (0.9–7.3%), accepted for one
   rule everywhere.
-- `cargo tune division` times every algorithm and the entries on shapes no tune takes: what the
-  network's picks lose where the tables leave it, what the entries lose, and BZ's top block by
-  its equations and by the static rule. Under the equations (the 2026-11-11 preset) the picks
-  lost 0.07% of measured time for `div_dyn` (worst 4.9%) and 0.30% for `div_rem_dyn` (worst
-  13.2%: NR with remainder at a short quotient over a divisor past 1200 limbs).
+- `cargo tune division` times every algorithm and the entries on shapes no tune takes: what
+  `div_pick.net`'s picks lose where the tables leave it, what the entries lose, and BZ's top block
+  under `bz_top_pick.net` and the static rule.
 
 **Static quotient entries** keep the cutoff rule (approximate, like every static decision):
 `div.knuth` is the mandatory Knuth width; a two-regime NR-vs-BZ cost model per family
@@ -161,7 +173,6 @@ NR above. There is no BZ reciprocal.
   than at the default 140.
 - `div_prim2`/`div_prim` are data-dependent: 11–17% slower on fresh data for some divisors, and a
   repeated buffer hides it (the predictor memorises the correction branch).
-- Knuth's equation is fitted from 4-limb divisors and reads 27% high at 2 limbs, 6% at 3.
 - A near tie flips between retunes: `div_rem_dyn` 1030/1000 (NR with remainder against BZ at a
   quotient of 31 limbs) is 6% apart on the clock.
 
@@ -169,16 +180,10 @@ NR above. There is no BZ reciprocal.
 
 - **Where NR's time goes** (profiles, 2026-07-25 and 2026-11-04): 92–99.9% multiplication at every
   size past the smallest; wrappers, closures, scratch and copies are all under 1%. Don't chase
-  wrapper overhead. rustfft's cost per point at mixed sizes was the real lever, since taken by
-  `find_fft_size`'s stricter set.
-- **`nr_rem_finish`** computes the full d × q_low product and reads only its low `d.len() + 1`
-  limbs. A wrapped (mod B^m − 1) or low product measured about 0.90× on `div_rem`.
-- **A row-kernel middle product** measured 0.82–0.84× at 128–240 limbs.
-- **Sharing FFT transforms inside a Newton step** (analysis, 2026-11-06, no prototype): x appears in
-  two products of each step, so a reciprocal step could go from 6 half-length transforms to 5 and a
-  quotient refinement from 9 to 8: about 0.87× a step, 5% of an AGM, 7% of a root. It needs a new FFT
-  interface that keeps x's spectrum. Nothing carries across steps (operands change and lengths
-  double), and merging two products into one triple product doesn't fit 16-bit digits in a double.
+  wrapper overhead. The three algorithmic wins previously listed here are now built:
+  `lo_mul`/`mul_mod_bnm1` in `nr_rem_finish` (`OPT-DIV-01`), row-based & 4-row middle products
+  (`base.mid_row_min`, `OPT-MUL-03`), and shared-spectrum NR refinement (`nr_{rcp,quo}_shared_dyn`,
+  `OPT-DIV-04`).
 - Knuth-seeding the NR chain gains nothing. Forcing NR below where dispatch takes it doesn't pay:
   NR with a remainder costs 1.2–1.6× BZ/Knuth below about 1536 limbs.
 

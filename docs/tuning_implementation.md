@@ -12,22 +12,25 @@ git history at `fee4f90`.
 | 0 | Phase 0: dependencies, the empty `main`, `bz_2_1_cost`'s hidden constants | landed 2026-11-08 |
 | 1 | Phase 1 infrastructure: schema types, the shared resolver, `build.rs` codegen, the `tune` feature, tests, the bias harness | landed 2026-11-08 |
 | 2–7 | Phase 1 migrations: sqrt; series and bin_split; base and mul; div; consts; theta, agm, exp, ln | landed 2026-11-08/09, outputs identical to `faa9971`, bias within noise |
-| P2 | Phase 2: the tuner, measured tables, 12 NN dispatchers, `cargo-bigbits`, the M1 preset | done on the M1; full thorough `cpu,exact` retune 2026-12-19 |
+| P2 | Phase 2: the tuner, measured tables, 12 NN dispatchers, `cargo-bigbits`, the M1 preset | done on the M1; full thorough `cpu,exact` retune 2026-12-21 |
 
 The preset, `presets/aarch64.toml` (named `aarch64-macos.toml` until 2026-11-13), is now the
-2026-12-19 full thorough `cpu,exact` tune on the M1 (2h 03m 27s with `caffeinate`, all 26 tunable
-sections kept by the gate, 0 edges, 0.5% unsettled sweep samples, `cargo tune check` `0.8991
-[0.8968, 0.9014]` over 300 workloads; all 12 `src/tuning/*_net.in` defaults refreshed from it).
-The earlier 2026-11-13 fitted-equation preset (36 min, 9 sections) is recorded in history below.
-**Don't retune the M1 unprompted.**
+2026-12-21 full thorough `cpu,exact` tune on the M1 following the Waves 1–4 audit implementation
+(2h 06m 07s + 3m 51s cool `ln_pick` rerun; 0/26 sections dropped, 0 rejected/noisy fits, 0 edges,
+0.085% unsettled sweep samples, 0 `status` warnings; `cargo tune check`: **`0.8613 [0.8581,
+0.8644]`** vs defaults; all 12 `src/tuning/*_net.in` defaults synced; Grand End-to-End
+`tuning_bias --compare` `2f859fa` vs `893a8af`: **`0.9187` (−8.13%) pooled / `0.9197` (−8.03%)
+1-thread** over 300 workloads). The earlier 2026-12-19 and 2026-11-13 presets are recorded in
+history below. **Don't retune the M1 unprompted.**
 
 ## What is left
 
 None of it blocking. The user went through every item on 2026-12-01 (their words under "The
-user's decisions, in their words"); an item they did not take up is marked *unaddressed*.
+user's decisions, in their words"); an item they did not take up is marked *unaddressed*. Items
+resolved by Waves 1–4 (`2026-12-21`) are marked below.
 
-1. **x86**, the user's, on the i7: [The x86 handoff](#the-x86-handoff). After the system is done
-   on aarch64 (the user, 2026-12-01).
+1. **x86**, the user's, on the i7: [The x86 handoff](#the-x86-handoff) and
+   [docs/x86_native_handoff.md](x86_native_handoff.md). After the system is done on aarch64.
 2. **A lower bound from binary splitting's own equation** (its finalize and its root's products)
    would spare the decision the tree's walk where it can't win: 0.3% of the time on unseen series
    past 100 µs. A shortcut computed from the equations, so proposed and not built. *Unaddressed.*
@@ -41,9 +44,11 @@ user's decisions, in their words"); an item they did not take up is marked *unad
    user's word ("remove the equation"), with `hi_mul_buf`'s (below, "The batch's equations
    purged").
 4. **Binary splitting's `div1` and `div2` prices** rest on a few series a half at the quick and
-   normal levels (it passes as judged at every level; with the halves swapped it reads about 8%).
-5. **exp's chunk width** wants a serial and a parallel value (`trans.md`). Proposed; the user put
-   the transcendental functions after the series code. *Unaddressed.*
+   normal levels (historical; fitted equations are purged).
+5. ~~**exp's chunk width**~~ — **Resolved 2026-12-21 (`OPT-TRANS-05`, `exp` v5):** split serial
+   `exp.dyn_chunk_min_bits` (`64` on M1) vs parallel `exp.dyn_chunk_par_min_bits` (`16` on M1,
+   gated behind `chunks_par` / `exp.dyn_chunk_par_work = 2048`), swept independently in
+   `sections/trans.rs`.
 6. **A chunking FFT for mul** (`mul.md`): the user's, who is working on it (2026-12-01).
 7. **mul's fits on unbalanced products.** Schoolbook's equation reads 20% high at a short side of
    3–9 limbs under a long side of 25–99, and 60% under 25. (Division's NR reading `HiEq` for its
@@ -173,6 +178,12 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     small part of ln's core, so the core reads 0.99 to 1.00 of its time on one thread from
     100 to 30,000 limbs and 0.93 to 1.01 on eight (±8%), and pooled `ln_dyn` 0.93 at 30,000.
     The static chain is as it was. No `tuning_bias` hash changed.
+
+    *(**Resolved 2026-12-21, Wave 4A**: `OPT-TRANS-11` (`ln` v9) added swept
+    `ln.dyn_agm_first_batch` (`224` on M1) + `hi_sqr` in `agm_first_by`, eliminating the 92–220
+    limb AGM first-step regression; `OPT-TRANS-14` (`theta` v4) added swept
+    `theta.dyn_levels_limbs` (`480` on M1) gating `Theta::levels` and routed 1-thread
+    `ThetaMode::Auto` directly to `SERIAL`.)*
 
     *The AGM's first step on one batch (2026-11-20, phase 3).* In the theta–AGM logarithm
     b1 = θ2θ3 and a1 = (θ2² + θ3²)/2 are one batch of two inputs and two windows past the
@@ -758,7 +769,11 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     How a build holds both and how the tuner measures as one are to be proposed when it is
     built; not built. The tuner doesn't call `set_threads`.
 
-18. **Rect's rounds against rect's own chain** (2026-11-20; `series.md`, "Rect's powers"). A
+18. ~~**Rect's rounds against rect's own chain**~~ — **Resolved 2026-12-21 (`OPT-SERIES-07p2`):**
+    `rect_powers_dyn` now gates short-`x` frames (`p <= RECT_SHORT_X_MAX_FRAME` = 1003 and
+    `p - z0 < p / 3`) back to `rect_powers_chain`/`rect_step`, winning 12.1%–78.4% (up to 4.63×)
+    across 23/23 short-`x` shapes with zero regressions on wide-`x` or large-frame controls.
+    *(Historical 2026-11-20 notes below retained for reference.)* A
     round is taken wherever the batch's floor allows (the user's say: "fully use the batch
     multiplier"), and the floor is the batch's: a transform against the batch's own term by
     term. Rect's chain is cheaper than either where x is short (a step multiplies by x', a
@@ -776,7 +791,11 @@ user's decisions, in their words"); an item they did not take up is marked *unad
     network's since 2026-12-01, trained on rect's times with the rounds as they are: it chooses
     around them as the table does.)
 
-19. **Regressions of the batch in its callers, each with a fix proposed** (kept at the
+19. **Regressions of the batch in its callers, each with a fix proposed** *(Update 2026-12-21:
+    Wave 4A + `ln_pick.net` resolved rows `e` (`ln.dyn_agm_first_batch`), `f`
+    (`theta.dyn_levels_limbs`), `g` (`OPT-SERIES-07p2` short-`x` rect gate), `h` (`OPT-TRANS-14`
+    1-thread `Auto -> SERIAL`), and `i` (`ln_pick.net` + `OPT-TRANS-09`). Historical 2026-11-20
+    table retained below.)* Kept at the
     user's word, 2026-11-20: "record any regressions you encounter and a proposed solution so
     we can look at implementing them after the tuning run"; and on the retune, "We'll work out
     tuning problems after we have thoroughly tuned everything to see if this approach was
@@ -836,16 +855,24 @@ user's decisions, in their words"); an item they did not take up is marked *unad
 
 ## The x86 handoff
 
+> **Full native x86-64 verification & tuning runbook:** see
+> **[docs/x86_native_handoff.md](x86_native_handoff.md)**, which tracks the 11 Rosetta- and
+> `--emit=asm`-verified x86-64 assembly/SIMD optimizations queued for native benchmarking (`OPT-UTILS-06`,
+> `OPT-UTILS-12`, `OPT-SQRT-08`, `OPT-TRANS-17`, `OPT-MOD-07`, `OPT-MOD-08`, `OPT-MUL-02`,
+> `OPT-MUL-03`, `OPT-MUL-09`, `OPT-DIV-06`, `OPT-DIV-09`/`10`) alongside the full `presets/x86_64.toml`
+> tune checklist.
+
 Checked on this machine under Rosetta (`x86_64-apple-darwin`, which resolves the schema's defaults
 as an x86 machine with no preset does): the tune build compiles with no warnings (including under
 `RUSTFLAGS="-C force-frame-pointers=yes" cargo rustc --target x86_64-apple-darwin --release
 --features tune --lib -- --emit=asm`, proving real LLVM register allocation of all ADX 8-limb,
-4-limb `set2`/`add4`, 4-limb `Base`, AVX2 28-bit, and AVX2+FMA 48-bit kernels); the unit suite
-passes both with default Rosetta (`Base` 4-limb asm) and with `ROSETTA_ADVERTISE_AVX=1` (exercising
-`avx2_28` and `fma48` output strips under all 4 IEEE 754 FP rounding modes). All five ADX inline
-assembly kernels (`adx_add_row`, `adx_sub_row`, `adx_set_row`, `adx_set2_row`, `adx_add4_row`) were
-also instruction-level model-checked across 4-bit, 8-bit, and 64-bit word sizes since Rosetta does
-not advertise ADX (`adx = false`).
+4-limb `set2`/`add4`, 4-limb `Base`, BMI2 `mulx` 1/2-limb division, AVX2 28-bit, AVX2+FMA 48-bit,
+and 8-wide AVX2+FMA MLP `net::logits` kernels); the unit suite passes both with default Rosetta
+(`Base` 4-limb asm) and with `ROSETTA_ADVERTISE_AVX=1` (exercising `avx2_28`, `fma48`, BMI2 `mulx`
+division, and AVX2+FMA MLP kernels under all 4 IEEE 754 FP rounding modes). All ADX inline
+assembly kernels (`adx_add_row`, `adx_sub_row` with 9-GPR 4-limb tail, `adx_set_row`,
+`adx_set2_row`, `adx_add4_row`) were also instruction-level model-checked across 4-bit, 8-bit, and
+64-bit word sizes since Rosetta does not advertise ADX (`adx = false`).
 
 `tuner/sections/base.rs` (section `base` v5, first in `sections::sections()`, runs on all
 architectures) now sweeps:
@@ -894,17 +921,14 @@ API", below).
 What to look at, in order:
 
 1. **Each tune's summary lines.** "samples" (past 5%: the machine was busy, measure again); "gate"
-   (sections dropped, with the reason); "fits" (a rejected one is written, marked, and means a form
-   to revise: report it with its equation and rms); "edges" (a sweep that chose a value at an end of
-   its grid: the crossover may lie outside it on this CPU).
-2. The likeliest rejected fit is the FFT's until step 1's factors are in: `FFT_ODD_COST` is 1.0 for
-   every odd part on x86. Whether `find_fft_size`'s set {1, 3, 5, 7, 9} is right there is the same
-   measurement.
-3. `base` v5 knobs: verify `prim_adx`, `limb_adx`, `mid_row_min`, `four_row_max`,
+   (sections dropped, with the reason); "networks" (any Rule-4 rejected network); "edges" (a sweep
+   that chose a value at an end of its grid: the crossover may lie outside it on this CPU).
+2. `base` v5 knobs: verify `prim_adx`, `limb_adx`, `mid_row_min`, `four_row_max`,
    `sqr_doubled_max`, `x86_fma_strips`, and `simd_{mul,sqr,mid,hi}_min` evidence lines (expect
    `x86_fma_strips = true` on Haswell–Golden Cove / Zen 3–4, and `BASE_NEVER` on any strip that
    does not win on the host core).
-4. `cargo tune check`'s per-section ratios: each at or below 1, no item slower without a reason.
+3. `cargo tune check`'s per-section ratios: each at or below 1, no item slower without a reason.
+   Follow [docs/x86_native_handoff.md](x86_native_handoff.md) for the queued x86-64 microbenchmarks.
 
 ## History in brief
 
@@ -2842,3 +2866,76 @@ belongs to the kernel's own section ("Move the tier price in to the mul section"
       `cargo test --lib --features tune` (714/714 incl. `random_knobs`), `scripts/no_std.sh`
       (`no_std` + `std` exact & approx digests identical), `threads`/`one_thread`/`static_no_pool`,
       `cargo test --test cargo_bigbits` (6/6), and `cargo check --features gpu` (0 warnings).
+- **Audit Implementation (Waves 1–4) & Thorough M1 Retune (2026-12-21)**:
+  - **Waves 1–4A summary**:
+    - *Wave 1 (soundness & UB)*: sound `MaybeUninit<u64>` `StaticScratch`/`DynScratch` (`BUG-MOD-04`,
+      `BUG-MUL-05`, `BUG-SQRT-01`), portable `#[cfg(not(miri))]` fallbacks (`wasm32-wasip1
+      --no-default-features` compiles cleanly; Miri Stacked & Tree Borrows verified), `SlotPool<'a>`
+      shared-`get_ref` aliasing fix (`BUG-TRANS-01`), Rayon-safe single-flight `consts::cached`
+      (`BUG-CONSTS-01..06`), `BUG-SERIES-01..05`, `BUG-DIV-03..04`, `BUG-TUNING-01..14`, and
+      `pi_serial_no_pool`/`theta_serial_no_pool` process tests.
+    - *Wave 2 (cleanup & codegen)*: deleted dead `tuner/fit.rs` (`5c28523`, −812 LOC in tuning),
+      flattened `src/utils/consts/mod.rs`, consolidated `DivBackend`/`SqrtBackend` and macroized
+      asm loops, gated `no_std` reflection/table helpers (`OPT-TUNING-09`, −32.3 KiB).
+    - *Wave 3 (performance primitives & kernels)*: high-water `init_len` O(1) warm
+      `DynScratch::get_init` (`OPT-MOD-03`), fused-ReLU register-resident NEON & x86-64 AVX2+FMA
+      `net::logits` (`OPT-MOD-01`/`07`, −12.3% geomean), `THREAD_FLAGS: Cell<u8>` (`OPT-MOD-04`),
+      L1-tiled flat NN trainer (`OPT-TUNING-06`, −34.2%), `OPT-MUL-01..09` (`lo_mul`, `mul_mod_bnm1`,
+      `nr_{rcp,quo}_shared_dyn`, 4-row `mid_mul_buf`, streaming strips, 16 B `LiveTerm`,
+      `find_toom_3_scratch_at`), `OPT-DIV-01..10`, `OPT-SQRT-01,03..06`, `OPT-SERIES-01..03,05..09`
+      (`StaticPQ` `MaybeUninit`, `rect_round::<9,8>`/`<17,16>`, `rect_static_k`, `prev_z`),
+      `OPT-CONSTS-02,04,06..08`, and `OPT-TRANS-01,03,04,07,08,10,12,13,16,17`.
+    - *Wave 4A–4B (algorithmic & schema bumps)*: `consts` v3 (`OPT-CONSTS-01`: 3-Hyper Machin-like
+      `ln 2`, 1.90×–2.15× faster), `theta` v4 (`OPT-TRANS-14`: swept `theta.dyn_levels_limbs` +
+      1-thread `Auto -> SERIAL`), `exp` v5 (`OPT-TRANS-02`: `exp.small_taylor_max`; `OPT-TRANS-05`:
+      split `exp.dyn_chunk_par_min_bits`), `ln` v9 (`OPT-TRANS-09`: `u' * exp(z)` reduction via
+      pure-`core` 52-bit `neg_ln_half_to_one`; `OPT-TRANS-11`: `hi_sqr` in `agm_first_by` + swept
+      `ln.dyn_agm_first_batch`), `OPT-SERIES-07p2` short-`x` `rect_round` gate (`p <= 1003 &&
+      p - z0 < p / 3`), unified `Stack::threads_input` & aligned `*_net_pool` / `SERIES_NET_POOL_FROM = 128`
+      proxies (`CLN-TUNING-03`, `BUG-TUNING-04`, `BUG-MUL-03`, `BUG-DIV-01/02`). `sqrt` stayed v2
+      after reverting `OPT-SQRT-02` (`sqrt.dyn_only_wrapped_rem` regressed +1.9%..+6.3% once
+      `OPT-DIV-01` reduced classic `nr_rem_finish` below wrapped `2.0s`).
+  - **Wave 4C thorough M1 `cpu,exact` retune (`893a8af`)**:
+    - Full `cargo tune tune --level thorough --write-preset` wall time: **2h 06m 07s**, plus a
+      **3m 51s** cool `ln_pick` rerun.
+    - **Diagnostics**: **0 of 26 sections dropped** (`gate: 0 of 26`), **0 rejected/noisy fits**,
+      **0 edges**, **0.085% unsettled sweep samples**, **0 `status` warnings**.
+    - **Key tuned values (`presets/aarch64.toml`)**: `base.simd_mul_min = 21` (all 4 NEON strip
+      thresholds active: 21/41/23/15; `mul.kara` shifted to 69 sq / 90 at 4s / all ≥ 111;
+      `sqr_small = [1, 0, 109, 3]`), `div.bz = 59`, `sqrt.dyn_wrapped_rem = 149`,
+      `theta.dyn_levels_limbs = 480`, `theta.dyn_par_limbs = 647`, `agm.dyn_tail_terms = 16`,
+      `exp.small_taylor_max = 8`, `exp.dyn_chunk_min_bits = 64`, `exp.dyn_chunk_par_min_bits = 16`,
+      `exp.dyn_sqr_bits = 12`, `exp.dyn_chunk_par_work = 2048`, `ln.dyn_chunk_par_work = 2048`,
+      `ln.dyn_agm_first_batch = 224`, `ln.dyn_agm_terms = 6`, `ln.dyn_agm_par_terms = 12`.
+    - **Neural networks (9/12 ACCEPTED, 3 Rule-4 REJECTED & user-approved; all 12
+      `src/tuning/*_net.in` defaults synced)**:
+      - Accepted: `mul_pick` (`0.78% / 0.11%`), `mul_static_pick` (`0.04% / 0.04%`), `mid_pick`
+        (`0.03% / 0.01%`), `mid_static_pick` (`0.00% / 0.00%`), `bnm1_pick` (`0.31% / 0.34%`),
+        `batch_pick` (`0.68% / 0.55%`), `batch_static_pick` (`0.12% / 0.10%`), `bz_top_pick`
+        (`0.03% / 0.00%`), `div_pick` (`0.44% / 0.44%`).
+      - Rule-4 rejected (passed end-to-end gates and approved by the user): `rect_len.net`
+        (`1.52%` unseen mean / `1.68%` time-weighted vs `1.5% / 1%`), `series.pick_net`
+        (`0.36% / 1.53%` vs `1% / 1%`), and `ln_pick.net` (`0.54% / 1.20%` vs `1% / 1%`, reflecting
+        close contention between `OPT-TRANS-09`-accelerated `ln_series` and `ln_agm` across
+        `o = 17..4096`).
+    - **`cargo tune check` vs defaults**: **`0.8613 [0.8581, 0.8644]`** over 300 workloads.
+    - **Grand End-to-End `tuning_bias --compare` (`2f859fa` baseline vs `893a8af` final, 300
+      workloads)**: **`0.9187` (−8.13%) pooled / `0.9197` (−8.03%) 1-thread** (`0` exact hash
+      mismatches; 28 `sqrt_only`/`sqrt_approx` hashes shifted by `BUG-TUNING-12` excluding
+      unspecified `x` and 5 approx `agm_*` within 1 ULP):
+
+      | Section | Items | Pooled (`B/A`) | Pooled Δ | 1-Thread (`B/A`) | 1-Thread Δ |
+      |---|---:|---:|---:|---:|---:|
+      | `exp` | 20 | 0.6865 | −31.4% | 0.7050 | −29.5% |
+      | `consts` | 4 | 0.6962 | −30.4% | 0.7005 | −30.0% |
+      | `ln` | 20 | 0.7949 | −20.5% | 0.7747 | −22.5% |
+      | `series` | 26 | 0.9134 | −8.7% | 0.9148 | −8.5% |
+      | `agm` | 5 | 0.9159 | −8.4% | 0.9160 | −8.4% |
+      | `sqrt` | 42 | 0.9358 | −6.4% | 0.9278 | −7.2% |
+      | `div` | 62 | 0.9368 | −6.3% | 0.9408 | −5.9% |
+      | `batch` | 46 | 0.9705 | −3.0% | 0.9760 | −2.4% |
+      | `mul` | 49 | 0.9817 | −1.8% | 0.9816 | −1.8% |
+      | `fft` | 12 | 0.9960 | −0.4% | 1.0023 | +0.2% |
+      | `ntt` | 11 | 1.0048 | +0.5% | 1.0062 | +0.6% |
+      | `theta` | 3 | 1.0150 | +1.5% | 1.0124 | +1.2% |
+      | **All** | **300** | **0.9187** | **−8.13%** | **0.9197** | **−8.03%** |

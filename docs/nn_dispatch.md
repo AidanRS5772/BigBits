@@ -1752,3 +1752,34 @@ chunks take over).
   8.90% for the baseline; noise floor 0.16%), **0.00% peel loss** on the 42 held-out shapes past
   2,048 limbs, and **`check ln_pick`: 0.9468 `[0.9446, 0.9490]`** over the 48 `trans` workloads
   (`check trans`: 0.8384, zero slower `ln_dyn` workloads).
+
+## Inference/trainer speedups, pool-proxy alignment, and 2026-12-21 thorough M1 retune
+
+Waves 3–4 (2026-12-20 to 2026-12-21) improved runtime inference, council training speed, and
+trainer/runtime alignment across all 12 dispatch networks:
+
+- **Fused-ReLU SIMD `utils::net::logits` (`OPT-MOD-01`, `OPT-MOD-07`)**: fuses ReLU into the dense
+  layer, keeps the hidden layer register-resident on AArch64 (`vfmaq_laneq_f32`, 2× unrolled named
+  registers, zero stack spills), and adds 8-wide x86-64 AVX2+FMA `logits`, cutting runtime
+  inference latency by **−12.3% geomean across all 12 networks** (−19.5% on 11/12; up to −41.2% on
+  `batch_static`).
+- **L1-tiled flat NN trainer (`OPT-TUNING-06`)**: replaced `DMatrix` allocations in `tuner/net.rs`
+  with L1-tiled flat row-major kernels, shared `PreparedSamples`, and 3-stage conservative restart
+  pruning, cutting council + copy training time by **−34.2% (1.52×)**.
+- **Unified `Stack::threads_input` & aligned pool proxies (`CLN-TUNING-03`, `BUG-TUNING-04`,
+  `BUG-MUL-03`, `BUG-DIV-01/02`)**: unified `Stack::threads_input` in `tuner/council.rs`, aligned
+  `Shape::{decide_net, rect_net_len}` calm-pool gating (`SERIES_NET_POOL_FROM = 128`), and aligned
+  all six `*_net_pool` proxies (`mul`, `mid`, `bnm1`, `batch`, `div`, `bz_top`) with the live
+  engines' exact argument helpers so training and runtime pool-width features match bit-for-bit.
+- **2026-12-21 thorough M1 `cpu,exact` retune (`893a8af`)**: all 12 networks retrained and promoted
+  to `presets/aarch64.toml` and `src/tuning/*_net.in` (`0/26` sections dropped, `cargo tune check`:
+  `0.8613 [0.8581, 0.8644]`):
+  - **9/12 ACCEPTED**: `mul_pick` (`0.78% / 0.11%`), `mul_static_pick` (`0.04% / 0.04%`), `mid_pick`
+    (`0.03% / 0.01%`), `mid_static_pick` (`0.00% / 0.00%`), `bnm1_pick` (`0.31% / 0.34%`),
+    `batch_pick` (`0.68% / 0.55%`), `batch_static_pick` (`0.12% / 0.10%`), `bz_top_pick`
+    (`0.03% / 0.00%`), `div_pick` (`0.44% / 0.44%`).
+  - **3/12 Rule-4 REJECTED (passed end-to-end gates and approved by the user)**: `rect_len.net`
+    (`1.52%` unseen mean / `1.68%` time-weighted vs `1.5% / 1%`), `series.pick_net`
+    (`0.36% / 1.53%` vs `1% / 1%`), and `ln_pick.net` (`0.54% / 1.20%` vs `1% / 1%`, after
+    `OPT-TRANS-09`'s `u' * exp(z)` reduction brought `ln_series` and `ln_agm` into close contention
+    across `o = 17..4096`; cool `3m 51s` rerun verified stability).

@@ -735,8 +735,8 @@ state does not fit a middle band unchanged.
 - On BMI2 without ADX test `mulx` and a single `adc` chain for set, then two
   passes over a register block for add/sub. On generic x86-64 test two and four
   `mul` products staged before summation. `mul` overwrites RDX:RAX and flags.
-  Save product halves or materialize the carry before the next multiply. The current
-  `mul_add_prim_base` pairs are a useful control. For `diag` compare an explicit
+  Save product halves or materialize the carry before the next multiply. The earlier
+  plain-loop pairs (since replaced by `Rows`) were the baseline control. For `diag` compare an explicit
   `add/adc` double followed by square addition against the current Rust, preserving
   both outgoing bits. Inspect compiler output before replacing `plain_set_row`.
 - Without ADX the published mark is GMP's on Haswell: two rows with `mulx`, `add` and `adc` at 2.15
@@ -1893,7 +1893,7 @@ left untouched; verified locally via `cargo tune tune base --level normal` into 
   `sqr_doubled_max`, `simd_{mul,sqr,mid,hi}_min` defaulting to `BASE_NEVER = 1 << 30`, and
   x86-64 `x86_fma_strips`).
 - **Scalar Linear Rows, Thin Products & Row Middle (`src/utils/utils.rs`, `src/utils/mul.rs`):**
-  4-limb AArch64 `Base::{add_c, set_c, set2, sub, add4}` (closing `CLAUDE.md`'s `mul_prim2_adx`
+  4-limb AArch64 `Base::{add_c, set_c, set2, sub, add4}` (closing the earlier x86/AArch64 `set2`
   parity gap), 4-limb AArch64 tree-reduced `mul_col`, 8-limb x86-64 `Adx::{add_c, set_c, sub}` and
   4-limb `Adx::{set2, add4}`, 4-limb staged x86-64 non-ADX `Base::{add_c, set_c, sub}`, copy-free
   `s = 1, 2` thin products (`mul_set1_buf`, `mul_set2_buf`), and bit-identical row-based

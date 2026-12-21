@@ -29,10 +29,10 @@ When built with `--features gpu`:
   (cyclic squares mod B^m − 1), silently falling back to the CPU plan on `Err(_)` (including
   headless / no-adapter systems).
 - **Section `ntt` v2 (`utils::NttKnobs`)**: exposes 15 knobs (`threads`, `load_top_from`,
-  `pool_from`, `pool_from64`, `split_from`, `cut_light_num`, `cut_light_den`, `chunk_from`, `wide`,
-  `trip`, plus the 5 GPU knobs `device_from`, `device_group`, `device_wide`, `device_native64`,
-  `device_spec_from`). In non-GPU builds the GPU knobs stay at defaults and are never passed to
-  `Product` or `SpectrumPlan`. Tuning with GPU uses `cargo tune-gpu tune ntt`.
+  `pool_from`, `pool_from64`, `split_from`, `cut_light_least`, `cut_light_count`, `chunk_from`,
+  `wide`, `trip`, plus the 5 GPU knobs `device_from`, `device_group`, `device_wide`,
+  `device_native64`, `device_spec_from`). In non-GPU builds the GPU knobs stay at defaults and are
+  never passed to `Product` or `SpectrumPlan`. Tuning with GPU uses `cargo tune-gpu tune ntt`.
 
 ## Settled
 
@@ -41,7 +41,8 @@ When built with `--features gpu`:
 | `Product::mul` wanted exactly la + lb limbs, so an exactly sized BigBits output cost la + lb spare limbs, a copy, and a row of N in every static frame | The crate (`ce3e1e2`): `out` of at least a + b − 1 limbs, the top limb returned, or written with zeros after it into a longer one. The glue hands its output straight on (`ntt_product`), and `NttScratch<N>` is 16 N + 512 limbs on x86-64 where it was 17 N + 513 |
 | The crate could not build without `std`: rayon a hard dependency; the twiddle caches (`RwLock`, `BTreeMap`, `Arc`) named by the lent path's table macros, by `cache()` on both prime traits and by `Tables64::leaves`; a `thread_local!` (`LEAF_ROOTS`) in the 60-bit path; `is_x86_feature_detected!`; `String` and `std::io::Error` in `NttError` and `Spectrum`; the root | The crate (`ce3e1e2`): a `std` feature. Without it rayon is gone and `join` runs in turn, the caches and the plans on them are not there, the lanes are found by CPUID and XGETBV from `core::arch`, `NttError` has no `Device` or `Io` |
 | A static sizing call made a cache-backed plan only to read a length (`Product::new(..).scratch_len()`, `SpectrumPlan::cpu32(..).spectrum_len()`) | BigBits (2026-12-03) and crate `e9df366` (2026-12-15): `SpectrumPlan::spectrum_len32`, `MAX_SIGNED_BITS32`, `MAX_LEN64`, `Tuning::min_preset_pool_from()`, and tighter 13-row `Product` lines (`NttScratch<N>` = 13 N + 160 on x86-64 / 13 N + 128 on AArch64) are now exported directly |
-| The pool's floor swept as the other gates are (back to back) came out too low | `sweep::roof_sweep_whole`: both readings, the pool awake and asleep, as the crate settles its own |
+| A hand-off per spectrum call from outside the pool (`utils::on_pool`, `mul::ntt_placed`, `mul::ntt_spectra_pooled`) | Crate `e9df366`: `SpectrumPlan::scope(ops, \|scoped\| ...)` enters the pool once for dynamic middle products (`ops = 3`) and batches (`ops = used + outs`); BigBits removed `utils::on_pool`, `mul::ntt_placed`, and `mul::ntt_spectra_pooled` |
+| The pool's floor swept as the other gates are (back to back) came out too low | Warm least-mean-loss `cutoff_sweep_whole` for CPU pool floors (`pool_from`, `pool_from64`) and `roof_sweep_whole` for GPU offload floors (`device_from`, `device_spec_from`) |
 | Cyclic squares mod B^m − 1 had no NTT path past the FFT limit | `ntt_sqr_mod_bnm1_dyn` now uses `bigbits_ntt::Convolution` (`Shape::Cyclic`, CPU and optional `gpu32`/`gpu64`), dispatched alongside `SqrFold` and `fft_sqr_mod_bnm1_dyn` by `bnm1_pick.net` |
 | Static/dynamic dispatchers still used old `MulEq` / cutoffs tuned on the first NTT | Replaced (2026-12-15) by NN dispatchers (`mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick`, `bnm1_pick`, `batch_pick` 4-way, `batch_static_pick`) |
 
@@ -49,38 +50,21 @@ When built with `--features gpu`:
 
 Each is something BigBits works around today. None blocks.
 
-1. **No pool floor that does not depend on the pool's width.** Whether a call can reach the pool
-   is only answerable after asking rayon its width, which starts the pool. BigBits scans the
-   preset rows in a `const` (`utils::NTT_POOL_LEAST`, `ntt_calm`). A public least floor would
-   replace the scan. *After `no_std`:* static entries never ask; the dynamic ones still do.
-2. **A hand-off a call from outside the pool.** A middle product is four calls on a spectrum
-   plan and a batch more; each past the floor would be handed to the pool by itself, so BigBits
-   enters once (`utils::on_pool`). *After `no_std`:* dynamic only.
-3. **A spectrum's calls are counted one at a time against `pool_from`, a convolution's three
-   transforms together.** So the same middle product reaches the pool at a third of the length
-   as a `Convolution` (see "The middle product on the pool").
-4. **No exported constants for a tier's reach** (the lengths each takes, 2^177). BigBits mirrors
-   them under tests (`NTT_BATCH_MAX_SIZE`, `NTT_COEF_ROOM`,
-   `test_ntt_batch_max_size_is_the_crates`).
-5. **No `spectrum_len32(len, bound)` beside `table_len32`.** A static caller must know a
-   spectrum's words before it has a plan. BigBits takes them as half the table's words,
-   the crate's documented relation, asserts it against the plan made, and holds it by a test
-   (`test_ntt_spectrum_words_are_the_plans`).
-6. **Exact table sizing plans twice** (`table_len`, then `new_in`).
-7. **Presets are a row a pool width; BigBits' knobs are one value each.** Hence `ntt.threads`:
-   the pool's four fields hold only on a pool of the width they were swept at.
-8. **Setters clamp where BigBits' schema rejects.** The ranges are mirrored in the schema and
+1. **Exact table sizing plans twice** (`table_len`, then `new_in`).
+2. **Presets are a row a pool width; BigBits' knobs are one value each.** Hence `ntt.threads`:
+   the pool's fields hold only on a pool of the width they were swept at.
+3. **Setters clamp where BigBits' schema rejects.** The ranges are mirrored in the schema and
    held by `test_ntt_knob_ranges_are_the_crates_clamps`.
-9. **The twiddle cache is the process's and is never freed** (the first NTT's was a thread's).
-10. **Stack inside a call, beyond what is lent:** `Twist32` about 8.5 KB, `Twist64` about
-    17 KB, the CRT's block of `[[u32; 1024]; K]`. Nothing on a desktop thread; a number a
-    caller on a small stack would want in the crate's docs.
-11. **The crate's docs name the wrong state of BigBits**: `docs/plans/bigbits.md` says it is
-    pinned to `fe508c3` and does not build against the crate.
-12. **Not run on a target with no operating system** (the crate's own README says so):
-    `x86_64-unknown-none` has no SSE unless the build turns it on. BigBits' static kernels
-    need SSE2 there too and say so in a `compile_error!`; neither crate has been built for
-    such a target.
+4. **The twiddle cache is the process's and is never freed** (the first NTT's was a thread's).
+5. **Stack inside a call, beyond what is lent:** `Twist32` about 8.5 KB, `Twist64` about
+   17 KB, the CRT's block of `[[u32; 1024]; K]`. Nothing on a desktop thread; a number a
+   caller on a small stack would want in the crate's docs.
+6. **The crate's docs name the wrong state of BigBits**: `docs/plans/bigbits.md` says it is
+   pinned to `fe508c3` and does not build against the crate.
+7. **Not run on a target with no operating system** (the crate's own README says so):
+   `x86_64-unknown-none` has no SSE unless the build turns it on. BigBits' static kernels
+   need SSE2 there too and say so in a `compile_error!`; neither crate has been built for
+   such a target.
 
 ## Open on BigBits' side
 
@@ -136,10 +120,9 @@ Three ways on were put to the user: (1) count the spectrum route as three transf
 now at s = 3,500 to 8,192); (2) the cyclic `Convolution`; (3) a band on the crate's
 `Convolution`, which would be both.
 
-*After `no_std`:* the question is nearly moot. The lengths where it matters were a static
-entry's (`mul.ntt_mid`, 672 limbs and up), and static entries stop using the pool. A dynamic
-middle product takes the NTT only from `FFT_MID_16BIT_CUTOFF` (65,533 limbs), where the three
-are within 10% of each other.
+*After `no_std` and `e9df366`:* `SpectrumPlan::scope(3, ...)` now counts the middle product's
+three transforms together for pool entry on the dynamic path (and `mid_pick.net` chooses between
+FFT and NTT below `FFT_MID_16BIT_CUTOFF` = 10,642 limbs), while static entries never use the pool.
 
 ## Found on the way, left as it is
 

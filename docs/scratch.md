@@ -5,14 +5,27 @@ that takes scratch writes a limb before it reads it.
 
 ## `DynScratch` (the dynamic path)
 
-With the `std` feature only: static code names it nowhere. A thread-local pool of
-`Vec<MaybeUninit<u64>>`. `DynScratch::acquire()` pops one (or starts an empty one),
-`acquire_for(n)` pops the best-fit pooled buffer of capacity `>= n` (falling back to the largest
-pooled buffer or fresh allocation), and its `Drop` clears and pushes it back. `get_uninit(n)` hands
-out `&mut [MaybeUninit<u64>]` from spare capacity; `get_splits_uninit([a, b, …])` cuts consecutive
-uninitialized slices from one vector; `get_split_vec_uninit(sizes)` does the same for a count known
-at run time. Callers initialize via `init_zero`, `init_fill`, `init_copy`, or explicit writes +
-`assume_init_mut` / `assume_init_ref`. Named `ScratchGuard` until 2026-11-17.
+With the `std` feature only: static code names it nowhere. A thread-local pool of `PoolBuf`
+(`Vec<MaybeUninit<u64>>` paired with a high-water `init_len: usize`). `DynScratch::acquire()` pops
+one (or starts an empty one), `acquire_for(n)` pops the best-fit pooled buffer of capacity `>= n`
+(falling back to the largest pooled buffer or fresh allocation), and its `Drop` clears the logical
+length (`buf.clear()`, preserving `init_len`) and pushes it back (safely ignoring TLS teardown
+via `try_with`). Two families of safe getters share the pool:
+
+- **Uninitialized (`get_uninit(n)`, `get_splits_uninit([a, b, …])`, `get_split_vec_uninit(sizes)`)**:
+  hands out `&mut [MaybeUninit<u64>]` from spare capacity and resets `init_len = 0` (since the
+  caller may write uninitialized bytes). Callers initialize via `init_zero`, `init_fill`,
+  `init_copy`, or explicit writes + `assume_init_mut` / `assume_init_ref`.
+- **Initialized-unspecified (`get_init(n)`, `get_splits_init([a, b, …])`, `get_split_vec_init(sizes)`)**:
+  hands out `&mut [u64]` with unspecified contents (`OPT-MOD-03`). In release builds, a warm
+  request with `n <= init_len` runs in **O(1) with zero memory writes**; growing beyond `init_len`
+  zero-initializes only `[init_len..n]` and advances `init_len = n`. Under `debug_assertions`,
+  every `get_init` request is poisoned identically to `get_uninit` so no caller can depend on
+  residual zeros or prior contents.
+
+Named `ScratchGuard` until 2026-11-17; migrated from raw uninitialized `&mut [u64]` to sound
+`MaybeUninit<u64>` (`BUG-MOD-04`) and high-water `init_len` (`OPT-MOD-03`) in December 2026,
+verified under Miri Stacked & Tree Borrows.
 
 ## `StaticScratch<N, K, E, C>` (the static path)
 
@@ -48,8 +61,13 @@ let [work, err] = scratch.get_splits_uninit([len, len + 1]);
   probe, one store a page. `new()` returns an associated constant: an array-repeat of
   `MaybeUninit::uninit()` is written element by element in unoptimized builds, five times slower
   than the zeroing it replaces.
-- **Not for values.** An array a function returns, a series node's parts and a number's limbs stay
-  `[u64; N]`: their zero limbs above the value are part of it.
+- **Uninit static node storage & zero-copy out-slices.** Static binary-splitting nodes
+  (`StaticPQ<N>`, `StaticR<N>`, `StaticHyperCtx<N>` in `series.rs`, `OPT-SERIES-05`) store
+  `[MaybeUninit<u64>; N]` with prefix-only initialization (`0..len`) and manual `Clone`/`Debug`,
+  avoiding full `[0; N]` zero-fills on every tree level. Similarly, `ln2_static_sum` /
+  `pi_static_sum` (`OPT-CONSTS-04`) and `exp_chunk_static` / `ln_chunk_static` (`OPT-TRANS-04`)
+  write directly into caller-provided `StaticScratch` out-slices instead of returning `[u64; N]` by
+  value. Public number types (`UBitIntStatic<N>`, `BitIntStatic<N>`) stay `[u64; N]`.
 
 ### Zero-reliant code
 
@@ -69,23 +87,25 @@ and fill where the twin fills. The fills that the zeroed arrays used to supply:
 
 ### The debug fill
 
-Under `debug_assertions` every `get_uninit` request (both `StaticScratch` and `DynScratch`) is
-filled with a pattern (`static_scratch_poison` swaps it; the default is neither 0 nor all ones), so
-code that counted on zeros fails the debug suite the same way on every run instead of passing
-whenever the stack or pool happened to hold zeros. `test_static_scratch.rs` runs every static entry
-under four patterns and requires identical output, which also catches a read that an approximate
+Under `debug_assertions` every `get_uninit` and `get_init` request (both `StaticScratch` and
+`DynScratch`) is filled with a pattern (`static_scratch_poison` swaps it; the default
+`0x5CA7_C4ED_5CA7_C4ED` is neither 0 nor all ones), with zero overhead in release builds, so code
+that counted on zeros fails the debug suite the same way on every run instead of passing whenever
+the stack or pool happened to hold zeros. `test_static_scratch.rs` runs every static entry under
+four patterns and requires identical output, which also catches a read that an approximate
 result's error bound would hide. Removing any fill in the table above fails it.
 
-The debug fill cannot see a read that never changes an output, while nightly Miri (via the
-`#[cfg(miri)]` portable fallbacks) checks slice validity and uninitialized reads directly on
-`StaticScratch`, `DynScratch`, and the small-input scratch paths.
+The debug fill cannot see a read that never changes an output, while nightly Miri (under both
+Stacked Borrows and Tree Borrows, via the `#[cfg(not(miri))]` portable fallbacks) checks slice
+validity, aliasing, and uninitialized reads directly across `StaticScratch`, `DynScratch`,
+`StaticPQ`/`StaticR`/`StaticHyperCtx`, and the small-input scratch paths.
 
 ### Guard sizes
 
 | Site | Guard | Why it holds |
 |---|---|---|
 | `karatsuba_entry_static` | `<N, 2>` | `find_karatsuba_scratch` bounds the need under every valid table (since 2026-12-08) and asks under 2N for a product that fits N, capped at the guard; `karatsuba_mul` has no fallback since 2026-12-07 and panics where scratch runs short, which within contract nothing reaches |
-| `toom_3_entry_static` | `<N, 2>` | `find_toom_3_scratch`, about 1.25N for a balanced product that fits N (a level's 5k + 4 and its parts'); `test_static_toom_3_guard_holds_every_product` holds every product that fits N under 2N (at cuts 5, 13 and the GUESS while the cut was an argument; at the GUESS since 2026-12-07). No fallback: the sizing reads every shape a level's products can take |
+| `toom_3_entry_static` | `<N, 2>` | `find_toom_3_scratch_at(l, s, leaf.max(5))` (`OPT-MUL-08`), about 1.25N for a balanced product that fits N (a level's 5k + 4 and its parts'); `test_static_toom_3_guard_holds_every_product` holds every product that fits N under 2N. No fallback: the sizing reads every shape a level's products can take |
 | `toom_3_sqr_entry_static` | `<N, 2>` | `find_toom_3_sqr_scratch`: a level's 4k + 2 and the most its five squares ask; `test_static_toom_3_guard_holds_every_product` holds every square that fits N under 2N at N of 513 to 16,600. No fallback |
 | `karatsuba_sqr_entry_static` | `<N, 1, 192>` | N plus about three limbs a level; schoolbook past it |
 | `ntt_static` (products and squares) | `NttScratch<N>`: 13 N + 160 limbs on x86-64, 13 N + 128 on AArch64 (via `Product::TABLE_SLOPE`/`SCRATCH_SLOPE` in `bigbits-ntt` `e9df366`) | the NTT crate's proved lines cover both twiddle tables and scratch for any `la + lb <= N + 1`. `test_static_ntt_guards_hold_every_product` asks its plans at every length to N |
@@ -96,7 +116,7 @@ The debug fill cannot see a read that never changes an output, while nightly Mir
 | `bz_div_core_static` | `<N, 1>`, `<N, 2>` or `<N, 4>` | by shape, each in its own frame (`bz_div_core_on`): dlen limbs of 2/1 scratch; with the padded top block 4·dlen, which fits 2N to a divisor of N / 2 limbs and 4N past it |
 | `nr_quo_est_static` | `<N, 6, 64>` | the dynamic twin's eleven buffers: at most 12h + 38 limbs with 2h + 1 ≤ N |
 | `nr_rcp_attempt_static` | `<N, 4, 16>` | work N + 2, the divisor window N + 3, two bands capped at N, the seed |
-| `rect_static_m` | `<N, RECT_MAX_M>` and `<N, 3>` | the powers, and Horner's three buffers |
+| `rect_static_m` (`rect_static_k`) | `<N, K>` (`K ∈ {4, 8, 16}`) and `<N, 3>` | `rect_static_m` dispatches to `#[inline(never)] rect_static_k<N, K, S>` (`OPT-SERIES-08`), shrinking stack frames by 63% (`K = 4`) and 42% (`K = 8`) when `m < RECT_MAX_M` (16), plus Horner's three buffers |
 | `theta_static_at` | `<N, THETA_STATIC_SLOTS>` and `<N, 3>` | the plan's slots, and the two sums with a temporary |
 | `ntt_batch_static` (I inputs, O outputs) | `<N, I>`, `NttBatchTables<N>` (8 N + 248 on x86-64, 8 N + 120 on AArch64), I + 1 of `NttBatchSpectrum<N>` (4 N + 124, 4 N + 60), `<N, 3>` and `<N, 2>` | the shifted operands' copies; the plan's twiddle tables and a spectrum by the crate's lines for a span within N, a spectrum an input and one for an output's terms; an output's coefficients; and the working sum (an output and four limbs). `test_static_batch_guards_hold_every_span` asks the plans at every span within N |
 | `batch_terms_static` | `<N>` | a product that no output takes whole |
