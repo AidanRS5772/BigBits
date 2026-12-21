@@ -9,7 +9,7 @@
 //! the level's eps (`keep_or_take`): where a knob hardly matters, its best value follows noise.
 
 use crate::tuning::resolve::Value;
-use crate::tuning::tuner::measure::{time_fixed, time_min, Level, PadBuf, Probe};
+use crate::tuning::tuner::measure::{time_fixed_seeded, time_min, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::{install, prepare};
 use std::hint::black_box;
@@ -159,11 +159,11 @@ pub(crate) fn measure_twice(
     build: &dyn Fn(usize) -> Vec<Probe<'static>>,
 ) -> ([Vec<f64>; 2], Vec<f64>) {
     let saved = crate::tuning::snapshot();
-    let runs = [0, 1].map(|pass| {
-        let t = time_fixed(&mut build(pass), level);
-        crate::tuning::restore(&saved);
-        t
-    });
+    let (r0, iters0) = time_fixed_seeded(&mut build(0), level, None);
+    crate::tuning::restore(&saved);
+    let (r1, _) = time_fixed_seeded(&mut build(1), level, Some(&iters0));
+    crate::tuning::restore(&saved);
+    let runs = [r0, r1];
     let least = runs[0]
         .iter()
         .zip(&runs[1])

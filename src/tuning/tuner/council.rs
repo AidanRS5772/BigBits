@@ -5,7 +5,9 @@
 //! else. A stack (`Stack`) gives its candidates, its timing and its reference probe; the loop, the
 //! verdict, the inputs' analysis and the collection a tune replays (`collect`) are here.
 
-use crate::tuning::tuner::measure::{dump, on_one_thread, rest, time_fit, Level, Probe, WARM};
+use crate::tuning::tuner::measure::{
+    dump, on_one_thread, rest, time_fit_with_seeds, Level, Probe, WARM,
+};
 use crate::tuning::tuner::net::{self, Mlp, Rng, Samples};
 use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sweep::keep;
@@ -163,10 +165,12 @@ pub fn time_kept<'s, 'p, Id: Copy, State>(
     );
     let mut pass0_entry: Option<Vec<bool>> = None;
     let mut has_entry = Vec::with_capacity(shapes.len());
-    let timed = time_fit(level, |pass| {
+    let target_ns = level.batch_ns();
+    let timed = time_fit_with_seeds(level, |pass, seeds| {
         has_entry.clear();
         let mut probes = Vec::new();
-        for (((id, _), state), ways) in shapes.iter().zip(states).zip(kept) {
+        for ((((id, _), state), ways), run) in shapes.iter().zip(states).zip(kept).zip(runs.iter())
+        {
             let before = probes.len();
             let e = build_shape(*id, state, ways, pass, &mut probes);
             assert_eq!(
@@ -174,6 +178,21 @@ pub fn time_kept<'s, 'p, Id: Copy, State>(
                 ways.len() + usize::from(e),
                 "time_kept: build_shape pushed unexpected number of probes"
             );
+            if pass == 0 {
+                for &w in ways {
+                    let ns = run.ns[w];
+                    let seed = if ns.is_finite() && ns > 0.0 {
+                        ((target_ns / ns.max(1.0)).ceil() as u64).clamp(1, 1 << 26)
+                    } else {
+                        0
+                    };
+                    seeds.push(seed);
+                }
+                if e {
+                    // Entry probes seed from the prior `"entry"` probe in `calibrate_slice`.
+                    seeds.push(0);
+                }
+            }
             has_entry.push(e);
         }
         if let Some(ref prev) = pass0_entry {

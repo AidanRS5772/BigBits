@@ -13,13 +13,14 @@ use crate::tuning::tuner::out::Tuned;
 use crate::tuning::tuner::sections::series::{along, framed, ALGS};
 use crate::tuning::tuner::synth::{x_of, Big, Den, Fact, Geo, Odd, Synth};
 use crate::utils::series::{
-    series_eval_dyn_at, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Series, SeriesAlg,
-    SeriesNode, Shape,
+    series_eval_dyn_at, BBPSeries, Bbp, Engel, EngelSeries, Hyper, HyperSeries, Node, Series,
+    SeriesAlg, SeriesNode, Shape,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 // The ways: Horner, rect and binary splitting.
@@ -221,8 +222,27 @@ fn stretch(set: usize, from: usize, n: usize, only: Option<Id>) -> (usize, usize
     }
 }
 
+trait VisitSync {
+    fn series<C>(&mut self, id: Id, name: String, ctx: C, w: usize)
+    where
+        C: Series + Send + Sync + 'static,
+        <C::Dyn as Node>::Ctx: Send + Sync;
+}
+
+struct SyncAdapter<'a, V: Visit>(&'a mut V);
+
+impl<V: Visit> VisitSync for SyncAdapter<'_, V> {
+    fn series<C>(&mut self, id: Id, name: String, ctx: C, w: usize)
+    where
+        C: Series + Send + Sync + 'static,
+        <C::Dyn as Node>::Ctx: Send + Sync,
+    {
+        self.0.series(id, name, ctx, w);
+    }
+}
+
 // A member's Hyper series with an x, at points of (frame, terms, x's bits).
-fn hyper_x<S: HyperSeries + Synth + 'static, V: Visit>(
+fn hyper_x<S: HyperSeries + Synth + 'static, V: VisitSync>(
     set: usize,
     from: usize,
     n: usize,
@@ -257,7 +277,7 @@ fn hyper_x<S: HyperSeries + Synth + 'static, V: Visit>(
 }
 
 // A member's series without an x of its own, at points of (frame, terms).
-fn plain<S: Synth, C: Series + 'static, V: Visit>(
+fn plain<S: Synth, C, V: VisitSync>(
     set: usize,
     kind: &str,
     make: impl Fn(u64) -> C,
@@ -265,7 +285,10 @@ fn plain<S: Synth, C: Series + 'static, V: Visit>(
     n: usize,
     only: Option<Id>,
     v: &mut V,
-) {
+) where
+    C: Series + Send + Sync + 'static,
+    <C::Dyn as Node>::Ctx: Send + Sync,
+{
     let (start, n) = stretch(set, from, n, only);
     for (i, (w, y)) in scatter(start, n, (4.0, TOP.0), (1.0, 2.0))
         .into_iter()
@@ -290,6 +313,10 @@ fn plain<S: Synth, C: Series + 'static, V: Visit>(
 /// 8 to 62 bits, members of alternating sign and members with a p of 8, 24 and 40 bits, which a
 /// network that reads those needs to see. A new set goes last: a set's place is its sequence.
 pub(super) fn walk<V: Visit>(from: usize, per: usize, only: Option<Id>, v: &mut V) {
+    walk_sync(from, per, only, &mut SyncAdapter(v));
+}
+
+fn walk_sync<V: VisitSync>(from: usize, per: usize, only: Option<Id>, v: &mut V) {
     let mut set = 0;
     let mut wanted = || {
         set += 1;
@@ -438,35 +465,63 @@ pub(super) fn candidates(from: usize, per: usize, reach: (f64, u64)) -> Vec<Cand
     c.list
 }
 
-// Per-shape built series state: constructed once per shape via `walk`, sharing `Rc<C>` across
-// `live`, screening, both `time_fit` passes, and optional `entry` probe.
-trait ShapeState {
+// Per-shape built series state: constructed once per `Id` via `walk_sync` and cached across
+// thread counts (pool vs single-thread) and `--collect` retries. Probes borrow the cached context
+// and a shared output workspace through `council::time_ways_with`, avoiding redundant `walk`,
+// `framed`, `dyn_ctx`, and per-probe output buffer allocations.
+trait ShapeState: Send + Sync {
+    fn len(&self) -> usize;
     fn live(&self) -> usize;
-    fn way(&self, k: usize) -> Probe<'static>;
-    fn entry(&self) -> Probe<'static>;
+    fn way<'a>(&'a self, k: usize, pass: usize, out: &'a RefCell<Vec<u64>>) -> Probe<'a>;
+    fn entry<'a>(&'a self) -> Probe<'a>;
 }
 
-struct Built<C: Series + 'static> {
-    ctx: Rc<C>,
+struct Built<C>
+where
+    C: Series + Send + Sync + 'static,
+    <C::Dyn as Node>::Ctx: Send + Sync,
+{
+    ctx: C,
+    node: <C::Dyn as Node>::Ctx,
+    zeros: usize,
     len: usize,
-    live: usize,
+    a: u64,
+    b: u64,
 }
 
-impl<C: Series + 'static> ShapeState for Built<C> {
-    fn live(&self) -> usize {
-        self.live
+impl<C> ShapeState for Built<C>
+where
+    C: Series + Send + Sync + 'static,
+    <C::Dyn as Node>::Ctx: Send + Sync,
+{
+    fn len(&self) -> usize {
+        self.len
     }
 
-    fn way(&self, k: usize) -> Probe<'static> {
+    fn live(&self) -> usize {
+        // Re-evaluates dispatch on the current thread pool and live knobs while reusing cached
+        // `(node, a, b, len, zeros)` invariants.
+        let alg: SeriesAlg =
+            <C::Dyn as SeriesNode>::dispatch(&self.node, self.a, self.b, self.len, self.zeros);
+        ALGS.iter()
+            .position(|&x| x == alg)
+            .expect("one of the three")
+    }
+
+    fn way<'a>(&'a self, k: usize, pass: usize, out: &'a RefCell<Vec<u64>>) -> Probe<'a> {
         let alg = ALGS[k];
-        let (ctx, mut out) = (self.ctx.clone(), vec![0u64; self.len]);
+        let ctx = &self.ctx;
+        let len = self.len;
+        let off = 13 * pass + 1;
         Probe::new("forced", move || {
-            black_box(series_eval_dyn_at(&*ctx, &mut out, alg));
+            let mut buf = out.borrow_mut();
+            black_box(series_eval_dyn_at(ctx, &mut buf[off..off + len], alg));
         })
     }
 
-    fn entry(&self) -> Probe<'static> {
-        let (ctx, len) = (self.ctx.clone(), self.len);
+    fn entry<'a>(&'a self) -> Probe<'a> {
+        let ctx = &self.ctx;
+        let len = self.len;
         Probe::new("entry", move || {
             let (node, zeros) = (ctx.dyn_ctx(), ctx.zeros());
             let (a, b) = ctx.range(64 * (len + zeros) as u64);
@@ -475,41 +530,101 @@ impl<C: Series + 'static> ShapeState for Built<C> {
     }
 }
 
-struct BuildState(Option<Box<dyn ShapeState>>);
+struct BuildState(Option<Arc<dyn ShapeState>>);
 
-impl Visit for BuildState {
-    fn series<C: Series + 'static>(&mut self, _: Id, _: String, ctx: C, w: usize) {
+impl VisitSync for BuildState {
+    fn series<C>(&mut self, _: Id, _: String, ctx: C, w: usize)
+    where
+        C: Series + Send + Sync + 'static,
+        <C::Dyn as Node>::Ctx: Send + Sync,
+    {
         let (zeros, len, (a, b)) = framed(&ctx, w).expect("a candidate has a frame");
-        let alg: SeriesAlg = <C::Dyn as SeriesNode>::dispatch(&ctx.dyn_ctx(), a, b, len, zeros);
-        let live = ALGS
-            .iter()
-            .position(|&x| x == alg)
-            .expect("one of the three");
-        self.0 = Some(Box::new(Built {
-            ctx: Rc::new(ctx),
+        let node = ctx.dyn_ctx();
+        self.0 = Some(Arc::new(Built {
+            ctx,
+            node,
+            zeros,
             len,
-            live,
+            a,
+            b,
         }));
     }
+}
+
+/// Thread-safe cache of `Series` shape invariants `(ctx, node, zeros, len, a, b)` keyed by `Id`,
+/// shared across pool and single-thread timing calls in `council::Clock::time`.
+pub(crate) struct ShapeCache {
+    entries: Mutex<HashMap<Id, Arc<dyn ShapeState>>>,
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl ShapeCache {
+    pub(crate) fn new() -> Self {
+        ShapeCache {
+            entries: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builds(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn get_or_build(&self, id: Id) -> Arc<dyn ShapeState> {
+        if let Some(hit) = self.entries.lock().unwrap().get(&id).cloned() {
+            return hit;
+        }
+        let mut b = BuildState(None);
+        walk_sync(0, 0, Some(id), &mut b);
+        let built = b.0.expect("one shape");
+        #[cfg(test)]
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut map = self.entries.lock().unwrap();
+        map.entry(id).or_insert_with(|| built.clone()).clone()
+    }
+}
+
+fn global_shape_cache() -> &'static ShapeCache {
+    static CACHE: OnceLock<ShapeCache> = OnceLock::new();
+    CACHE.get_or_init(ShapeCache::new)
+}
+
+/// Times shapes using `cache` and `council::time_ways_with`, reusing per-`Id` shape invariants
+/// and a single shared output workspace buffer across screening, both `time_fit` passes, and
+/// thread modes.
+pub(crate) fn time_here_with_cache(
+    cache: &ShapeCache,
+    level: Level,
+    shapes: &[(Id, Vec<bool>)],
+    entry: bool,
+) -> Vec<Run> {
+    let states: Vec<Arc<dyn ShapeState>> = shapes
+        .iter()
+        .map(|&(id, _)| cache.get_or_build(id))
+        .collect();
+    let max_len = states.iter().map(|s| s.len()).max().unwrap_or(0);
+    // Shift pass 0 and pass 1 slices by 13 limbs each inside one reused workspace.
+    let out_buf = RefCell::new(vec![0u64; max_len + 13 * 2 + 1]);
+    council::time_ways_with(
+        level,
+        K,
+        shapes,
+        &states,
+        |_, _, _| None,
+        |_, state| state.live(),
+        |_, state, _| entry.then(|| state.entry()),
+        |_, state, k, pass| state.way(k, pass, &out_buf),
+    )
 }
 
 /// Times shapes where it is called: each algorithm that can sum a shape runs once (twice where
 /// it reads hopeless), and those within `HOPELESS` of the fastest go through `time_fit`.
 fn time_here(level: Level, shapes: &[(Id, Vec<bool>)], entry: bool) -> Vec<Run> {
-    council::time_ways(
-        level,
-        K,
-        shapes,
-        |id, _| {
-            let mut b = BuildState(None);
-            walk(0, 0, Some(id), &mut b);
-            b.0.expect("one shape")
-        },
-        |_, _, _| None,
-        |_, state| state.live(),
-        |_, state, _| entry.then(|| state.entry()),
-        |_, state, k, _| state.way(k),
-    )
+    time_here_with_cache(global_shape_cache(), level, shapes, entry)
 }
 
 // The reference probe: a fixed series, Horner forced, on the dedicated fast-core single-thread

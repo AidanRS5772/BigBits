@@ -19,11 +19,103 @@ use crate::utils::mul::{
     MulPickKnobs, TOOM_3_MIN_LEAF,
 };
 use crate::utils::utils::fold_mod_bnm1;
+use std::cell::RefCell;
 use std::hint::black_box;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// Pre-filled xorshift limb buffer shared across sweep candidates, sliced at pass-dependent
+/// offsets (`13 * pass + 1`) to preserve per-pass alignment shifts without per-size allocations.
+#[derive(Clone)]
+struct OperandPool(Rc<Vec<u64>>);
+
+impl OperandPool {
+    fn new(max_len: usize, seed: u64, max_passes: usize) -> Self {
+        let pad_extra = 13 * (max_passes + 3) + 1;
+        let mut x = seed | 1;
+        let mut v = Vec::with_capacity(max_len + pad_extra);
+        for _ in 0..max_len + pad_extra {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(x);
+        }
+        OperandPool(Rc::new(v))
+    }
+
+    #[inline]
+    fn range(len: usize, pass: usize) -> Range<usize> {
+        let off = 13 * pass + 1;
+        off..off + len
+    }
+}
+
+/// Reusable mutable output/workspace buffer shared across sequential sweep probes.
+#[derive(Clone)]
+struct ScratchPool(Rc<RefCell<Vec<u64>>>);
+
+impl ScratchPool {
+    fn new(max_len: usize, seed: u64, max_passes: usize) -> Self {
+        let pad_extra = 13 * (max_passes + 3) + 1;
+        let mut x = seed | 1;
+        let mut v = Vec::with_capacity(max_len + pad_extra);
+        for _ in 0..max_len + pad_extra {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(x);
+        }
+        ScratchPool(Rc::new(RefCell::new(v)))
+    }
+
+    #[inline]
+    fn range(len: usize, pass: usize) -> Range<usize> {
+        let off = 13 * pass + 1;
+        off..off + len
+    }
+}
+
+fn pooled_binary_probe<R: 'static>(
+    name: impl Into<String>,
+    f: fn(&[u64], &[u64], &mut [u64]) -> R,
+    a: &OperandPool,
+    ar: Range<usize>,
+    b: &OperandPool,
+    br: Range<usize>,
+    o: &ScratchPool,
+    or: Range<usize>,
+) -> Probe<'static> {
+    let (a, b, o) = (a.0.clone(), b.0.clone(), o.0.clone());
+    Probe::new(name, move || {
+        let mut out = o.borrow_mut();
+        black_box(f(
+            black_box(&a[ar.clone()]),
+            black_box(&b[br.clone()]),
+            black_box(&mut out[or.clone()]),
+        ));
+    })
+}
+
+fn pooled_unary_probe<R: 'static>(
+    name: impl Into<String>,
+    f: fn(&[u64], &mut [u64]) -> R,
+    a: &OperandPool,
+    ar: Range<usize>,
+    o: &ScratchPool,
+    or: Range<usize>,
+) -> Probe<'static> {
+    let (a, o) = (a.0.clone(), o.0.clone());
+    Probe::new(name, move || {
+        let mut out = o.borrow_mut();
+        black_box(f(
+            black_box(&a[ar.clone()]),
+            black_box(&mut out[or.clone()]),
+        ));
+    })
+}
 
 type Mul = fn(&[u64], &[u64], &mut [u64]) -> u64;
 type Sqr = fn(&[u64], &mut [u64]) -> u64;
-type Mid = fn(&[u64], &[u64], &mut [u64]) -> (u64, u64);
 
 const KARA_FROM: usize = 8;
 const KARA_RUN: usize = 6;
@@ -311,35 +403,55 @@ pub fn sqr_small_table(level: Level) -> (Vec<u32>, String) {
 
 pub fn tune(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
+    let max_passes = level.passes().max(2);
     // mul.karatsuba_sqr, a sweep: sqr_buf against one level over sqr_buf leaves, 40 to 140 limbs.
     let sizes: Vec<usize> = (40..=140).collect();
+    let max_n = *sizes.last().unwrap();
+    let max_cross = karatsuba_split(max_n, max_n).1;
+    let a_pool = OperandPool::new(320, 47, max_passes);
+    let o_pool = ScratchPool::new(2 * 320 - 1, 25, max_passes);
+    let cross_pool = ScratchPool::new(max_cross, 29, max_passes);
+    let scratch_pool = ScratchPool::new(8, 31, max_passes);
+
     let saved = crate::tuning::snapshot();
     crate::tuning::set("mul.karatsuba_sqr", Value::Int(usize::MAX as u64)).unwrap();
     crate::tuning::set("mul.sqr_small", Value::Table(vec![1, 0])).unwrap();
     let t = time_min(level, |pass| {
-        sizes
-            .iter()
-            .flat_map(|&n| {
-                let (h, cross_len) = karatsuba_split(n, n);
-                let (a, a2) = (pad(n, n as u64 * 47, pass), pad(n, n as u64 * 47, pass));
-                let (mut o, mut o2) = (pad(2 * n - 1, 25, pass), pad(2 * n - 1, 27, pass));
-                let (mut cross, mut scratch) = (pad(cross_len, 29, pass), pad(8, 31, pass));
-                [
-                    Probe::new("sqr_buf", move || {
-                        black_box(sqr_buf(black_box(&a), &mut o));
-                    }),
-                    Probe::new("level", move || {
-                        black_box(karatsuba_sqr_core(
-                            black_box(&a2),
-                            h,
-                            &mut o2,
-                            &mut cross,
-                            &mut scratch,
-                        ));
-                    }),
-                ]
-            })
-            .collect()
+        let mut probes = Vec::with_capacity(2 * sizes.len());
+        for &n in &sizes {
+            let (h, cross_len) = karatsuba_split(n, n);
+            let ar = OperandPool::range(n, pass);
+            let or = ScratchPool::range(2 * n - 1, pass + 1);
+            let cr = ScratchPool::range(cross_len, pass + 2);
+            let sr = ScratchPool::range(8, pass);
+            probes.push(pooled_unary_probe(
+                "sqr_buf",
+                sqr_buf,
+                &a_pool,
+                ar.clone(),
+                &o_pool,
+                or.clone(),
+            ));
+            let (a2, o2, cross, scratch) = (
+                a_pool.0.clone(),
+                o_pool.0.clone(),
+                cross_pool.0.clone(),
+                scratch_pool.0.clone(),
+            );
+            probes.push(Probe::new("level", move || {
+                let mut o2 = o2.borrow_mut();
+                let mut cross = cross.borrow_mut();
+                let mut scratch = scratch.borrow_mut();
+                black_box(karatsuba_sqr_core(
+                    black_box(&a2[ar.clone()]),
+                    h,
+                    &mut o2[or.clone()],
+                    &mut cross[cr.clone()],
+                    &mut scratch[sr.clone()],
+                ));
+            }));
+        }
+        probes
     });
     crate::tuning::restore(&saved);
     keep(
@@ -360,14 +472,25 @@ pub fn tune(level: Level) -> Vec<Tuned> {
         1,
         &|n, pass| {
             let leaf = (n.div_ceil(3) + 2).max(TOOM_3_MIN_LEAF).min(n);
-            let (a, mut o) = (pad(n, n as u64 * 61, pass), pad(2 * n - 1, 23, pass));
-            let (a2, mut o2) = (pad(n, n as u64 * 61, pass), pad(2 * n - 1, 23, pass));
+            let ar = OperandPool::range(n, pass);
+            let or = ScratchPool::range(2 * n - 1, pass + 1);
+            let (a2, o2) = (a_pool.0.clone(), o_pool.0.clone());
             [
-                Probe::new("kara_sqr", move || {
-                    black_box(karatsuba_sqr_entry_dyn(black_box(&a), &mut o));
-                }),
+                pooled_unary_probe(
+                    "kara_sqr",
+                    karatsuba_sqr_entry_dyn,
+                    &a_pool,
+                    ar.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
                 Probe::new("toom3_sqr_level", move || {
-                    black_box(toom_3_sqr_entry_dyn_at(black_box(&a2), &mut o2, leaf));
+                    let mut o2 = o2.borrow_mut();
+                    black_box(toom_3_sqr_entry_dyn_at(
+                        black_box(&a2[ar.clone()]),
+                        &mut o2[or.clone()],
+                        leaf,
+                    ));
                 }),
             ]
         },
@@ -389,36 +512,18 @@ fn product(f: Mul) -> impl Fn((usize, usize), usize) -> Probe<'static> {
     }
 }
 
-fn hi_mul_probe(f: Mul, wide: usize, w: usize, pass: usize) -> Probe<'static> {
-    binary_probe(
-        "hi_mul",
-        f,
-        pad(wide * w, w as u64 * 3, pass),
-        pad(w, w as u64 * 5, pass),
-        pad(w, 7, pass),
-    )
-}
-
-fn hi_sqr_probe(f: Sqr, w: usize, pass: usize) -> Probe<'static> {
-    unary_probe("hi_sqr", f, pad(w, w as u64 * 11, pass), pad(w, 13, pass))
-}
-
-fn mid_probe(f: Mid, n: usize, pass: usize) -> Probe<'static> {
-    binary_probe(
-        "mid",
-        f,
-        pad(2 * n - 1, n as u64 * 17, pass),
-        pad(n, n as u64 * 19, pass),
-        pad(n, 23, pass),
-    )
-}
-
 /// Second phase, once `mul.kara`, `mul.sqr_small`, `mul.karatsuba_sqr`, and `mul.toom3_sqr_leaf`
 /// are in force: Toom-3 product leaf, high-product row cutoffs, and middle-product pre-NN floors.
 pub fn tune_late(level: Level) -> Vec<Tuned> {
     let mut out = Vec::new();
     const N: usize = 4096;
     let grid = |lo: f64, hi: usize| geo_to(lo, 8.0, hi);
+    let max_passes = level.passes().max(2);
+    // Shared operand/workspace pools sized for all `tune_late` sweeps (max a = 2*400-1, b = 400,
+    // o = 2*320-1), reused across every size and pass without per-candidate allocations.
+    let a_pool = OperandPool::new(2 * 400 - 1, 53, max_passes);
+    let b_pool = OperandPool::new(400, 59, max_passes);
+    let o_pool = ScratchPool::new(2 * 320 - 1, 19, max_passes);
 
     // Toom-3 product leaf: Karatsuba against one Toom-3 level over Karatsuba leaves
     // (leaf = ceil(n/3) + 2 forces exactly one Toom-3 level at size n).
@@ -431,18 +536,27 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         1,
         &|n, pass| {
             let leaf = (n.div_ceil(3) + 2).max(TOOM_3_MIN_LEAF).min(n);
-            let (a2, b2, mut o2) = (
-                pad(n, n as u64 * 53, pass),
-                pad(n, n as u64 * 59, pass),
-                pad(2 * n - 1, 19, pass),
-            );
+            let ar = OperandPool::range(n, pass);
+            let br = OperandPool::range(n, pass + 1);
+            let or = ScratchPool::range(2 * n - 1, pass + 2);
+            let (a2, b2, o2) = (a_pool.0.clone(), b_pool.0.clone(), o_pool.0.clone());
             [
-                product(karatsuba_entry_dyn)((n, n), pass),
+                pooled_binary_probe(
+                    "product",
+                    karatsuba_entry_dyn,
+                    &a_pool,
+                    ar.clone(),
+                    &b_pool,
+                    br.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
                 Probe::new("toom3_level", move || {
+                    let mut o2 = o2.borrow_mut();
                     black_box(toom_3_entry_dyn_at(
-                        black_box(&a2),
-                        black_box(&b2),
-                        &mut o2,
+                        black_box(&a2[ar.clone()]),
+                        black_box(&b2[br.clone()]),
+                        &mut o2[or.clone()],
                         leaf,
                     ));
                 }),
@@ -459,9 +573,30 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         None,
         0,
         &|w, p| {
+            let ar = OperandPool::range(w, p);
+            let br = OperandPool::range(w, p + 1);
+            let or = ScratchPool::range(w, p + 2);
             [
-                hi_mul_probe(hi_mul_buf_cols, 1, w, p),
-                hi_mul_probe(hi_mul_buf_by_rows, 1, w, p),
+                pooled_binary_probe(
+                    "hi_mul",
+                    hi_mul_buf_cols,
+                    &a_pool,
+                    ar.clone(),
+                    &b_pool,
+                    br.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_binary_probe(
+                    "hi_mul",
+                    hi_mul_buf_by_rows,
+                    &a_pool,
+                    ar,
+                    &b_pool,
+                    br,
+                    &o_pool,
+                    or,
+                ),
             ]
         },
     ));
@@ -472,9 +607,18 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         None,
         0,
         &|w, p| {
+            let ar = OperandPool::range(w, p);
+            let or = ScratchPool::range(w, p + 1);
             [
-                hi_sqr_probe(hi_sqr_buf_cols, w, p),
-                hi_sqr_probe(hi_sqr_buf_by_rows, w, p),
+                pooled_unary_probe(
+                    "hi_sqr",
+                    hi_sqr_buf_cols,
+                    &a_pool,
+                    ar.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_unary_probe("hi_sqr", hi_sqr_buf_by_rows, &a_pool, ar, &o_pool, or),
             ]
         },
     ));
@@ -485,9 +629,30 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         "mul.mid_floor",
         &grid(24.0, 400),
         &|n, p| {
+            let ar = OperandPool::range(2 * n - 1, p);
+            let br = OperandPool::range(n, p + 1);
+            let or = ScratchPool::range(n, p + 2);
             [
-                mid_probe(mid_mul_buf, n, p),
-                mid_probe(fft_mid_mul_dyn, n, p),
+                pooled_binary_probe(
+                    "mid",
+                    mid_mul_buf,
+                    &a_pool,
+                    ar.clone(),
+                    &b_pool,
+                    br.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_binary_probe(
+                    "mid",
+                    fft_mid_mul_dyn,
+                    &a_pool,
+                    ar,
+                    &b_pool,
+                    br,
+                    &o_pool,
+                    or,
+                ),
             ]
         },
     ));
@@ -496,9 +661,30 @@ pub fn tune_late(level: Level) -> Vec<Tuned> {
         "mul.mid_static_floor",
         &grid(24.0, 400),
         &|n, p| {
+            let ar = OperandPool::range(2 * n - 1, p);
+            let br = OperandPool::range(n, p + 1);
+            let or = ScratchPool::range(n, p + 2);
             [
-                mid_probe(mid_mul_buf, n, p),
-                mid_probe(fft_mid_mul_static::<N>, n, p),
+                pooled_binary_probe(
+                    "mid",
+                    mid_mul_buf,
+                    &a_pool,
+                    ar.clone(),
+                    &b_pool,
+                    br.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_binary_probe(
+                    "mid",
+                    fft_mid_mul_static::<N>,
+                    &a_pool,
+                    ar,
+                    &b_pool,
+                    br,
+                    &o_pool,
+                    or,
+                ),
             ]
         },
     ));
@@ -513,6 +699,15 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
     const N: usize = 4096;
     let grid = |lo: f64, hi: usize| geo_to(lo, 8.0, hi);
     let (g, gs) = (grid(96.0, 1500), grid(96.0, 1300));
+    let mut ms: Vec<usize> = (32..=900).map(bnm1_size).collect();
+    ms.dedup();
+    let max_m = ms.iter().copied().max().unwrap_or(900);
+    let max_passes = level.passes().max(2);
+    let a_pool = OperandPool::new((2 * 1500).max(max_m), 3, max_passes);
+    let b_pool = OperandPool::new(1500, 5, max_passes);
+    let o_pool = ScratchPool::new(1500.max(max_m), 7, max_passes);
+    let sq_pool = ScratchPool::new(2 * max_m, 41, max_passes);
+
     out.push(cutoff_sweep(
         level,
         "mul_floors.dyn_partial_mul",
@@ -520,9 +715,30 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         Some(1500),
         0,
         &|w, p| {
+            let ar = OperandPool::range(2 * w, p);
+            let br = OperandPool::range(w, p + 1);
+            let or = ScratchPool::range(w, p + 2);
             [
-                hi_mul_probe(hi_mul_buf, 2, w, p),
-                hi_mul_probe(hi_mul_guarded_dyn, 2, w, p),
+                pooled_binary_probe(
+                    "hi_mul",
+                    hi_mul_buf,
+                    &a_pool,
+                    ar.clone(),
+                    &b_pool,
+                    br.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_binary_probe(
+                    "hi_mul",
+                    hi_mul_guarded_dyn,
+                    &a_pool,
+                    ar,
+                    &b_pool,
+                    br,
+                    &o_pool,
+                    or,
+                ),
             ]
         },
     ));
@@ -533,9 +749,30 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         Some(1300),
         0,
         &|w, p| {
+            let ar = OperandPool::range(2 * w, p);
+            let br = OperandPool::range(w, p + 1);
+            let or = ScratchPool::range(w, p + 2);
             [
-                hi_mul_probe(hi_mul_buf, 2, w, p),
-                hi_mul_probe(hi_mul_guarded_static::<N>, 2, w, p),
+                pooled_binary_probe(
+                    "hi_mul",
+                    hi_mul_buf,
+                    &a_pool,
+                    ar.clone(),
+                    &b_pool,
+                    br.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_binary_probe(
+                    "hi_mul",
+                    hi_mul_guarded_static::<N>,
+                    &a_pool,
+                    ar,
+                    &b_pool,
+                    br,
+                    &o_pool,
+                    or,
+                ),
             ]
         },
     ));
@@ -546,9 +783,18 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         Some(1500),
         0,
         &|w, p| {
+            let ar = OperandPool::range(w, p);
+            let or = ScratchPool::range(w, p + 1);
             [
-                hi_sqr_probe(hi_sqr_buf, w, p),
-                hi_sqr_probe(hi_sqr_guarded_dyn, w, p),
+                pooled_unary_probe(
+                    "hi_sqr",
+                    hi_sqr_buf,
+                    &a_pool,
+                    ar.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_unary_probe("hi_sqr", hi_sqr_guarded_dyn, &a_pool, ar, &o_pool, or),
             ]
         },
     ));
@@ -559,30 +805,51 @@ pub fn tune_floors(level: Level) -> Vec<Tuned> {
         Some(1300),
         0,
         &|w, p| {
+            let ar = OperandPool::range(w, p);
+            let or = ScratchPool::range(w, p + 1);
             [
-                hi_sqr_probe(hi_sqr_buf, w, p),
-                hi_sqr_probe(hi_sqr_guarded_static::<N>, w, p),
+                pooled_unary_probe(
+                    "hi_sqr",
+                    hi_sqr_buf,
+                    &a_pool,
+                    ar.clone(),
+                    &o_pool,
+                    or.clone(),
+                ),
+                pooled_unary_probe(
+                    "hi_sqr",
+                    hi_sqr_guarded_static::<N>,
+                    &a_pool,
+                    ar,
+                    &o_pool,
+                    or,
+                ),
             ]
         },
     ));
-    let mut ms: Vec<usize> = (32..=900).map(bnm1_size).collect();
-    ms.dedup();
     out.push(floor_sweep_whole(
         level,
         "mul_floors.bnm1_floor",
         &ms,
         &|m, p| {
-            let (a, a2) = (pad(m, m as u64 * 29, p), pad(m, m as u64 * 29, p));
-            let (mut o, mut o2, mut sq) = (pad(m, 31, p), pad(m, 37, p), pad(2 * m, 41, p));
+            let ar = OperandPool::range(m, p);
+            let or = ScratchPool::range(m, p + 1);
+            let sqr = ScratchPool::range(2 * m, p + 2);
+            let (a1, o1, sq1) = (a_pool.0.clone(), o_pool.0.clone(), sq_pool.0.clone());
+            let (a2, o2) = (a_pool.0.clone(), o_pool.0.clone());
+            let (ar2, or2) = (ar.clone(), or.clone());
             [
                 Probe::new("fold", move || {
-                    sqr_dyn(black_box(&a), &mut sq);
-                    fold_mod_bnm1(&sq, &mut o);
-                    black_box(&o);
+                    let mut sq = sq1.borrow_mut();
+                    let mut o = o1.borrow_mut();
+                    sqr_dyn(black_box(&a1[ar.clone()]), &mut sq[sqr.clone()]);
+                    fold_mod_bnm1(&sq[sqr.clone()], &mut o[or.clone()]);
+                    black_box(&o[or.clone()]);
                 }),
                 Probe::new("cyclic", move || {
-                    fft_sqr_mod_bnm1_dyn(black_box(&a2), &mut o2);
-                    black_box(&o2);
+                    let mut o = o2.borrow_mut();
+                    fft_sqr_mod_bnm1_dyn(black_box(&a2[ar2.clone()]), &mut o[or2.clone()]);
+                    black_box(&o[or2.clone()]);
                 }),
             ]
         },

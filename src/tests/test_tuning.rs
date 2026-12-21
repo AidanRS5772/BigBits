@@ -3520,6 +3520,285 @@ fn test_council_time_ways_hooks_and_floor() {
 
 #[cfg(feature = "tune")]
 #[test]
+fn test_measure_seeded_calibration_rescaling_and_accuracy() {
+    use crate::tuning::tuner::measure::{
+        calibrate_seeded, time_fixed_seeded, time_min, Level, Probe,
+    };
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    // Busy-wait helper for deterministic synthetic probe durations without OS sleep jitter.
+    let spin_us = |us: u64| {
+        let t = Instant::now();
+        let dur = Duration::from_micros(us);
+        let mut x = 1u64;
+        while t.elapsed() < dur {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            black_box(x);
+        }
+    };
+
+    // 1. Steady seed calibrates accurately in fewer invocations than unseeded ramp-up.
+    let fast_work = |calls: Rc<Cell<u64>>| {
+        Probe::new("fast", move || {
+            calls.set(calls.get() + 1);
+            let mut acc = 1u64;
+            for i in 0..64u64 {
+                acc = acc.wrapping_mul(3).wrapping_add(i);
+            }
+            black_box(acc);
+        })
+    };
+    let c_unseeded = Rc::new(Cell::new(0u64));
+    let it_unseeded = calibrate_seeded(&mut fast_work(c_unseeded.clone()), Level::Quick, None);
+    assert!(it_unseeded >= 10, "expected >=10 iters, got {it_unseeded}");
+
+    let c_seeded = Rc::new(Cell::new(0u64));
+    let it_seeded = calibrate_seeded(
+        &mut fast_work(c_seeded.clone()),
+        Level::Quick,
+        Some(it_unseeded),
+    );
+    let ratio = it_seeded as f64 / it_unseeded as f64;
+    assert!(
+        (0.25..=4.0).contains(&ratio),
+        "seeded iters {it_seeded} drifted far from unseeded {it_unseeded}"
+    );
+    assert!(
+        c_seeded.get() <= c_unseeded.get() + it_unseeded,
+        "seeded calibration ran excessive calls: {} vs unseeded {}",
+        c_seeded.get(),
+        c_unseeded.get()
+    );
+
+    // 2. Sudden slowdown (huge seed on a ~15 us probe) rescales DOWN immediately without stalling.
+    let c_down = Rc::new(Cell::new(0u64));
+    let mut slow_probe = Probe::new("slow", {
+        let c = c_down.clone();
+        move || {
+            c.set(c.get() + 1);
+            spin_us(15);
+        }
+    });
+    let t0 = Instant::now();
+    let it_down = calibrate_seeded(&mut slow_probe, Level::Quick, Some(500_000));
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "downward rescaling stalled: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        (1..=64).contains(&it_down),
+        "expected small iters for 15us probe at Quick (200us batch), got {it_down}"
+    );
+    assert!(
+        c_down.get() < 100,
+        "downward rescaling executed too many calls: {}",
+        c_down.get()
+    );
+
+    // 3. Sudden speedup (tiny seed = 2 on a fast probe) rescales UP cleanly.
+    let c_up = Rc::new(Cell::new(0u64));
+    let it_up = calibrate_seeded(&mut fast_work(c_up.clone()), Level::Quick, Some(2));
+    let ratio_up = it_up as f64 / it_unseeded as f64;
+    assert!(
+        (0.2..=5.0).contains(&ratio_up),
+        "upward rescaling failed: got {it_up} vs unseeded {it_unseeded}"
+    );
+
+    // 4. Probe already slower than batch_ns / 4 (70 us at Quick = 50 us floor) finishes in 2 calls.
+    let c_huge = Rc::new(Cell::new(0u64));
+    let mut very_slow = Probe::new("very_slow", {
+        let c = c_huge.clone();
+        move || {
+            c.set(c.get() + 1);
+            spin_us(70);
+        }
+    });
+    let it_huge = calibrate_seeded(&mut very_slow, Level::Quick, Some(1_000_000));
+    assert_eq!(c_huge.get(), 2, "must do only warmup + single-call check");
+    assert!((1..=4).contains(&it_huge), "got {it_huge}");
+
+    // 5. `time_min` and `time_fixed_seeded` produce positive ordered timings across passes.
+    let t_min = time_min(Level::Quick, |_| {
+        vec![
+            Probe::new("step", || spin_us(5)),
+            Probe::new("step", || spin_us(25)),
+        ]
+    });
+    assert_eq!(t_min.len(), 2);
+    assert!(t_min[0] > 0.0 && t_min[1] > t_min[0], "t_min={t_min:?}");
+
+    let (t_f0, iters0) = time_fixed_seeded(
+        &mut [
+            Probe::new("p0", || spin_us(5)),
+            Probe::new("p1", || spin_us(25)),
+        ],
+        Level::Quick,
+        None,
+    );
+    let (t_f1, _) = time_fixed_seeded(
+        &mut [
+            Probe::new("p0", || spin_us(5)),
+            Probe::new("p1", || spin_us(25)),
+        ],
+        Level::Quick,
+        Some(&iters0),
+    );
+    assert!(t_f0[0] > 0.0 && t_f0[1] > t_f0[0], "t_f0={t_f0:?}");
+    assert!(t_f1[0] > 0.0 && t_f1[1] > t_f1[0], "t_f1={t_f1:?}");
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_series_net_cached_probe_parity() {
+    use crate::tuning::tuner::council::Stack;
+    use crate::tuning::tuner::measure::{on_one_thread, Level};
+    use crate::tuning::tuner::sections::series_net::{
+        time_here_with_cache, SeriesStack, ShapeCache,
+    };
+
+    let cands = SeriesStack.candidates(Level::Quick, false);
+    // Pick 4 small candidates covering multiple series families (Hyper, Engel, BBP) with >=2 ways.
+    let mut chosen = Vec::new();
+    for prefix in ["hyper ", "hyper x0", "engel ", "bbp "] {
+        if let Some(c) = cands
+            .iter()
+            .filter(|c| c.name.starts_with(prefix) && c.can.iter().filter(|&&ok| ok).count() >= 2)
+            .min_by(|a, b| a.size.total_cmp(&b.size))
+        {
+            chosen.push((c.id, c.can.clone()));
+        }
+    }
+    assert_eq!(chosen.len(), 4, "expected 4 diverse series candidates");
+
+    // 1. Fresh cache (uncached builds) vs warm cache hit on the pool.
+    let cache = ShapeCache::new();
+    let pool_cold = time_here_with_cache(&cache, Level::Quick, &chosen, true);
+    assert_eq!(cache.builds(), 4, "cold call should build each shape once");
+    let pool_warm = time_here_with_cache(&cache, Level::Quick, &chosen, true);
+    assert_eq!(
+        cache.builds(),
+        4,
+        "warm pool call must reuse cached shapes with 0 rebuilds"
+    );
+
+    // 2. Single-thread call reuses the exact same cached shapes across thread counts and matches
+    //    a brand-new uncached single-thread build in `live` pick and finite masks.
+    let one_warm = on_one_thread(|| time_here_with_cache(&cache, Level::Quick, &chosen, false));
+    assert_eq!(
+        cache.builds(),
+        4,
+        "1-thread call must reuse cached shapes with 0 rebuilds"
+    );
+    let fresh_one_cache = ShapeCache::new();
+    let one_cold =
+        on_one_thread(|| time_here_with_cache(&fresh_one_cache, Level::Quick, &chosen, false));
+    assert_eq!(fresh_one_cache.builds(), 4);
+
+    for i in 0..chosen.len() {
+        assert_eq!(
+            pool_warm[i].live, pool_cold[i].live,
+            "pool live mismatch #{i}"
+        );
+        assert_eq!(
+            one_warm[i].live, one_cold[i].live,
+            "1-thread live mismatch #{i}"
+        );
+        assert!(pool_warm[i].entry > 0.0 && pool_warm[i].entry.is_finite());
+        assert_eq!(one_warm[i].entry, 0.0);
+        for w in 0..3 {
+            assert_eq!(
+                pool_warm[i].ns[w].is_finite(),
+                pool_cold[i].ns[w].is_finite(),
+                "pool finite mask mismatch #{i} way {w}"
+            );
+            assert_eq!(
+                one_warm[i].ns[w].is_finite(),
+                one_cold[i].ns[w].is_finite(),
+                "1-thread finite mask mismatch #{i} way {w}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "tune")]
+#[test]
+#[ignore = "reproducible wall-clock timing probe for OPT-TUNING-07 (run in --release)"]
+fn bench_opt_tuning_07_calibrate_and_series_cache() {
+    use crate::tuning::tuner::council::Stack;
+    use crate::tuning::tuner::measure::{on_one_thread, pad, time_min, Level, Probe};
+    use crate::tuning::tuner::sections::series_net::SeriesStack;
+    use crate::utils::mul::{karatsuba_split, karatsuba_sqr_core, sqr_buf};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // Part A: multi-pass calibration over 60 adjacent sizes at Normal (3 passes).
+    let sizes: Vec<usize> = (40..=99).collect();
+    let t0 = Instant::now();
+    let times = time_min(Level::Normal, |pass| {
+        sizes
+            .iter()
+            .flat_map(|&n| {
+                let (h, cross_len) = karatsuba_split(n, n);
+                let (a, a2) = (pad(n, n as u64 * 47, pass), pad(n, n as u64 * 47, pass));
+                let (mut o, mut o2) = (pad(2 * n - 1, 25, pass), pad(2 * n - 1, 27, pass));
+                let (mut cross, mut scratch) = (pad(cross_len, 29, pass), pad(4 * n, 31, pass));
+                [
+                    Probe::new("sqr_buf", move || {
+                        black_box(sqr_buf(black_box(&a), &mut o));
+                    }),
+                    Probe::new("level", move || {
+                        black_box(karatsuba_sqr_core(
+                            black_box(&a2),
+                            h,
+                            &mut o2,
+                            &mut cross,
+                            &mut scratch,
+                        ));
+                    }),
+                ]
+            })
+            .collect()
+    });
+    let sweep_s = t0.elapsed().as_secs_f64();
+    assert_eq!(times.len(), 2 * sizes.len());
+
+    // Part B: `sections::mul::tune_late(Level::Quick)` (exercises buffer reuse + seeded calibration).
+    let saved = crate::tuning::snapshot();
+    let t_mul = Instant::now();
+    let tuned = crate::tuning::tuner::sections::mul::tune_late(Level::Quick);
+    let mul_late_s = t_mul.elapsed().as_secs_f64();
+    crate::tuning::restore(&saved);
+    assert_eq!(tuned.len(), 5);
+
+    // Part C: `SeriesStack::time_here` on pool + 1-thread (twice, mimicking retries / multi-mode).
+    let cands = SeriesStack.candidates(Level::Quick, false);
+    let mut small: Vec<_> = cands
+        .iter()
+        .filter(|c| c.size <= 32.0 && c.can.iter().filter(|&&ok| ok).count() >= 2)
+        .take(16)
+        .map(|c| (c.id, c.can.clone()))
+        .collect();
+    small.truncate(16);
+    let t1 = Instant::now();
+    for _ in 0..2 {
+        let r_pool = SeriesStack.time_here(Level::Quick, &small, true);
+        let r_one = on_one_thread(|| SeriesStack.time_here(Level::Quick, &small, false));
+        assert_eq!(r_pool.len(), small.len());
+        assert_eq!(r_one.len(), small.len());
+    }
+    let series_s = t1.elapsed().as_secs_f64();
+    println!(
+        "OPT-TUNING-07 probe: sweep_normal_60={sweep_s:.3}s mul_tune_late_quick={mul_late_s:.3}s series_pool_and_1t_x2={series_s:.3}s total={:.3}s",
+        sweep_s + mul_late_s + series_s
+    );
+}
+
+#[cfg(feature = "tune")]
+#[test]
 fn test_all_twelve_stacks_candidates_and_time_here_smoke() {
     use crate::tuning::tuner::council::{Run, Stack};
     use crate::tuning::tuner::measure::Level;

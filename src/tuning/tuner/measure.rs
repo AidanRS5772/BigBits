@@ -5,6 +5,7 @@
 //! times at one size (`time_min`, `time_fixed`): rounds interleave every probe so drift cancels,
 //! and a probe's value is the median of its rounds.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -228,16 +229,34 @@ const FIT_BATCHES: usize = 3;
 /// of its batches, the value the least of the two passes, their difference the noise. (Batches
 /// taken back to back lost all of a probe's batches to one disturbance.)
 pub fn time_fit<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>) -> Timed {
+    time_fit_with_seeds(level, |pass, _| build(pass))
+}
+
+/// Like [`time_fit`], allowing pass 0 of `build(pass, seeds)` to populate optional per-probe
+/// calibration iteration seeds (`0` = fall back to prior probe with the same name). Pass 1
+/// automatically seeds every probe from pass 0's calibrated iteration count.
+pub(crate) fn time_fit_with_seeds<'a>(
+    level: Level,
+    mut build: impl FnMut(usize, &mut Vec<u64>) -> Vec<Probe<'a>>,
+) -> Timed {
     // A probe may install a knob's value (`sweep::with_knob`), which stays where it put it: the
     // values in force come back after each pass, as the sweeps' own timers do.
     let saved = crate::tuning::snapshot();
+    let mut pass0_iters: Vec<u64> = Vec::new();
     let passes = [0, 1].map(|pass| {
-        let mut probes = build(pass);
+        let mut init_seeds = Vec::new();
+        let mut probes = build(pass, &mut init_seeds);
         let n = probes.len();
         let order = |round: usize| shuffled(n, (16 * pass + round) as u64 + 1);
-        let mut iters = vec![0u64; n];
-        for i in order(0) {
-            iters[i] = calibrate(&mut probes[i], level);
+        let cal_order = order(0);
+        let seeds: Option<&[u64]> = if pass == 0 {
+            (!init_seeds.is_empty()).then_some(init_seeds.as_slice())
+        } else {
+            (pass0_iters.len() == n).then_some(pass0_iters.as_slice())
+        };
+        let iters = calibrate_slice(&mut probes, level, seeds, &cal_order);
+        if pass == 0 {
+            pass0_iters = iters.clone();
         }
         let mut samples: Vec<Vec<f64>> = (0..n).map(|_| Vec::with_capacity(FIT_BATCHES)).collect();
         for round in 0..FIT_BATCHES {
@@ -281,16 +300,61 @@ fn batch(p: &mut Probe, iters: u64) -> f64 {
 }
 
 // Runs the probe once (warm caches and scratch pools), then finds how many calls make a batch.
-fn calibrate(p: &mut Probe, level: Level) -> u64 {
+// When `seed` is provided (from a previous pass or adjacent grid point), starts near `seed / 2`
+// clamped by a single-call safety cap so a suddenly slower probe rescales down immediately while
+// a steady or faster probe calibrates in 1-2 batches without degrading batch duration or CV.
+pub(crate) fn calibrate_seeded(p: &mut Probe, level: Level, seed: Option<u64>) -> u64 {
     (p.run)();
-    let mut n = 1u64;
+    let target = level.batch_ns();
+    let min_cal = target / 4.0;
+    let first = batch(p, 1);
+    if first >= min_cal {
+        return ((target / first.max(1.0)).ceil() as u64).clamp(1, 1 << 26);
+    }
+    let safe_max = ((2.0 * target) / first.max(1.0))
+        .ceil()
+        .clamp(1.0, (1u64 << 24) as f64) as u64;
+    let mut n = match seed {
+        Some(s) if s > 1 => (s / 2).clamp(2, safe_max),
+        _ => ((min_cal / first.max(1.0)).ceil() as u64).clamp(4, safe_max.min(64)),
+    };
     loop {
         let per = batch(p, n);
-        if per * n as f64 >= level.batch_ns() / 4.0 || n >= 1 << 24 {
-            return ((level.batch_ns() / per.max(1.0)).ceil() as u64).clamp(1, 1 << 26);
+        if per * n as f64 >= min_cal || n >= 1 << 24 {
+            return ((target / per.max(1.0)).ceil() as u64).clamp(1, 1 << 26);
         }
-        n *= 4;
+        let est = ((target / 2.0) / per.max(1.0)).ceil() as u64;
+        n = est
+            .clamp(n.saturating_mul(4), n.saturating_mul(16))
+            .min(1 << 24);
     }
+}
+
+fn calibrate_slice(
+    probes: &mut [Probe],
+    level: Level,
+    seeds: Option<&[u64]>,
+    order: &[usize],
+) -> Vec<u64> {
+    let mut iters = vec![0u64; probes.len()];
+    let mut last_by_name: HashMap<String, u64> = HashMap::new();
+    let mut last_any: Option<u64> = None;
+    for &i in order {
+        let seed = seeds
+            .and_then(|s| s.get(i).copied())
+            .filter(|&v| v > 0)
+            .or_else(|| last_by_name.get(probes[i].name.as_str()).copied())
+            .or(last_any);
+        let it = calibrate_seeded(&mut probes[i], level, seed);
+        iters[i] = it;
+        if let Some(slot) = last_by_name.get_mut(probes[i].name.as_str()) {
+            *slot = it;
+        } else {
+            last_by_name.insert(probes[i].name.clone(), it);
+        }
+        last_any = Some(it);
+    }
+    iters
 }
 
 fn sorted(mut v: Vec<f64>) -> Vec<f64> {
@@ -309,16 +373,32 @@ pub fn spread(samples: &[f64]) -> f64 {
 /// ns per call from exactly `level.whole_rounds()` interleaved samples, no spread bound: for
 /// whole-algorithm probes, whose sweeps are judged by whether two such measurements agree.
 pub fn time_fixed(probes: &mut [Probe], level: Level) -> Vec<f64> {
-    sample(probes, level, Some(level.whole_rounds()))
+    sample_seeded(probes, level, Some(level.whole_rounds()), None).0
+}
+
+/// Like [`time_fixed`], accepting optional per-probe calibration seeds and returning both the
+/// measured timings and the calibrated iteration counts for seeding a subsequent pass.
+pub(crate) fn time_fixed_seeded(
+    probes: &mut [Probe],
+    level: Level,
+    seeds: Option<&[u64]>,
+) -> (Vec<f64>, Vec<u64>) {
+    sample_seeded(probes, level, Some(level.whole_rounds()), seeds)
 }
 
 // ns per call of each probe, the median of its samples. Each round times one batch of every
 // probe still unsettled; a probe settles once it has `level.rounds()` samples whose spread is
 // under `level.spread()`, and rounds stop at `level.max_rounds()`. With `fixed`: that many
 // rounds of every probe, no spread bound.
-fn sample(probes: &mut [Probe], level: Level, fixed: Option<usize>) -> Vec<f64> {
+fn sample_seeded(
+    probes: &mut [Probe],
+    level: Level,
+    fixed: Option<usize>,
+    seeds: Option<&[u64]>,
+) -> (Vec<f64>, Vec<u64>) {
     let n = probes.len();
-    let iters: Vec<u64> = probes.iter_mut().map(|p| calibrate(p, level)).collect();
+    let order: Vec<usize> = (0..n).collect();
+    let iters = calibrate_slice(probes, level, seeds, &order);
     // Each probe's buffer at its most samples: none grows between timed batches.
     let most = fixed.unwrap_or(level.max_rounds());
     let mut samples: Vec<Vec<f64>> = (0..n).map(|_| Vec::with_capacity(most)).collect();
@@ -365,7 +445,7 @@ fn sample(probes: &mut [Probe], level: Level, fixed: Option<usize>) -> Vec<f64> 
             eprintln!("    {:<28} {ns:>12.2} ns", p.name);
         }
     }
-    t
+    (t, iters)
 }
 
 /// A timing less the harness's own work inside it, timed on its own; the floor only keeps a
@@ -394,9 +474,12 @@ pub fn median(v: Vec<f64>) -> f64 {
 /// `sample`, each pass building its probes anew (a disturbance only adds time).
 pub fn time_min<'a>(level: Level, mut build: impl FnMut(usize) -> Vec<Probe<'a>>) -> Vec<f64> {
     let mut best: Vec<f64> = Vec::new();
+    let mut prev_iters: Option<Vec<u64>> = None;
     for pass in 0..level.passes() {
         let mut probes = build(pass);
-        let t = sample(&mut probes, level, None);
+        let seeds = prev_iters.as_deref().filter(|s| s.len() == probes.len());
+        let (t, iters) = sample_seeded(&mut probes, level, None, seeds);
+        prev_iters = Some(iters);
         if best.is_empty() {
             best = t;
         } else {
