@@ -94,35 +94,38 @@ impl Cell {
     /// What `pick` costs at the index: the mean over the calls timed there of the call's time under
     /// it over its own fastest algorithm's. None for a pick none of them can run.
     pub fn cost(&self, pick: u32) -> Option<f64> {
-        let timed: Vec<&Timed> = self.of.iter().filter(|t| !t.ns.is_empty()).collect();
-        if !timed.iter().any(|t| t.ns.iter().any(|x| x.0 == pick)) {
-            return None;
-        }
+        let mut count = 0usize;
+        let mut has_pick = false;
         let mut sum = 0.0;
-        for t in &timed {
+        for t in self.of.iter().filter(|t| !t.ns.is_empty()) {
+            if t.ns.iter().any(|x| x.0 == pick) {
+                has_pick = true;
+            }
             sum += t.cost(pick)?;
+            count += 1;
         }
-        Some(sum / timed.len() as f64)
+        has_pick.then(|| sum / count as f64)
     }
 
     /// What reading the equations costs at the index, on `cost`'s scale: the decision paid, the
     /// equations' pick taken as the fastest. None where a call reads none.
     pub fn read(&self) -> Option<f64> {
-        let timed: Vec<&Timed> = self.of.iter().filter(|t| !t.ns.is_empty()).collect();
+        let mut count = 0usize;
         let mut sum = 0.0;
-        for t in &timed {
+        for t in self.of.iter().filter(|t| !t.ns.is_empty()) {
             sum += 1.0 + t.decide? / t.best()?;
+            count += 1;
         }
-        (!timed.is_empty()).then(|| sum / timed.len() as f64)
+        (count > 0).then(|| sum / count as f64)
     }
 
     /// The algorithm that costs least at the index, and its cost.
     pub fn fastest(&self) -> Option<(u32, f64)> {
-        let mut picks: Vec<u32> = self
-            .of
-            .iter()
-            .flat_map(|t| t.ns.iter().map(|x| x.0))
-            .collect();
+        let cap: usize = self.of.iter().map(|t| t.ns.len()).sum();
+        let mut picks: Vec<u32> = Vec::with_capacity(cap);
+        for t in &self.of {
+            picks.extend(t.ns.iter().map(|x| x.0));
+        }
         picks.sort_unstable();
         picks.dedup();
         picks
@@ -166,7 +169,7 @@ pub fn row_from(
     share: f64,
     min_end: u32,
 ) -> Vec<(u32, u32)> {
-    let mut line: Vec<(u32, u32)> = Vec::new();
+    let mut line: Vec<(u32, u32)> = Vec::with_capacity(cells.len());
     let mut held: Option<u32> = None;
     // Whether the last entry of `line` is the index the row ends on.
     let mut ended = false;
@@ -211,7 +214,13 @@ pub fn row_from(
             line[i].1 = line[i - 1].1;
         }
     }
-    let mut points: Vec<(u32, u32)> = Vec::new();
+    let mut n_points = usize::from(!line.is_empty());
+    for w in line.windows(2) {
+        if w[0].1 != w[1].1 {
+            n_points += 1;
+        }
+    }
+    let mut points: Vec<(u32, u32)> = Vec::with_capacity(n_points);
     for &(size, pick) in &line {
         if points.last().is_none_or(|p| p.1 != pick) {
             points.push((size, pick));
@@ -360,38 +369,47 @@ pub fn measure<S: Spec>(level: Level, spec: &mut S, eps: f64) -> Tally {
     let mut tally = Tally::default();
     let (mut noise2, mut probes_timed) = (0.0, 0usize);
     while let Some(group) = spec.group() {
-        let mut cells: Vec<Vec<Cell>> = vec![Vec::new(); group.len()];
-        let mut open: Vec<usize> = (0..group.len())
-            .filter(|&r| !group[r].1.is_empty())
+        let mut cells: Vec<Vec<Cell>> = group
+            .iter()
+            .map(|(_, sizes)| Vec::with_capacity(sizes.len()))
             .collect();
+        let mut open: Vec<usize> = Vec::with_capacity(group.len());
+        open.extend((0..group.len()).filter(|&r| !group[r].1.is_empty()));
         while !open.is_empty() {
             // This wave's indices, (row, size).
-            let wave: Vec<(usize, u32)> = open
-                .iter()
-                .flat_map(|&r| {
-                    let (from, sizes) = (cells[r].len(), &group[r].1);
-                    let to = if equations.is_some() {
-                        (from + PER_WAVE).min(sizes.len())
-                    } else {
-                        sizes.len()
-                    };
-                    sizes[from..to].iter().map(move |&size| (r, size))
-                })
-                .collect();
-            let mut plans: Vec<Vec<Plan>> = Vec::new();
+            let wave_cap: usize = if equations.is_some() {
+                open.len() * PER_WAVE
+            } else {
+                open.iter()
+                    .map(|&r| group[r].1.len() - cells[r].len())
+                    .sum()
+            };
+            let mut wave: Vec<(usize, u32)> = Vec::with_capacity(wave_cap);
+            for &r in &open {
+                let (from, sizes) = (cells[r].len(), &group[r].1);
+                let to = if equations.is_some() {
+                    (from + PER_WAVE).min(sizes.len())
+                } else {
+                    sizes.len()
+                };
+                wave.extend(sizes[from..to].iter().map(|&size| (r, size)));
+            }
+            let mut plans: Vec<Vec<Plan>> = Vec::with_capacity(wave.len());
+            let mut probe_cap = wave.len() * 4;
             let timed = time_fit(level, |pass| {
-                let mut probes = Vec::new();
-                plans = wave
-                    .iter()
-                    .map(|&(r, size)| spec.probes(group[r].0, size, pass, &mut probes))
-                    .collect();
+                let mut probes = Vec::with_capacity(probe_cap);
+                plans.clear();
+                for &(r, size) in &wave {
+                    plans.push(spec.probes(group[r].0, size, pass, &mut probes));
+                }
+                probe_cap = probes.len();
                 probes
             });
             noise2 += timed.ns.len() as f64 * timed.noise * timed.noise;
             probes_timed += timed.ns.len();
             let mut at = 0;
             for (&(r, size), plans) in wave.iter().zip(&plans) {
-                let mut of = Vec::new();
+                let mut of = Vec::with_capacity(plans.len());
                 for plan in plans {
                     let harness = if plan.harness { timed.ns[at] } else { 0.0 };
                     at += plan.harness as usize;
@@ -535,7 +553,8 @@ pub fn sizes_above_from(
 /// A table `[key, size, pick, ...]` from rows in ascending key order. A row that repeats the one
 /// before it is left out where `same(before, key)`: a lookup takes the row at or below its key.
 pub fn assemble(rows: &[Row], same: impl Fn(u32, u32) -> bool) -> Vec<u32> {
-    let mut t = Vec::new();
+    let cap: usize = rows.iter().map(|r| r.points.len() * 3).sum();
+    let mut t = Vec::with_capacity(cap);
     let mut before: Option<&Row> = None;
     for r in rows {
         if r.points.is_empty() || before.is_some_and(|b| b.points == r.points && same(b.key, r.key))
@@ -552,8 +571,17 @@ pub fn assemble(rows: &[Row], same: impl Fn(u32, u32) -> bool) -> Vec<u32> {
 
 /// A grid along a row: 1, 2, 3, ... and, from where a step of `per` to the octave passes 1, by such steps to `top`.
 pub fn octave_steps(from: u32, top: u32, per: f64) -> Vec<u32> {
-    let mut v: Vec<u32> = Vec::new();
-    let mut x = from.max(1) as f64;
+    let start = from.max(1);
+    let est = if top < start {
+        0
+    } else if top == start {
+        1
+    } else {
+        (((top as f64 / start as f64).log2() * per).ceil() as usize + 4)
+            .min((top - start) as usize + 1)
+    };
+    let mut v: Vec<u32> = Vec::with_capacity(est);
+    let mut x = start as f64;
     while x <= top as f64 {
         let n = x.round() as u32;
         if v.last() != Some(&n) {

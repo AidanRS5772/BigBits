@@ -3982,6 +3982,140 @@ fn test_tables_row_from_min_end() {
     assert_eq!(pts, vec![(2, 3), (8, 2), (10, 3)]);
 }
 
+#[cfg(feature = "tune")]
+#[test]
+fn test_tables_cell_and_capacity_reservations() {
+    use crate::tuning::tuner::tables::{assemble, octave_steps, row_from, Cell, Row, Timed, SHARE};
+
+    // Empty cell & empty-Timed filtering in `Cell::cost` and `Cell::read`.
+    let empty = Cell {
+        size: 1,
+        of: vec![Timed {
+            ns: vec![],
+            decide: Some(10.0),
+            note: vec![],
+        }],
+        least: 1.0,
+    };
+    assert_eq!(empty.cost(0), None);
+    assert_eq!(empty.read(), None);
+    assert_eq!(empty.fastest(), None);
+
+    // Multi-call cell: pick 1 present on first call, absent on second (uses `decide` fallback).
+    let mixed = Cell {
+        size: 16,
+        of: vec![
+            Timed {
+                ns: vec![],
+                decide: Some(5.0),
+                note: vec![],
+            },
+            Timed {
+                ns: vec![(0, 100.0), (1, 120.0)],
+                decide: Some(20.0),
+                note: vec![],
+            },
+            Timed {
+                ns: vec![(0, 200.0)],
+                decide: Some(20.0),
+                note: vec![],
+            },
+        ],
+        least: 1.0,
+    };
+    assert!((mixed.cost(0).unwrap() - 1.0).abs() < 1e-12);
+    // Call 1: 120/100 = 1.2; Call 2: (200+20)/200 = 1.1 -> mean = 1.15.
+    assert!((mixed.cost(1).unwrap() - 1.15).abs() < 1e-12);
+    // Pick 2 absent from all calls -> None even though `decide` is Some.
+    assert_eq!(mixed.cost(2), None);
+    // Read cost: ((1 + 20/100) + (1 + 20/200)) / 2 = (1.2 + 1.1) / 2 = 1.15.
+    assert!((mixed.read().unwrap() - 1.15).abs() < 1e-12);
+    assert_eq!(mixed.fastest().unwrap().0, 0);
+
+    // `octave_steps` edge cases (from > top, from == top, general range).
+    assert!(octave_steps(10, 5, 4.0).is_empty());
+    assert_eq!(octave_steps(8, 8, 4.0), vec![8]);
+    let steps = octave_steps(1, 256, 8.0);
+    assert_eq!(steps.first().copied(), Some(1));
+    assert!(*steps.last().unwrap() <= 256);
+    assert!(steps.windows(2).all(|w| w[0] < w[1]));
+
+    // `row_from` + `assemble` capacity reservation produces exact change points.
+    let cells: Vec<Cell> = (1..=64u32)
+        .map(|s| {
+            Cell::one(
+                s,
+                vec![(0, (s * s) as f64), (1, 40.0 * s as f64)],
+                Some(10.0),
+            )
+        })
+        .collect();
+    let pts = row_from(&cells, Some(2), 0.01, SHARE, 0);
+    assert_eq!(pts[0], (1, 0));
+    assert_eq!(pts.last().unwrap().1, 2);
+    let rows = vec![Row {
+        key: 8,
+        sizes: (1..=64).collect(),
+        points: pts.clone(),
+        cells,
+    }];
+    let flat = assemble(&rows, |_, _| false);
+    assert_eq!(flat.len(), pts.len() * 3);
+}
+
+#[cfg(feature = "tune")]
+#[test]
+#[ignore = "reproducible wall-clock timing probe for OPT-TUNING-08 (run in --release)"]
+fn bench_opt_tuning_08_tables_assemble_and_rows() {
+    use crate::tuning::tuner::tables::{assemble, octave_steps, row_from, Cell, Row, Timed, SHARE};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // Synthetic 2D multi-call table workload (~64 rows x 120 cells x 4 calls each, repeated).
+    let sizes = octave_steps(1, 4096, 16.0);
+    let cells: Vec<Cell> = sizes
+        .iter()
+        .map(|&sz| {
+            let of = (0..4u32)
+                .map(|m| {
+                    let s = sz as f64 * (1.0 + 0.1 * m as f64);
+                    Timed {
+                        ns: vec![(0, 2.0 * s * s), (1, 90.0 * s), (2, 160.0 * s.powf(0.85))],
+                        decide: Some(35.0),
+                        note: vec![],
+                    }
+                })
+                .collect();
+            Cell {
+                size: sz,
+                of,
+                least: 0.9,
+            }
+        })
+        .collect();
+
+    let t0 = Instant::now();
+    let mut checksum = 0usize;
+    for _ in 0..200 {
+        let mut rows = Vec::with_capacity(32);
+        for key in 1..=32u32 {
+            let pts = row_from(&cells, Some(3), 0.02, SHARE, 8);
+            checksum += pts.len();
+            rows.push(Row {
+                key,
+                sizes: sizes.clone(),
+                points: pts,
+                cells: Vec::new(),
+            });
+        }
+        let flat = assemble(&rows, |_, _| false);
+        checksum += black_box(flat.len());
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    println!("OPT-TUNING-08 probe: 200x32 rows+assemble={secs:.4}s checksum={checksum}");
+    assert!(checksum > 0);
+}
+
 #[test]
 fn test_fft_and_ntt_calm_floors() {
     use crate::utils::{FftKnobs, NttKnobs};
