@@ -1,6 +1,3 @@
-#[cfg(feature = "std")]
-use core::mem::MaybeUninit;
-
 use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::div::{div_carry_dyn, div_dyn, div_rem_carry_dyn, div_rem_dyn, RcpCarry};
@@ -313,18 +310,11 @@ impl DynBackend<'_> {
         }
     }
 
-    // Folds X = x * B^(2 * s_len - x.len()) mod B^m - 1 into `x_hat_uninit`.
-    fn fold<'b>(
-        output: SqrtOutput,
-        x: &[u64],
-        s_len: usize,
-        x_hat_uninit: &'b mut [MaybeUninit<u64>],
-    ) -> &'b mut [u64] {
+    // Folds X = x * B^(2 * s_len - x.len()) mod B^m - 1 into `x_hat`.
+    fn fold(output: SqrtOutput, x: &[u64], s_len: usize, x_hat: &mut [u64]) {
         debug_assert!(output != SqrtOutput::ApproxRoot);
-        let x_hat = init_zero(x_hat_uninit);
         fold_mod_bnm1(x, x_hat);
         x_hat.rotate_right(2 * s_len - x.len());
-        x_hat
     }
 
     // Finishes R = X - s^2 mod B^m - 1 into `x[..=s.len()]` (or only decrements `s` for
@@ -332,12 +322,11 @@ impl DynBackend<'_> {
     fn finish_wrap(
         output: SqrtOutput,
         x_hat: &mut [u64],
-        s_sqr_uninit: &mut [MaybeUninit<u64>],
+        s_sqr: &mut [u64],
         x: &mut [u64],
         s: &mut [u64],
     ) {
         let s_len = s.len();
-        let s_sqr = init_zero(s_sqr_uninit);
         sqr_mod_bnm1_dyn(s, s_sqr);
         sub_mod_bnm1(x_hat, s_sqr);
         // R's window is below B^m / 4, so the top bit gives its sign. R < 0 means s is one too big:
@@ -391,7 +380,7 @@ impl SqrtBackend for DynBackend<'_> {
     #[inline]
     fn with_square_scratch(square_len: usize, f: impl FnOnce(&mut [u64])) {
         let mut guard = DynScratch::acquire_for(square_len);
-        f(init_zero(guard.get_uninit(square_len)));
+        f(guard.get_init(square_len));
     }
 
     fn with_stage(
@@ -417,12 +406,12 @@ impl SqrtBackend for DynBackend<'_> {
             return;
         }
         let mut scratch = DynScratch::acquire_for(2 * m);
-        let [x_hat_uninit, s_sqr_uninit] = scratch.get_splits_uninit([m, m]);
-        let x_hat = Self::fold(output, x, s_len, x_hat_uninit);
+        let [x_hat, s_sqr] = scratch.get_splits_init([m, m]);
+        Self::fold(output, x, s_len, x_hat);
 
         body(self, x, s, true);
 
-        Self::finish_wrap(output, x_hat, s_sqr_uninit, x, s);
+        Self::finish_wrap(output, x_hat, s_sqr, x, s);
     }
 
     fn run_zimmermann(
@@ -441,9 +430,7 @@ impl SqrtBackend for DynBackend<'_> {
             let mut carried = DynBackend {
                 top_only_from: self.top_only_from,
                 stage_from: self.stage_from,
-                carry: Some(RcpCarry::new(init_zero(
-                    carry_scratch.get_uninit(carry_len),
-                ))),
+                carry: Some(RcpCarry::new(carry_scratch.get_init(carry_len))),
             };
             zimmermann_sqrt_entry(&mut carried, x, s, output, knobs);
         } else {

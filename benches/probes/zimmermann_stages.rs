@@ -99,7 +99,7 @@ mod measured {
 
         fn with_square_scratch(square_len: usize, f: impl FnOnce(&mut [u64])) {
             let mut guard = crate::utils::DynScratch::acquire_for(square_len);
-            f(init_zero(guard.get_uninit(square_len)));
+            f(guard.get_init(square_len));
         }
     }
 
