@@ -1,7 +1,7 @@
 use super::exact_fraction;
 use crate::utils::consts::{
-    ln2_build, ln2_dyn, ln2_end, ln2_static, ln2_static_sum, pi_build, pi_dyn, pi_end, pi_static,
-    pi_static_sum, LN2_LIMBS, PI_LIMBS,
+    ln2_build, ln2_dyn, ln2_ends, ln2_static, ln2_static_sum, ln2_static_unguarded, pi_build,
+    pi_dyn, pi_end, pi_static, pi_static_sum, Ln2Nodes, LN2_LIMBS, PI_LIMBS,
 };
 use crate::utils::mul::mul_dyn;
 use crate::utils::series::*;
@@ -1652,16 +1652,23 @@ fn test_chudnovsky_wide() {
 }
 
 // The constants' term counts come from their series' tail bounds, a limb past the output,
-// within a few terms of the closed forms they replaced.
+// within a few terms of the closed forms for each series' convergence rate.
 #[test]
 fn test_const_term_counts() {
     for len in 1..=4096 {
-        let old = 32 * len as u64 / 3 + 5;
-        let new = ln2_end(len);
-        assert!(
-            new.abs_diff(old) <= 8,
-            "ln2 at {len} limbs: {new} terms, was {old}"
-        );
+        let bits = 64.0 * (len as f64 + 1.0);
+        let [n1, n2, n3] = ln2_ends(len);
+        let est = [
+            (bits / 676.0f64.log2()).ceil() as u64,
+            (bits / (4801.0f64 * 4801.0).log2()).ceil() as u64,
+            (bits / (8749.0f64 * 8749.0).log2()).ceil() as u64,
+        ];
+        for (k, (&got, &want)) in [n1, n2, n3].iter().zip(&est).enumerate() {
+            assert!(
+                got.abs_diff(want) <= 8,
+                "ln2 series {k} at {len} limbs: end {got}, expected ~{want}"
+            );
+        }
         let old = 6 + 6400 * len as u64 / 4711;
         let new = pi_end(len);
         assert!(
@@ -1675,7 +1682,7 @@ fn test_const_term_counts() {
 // give exactly the tables' limbs.
 #[test]
 fn test_const_series_match_tables() {
-    let (mut ln2_nodes, mut pi_node) = ((None, None, None, None), None);
+    let (mut ln2_nodes, mut pi_node) = (Ln2Nodes::default(), None);
     for l in [
         1,
         2,
@@ -1695,7 +1702,7 @@ fn test_const_series_match_tables() {
         ln2_build(&mut ln2_nodes, &mut buf, l + 1);
         assert_eq!(&buf[1..], &want[..], "ln2 dyn series at {l} limbs");
         let mut fresh = Vec::new();
-        ln2_build(&mut (None, None, None, None), &mut fresh, l + 1);
+        ln2_build(&mut Ln2Nodes::default(), &mut fresh, l + 1);
         assert_eq!(&fresh[1..], &want[..], "ln2 fresh series at {l} limbs");
         let mut out = vec![0; l];
         ln2_static_sum::<1030>(&mut out, 1).unwrap();
@@ -1780,7 +1787,7 @@ pub(super) fn consts_random_knob_check(rng: &mut rand::rngs::StdRng) {
     let (l1, l2) = (rng.gen_range(1..=top / 2), rng.gen_range(top / 2..=top));
     let mut want = vec![0; l2];
     ln2_dyn(&mut want);
-    let mut nodes = (None, None, None, None);
+    let mut nodes = Ln2Nodes::default();
     let mut buf = Vec::new();
     ln2_build(&mut nodes, &mut buf, l1 + 1);
     assert_eq!(&buf[1..], &want[l2 - l1..], "ln2 series at {l1} limbs");
@@ -3363,4 +3370,205 @@ fn test_opt_series_06_floored_merge_and_need_r() {
     check_zero_at::<7, false>();
     check_zero_at::<3, true>();
     check_zero_at::<7, true>();
+}
+
+// ─── OPT-CONSTS-01: 3-Hyper Machin-like ln 2 independent oracle tests ────────
+
+fn fnv1a_limbs(limbs: &[u64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &w in limbs {
+        for b in w.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+// Independent Python oracle checkpoints for floor(ln(2) * 2^(64 * L)), generated via the
+// unrelated Machin identity 14*atanh(1/31) + 10*atanh(1/49) + 6*atanh(1/161) and cross-checked
+// against 2*atanh(1/3) and ln2.bin: (len, fnv1a_digest, lo_limb, hi_limb).
+const LN2_ORACLE: [(usize, u64, u64, u64); 10] = [
+    (
+        1,
+        0x19ba_c1e1_e169_5f7a,
+        0xb172_17f7_d1cf_79ab,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        16,
+        0xfe8f_5d75_ba28_6e26,
+        0xda2d_97c5_0f3f_d5c6,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        64,
+        0x686f_ee62_a4b3_a2e1,
+        0x175e_b4af_c8da_add8,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        512,
+        0x5645_b28a_f250_8914,
+        0xe35d_ff88_651f_bb15,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        1024,
+        0xd36f_828e_32f8_61f3,
+        0x5239_eb60_1136_ca47,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        1025,
+        0x55a3_31df_9827_505e,
+        0x65ca_d7f6_37d4_3a58,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        1040,
+        0x8694_be5f_1e6e_9a8a,
+        0xaf83_1155_5e27_3aa2,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        1280,
+        0xb8fb_4a5b_3eaf_5ffa,
+        0xd121_e2fc_5fa5_bdb3,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        2048,
+        0x3c05_885f_e310_4d94,
+        0x0d69_672e_1fc5_8fb5,
+        0xb172_17f7_d1cf_79ab,
+    ),
+    (
+        4096,
+        0x043d_e6bb_8e5c_88e3,
+        0xa7c6_8c29_cf14_4bfe,
+        0xb172_17f7_d1cf_79ab,
+    ),
+];
+
+#[cfg(not(miri))]
+#[test]
+fn test_ln2_machin_matches_independent_oracle_to_4096_limbs() {
+    let mut table = vec![0u64; LN2_LIMBS];
+    ln2_dyn(&mut table);
+    assert_eq!(fnv1a_limbs(&table), LN2_ORACLE[4].1, "ln2.bin oracle hash");
+
+    // 1. Cold & incrementally extended `ln2_build` + `ln2_dyn` across all 10 checkpoints up to 4096 limbs.
+    let mut inc_nodes = Ln2Nodes::default();
+    let mut inc_buf = Vec::new();
+    let mut full_4096 = vec![0u64; 4096];
+    ln2_dyn(&mut full_4096);
+    assert_eq!(
+        fnv1a_limbs(&full_4096),
+        LN2_ORACLE[9].1,
+        "ln2_dyn 4096 oracle hash"
+    );
+    assert_eq!(&full_4096[4096 - LN2_LIMBS..], &table[..]);
+
+    for &(len, want_hash, want_lo, want_hi) in &LN2_ORACLE {
+        // `ln2_dyn`
+        let mut dyn_out = vec![0u64; len];
+        ln2_dyn(&mut dyn_out);
+        assert_eq!(fnv1a_limbs(&dyn_out), want_hash, "ln2_dyn len={len}");
+        assert_eq!(dyn_out[0], want_lo, "ln2_dyn lo len={len}");
+        assert_eq!(dyn_out[len - 1], want_hi, "ln2_dyn hi len={len}");
+
+        // Incrementally extended `ln2_build`
+        ln2_build(&mut inc_nodes, &mut inc_buf, len + 1);
+        assert_eq!(&inc_buf[1..], &dyn_out[..], "ln2_build inc len={len}");
+
+        // Cold `ln2_build` (for representative sizes including past-table)
+        if matches!(len, 1 | 16 | 64 | 512 | 1024 | 1025 | 1040 | 1280 | 2048) {
+            let mut cold_buf = Vec::new();
+            ln2_build(&mut Ln2Nodes::default(), &mut cold_buf, len + 1);
+            assert_eq!(&cold_buf[1..], &dyn_out[..], "ln2_build cold len={len}");
+        }
+    }
+
+    // 2. Static `ln2_static`, `ln2_static_sum`, and `ln2_static_unguarded` at small, table, and
+    //    multi-thousand-limb past-table sizes (1, 16, 64, 512, 1024, 1025, 1040, 1280, 2048).
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            for &(len, want_hash, _, _) in &LN2_ORACLE[..9] {
+                let want = &full_4096[4096 - len..];
+                let mut sum_out = vec![0u64; len];
+                ln2_static_sum::<2056>(&mut sum_out, 1).unwrap();
+                assert_eq!(sum_out, want, "ln2_static_sum len={len}");
+                assert_eq!(fnv1a_limbs(&sum_out), want_hash);
+
+                let mut st_out = vec![0u64; len];
+                ln2_static::<2056>(&mut st_out).unwrap();
+                assert_eq!(st_out, want, "ln2_static len={len}");
+
+                let mut ung_out = vec![0u64; len];
+                ln2_static_unguarded::<2056>(&mut ung_out).unwrap();
+                if len <= LN2_LIMBS {
+                    assert_eq!(ung_out, want, "ln2_static_unguarded table len={len}");
+                } else {
+                    // Past table: unguarded sums C0 + S1 - S2 + S3 with no guard limb (<= 3 ULPs).
+                    let (mut hi, lo) = if ung_out.iter().rev().le(want.iter().rev()) {
+                        (want.to_vec(), &ung_out[..])
+                    } else {
+                        (ung_out.clone(), want)
+                    };
+                    let borrow = sub_buf(&mut hi, lo);
+                    assert!(
+                        !borrow && hi[0] <= 3 && hi[1..].iter().all(|&l| l == 0),
+                        "ln2_static_unguarded len={len} out of 3-ulp bound: diff={hi:#x?}"
+                    );
+                }
+            }
+
+            // Also verify tight-N 4096-limb static build (`N = 4100`, `out.len() = 4096`, `len = 4097`, `len + 2 = 4099 <= 4100`).
+            let mut st_4096 = vec![0u64; 4096];
+            ln2_static::<4100>(&mut st_4096).unwrap();
+            assert_eq!(st_4096, full_4096, "ln2_static 4096 limbs");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// Fast Miri-safe static ln2 & pi test exercising tight N, table hits, unguarded sums, and errors.
+#[test]
+fn test_ln2_static_miri() {
+    let mut table16 = [0u64; 16];
+    ln2_static::<4>(&mut table16).unwrap();
+    assert_eq!(fnv1a_limbs(&table16), LN2_ORACLE[1].1);
+    let mut table16_ung = [0u64; 16];
+    ln2_static_unguarded::<4>(&mut table16_ung).unwrap();
+    assert_eq!(table16_ung, table16);
+
+    for l in 1..=4usize {
+        let mut out = vec![0xdead_beef_u64; l];
+        ln2_static_sum::<8>(&mut out, 1).unwrap();
+        assert_eq!(&out[..], &table16[16 - l..], "ln2_static_sum len={l}");
+
+        let mut ung = vec![0xdead_beef_u64; l];
+        ln2_static_sum::<8>(&mut ung, 0).unwrap();
+        let want = &table16[16 - l..];
+        let (mut hi, lo) = if ung.iter().rev().le(want.iter().rev()) {
+            (want.to_vec(), &ung[..])
+        } else {
+            (ung.clone(), want)
+        };
+        let borrow = sub_buf(&mut hi, lo);
+        assert!(!borrow && hi[0] <= 3 && hi[1..].iter().all(|&x| x == 0));
+    }
+
+    // Tight capacity: N = 5, len = 3 (out = 2, guard = 1) succeeds; out = 3 fails cleanly.
+    let mut tight = [0u64; 2];
+    ln2_static_sum::<5>(&mut tight, 1).unwrap();
+    assert_eq!(&tight[..], &table16[14..]);
+    let mut untouched = [0xaaaa_u64; 3];
+    assert_eq!(
+        ln2_static_sum::<5>(&mut untouched, 1),
+        Err(CapacityError { min_n: 6 })
+    );
+    assert!(untouched.iter().all(|&x| x == 0xaaaa));
 }

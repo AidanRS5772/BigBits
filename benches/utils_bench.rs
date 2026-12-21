@@ -1510,20 +1510,28 @@ fn bench_div_providers(c: &mut Criterion) {
 }
 
 fn bench_consts_opt_build(c: &mut Criterion) {
-    use big_bits::utils::consts::pi_build;
+    use big_bits::utils::consts::{ln2_build, pi_build};
 
     let mut group = c.benchmark_group(format!("consts_opt_build/{ARCH}"));
     group.sample_size(30);
     group.warm_up_time(std::time::Duration::from_millis(500));
     group.measurement_time(std::time::Duration::from_secs(2));
 
-    for len in [128usize, 512, 1040, 1280] {
+    for len in [128usize, 512, 1040, 1280, 2048] {
         group.throughput(Throughput::Elements(len as u64));
         group.bench_with_input(BenchmarkId::new("pi_build", len), &len, |bench, &len| {
             let mut buf = Vec::with_capacity(len + 1);
             bench.iter(|| {
                 let mut node = None;
                 pi_build(black_box(&mut node), black_box(&mut buf), black_box(len));
+                black_box(buf[0])
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("ln2_build", len), &len, |bench, &len| {
+            let mut buf = Vec::with_capacity(len + 1);
+            bench.iter(|| {
+                let mut nodes = Default::default();
+                ln2_build(black_box(&mut nodes), black_box(&mut buf), black_box(len));
                 black_box(buf[0])
             });
         });

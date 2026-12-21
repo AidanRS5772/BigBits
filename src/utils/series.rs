@@ -1786,6 +1786,7 @@ impl<const N: usize, S: WideBBPSeries> StaticNodeBBP<N, S> {
     }
 
     // (P, Q, shift) with S = P / (Q 2^shift).
+    #[cfg(all(test, feature = "std"))]
     pub(crate) fn ratio(&self, ctx: &Shift) -> (&[u64], &[u64], i64) {
         self.pq.ratio(ctx.0, self.b - self.a)
     }

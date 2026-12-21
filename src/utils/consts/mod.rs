@@ -11,8 +11,8 @@ use crate::utils::{
     init_zero,
     mul::{hi_mul_static, mul_prim},
     series::{
-        bin_split, ratio_to_fraction_static, BBPSeries, Bbp, Hyper, Series, Shift, StaticHyperCtx,
-        StaticNodeBBP, StaticNodeHyper, WideHyperSeries,
+        bin_split, ratio_to_fraction_static, BBPSeries, Hyper, Series, StaticHyperCtx,
+        StaticNodeHyper, WideHyperSeries,
     },
     sqrt::sqrt_approx_static,
     utils::{add_buf, buf_len, mul_set, shifted, shr_buf, sub_buf},
@@ -26,9 +26,7 @@ use crate::{
         join2,
         mul::mul_dyn,
         section,
-        series::{
-            bin_split_extend, ratio_to_fraction_dyn, DynHyperCtx, DynNodeBBP, DynNodeHyper, Node,
-        },
+        series::{bin_split_extend, ratio_to_fraction_dyn, DynHyperCtx, DynNodeHyper, Node},
         sqrt::sqrt_approx_dyn,
         DynScratch,
     },
@@ -64,12 +62,15 @@ fn from_table(table: &[u64], out: &mut [u64]) -> bool {
 
 #[cfg(feature = "std")]
 trait CacheNodes: Default {
+    type Range: Eq;
     fn is_consistent(&self) -> bool;
-    fn consistent_range(&self) -> Option<(u64, u64)>;
+    fn consistent_range(&self) -> Option<Self::Range>;
 }
 
 #[cfg(feature = "std")]
 impl<N: Node> CacheNodes for Option<N> {
+    type Range = (u64, u64);
+
     fn is_consistent(&self) -> bool {
         match self {
             None => true,
@@ -80,7 +81,7 @@ impl<N: Node> CacheNodes for Option<N> {
         }
     }
 
-    fn consistent_range(&self) -> Option<(u64, u64)> {
+    fn consistent_range(&self) -> Option<Self::Range> {
         self.as_ref().and_then(|s| {
             let (a, b) = s.range();
             (a < b).then_some((a, b))
@@ -90,22 +91,25 @@ impl<N: Node> CacheNodes for Option<N> {
 
 #[cfg(feature = "std")]
 impl CacheNodes for Ln2Nodes {
+    type Range = [(u64, u64); 3];
+
     fn is_consistent(&self) -> bool {
-        match self {
-            (None, None, None, None) => true,
-            (Some(a), Some(b), Some(c), Some(d)) => {
-                let r = a.range();
-                r.0 < r.1 && b.range() == r && c.range() == r && d.range() == r
+        match (&self.0, &self.1, &self.2) {
+            (None, None, None) => true,
+            (Some(a), Some(b), Some(c)) => {
+                let (ra, rb, rc) = (a.range(), b.range(), c.range());
+                ra.0 == 1 && ra.0 < ra.1 && rb.0 == 1 && rb.0 < rb.1 && rc.0 == 1 && rc.0 < rc.1
             }
             _ => false,
         }
     }
 
-    fn consistent_range(&self) -> Option<(u64, u64)> {
-        match self {
-            (Some(a), Some(b), Some(c), Some(d)) => {
-                let r = a.range();
-                (r.0 < r.1 && b.range() == r && c.range() == r && d.range() == r).then_some(r)
+    fn consistent_range(&self) -> Option<Self::Range> {
+        match (&self.0, &self.1, &self.2) {
+            (Some(a), Some(b), Some(c)) => {
+                let (ra, rb, rc) = (a.range(), b.range(), c.range());
+                (ra.0 == 1 && ra.0 < ra.1 && rb.0 == 1 && rb.0 < rb.1 && rc.0 == 1 && rc.0 < rc.1)
+                    .then_some([ra, rb, rc])
             }
             _ => None,
         }
@@ -240,7 +244,7 @@ fn cached_capped<T: CacheNodes>(
         cache: &'a DynCache<T>,
         nodes: T,
         buf: Vec<u64>,
-        prev_range: Option<(u64, u64)>,
+        prev_range: Option<T::Range>,
         committed: bool,
     }
     impl<T: CacheNodes> Drop for BuildGuard<'_, T> {
@@ -382,11 +386,9 @@ fn cached_capped<T: CacheNodes>(
     drop(guard);
 }
 
-// $ln(2) = \frac{1}{192} \sum^{\infty}_{n=0}\left(\frac{128}{6n+1} + \frac{8}{6n+3} + \frac{8}{6n+5} + \frac{1}{2n+2}\right) 64^{-n}$
-// $ln(2) = 2/3 \sum^{\infty}_{n=0} \frac{1}{6n+1} \; 64^{-n} + 1/24 \sum^{\infty}_{n=0} \frac{1}{6n+5} \; 64^{-n} + 1/72 \sum^{\infty}_{n=0} \frac{1}{2n+1} \; 64^{-n} + 1/384 \sum^{\infty}_{n=0} \frac{1}{n+1} \; 64^{-n} $
-const LN2_CTX: Shift = Shift(6);
-
-// 1 / ((A n + B) 64^n), summed from n = 0.
+// Legacy base-64 BBP series retained for `tuning/tuner/sections/bin_split.rs` and
+// `tests/test_series.rs`: 1 / ((A n + B) 64^n), summed from n = 0.
+#[allow(dead_code)]
 pub(crate) struct Ln2S<const A: u64, const B: u64>;
 impl<const A: u64, const B: u64> BBPSeries for Ln2S<A, B> {
     const START: u64 = 0;
@@ -406,39 +408,132 @@ impl<const A: u64, const B: u64> BBPSeries for Ln2S<A, B> {
     }
 }
 
-// Each series' weight 2^-k / d, as (d, k), bound to its `Ln2S` type so the four
-// shares cannot drift out of sync across dynamic and static paths.
-trait Ln2Weight: BBPSeries {
+// Machin-like identity for ln 2:
+//   ln 2 = 18 atanh(1/26) - 2 atanh(1/4801) + 8 atanh(1/8749)
+//        = 29_100_567 / 42_003_949
+//          + (9/13) S_1(26^2) - (2/4801) S_2(4801^2) + (8/8749) S_3(8749^2)
+// where S_k(a^2) = sum_{n=1}^\infty 1 / ((2n + 1) a^(2n)).
+// Factoring 26^2 = 676 = 169 * 2^2 gives Shift = 2 for S_1 and Shift = 0 for S_2, S_3.
+// Folding the numerator 9 into S_1's p(n) = 9 leaves each Hyper share with weight 2^-k / d:
+//   S_1: p = 9, X2 = 169,        shift = 2, weight = +1 / 13   (d = 13,   k =  0)
+//   S_2: p = 1, X2 = 23_049_601, shift = 0, weight = -2 / 4801 (d = 4801, k = -1)
+//   S_3: p = 1, X2 = 76_545_001, shift = 0, weight = +8 / 8749 (d = 8749, k = -3)
+const LN2_C0_NUM: u64 = 29_100_567;
+const LN2_C0_DEN: u64 = 42_003_949;
+
+// Exact rational n = 0 term: out = floor(LN2_C0_NUM * B^out.len() / LN2_C0_DEN).
+// LN2_C0_DEN < 2^26, so rem << 32 < 2^58 stays in u64 and compiles to constant-divisor multiplies.
+fn ln2_c0(out: &mut [u64]) {
+    let mut rem = LN2_C0_NUM;
+    for limb in out.iter_mut().rev() {
+        let hi_n = rem << 32;
+        let hi_q = hi_n / LN2_C0_DEN;
+        rem = hi_n % LN2_C0_DEN;
+        let lo_n = rem << 32;
+        let lo_q = lo_n / LN2_C0_DEN;
+        rem = lo_n % LN2_C0_DEN;
+        *limb = (hi_q << 32) | lo_q;
+    }
+}
+
+struct Ln2Machin<
+    const P: u64,
+    const X2: u64,
+    const SHIFT: u64,
+    const LOG2_X2_MICRO: u64,
+    const DEN: u64,
+    const K: i64,
+>;
+
+type Ln2A1 = Ln2Machin<9, 169, 2, 7_400_879, 13, 0>;
+type Ln2A2 = Ln2Machin<1, 23_049_601, 0, 24_458_238, 4801, -1>;
+type Ln2A3 = Ln2Machin<1, 76_545_001, 0, 26_189_804, 8749, -3>;
+
+impl<
+        const P: u64,
+        const X2: u64,
+        const SHIFT: u64,
+        const LOG2_X2_MICRO: u64,
+        const DEN: u64,
+        const K: i64,
+    > WideHyperSeries for Ln2Machin<P, X2, SHIFT, LOG2_X2_MICRO, DEN, K>
+{
+    const START: u64 = 1;
+    // Term n is P / ((2n + 1) (X2 * 2^s)^n). Since X2 >= 169, the tail from n is at most
+    // (169 / 168) times term n (< 2 * term n), and P < 2^(64 - P.leading_zeros()), so
+    // -log2(tail) > n * (s + log2(X2)) + log2(2n + 1) - (bit_len(P) + 1).
+    fn tail_bits(n: u64, s: i64) -> u64 {
+        let s = s.max(0) as u64;
+        let rate = (s as u128) * 1_000_000 + LOG2_X2_MICRO as u128;
+        let exp = ((n as u128).saturating_mul(rate) / 1_000_000).min(u64::MAX as u128) as u64;
+        let denom = (2 * n.min(u64::MAX / 4) + 1).ilog2() as u64;
+        let lead = (64 - P.leading_zeros()) as u64;
+        exp.saturating_add(denom).saturating_sub(lead + 1)
+    }
+    fn p(_: u128) -> u128 {
+        P as u128
+    }
+    fn q(n: u128) -> u128 {
+        (2 * n + 1) * X2 as u128
+    }
+    fn r(n: u128) -> u128 {
+        2 * n + 1
+    }
+}
+
+trait Ln2MachinSpec: WideHyperSeries {
+    const SHIFT: u64;
     const WEIGHT: (u64, i64);
+    #[cfg(feature = "std")]
+    const DYN_CTX: DynHyperCtx = DynHyperCtx::new_shift(Self::SHIFT);
 }
 
-macro_rules! ln2_weights {
-    ($(($a:literal, $b:literal) => ($d:literal, $k:expr)),+ $(,)?) => {
-        $(impl Ln2Weight for Ln2S<$a, $b> {
-            const WEIGHT: (u64, i64) = ($d, $k);
-        })+
-    };
+impl<
+        const P: u64,
+        const X2: u64,
+        const SHIFT: u64,
+        const LOG2_X2_MICRO: u64,
+        const DEN: u64,
+        const K: i64,
+    > Ln2MachinSpec for Ln2Machin<P, X2, SHIFT, LOG2_X2_MICRO, DEN, K>
+{
+    const SHIFT: u64 = SHIFT;
+    const WEIGHT: (u64, i64) = (DEN, K);
 }
 
-ln2_weights!(
-    (6, 1) => (3, -1),
-    (6, 5) => (3, 3),
-    (2, 1) => (9, 3),
-    (1, 1) => (3, 7),
-);
+fn ln2_series_end<S: Ln2MachinSpec>(bits: u64) -> u64 {
+    let tail = |n| S::tail_bits(n, S::SHIFT as i64);
+    let (mut lo, mut hi) = (1u64, 2u64);
+    while tail(hi) < bits {
+        lo = hi;
+        hi = hi.checked_mul(2).expect("ln2 term count overflow");
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if tail(mid) >= bits {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
 
-// The four series' terms [0, n) for len limbs: `Ln2S<1, 1>` has the smallest denominator (n + 1)
-// and therefore the smallest `tail_bits` at every n, so its range bounds all four shares (and a
-// limb past len covers the shares' weights, at most 2^7 / 3 on a node's S).
-pub(crate) fn ln2_end(len: usize) -> u64 {
-    Bbp::<Ln2S<1, 1>>::new(LN2_CTX.0)
-        .range(64 * (len as u64 + 1))
-        .1
+// The three Machin Hyper series' term ranges [1, n_k) for len limbs (a full slack limb past len).
+pub(crate) fn ln2_ends(len: usize) -> [u64; 3] {
+    let bits = (len as u64)
+        .checked_add(1)
+        .and_then(|limbs| limbs.checked_mul(64))
+        .expect("ln2 precision overflow");
+    [
+        ln2_series_end::<Ln2A1>(bits),
+        ln2_series_end::<Ln2A2>(bits),
+        ln2_series_end::<Ln2A3>(bits),
+    ]
 }
 
 // t <- w S for a series' S = P / (Q 2^sh) and weight w = 2^-k / d: d scales Q's top
-// dq.len() - 1 limbs into dq (finalize reads Q's top t.len() + 2), and 2^-k joins the
-// shift. A tree from 0 sums its terms 64^-(n + 1), which the shift's -6 undoes.
+// dq.len() - 1 limbs into dq (finalize reads Q's top t.len() + 2), and 2^-k joins the shift.
 fn ln2_share(
     (p, q, sh): (&[u64], &[u64], i64),
     (d, k): (u64, i64),
@@ -452,31 +547,40 @@ fn ln2_share(
     let hi = mul_set(&mut dq[..top], &q[cut..], d);
     dq[top] = hi;
     let dq = &dq[..=top];
-    finalize(p, &dq[..buf_len(dq)], sh + k - 6 + 64 * cut as i64, t);
+    finalize(p, &dq[..buf_len(dq)], sh + k + 64 * cut as i64, t);
 }
 
 #[cfg(feature = "std")]
-pub(crate) type Ln2Nodes = (
-    Option<DynNodeBBP<Ln2S<6, 1>>>,
-    Option<DynNodeBBP<Ln2S<6, 5>>>,
-    Option<DynNodeBBP<Ln2S<2, 1>>>,
-    Option<DynNodeBBP<Ln2S<1, 1>>>,
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Ln2Nodes(
+    Option<DynNodeHyper<Ln2A1>>,
+    Option<DynNodeHyper<Ln2A2>>,
+    Option<DynNodeHyper<Ln2A3>>,
 );
 
-// ln 2 at len limbs into buf: the sum of the series' shares, each extending its cached
-// node and finalizing in its own task.
 #[cfg(feature = "std")]
-pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
-    fn share<'a, S: Ln2Weight>(
-        node: &mut Option<DynNodeBBP<S>>,
+impl Ln2Nodes {
+    pub(crate) const fn new() -> Self {
+        Self(None, None, None)
+    }
+}
+
+// ln 2 at len limbs into buf: C_0 + (9/13) S_1 - (2/4801) S_2 + (8/8749) S_3, each Hyper share
+// extending its cached node and finalizing in its own task.
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
+    fn share<'a, S: Ln2MachinSpec>(
+        node: &mut Option<DynNodeHyper<S>>,
         n: u64,
         t: &'a mut [u64],
     ) -> &'a mut [u64] {
         let s = match node {
-            Some(old) if old.range() == (0, n) => &*old,
-            _ => bin_split_extend(&LN2_CTX, node, 0, n),
+            Some(old) if old.range() == (1, n) => &*old,
+            _ => bin_split_extend(&S::DYN_CTX, node, 1, n),
         };
-        let sh = (LN2_CTX.0 * (s.b - s.a)) as i64;
+        let sh = (S::SHIFT * (s.b - s.a)) as i64;
         let dq_len = t.len().checked_add(3).expect("scratch split size overflow");
         let mut scratch = DynScratch::acquire_for(dq_len);
         let dq = scratch.get_init(dq_len);
@@ -484,56 +588,71 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
         t
     }
 
-    struct ConsistentGuard<'a>(&'a mut Ln2Nodes);
+    struct ConsistentGuard<'a> {
+        nodes: &'a mut Ln2Nodes,
+        prev_range: Option<[(u64, u64); 3]>,
+        committed: bool,
+    }
     impl Drop for ConsistentGuard<'_> {
         fn drop(&mut self) {
-            if !self.0.is_consistent() {
-                *self.0 = (None, None, None, None);
+            if !self.committed && self.nodes.consistent_range() != self.prev_range {
+                *self.nodes = Ln2Nodes::new();
             }
         }
     }
 
-    let n = ln2_end(len);
-    let have = match &*nodes {
-        (None, None, None, None) => 0,
-        (Some(a), Some(b), Some(c), Some(d)) => {
-            let r = a.range();
+    let [n1, n2, n3] = ln2_ends(len);
+    let [h1, h2, h3] = match (&nodes.0, &nodes.1, &nodes.2) {
+        (None, None, None) => [1, 1, 1],
+        (Some(a), Some(b), Some(c)) => {
+            let (ra, rb, rc) = (a.range(), b.range(), c.range());
             assert!(
-                r.0 == 0 && b.range() == r && c.range() == r && d.range() == r,
-                "ln2_build requires all four cached nodes to share the same [0, have) range"
+                ra.0 == 1 && ra.0 < ra.1 && rb.0 == 1 && rb.0 < rb.1 && rc.0 == 1 && rc.0 < rc.1,
+                "ln2_build requires cached nodes with valid [1, end) ranges"
             );
-            r.1
+            [ra.1, rb.1, rc.1]
         }
         _ => panic!("ln2_build requires cached nodes to be all None or all Some"),
     };
     assert!(
-        n >= have,
-        "ln2_build cannot shrink cached nodes (have {have} terms, need {n} for {len} limbs)"
+        n1 >= h1 && n2 >= h2 && n3 >= h3,
+        "ln2_build cannot shrink cached nodes (have [{h1}, {h2}, {h3}], need [{n1}, {n2}, {n3}] for {len} limbs)"
     );
-    // Rounded up, so a one-limb extension counts.
-    let limbs = |terms: u64| (3 * terms).div_ceil(32);
+    if len == 0 {
+        buf.clear();
+        return;
+    }
+    // Rounded up, so a one-limb extension counts (Series 1 advances ~9.400879 bits/term).
+    let limbs = |terms: u64| terms.saturating_mul(9401).div_ceil(64_000);
     let par = cache_par(
-        limbs(n - have),
-        limbs(have),
+        limbs(n1 - h1),
+        limbs(h1 - 1),
         k::consts::dyn_ln2_par(),
         k::consts::dyn_ln2_par_half(),
     );
     let mut scratch =
-        DynScratch::acquire_for(len.checked_mul(4).expect("scratch split size overflow"));
-    let [t1, t2, t3, t4] = scratch.get_splits_init([len; 4]);
-    let guard = ConsistentGuard(nodes);
-    let (s1, s2, s3, s4) = &mut *guard.0;
-    let ((t1, t2), (t3, t4)) = join2(
+        DynScratch::acquire_for(len.checked_mul(3).expect("scratch split size overflow"));
+    let [t1, t2, t3] = scratch.get_splits_init([len; 3]);
+    let prev_range = nodes.consistent_range();
+    let mut guard = ConsistentGuard {
+        nodes,
+        prev_range,
+        committed: false,
+    };
+    let Ln2Nodes(s1, s2, s3) = &mut *guard.nodes;
+    let (t1, (t2, t3)) = join2(
         par,
-        || join2(par, || share(s1, n, t1), || share(s2, n, t2)),
-        || join2(par, || share(s3, n, t3), || share(s4, n, t4)),
+        || share(s1, n1, t1),
+        || join2(par, || share(s2, n2, t2), || share(s3, n3, t3)),
     );
+    guard.committed = true;
     buf.clear();
-    buf.extend_from_slice(t1);
-    for t in [t2, t3, t4] {
-        let carry = add_buf(buf, t);
-        debug_assert!(!carry, "ln(2) < 1");
-    }
+    buf.resize(len, 0);
+    ln2_c0(buf);
+    let c1 = add_buf(buf, t1);
+    let c3 = add_buf(buf, t3);
+    let b2 = sub_buf(buf, t2);
+    debug_assert!(!c1 && !c3 && !b2, "ln(2) in (0, 1)");
 }
 
 const_cache!(
@@ -542,18 +661,19 @@ const_cache!(
     "ln2.bin",
     ln2_dyn,
     Ln2Nodes,
-    (None, None, None, None),
+    Ln2Nodes::new(),
     usize::MAX,
     ln2_build
 );
 
 #[inline(never)]
-fn ln2_share_static<const N: usize, S: Ln2Weight>(n: u64, t: &mut [u64]) {
-    let s = bin_split::<StaticNodeBBP<N, S>>(&LN2_CTX, 0, n);
+fn ln2_share_static<const N: usize, S: Ln2MachinSpec>(n: u64, t: &mut [u64]) {
+    let ctx = StaticHyperCtx::<N>::new(&[1], S::SHIFT);
+    let s = bin_split::<StaticNodeHyper<N, S>>(&ctx, 1, n);
     let mut dq = StaticScratch::<N>::new();
     let dq = init_zero(dq.get_uninit((t.len() + 3).min(N)));
     ln2_share(
-        s.ratio(&LN2_CTX),
+        s.ratio(&ctx),
         S::WEIGHT,
         dq,
         t,
@@ -579,22 +699,22 @@ pub(crate) fn ln2_static_sum<const N: usize>(
     if len + 2 > N {
         return Err(CapacityError { min_n: len + 2 });
     }
+    if out.is_empty() {
+        return Ok(());
+    }
 
-    let n = ln2_end(len);
+    let [n1, n2, n3] = ln2_ends(len);
     let mut scratch = StaticScratch::<N, 2>::new();
     let [buf, share] = scratch.get_splits_uninit([len, len]);
     let (buf, share) = (init_zero(buf), init_zero(share));
-    // First share writes directly into `buf`; the remaining three add into it in turn.
-    ln2_share_static::<N, Ln2S<6, 1>>(n, buf);
-    for share_fn in [
-        ln2_share_static::<N, Ln2S<6, 5>>,
-        ln2_share_static::<N, Ln2S<2, 1>>,
-        ln2_share_static::<N, Ln2S<1, 1>>,
-    ] {
-        share_fn(n, share);
-        let carry = add_buf(buf, share);
-        debug_assert!(!carry, "ln(2) < 1");
-    }
+    ln2_c0(buf);
+    ln2_share_static::<N, Ln2A1>(n1, share);
+    let c1 = add_buf(buf, share);
+    ln2_share_static::<N, Ln2A3>(n3, share);
+    let c3 = add_buf(buf, share);
+    ln2_share_static::<N, Ln2A2>(n2, share);
+    let b2 = sub_buf(buf, share);
+    debug_assert!(!c1 && !c3 && !b2, "ln(2) in (0, 1)");
     out.copy_from_slice(&buf[guard..]);
     Ok(())
 }
@@ -859,11 +979,13 @@ mod tests {
     }
 
     impl CacheNodes for MockNodes {
+        type Range = (u64, u64);
+
         fn is_consistent(&self) -> bool {
             true
         }
 
-        fn consistent_range(&self) -> Option<(u64, u64)> {
+        fn consistent_range(&self) -> Option<Self::Range> {
             self.end.filter(|&e| e > 0).map(|e| (0, e))
         }
     }
@@ -1130,7 +1252,7 @@ mod tests {
 
     #[test]
     fn test_cached_unwind_drops_partial_ln2_nodes() {
-        let cache = DynCache::<Ln2Nodes>::new((None, None, None, None));
+        let cache = DynCache::<Ln2Nodes>::new(Ln2Nodes::new());
         let mut first = vec![0u64; 4];
         cached(&[], &cache, &mut first, ln2_build);
         assert_eq!(first, &LN2_TABLE[LN2_LIMBS - 4..]);
@@ -1139,15 +1261,15 @@ mod tests {
         let mut failed = vec![0u64; 10];
         let res = catch_unwind(AssertUnwindSafe(|| {
             cached(&[], &cache, &mut failed, |nodes, _buf, len| {
-                bin_split_extend(&LN2_CTX, &mut nodes.0, 0, ln2_end(len));
-                panic!("simulated partial 4-share panic");
+                bin_split_extend(&Ln2A1::DYN_CTX, &mut nodes.0, 1, ln2_ends(len)[0]);
+                panic!("simulated partial 3-share panic");
             });
         }));
         assert!(res.is_err());
         {
             let st = cache.state.read().unwrap_or_else(PoisonError::into_inner);
             assert!(
-                matches!(st.nodes, (None, None, None, None)),
+                st.nodes.0.is_none() && st.nodes.1.is_none() && st.nodes.2.is_none(),
                 "mismatched Ln2Nodes shares must never be restored"
             );
             assert_eq!(st.buf.len(), 5);
@@ -1187,7 +1309,7 @@ mod tests {
 
     #[test]
     fn test_ln2_build_reused_nonzero_buf() {
-        let mut nodes = (None, None, None, None);
+        let mut nodes = Ln2Nodes::new();
         // Pre-filled shorter, equal, and longer non-zero Vecs must all produce exact LN2_TABLE.
         let mut buf = vec![0xdead_beef_u64; 1];
         ln2_build(&mut nodes, &mut buf, 4);
@@ -1246,7 +1368,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "cannot shrink")]
     fn test_ln2_build_shrink_panics() {
-        let mut nodes = (None, None, None, None);
+        let mut nodes = Ln2Nodes::new();
         let mut buf = Vec::new();
         ln2_build(&mut nodes, &mut buf, 5);
         ln2_build(&mut nodes, &mut buf, 3);
@@ -1381,7 +1503,7 @@ mod tests {
 
     #[test]
     fn test_ln2_build_zero_len_clears_dirty_buf() {
-        let mut nodes = (None, None, None, None);
+        let mut nodes = Ln2Nodes::new();
         let mut buf = vec![0xdead_beef_u64; 5];
         ln2_build(&mut nodes, &mut buf, 0);
         assert!(buf.is_empty());
@@ -1390,8 +1512,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "all None or all Some")]
     fn test_ln2_build_partial_nodes_panics() {
-        let mut nodes: Ln2Nodes = (None, None, None, None);
-        bin_split_extend(&LN2_CTX, &mut nodes.0, 0, ln2_end(4));
+        let mut nodes = Ln2Nodes::new();
+        bin_split_extend(&Ln2A1::DYN_CTX, &mut nodes.0, 1, ln2_ends(4)[0]);
         let mut buf = Vec::new();
         ln2_build(&mut nodes, &mut buf, 8);
     }
@@ -1570,7 +1692,7 @@ mod tests {
             "expected O(log K) geometric pi builds over 65 unit steps, got {pi_builds}"
         );
 
-        let ln2_cache = DynCache::<Ln2Nodes>::new((None, None, None, None));
+        let ln2_cache = DynCache::<Ln2Nodes>::new(Ln2Nodes::new());
         let mut ln2_builds = 0usize;
         for l in 16..=80 {
             let mut out = vec![0u64; l];
@@ -1623,15 +1745,19 @@ mod tests {
                 Err(CapacityError { min_n: N + 1 })
             );
 
-            // Unguarded `ln2_static_sum` at `len = N - 2` (sum of 4 truncated shares: <= 4 ulps).
+            // Unguarded `ln2_static_sum` at `len = N - 2` (C0 + S1 - S2 + S3: within 4 ulps).
             let mut ln2_ung = vec![0u64; N - 2];
             ln2_static_sum::<N>(&mut ln2_ung, 0).unwrap();
             let want_ung = &LN2_TABLE[LN2_LIMBS - (N - 2)..];
-            let mut diff = want_ung.to_vec();
-            let borrow = sub_buf(&mut diff, &ln2_ung);
+            let (mut hi, lo) = if ln2_ung.iter().rev().le(want_ung.iter().rev()) {
+                (want_ung.to_vec(), &ln2_ung[..])
+            } else {
+                (ln2_ung.clone(), want_ung)
+            };
+            let borrow = sub_buf(&mut hi, lo);
             assert!(
-                !borrow && diff[0] <= 4 && diff[1..].iter().all(|&l| l == 0),
-                "ln2 unguarded N={N} out of 4-ulp bound: diff={diff:#x?}"
+                !borrow && hi[0] <= 4 && hi[1..].iter().all(|&l| l == 0),
+                "ln2 unguarded N={N} out of 4-ulp bound: diff={hi:#x?}"
             );
 
             let mut pi_full = vec![0u64; full];
@@ -1656,21 +1782,33 @@ mod tests {
         }
     }
 
-    // ─── OPT-CONSTS-07: tightened Pi::tail_bits & single-search ln2_end ──────
+    // ─── OPT-CONSTS-01 & OPT-CONSTS-07: Machin ln2 & Pi tail bounds ──────────
 
     #[test]
-    fn test_ln2_end_matches_max_of_all_four_shares() {
-        fn end<const A: u64, const B: u64>(bits: u64) -> u64 {
-            Bbp::<Ln2S<A, B>>::new(LN2_CTX.0).range(bits).1
+    fn test_ln2_ends_tail_bounds() {
+        let specs: [(f64, u64, fn(u64, i64) -> u64, i64); 3] = [
+            (676.0f64.log2(), 4, Ln2A1::tail_bits, 2),
+            ((4801.0f64 * 4801.0).log2(), 1, Ln2A2::tail_bits, 0),
+            ((8749.0f64 * 8749.0).log2(), 1, Ln2A3::tail_bits, 0),
+        ];
+        for n in [1u64, 2, 10, 100, 1_000, 10_000, 100_000, 1_000_000] {
+            let denom = (2 * n + 1).ilog2() as u64;
+            for &(rate, lead, tail_bits, shift) in &specs {
+                let got = tail_bits(n, shift);
+                let exact = ((n as f64) * rate).floor() as u64 + denom;
+                assert!(
+                    got <= exact.saturating_sub(lead + 1),
+                    "Ln2Machin tail_bits({n}) = {got} exceeded exact bound"
+                );
+            }
         }
-        for len in (0..=256usize).chain([512, 1024, 1025, 2048, 4096, 100_000, 1_000_000]) {
+        for len in (0..=256usize).chain([512, 1024, 1025, 2048, 4096, 100_000]) {
             let bits = 64 * (len as u64 + 1);
-            let want = [end::<6, 1>, end::<6, 5>, end::<2, 1>, end::<1, 1>]
-                .into_iter()
-                .map(|f| f(bits))
-                .max()
-                .unwrap();
-            assert_eq!(ln2_end(len), want, "ln2_end mismatch at len={len}");
+            let [n1, n2, n3] = ln2_ends(len);
+            assert!(n1 >= 2 && n2 >= 2 && n3 >= 2);
+            assert!(Ln2A1::tail_bits(n1, 2) >= bits && Ln2A1::tail_bits(n1 - 1, 2) < bits);
+            assert!(Ln2A2::tail_bits(n2, 0) >= bits && Ln2A2::tail_bits(n2 - 1, 0) < bits);
+            assert!(Ln2A3::tail_bits(n3, 0) >= bits && Ln2A3::tail_bits(n3 - 1, 0) < bits);
         }
     }
 
@@ -1724,11 +1862,11 @@ mod tests {
             );
 
             let mut ln2_ref = Vec::new();
-            ln2_build(&mut (None, None, None, None), &mut ln2_ref, 1061);
+            ln2_build(&mut Ln2Nodes::new(), &mut ln2_ref, 1061);
             assert_eq!(&ln2_ref[ln2_ref.len() - LN2_LIMBS..], &LN2_TABLE[..]);
 
             let mut ln2_1040 = Vec::new();
-            ln2_build(&mut (None, None, None, None), &mut ln2_1040, 1041);
+            ln2_build(&mut Ln2Nodes::new(), &mut ln2_1040, 1041);
             assert_eq!(
                 &ln2_1040[1..],
                 &ln2_ref[ln2_ref.len() - 1040..],
