@@ -769,8 +769,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "sqrt",
-        // 3: added dyn_only_wrapped_rem for top-stage wrapped remainder on SqrtOutput::Root (OPT-SQRT-02).
-        version: 3,
+        version: 2,
         derive: 1,
         after: &["base", "mul", "bnm1_pick", "div", "div_small"],
         doc: "Square roots: the binomial root or Zimmermann's recursion per output mode, the \
@@ -808,11 +807,6 @@ pub const SCHEMA: &[Section] = &[
                  square mod B^m - 1 and divides quotient-only. GUESS (341). It used to follow \
                  mul.sqr_bnm1_fft + 1, but that is another decision: when the cyclic square's own \
                  cutoff was measured at 80, following it made sqrt_dyn 40% slower at 200 limbs.",
-            ),
-            Knob::usize("dyn_only_wrapped_rem", "", 341).kind(Kind::Sweep).doc(
-                "Root width from which sqrt_only_dyn (SqrtOutput::Root top stage) forms its \
-                 rounding check from one square mod B^m - 1 and divides quotient-only, skipping \
-                 remainder materialization in finish_wrap.",
             ),
             Knob::usize("dyn_rcp_carry", "DYN_SQRT_RCP_CARRY_CUTOFF", 256).doc(
                 "Root width from which a dynamic root keeps one reciprocal between its stages' \
@@ -974,7 +968,7 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "consts",
-        // 3: 3-Hyper Machin-like ln 2 (OPT-CONSTS-01) and ratio_to_fraction_dyn + hi_mul_dyn pi_build (OPT-CONSTS-05).
+        // 3: 3-Hyper Machin-like ln 2 (OPT-CONSTS-01).
         version: 3,
         derive: 1,
         after: &["base", "mul", "batch", "div", "sqrt", "bin_split", "series"],
