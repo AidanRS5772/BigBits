@@ -2201,14 +2201,16 @@ pub fn shl_buf(buf: &mut [u64], sh: u8) -> u64 {
     prev >> r
 }
 
-// Writes floor(x * 2^sh) into an already-zeroed `out`, which must fit the result.
-pub(crate) fn shifted_zeroed(x: &[u64], sh: i64, out: &mut [u64]) {
+// out <- floor(x * 2^sh), which must fit out. Single-pass fused copy+shift, zeroing only
+// untouched prefix/suffix limbs.
+pub(crate) fn shifted(x: &[u64], sh: i64, out: &mut [u64]) {
     let x = &x[..buf_len(x)];
     if x.is_empty() {
+        out.fill(0);
         return;
     }
     let abs = sh.unsigned_abs();
-    let v = (abs % 64) as u8;
+    let v = (abs % 64) as u32;
     if sh >= 0 {
         let w = usize::try_from(abs / 64).expect("shifted result does not fit output buffer");
         let end = w
@@ -2218,40 +2220,65 @@ pub(crate) fn shifted_zeroed(x: &[u64], sh: i64, out: &mut [u64]) {
             end <= out.len(),
             "shifted result does not fit output buffer"
         );
-        out[w..end].copy_from_slice(x);
-        let c = shl_buf(&mut out[w..], v);
-        assert_eq!(c, 0, "shifted result does not fit output buffer");
-    } else {
-        let Ok(w) = usize::try_from(abs / 64) else {
-            return;
-        };
-        if w < x.len() {
-            let x = &x[w..];
-            let n = x.len().min(out.len());
+        if v == 0 {
+            out[..w].fill(0);
+            out[w..end].copy_from_slice(x);
+            out[end..].fill(0);
+        } else {
+            let r = 64 - v;
+            let top = x[x.len() - 1] >> r;
             assert!(
-                x.len() <= n + 1,
+                end < out.len() || top == 0,
                 "shifted result does not fit output buffer"
             );
-            if let Some(&hi) = x.get(n) {
-                assert!(
-                    n > 0 && v > 0 && hi >> v == 0,
-                    "shifted result does not fit output buffer"
-                );
-                out[..n].copy_from_slice(&x[..n]);
-                shr_buf(&mut out[..n], v);
-                out[n - 1] |= hi << (64 - v);
-            } else {
-                out[..n].copy_from_slice(&x[..n]);
-                shr_buf(&mut out[..n], v);
+            out[..w].fill(0);
+            let dst = &mut out[w..end];
+            dst[0] = x[0] << v;
+            for (d, pair) in dst[1..].iter_mut().zip(x.windows(2)) {
+                *d = (pair[1] << v) | (pair[0] >> r);
+            }
+            if end < out.len() {
+                out[end] = top;
+                out[end + 1..].fill(0);
             }
         }
+    } else {
+        let Ok(w) = usize::try_from(abs / 64) else {
+            out.fill(0);
+            return;
+        };
+        if w >= x.len() {
+            out.fill(0);
+            return;
+        }
+        let x = &x[w..];
+        let n = x.len().min(out.len());
+        assert!(
+            x.len() <= n + 1,
+            "shifted result does not fit output buffer"
+        );
+        if let Some(&hi) = x.get(n) {
+            assert!(
+                n > 0 && v > 0 && hi >> v == 0,
+                "shifted result does not fit output buffer"
+            );
+            let l = 64 - v;
+            for (d, pair) in out[..n].iter_mut().zip(x.windows(2)) {
+                *d = (pair[0] >> v) | (pair[1] << l);
+            }
+        } else {
+            if v == 0 {
+                out[..n].copy_from_slice(x);
+            } else {
+                let l = 64 - v;
+                for (d, pair) in out[..n - 1].iter_mut().zip(x.windows(2)) {
+                    *d = (pair[0] >> v) | (pair[1] << l);
+                }
+                out[n - 1] = x[n - 1] >> v;
+            }
+            out[n..].fill(0);
+        }
     }
-}
-
-// out <- floor(x * 2^sh), which must fit out.
-pub(crate) fn shifted(x: &[u64], sh: i64, out: &mut [u64]) {
-    out.fill(0);
-    shifted_zeroed(x, sh, out);
 }
 
 pub(crate) fn split_sh(bits: u64) -> (usize, u8) {

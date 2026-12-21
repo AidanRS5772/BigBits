@@ -1,4 +1,3 @@
-use core::mem::MaybeUninit;
 #[cfg(feature = "std")]
 use core::{
     cell::Cell,
@@ -9,14 +8,14 @@ use core::{
 use std::sync::{Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::utils::{
-    assume_init_ref, init_copy, init_zero,
+    init_zero,
     mul::{hi_mul_static, mul_prim},
     series::{
         bin_split, ratio_to_fraction_static, BBPSeries, Bbp, Hyper, Series, Shift, StaticHyperCtx,
         StaticNodeBBP, StaticNodeHyper, WideHyperSeries,
     },
     sqrt::sqrt_approx_static,
-    utils::{add_buf, add_mul, buf_len, shifted_zeroed, shr_buf, sub_buf},
+    utils::{add_buf, buf_len, mul_set, shifted, shr_buf, sub_buf},
     CapacityError, StaticScratch,
 };
 #[cfg(feature = "std")]
@@ -445,18 +444,16 @@ pub(crate) fn ln2_end(len: usize) -> u64 {
 fn ln2_share(
     (p, q, sh): (&[u64], &[u64], i64),
     (d, k): (u64, i64),
-    dq: &mut [MaybeUninit<u64>],
+    dq: &mut [u64],
     t: &mut [u64],
     finalize: fn(&[u64], &[u64], i64, &mut [u64]),
 ) {
     let q = &q[..buf_len(q)];
     let cut = q.len().saturating_sub(dq.len() - 1);
     let top = q.len() - cut;
-    let dq_lo = init_copy(&mut dq[..top], &q[cut..]);
-    let hi = mul_prim(dq_lo, d);
-    dq[top].write(hi);
-    // SAFETY: `dq[..top]` was initialized by `init_copy` and `dq[top]` by `write`.
-    let dq = unsafe { assume_init_ref(&dq[..=top]) };
+    let hi = mul_set(&mut dq[..top], &q[cut..], d);
+    dq[top] = hi;
+    let dq = &dq[..=top];
     finalize(p, &dq[..buf_len(dq)], sh + k - 6 + 64 * cut as i64, t);
 }
 
@@ -484,7 +481,7 @@ pub(crate) fn ln2_build(nodes: &mut Ln2Nodes, buf: &mut Vec<u64>, len: usize) {
         let sh = (LN2_CTX.0 * (s.b - s.a)) as i64;
         let dq_len = t.len().checked_add(3).expect("scratch split size overflow");
         let mut scratch = DynScratch::acquire_for(dq_len);
-        let dq = scratch.get_uninit(dq_len);
+        let dq = scratch.get_init(dq_len);
         ln2_share((&s.p, &s.q, sh), S::WEIGHT, dq, t, ratio_to_fraction_dyn);
         t
     }
@@ -556,7 +553,7 @@ const_cache!(
 fn ln2_share_static<const N: usize, S: Ln2Weight>(n: u64, t: &mut [u64]) {
     let s = bin_split::<StaticNodeBBP<N, S>>(&LN2_CTX, 0, n);
     let mut dq = StaticScratch::<N>::new();
-    let dq = dq.get_uninit((t.len() + 3).min(N));
+    let dq = init_zero(dq.get_uninit((t.len() + 3).min(N)));
     ln2_share(
         s.ratio(&LN2_CTX),
         S::WEIGHT,
@@ -677,7 +674,6 @@ pub(crate) fn pi_end(f: usize) -> u64 {
     n
 }
 
-// Expects `qt`, `pt`, and `t` to be zeroed by the caller.
 fn pi_denominator<'a>(
     (p, q, sh): (&[u64], &[u64], i64),
     qt: &'a mut [u64],
@@ -686,20 +682,13 @@ fn pi_denominator<'a>(
 ) -> (&'a [u64], &'a [u64]) {
     let q = &q[..buf_len(q)];
     let a = 64 * (qt.len() as i64 - q.len() as i64) + q[q.len() - 1].leading_zeros() as i64;
-    debug_assert!(
-        qt.iter().all(|&l| l == 0),
-        "pi_denominator expects zeroed qt"
-    );
-    shifted_zeroed(q, a, qt);
-    debug_assert!(
-        pt.iter().all(|&l| l == 0),
-        "pi_denominator expects zeroed pt"
-    );
-    shifted_zeroed(p, a - sh, pt);
-    debug_assert!(t.iter().all(|&l| l == 0), "pi_denominator expects zeroed t");
-    let c = add_mul(t, qt, 13591409);
+    shifted(q, a, qt);
+    shifted(p, a - sh, pt);
+    debug_assert_eq!(t.len(), qt.len() + 1);
+    let hi = mul_set(&mut t[..qt.len()], qt, 13591409);
+    t[qt.len()] = hi;
     let borrow = sub_buf(t, pt);
-    debug_assert!(c == 0 && !borrow, "T is positive and fits its limbs");
+    debug_assert!(!borrow, "T is positive and fits its limbs");
     (&qt[..buf_len(qt)], &t[..buf_len(t)])
 }
 
@@ -757,9 +746,6 @@ fn pi_build_with(
             _ => bin_split_extend(&PI_CTX, node, 1, n),
         };
         debug_assert!(s.neg && !s.p.is_empty(), "S < 0");
-        qt.fill(0);
-        pt.fill(0);
-        t.fill(0);
         *den_ref = Some(pi_denominator(
             (&s.p, &s.q, (PI_CTX.shift * (s.b - s.a)) as i64),
             qt,

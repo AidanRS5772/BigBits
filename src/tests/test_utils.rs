@@ -1669,6 +1669,181 @@ fn test_shifted_negative_whole_limb_overflow_panics() {
     shifted(&[1, 2, 3], -64, &mut [0; 1]);
 }
 
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_positive_multilimb_sub_limb_overflow_panics() {
+    shifted(&[u64::MAX, 1u64 << 63], 1, &mut [0; 2]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_positive_word_offset_overflow_panics() {
+    shifted(&[1], 128, &mut [0; 2]);
+}
+
+#[test]
+#[should_panic(expected = "does not fit")]
+fn test_shifted_negative_multilimb_hi_overflow_panics() {
+    shifted(&[0, 0, 1u64 << 17], -17, &mut [0; 2]);
+}
+
+#[test]
+fn test_shifted_fused_matches_reference_all_boundaries() {
+    const GUARD: u64 = 0x5AA5_5AA5_A55A_A55A;
+    const DIRTY: u64 = 0xDEAD_BEEF_CAFE_BABE;
+
+    // Independent 3-pass reference oracle (zero + copy + in-place shl_buf/shr_buf).
+    fn oracle_shifted(x: &[u64], sh: i64, out: &mut [u64]) {
+        out.fill(0);
+        let x = &x[..buf_len(x)];
+        if x.is_empty() {
+            return;
+        }
+        let abs = sh.unsigned_abs();
+        let v = (abs % 64) as u8;
+        if sh >= 0 {
+            let w = (abs / 64) as usize;
+            let end = w + x.len();
+            assert!(end <= out.len());
+            out[w..end].copy_from_slice(x);
+            assert_eq!(shl_buf(&mut out[w..], v), 0);
+        } else {
+            let Ok(w) = usize::try_from(abs / 64) else {
+                return;
+            };
+            if w < x.len() {
+                let x = &x[w..];
+                let n = x.len().min(out.len());
+                assert!(x.len() <= n + 1);
+                if let Some(&hi) = x.get(n) {
+                    assert!(n > 0 && v > 0 && hi >> v == 0);
+                    out[..n].copy_from_slice(&x[..n]);
+                    shr_buf(&mut out[..n], v);
+                    out[n - 1] |= hi << (64 - v);
+                } else {
+                    out[..n].copy_from_slice(&x[..n]);
+                    shr_buf(&mut out[..n], v);
+                }
+            }
+        }
+    }
+
+    let mut seed = 0x541F_7ED0_1234_5678u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    let lens: &[usize] = if cfg!(miri) {
+        &[0, 1, 2, 3, 5, 9]
+    } else {
+        &[0, 1, 2, 3, 4, 7, 8, 9, 16, 33, 64]
+    };
+    let shifts: &[i64] = if cfg!(miri) {
+        &[0, 1, 17, 63, 64, 65, 128, -1, -17, -63, -64, -65, -128]
+    } else {
+        &[
+            0,
+            1,
+            2,
+            17,
+            32,
+            63,
+            64,
+            65,
+            81,
+            127,
+            128,
+            129,
+            192,
+            -1,
+            -2,
+            -17,
+            -32,
+            -63,
+            -64,
+            -65,
+            -81,
+            -127,
+            -128,
+            -129,
+            -192,
+            -10_000,
+            i64::MIN,
+        ]
+    };
+
+    for &len in lens {
+        let mut patterns: Vec<Vec<u64>> = vec![
+            vec![0u64; len],
+            vec![u64::MAX; len],
+            (0..len)
+                .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                .collect(),
+            (0..len).map(|_| next()).collect(),
+        ];
+        // Leading-zero padded input (tests trimming before shifting).
+        if len > 0 {
+            let mut padded = (0..len).map(|_| next()).collect::<Vec<_>>();
+            padded.extend_from_slice(&[0, 0]);
+            patterns.push(padded);
+            // Tight top-bit boundary cases: MSB clear vs MSB set.
+            let mut msb_low = vec![u64::MAX; len];
+            msb_low[len - 1] = (1u64 << 47) - 1;
+            patterns.push(msb_low);
+            let mut msb_one = vec![0u64; len];
+            msb_one[len - 1] = 1;
+            patterns.push(msb_one);
+        }
+
+        for x in &patterns {
+            let trimmed_len = buf_len(x);
+            let top_bits = if trimmed_len == 0 {
+                0usize
+            } else {
+                (trimmed_len - 1) * 64 + (64 - x[trimmed_len - 1].leading_zeros() as usize)
+            };
+
+            for &sh in shifts {
+                let min_out = if top_bits == 0 {
+                    0usize
+                } else if sh >= 0 {
+                    (top_bits + sh as usize).div_ceil(64)
+                } else {
+                    let abs = sh.unsigned_abs();
+                    if abs / 64 >= trimmed_len as u64 {
+                        0usize
+                    } else {
+                        top_bits.saturating_sub(abs as usize).div_ceil(64).max(1)
+                    }
+                };
+
+                // Test exact minimal fit AND wider buffers (+1, +3) with surrounding guard limbs.
+                for extra in [0usize, 1, 3] {
+                    let out_len = min_out + extra;
+                    let mut got = vec![DIRTY; out_len + 2];
+                    got[0] = GUARD;
+                    got[1 + out_len] = GUARD;
+                    let mut want = vec![DIRTY; out_len];
+
+                    shifted(x, sh, &mut got[1..1 + out_len]);
+                    oracle_shifted(x, sh, &mut want);
+
+                    assert_eq!(
+                        &got[1..1 + out_len],
+                        want.as_slice(),
+                        "shifted mismatch len={len} trimmed={trimmed_len} sh={sh} out_len={out_len}"
+                    );
+                    assert_eq!(got[0], GUARD, "leading guard clobbered");
+                    assert_eq!(got[1 + out_len], GUARD, "trailing guard clobbered");
+                }
+            }
+        }
+    }
+}
+
 // ─── to_u128 helper (self-test) ─────────────────────────────────────────────
 
 #[test]
