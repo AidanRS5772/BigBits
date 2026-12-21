@@ -1076,6 +1076,121 @@ fn test_sqrt_carried_reciprocal_structured_roots() {
 }
 
 #[test]
+fn test_binom_sqrt_even_step_adversarial_edges() {
+    // Helper: builds `x = (s_top * B)^2 + delta_lo_shifted`, where `delta` is added starting at
+    // limb offset `offset` (0, 1, or 2), and checks `binom_sqrt` against the schoolbook contract.
+    let check_with_rem = |s_top: &[u64], add_b2: &[u64], add_b1: &[u64], x0: u64| {
+        let s_len = s_top.len() + 1;
+        let mut s_full = vec![0u64; s_len];
+        s_full[1..].copy_from_slice(s_top);
+        let mut x = mul_ref(&s_full, &s_full);
+        assert_eq!(x.len(), 2 * s_len);
+        if !add_b2.is_empty() {
+            assert!(!add_buf(&mut x[2..], add_b2));
+        }
+        if !add_b1.is_empty() {
+            assert!(!add_buf(&mut x[1..], add_b1));
+        }
+        if x0 != 0 {
+            assert!(!add_buf(&mut x, &[x0]));
+        }
+        assert_sqrt_contract(&x, s_len);
+    };
+
+    // 1. `n2 == d1 && n1 == d0` (Subcase 2B): `R_prev = s_top - 1` has top two limbs `(d1, d0)`.
+    // Exercises both `c == 0` and `c == 1`, `n == 3` and `n == 5`, and `of - borrow` in `{0, 1}`.
+    for s_top in [
+        vec![1, 0, 1 << 63],
+        vec![u64::MAX, u64::MAX, u64::MAX],
+        vec![1, 0, 0, 0, 1 << 63],
+        vec![u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+    ] {
+        let mut r_prev = s_top.clone();
+        assert!(!dec_buf(&mut r_prev));
+        let mut r_prev_plus_s = r_prev.clone();
+        if add_buf(&mut r_prev_plus_s, &s_top) {
+            r_prev_plus_s.push(1);
+        }
+        for r_b2 in [&r_prev, &r_prev_plus_s] {
+            for x1 in [0u64, 1, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+                for x0 in [0u64, 1, u64::MAX] {
+                    check_with_rem(&s_top, r_b2, &[x1], x0);
+                }
+            }
+        }
+    }
+
+    // 2. Rare Case (c): `div_3_2_limb` overestimates an odd `t_true` by 1 so `t_orig = t_true + 1`
+    // is even and subtracting `t_orig * root` borrows (`b2 == true`), forcing `t -= 2` and two
+    // `add_buf` passes. Construct `rem = (2*k) * s_top - 1` for `k in {1, 2}` (so `t_orig = 2*k`,
+    // `t_true = 2*k - 1`, hitting both `t = 2 -> 0` and `t = 4 -> 2`) for `c in {0, 1}`.
+    for s_top in [
+        vec![u64::MAX, 0, 1 << 63],
+        vec![u64::MAX, u64::MAX, 0, 1 << 63],
+    ] {
+        for mult in [2u64, 4u64] {
+            let mut rem_b1 = vec![0u64; s_top.len() + 1];
+            for _ in 0..mult {
+                assert!(!add_buf(&mut rem_b1, &s_top));
+            }
+            assert!(!dec_buf(&mut rem_b1));
+            for c_add in [vec![], s_top.clone()] {
+                for x0 in [0u64, 1, u64::MAX] {
+                    check_with_rem(&s_top, &c_add, &rem_b1, x0);
+                }
+            }
+        }
+    }
+
+    // 3. Carry `r2 == 1` after forcing odd `t` even, including borrow out of `r1 == 0` into `r2 == 1`,
+    // and `rem_ge_root` tie-breaking when `rem[m] == 0 && rem[m - 1] == s_hi`.
+    for s_top in [
+        vec![0, u64::MAX, u64::MAX],
+        vec![u64::MAX, u64::MAX, u64::MAX],
+        vec![1 << 62, u64::MAX - 1, u64::MAX],
+    ] {
+        let mut tie_lt = s_top.clone();
+        if !dec_buf(&mut tie_lt) {
+            check_with_rem(&s_top, &tie_lt, &[u64::MAX], u64::MAX);
+        }
+        check_with_rem(&s_top, &s_top, &[u64::MAX - 1], 0);
+        let mut tie_gt = s_top.clone();
+        if !inc_buf(&mut tie_gt) {
+            check_with_rem(&s_top, &tie_gt, &[1 << 63], 1);
+        }
+    }
+
+    // 4. Negative `q^2` correction when `rem_full[2] == 0` (borrows through `rem_full[3..]`).
+    for root in [
+        vec![u64::MAX, 0, 0, 1 << 63],
+        vec![1 << 63, 0, 0, 1 << 63],
+        vec![u64::MAX, u64::MAX, 0, 0, 1 << 63],
+    ] {
+        let sq = mul_ref(&root, &root);
+        let mut below = sq.clone();
+        assert!(!dec_buf(&mut below));
+        let mut above = sq.clone();
+        assert!(!inc_buf(&mut above));
+        for x in [&below, &sq, &above] {
+            assert_sqrt_contract(x, root.len());
+        }
+    }
+
+    // 5. Exhaustive `s_len = 2..=45` across full, `2*s_len - 1`, and `s_len + 1` shapes.
+    for root_len in 2usize..=45 {
+        for x_len in [
+            root_len + 1,
+            (2 * root_len - 1).max(root_len + 1),
+            2 * root_len,
+        ] {
+            let mut x = rand_vec(x_len, 0x7_0000 + 128 * root_len as u64 + x_len as u64);
+            x[x_len - 1] |= 1 << 62;
+            assert_sqrt_contract(&x, root_len);
+        }
+    }
+}
+
+#[test]
 fn test_zimmermann_balanced_padded_split_all_p() {
     // Exercise every padding width `p = 2*s_len - x_len` across both even and odd Zimmermann
     // widths, including `p > lo`, `p == lo`, `0 < p < lo`, and `p == 1` (even s_len takes the

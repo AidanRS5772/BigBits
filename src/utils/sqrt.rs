@@ -8,14 +8,15 @@ use crate::utils::utils::{fold_mod_bnm1, sub_mod_bnm1};
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 use crate::utils::{
-    div::{div_rem_static, div_static, knuth_est, reciprocal_3_2},
+    div::{div_3_2_limb, div_rem_static, div_static, reciprocal_3_2},
     init_zero,
     mul::sqr_static,
+    rows_dispatch,
     utils::{
         add_buf, add_mul, buf_len, cmp_buf, combine_u64, dec_buf, mul_u64, shl_buf, shr_buf,
         sub_buf,
     },
-    StaticScratch,
+    Rows, StaticScratch,
 };
 
 // x -= q_sqr; if that went negative, moves the remainder from s to s - 1 (rem + 2s - 1) and returns
@@ -77,20 +78,135 @@ pub fn binom_sqrt_core(x: &mut [u64], s: &mut [u64]) {
     let (s_lo, s_hi) = (s_lo as u64, s_hi as u64);
     s[s_len - 2] = s_lo;
     s[s_len - 1] = s_hi;
-    let mut x_start = x_len.saturating_sub(4);
+    let x_start = x_len.saturating_sub(4);
     x[x_len - 1] = 0;
     x[x_start..x_start + 3].copy_from_slice(&seed_rem);
     if s_len == 2 {
         return;
     }
 
-    let mut x_end = x_start + 3;
-    let mut j = s_len - 2;
     // The same for every root limb, as s's top two limbs don't change.
     let v = reciprocal_3_2(s_hi, s_lo);
+    binom_sqrt_loop(x, s, x_start, s_hi, s_lo, v);
+}
+
+// Compares `rem` (length `root.len() + 1`) >= `root` (whose top limb is `s_hi`).
+#[inline(always)]
+fn rem_ge_root(rem: &[u64], root: &[u64], s_hi: u64) -> bool {
+    let m = root.len();
+    debug_assert_eq!(rem.len(), m + 1);
+    debug_assert_eq!(root[m - 1], s_hi);
+    if rem[m] != 0 {
+        return true;
+    }
+    let top = rem[m - 1];
+    if top != s_hi {
+        return top > s_hi;
+    }
+    rem[..m - 1]
+        .iter()
+        .rev()
+        .cmp(root[..m - 1].iter().rev())
+        .is_ge()
+}
+
+// One even-quotient division step for `binom_sqrt_core` when `c != 2`: computes
+// `t_even = floor(rem / root) & !1`, updates `rem <- rem - t_even * root` (which fits in
+// `rem`'s `root.len() + 1` limbs since `0 <= rem' < 2 * root < 2 * B^n`), and returns
+// `t_even >> 1`. Forcing `t` even before `K::sub` eliminates the ~50% odd-`t` `add_buf` pass.
+#[inline(always)]
+fn binom_knuth_step<K: Rows>(rem: &mut [u64], root: &[u64], d1: u64, d0: u64, v: u64) -> u64 {
+    let n = root.len();
+    debug_assert!(n >= 2);
+    debug_assert_eq!(rem.len(), n + 1);
+    let (n2, n1, n0) = (rem[n], rem[n - 1], rem[n - 2]);
+    debug_assert!(n2 < d1 || (n2 == d1 && n1 <= d0));
+
+    if n == 2 {
+        debug_assert!(n2 < d1 || n1 < d0);
+        let (t, mut r1, mut r0) = div_3_2_limb(n2, n1, n0, d1, d0, v);
+        let mut r2 = 0u64;
+        if t & 1 != 0 {
+            let (s0, c0) = r0.overflowing_add(d0);
+            let (s1, c1) = r1.overflowing_add(d1);
+            let (s1, c2) = s1.overflowing_add(c0 as u64);
+            r0 = s0;
+            r1 = s1;
+            r2 = (c1 | c2) as u64;
+        }
+        rem[0] = r0;
+        rem[1] = r1;
+        rem[2] = r2;
+        return t >> 1;
+    }
+
+    if n2 == d1 && n1 == d0 {
+        // Exact quotient is `B - 1` (odd), so `t_even = B - 2 = u64::MAX - 1`.
+        let (win, of) = rem.split_at_mut(n);
+        let borrow = unsafe { K::sub(u64::MAX - 1, root, win) };
+        debug_assert!(n2 >= borrow && n2 - borrow <= 1);
+        of[0] = n2 - borrow;
+        return u64::MAX >> 1;
+    }
+
+    let (mut t, mut r1, mut r0) = div_3_2_limb(n2, n1, n0, d1, d0, v);
+    let mut r2 = 0u64;
+    if t & 1 != 0 {
+        t -= 1;
+        let (s0, c0) = r0.overflowing_add(d0);
+        let (s1, c1) = r1.overflowing_add(d1);
+        let (s1, c2) = s1.overflowing_add(c0 as u64);
+        r0 = s0;
+        r1 = s1;
+        r2 = (c1 | c2) as u64;
+    }
+    let cy = {
+        let lo = &mut rem[..n - 2];
+        unsafe { K::sub(t, &root[..n - 2], lo) }
+    };
+    let (r0, b0) = r0.overflowing_sub(cy);
+    let (r1, b1) = r1.overflowing_sub(b0 as u64);
+    let (r2, b2) = r2.overflowing_sub(b1 as u64);
+    rem[n - 2] = r0;
+    rem[n - 1] = r1;
+    rem[n] = r2;
+    if b2 {
+        // Rare (~1/B^2): `div_3_2_limb` overestimated an odd `t_true` by 1, so `t = t_true + 1`
+        // was even and subtracting `t * root` borrowed; step down by 2 to `t_true - 1`.
+        debug_assert!(t >= 2);
+        t -= 2;
+        add_buf(rem, root);
+        add_buf(rem, root);
+    }
+    t >> 1
+}
+
+rows_dispatch!(
+    fn binom_sqrt_loop(
+        x: &mut [u64],
+        s: &mut [u64],
+        x_start: usize,
+        s_hi: u64,
+        s_lo: u64,
+        v: u64,
+    ) = binom_sqrt_loop_rows
+);
+
+#[inline(always)]
+fn binom_sqrt_loop_rows<K: Rows>(
+    x: &mut [u64],
+    s: &mut [u64],
+    mut x_start: usize,
+    s_hi: u64,
+    s_lo: u64,
+    v: u64,
+) {
+    let (x_len, s_len) = (x.len(), s.len());
+    let mut x_end = x_start + 3;
+    let mut j = s_len - 2;
     while j > 0 {
         let mut c = 0u64;
-        while cmp_buf(&x[x_start..x_end], &s[j..]).is_ge() {
+        while rem_ge_root(&x[x_start..x_end], &s[j..], s_hi) {
             sub_buf(&mut x[x_start..x_end], &s[j..]);
             c += 1;
         }
@@ -105,20 +221,33 @@ pub fn binom_sqrt_core(x: &mut [u64], s: &mut [u64]) {
         j -= 1;
         x_start -= 2;
         let (rem, root) = (&mut x[x_start + 1..x_end], &s[j + 1..]);
-        let (win, of) = rem.split_at_mut(root.len());
-        let t = knuth_est(win, &mut of[0], root, s_hi, s_lo, v);
-        let (q, adds) = if c == 2 {
-            (u64::MAX, t + 2)
-        } else {
-            ((c << 63) | (t >> 1), t & 1)
-        };
-        for _ in 0..adds {
+        let q = if c == 2 {
+            debug_assert!(rem[1..].iter().all(|&limb| limb == 0));
             add_buf(rem, root);
-        }
+            add_buf(rem, root);
+            u64::MAX
+        } else {
+            (c << 63) | binom_knuth_step::<K>(rem, root, s_hi, s_lo, v)
+        };
         s[j] = q;
-        let s_sqr = mul_u64(q, q);
-        if correct_sqrt(&mut x[x_start..x_end], &s[j..], &[s_sqr.1, s_sqr.0]) {
-            s[j] -= 1;
+        let q_sqr = q as u128 * q as u128;
+        let rem_full = &mut x[x_start..x_end];
+        let low = combine_u64(rem_full[0], rem_full[1]);
+        let (diff, borrow) = low.overflowing_sub(q_sqr);
+        rem_full[0] = diff as u64;
+        rem_full[1] = (diff >> 64) as u64;
+        if borrow {
+            if rem_full[2] != 0 {
+                rem_full[2] -= 1;
+            } else {
+                rem_full[2] = u64::MAX;
+                if dec_buf(&mut rem_full[3..]) {
+                    add_buf(rem_full, &s[j..]);
+                    add_buf(rem_full, &s[j..]);
+                    dec_buf(rem_full);
+                    s[j] -= 1;
+                }
+            }
         }
     }
 }

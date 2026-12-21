@@ -7,7 +7,81 @@
 //!   benches/probes/zimmermann_stages.rs \
 //!   --extern big_bits=target/prof/deps/libbig_bits-HASH.rlib \
 //!   -L dependency=target/prof/deps -o target/zimmermann_sqrt_profiles/stages_probe
-pub use big_bits::{tuning, utils};
+pub use big_bits::tuning;
+
+// Shim exposing the crate-internal row/3-by-2 helpers that `src/utils/sqrt.rs` imports when
+// pasted into this standalone probe binary.
+#[allow(dead_code, unused_imports)]
+pub mod utils {
+    pub use big_bits::utils::{init_zero, mul, sqrt, utils, DynScratch, StaticScratch};
+
+    pub(crate) trait Rows {
+        unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64;
+    }
+
+    pub(crate) struct Base;
+
+    impl Rows for Base {
+        #[inline(always)]
+        unsafe fn sub(s: u64, l: &[u64], out: &mut [u64]) -> u64 {
+            big_bits::utils::utils::sub_mul_limb(out, l, s)
+        }
+    }
+
+    macro_rules! rows_dispatch {
+        ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty
+            = $body:ident $(if $cond:expr)?) => {
+            $(#[$attr])*
+            $vis fn $name($($arg: $ty),*) -> $ret {
+                $body::<$crate::utils::Base>($($arg),*)
+            }
+        };
+        ($(#[$attr:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?)
+            = $body:ident $(if $cond:expr)?) => {
+            $(#[$attr])*
+            $vis fn $name($($arg: $ty),*) {
+                $body::<$crate::utils::Base>($($arg),*)
+            }
+        };
+    }
+    pub(crate) use rows_dispatch;
+
+    pub mod div {
+        pub use big_bits::utils::div::*;
+
+        #[inline(always)]
+        pub(crate) fn reciprocal_3_2_from_2_1(d1: u64, d0: u64, _v1: u64) -> u64 {
+            big_bits::utils::div::reciprocal_3_2(d1, d0)
+        }
+
+        #[inline(always)]
+        pub(crate) fn div_3_2_limb(
+            u2: u64,
+            u1: u64,
+            u0: u64,
+            d1: u64,
+            d0: u64,
+            v: u64,
+        ) -> (u64, u64, u64) {
+            let qq0 = (v as u128 * u2 as u128).wrapping_add(((u2 as u128) << 64) | u1 as u128);
+            let mut q = (qq0 >> 64) as u64;
+            let q0 = qq0 as u64;
+            let d = ((d1 as u128) << 64) | d0 as u128;
+            let u10 = ((u1 as u128) << 64) | u0 as u128;
+            let mut rem = u10.wrapping_sub(((q as u128) + 1).wrapping_mul(d));
+            if ((rem >> 64) as u64) < q0 {
+                q = q.wrapping_add(1);
+            } else {
+                rem = rem.wrapping_add(d);
+            }
+            if rem >= d {
+                rem -= d;
+                q = q.wrapping_add(1);
+            }
+            (q, (rem >> 64) as u64, rem as u64)
+        }
+    }
+}
 use std::{
     hint::black_box,
     time::{Duration, Instant},
@@ -119,7 +193,7 @@ mod measured {
             _ => unreachable!(),
         };
         let knobs = SqrtKnobs::read::<true>(output);
-        assert!(s.len() >= knobs.top);
+        assert!(s.len() >= 3);
         let x_len = x.len();
         let sh = x[x_len - 1].leading_zeros() as u8 & !1_u8;
         shl_buf(x, sh);
