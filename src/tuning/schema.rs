@@ -769,7 +769,8 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "sqrt",
-        version: 2,
+        // 3: added dyn_only_wrapped_rem for top-stage wrapped remainder on SqrtOutput::Root (OPT-SQRT-02).
+        version: 3,
         derive: 1,
         after: &["base", "mul", "bnm1_pick", "div", "div_small"],
         doc: "Square roots: the binomial root or Zimmermann's recursion per output mode, the \
@@ -807,6 +808,11 @@ pub const SCHEMA: &[Section] = &[
                  square mod B^m - 1 and divides quotient-only. GUESS (341). It used to follow \
                  mul.sqr_bnm1_fft + 1, but that is another decision: when the cyclic square's own \
                  cutoff was measured at 80, following it made sqrt_dyn 40% slower at 200 limbs.",
+            ),
+            Knob::usize("dyn_only_wrapped_rem", "", 341).kind(Kind::Sweep).doc(
+                "Root width from which sqrt_only_dyn (SqrtOutput::Root top stage) forms its \
+                 rounding check from one square mod B^m - 1 and divides quotient-only, skipping \
+                 remainder materialization in finish_wrap.",
             ),
             Knob::usize("dyn_rcp_carry", "DYN_SQRT_RCP_CARRY_CUTOFF", 256).doc(
                 "Root width from which a dynamic root keeps one reciprocal between its stages' \
@@ -968,7 +974,8 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "consts",
-        version: 2,
+        // 3: 3-Hyper Machin-like ln 2 (OPT-CONSTS-01) and ratio_to_fraction_dyn + hi_mul_dyn pi_build (OPT-CONSTS-05).
+        version: 3,
         derive: 1,
         after: &["base", "mul", "batch", "div", "sqrt", "bin_split", "series"],
         doc: "The ln 2 and pi caches past their 1024-limb tables: when an extension builds in \
@@ -987,15 +994,19 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "theta",
-        version: 3,
+        // 4: added dyn_levels_limbs gating Theta::levels batching (OPT-TRANS-14).
+        version: 4,
         derive: 1,
         after: &["base", "mul", "batch"],
         doc: "Theta's powers: the frame limbs from which dynamic theta takes the PARALLEL plan \
-              (threaded on two or more workers) rather than SERIAL. Static theta is one \
-              thread's: SERIAL, in order.",
+              (threaded on two or more workers) rather than SERIAL, and the frame limbs from which \
+              serial dynamic theta activates batched level evaluation (`by_levels`). Static theta \
+              is one thread's: SERIAL, in order.",
         knobs: &[
             Knob::usize("dyn_par_limbs", "DYN_THETA_PAR_LIMBS", 256).kind(Kind::Sweep).threads(Threads::Pool)
                 .doc("theta_dyn takes the PARALLEL plan from this many frame limbs. GUESS."),
+            Knob::usize("dyn_levels_limbs", "", 480).kind(Kind::Sweep)
+                .doc("theta_dyn activates batched level evaluation (by_levels) from this many frame limbs."),
         ],
     },
     Section {
@@ -1015,16 +1026,24 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "exp",
-        version: 4,
+        // 5: added small_taylor_max (OPT-TRANS-02) and dyn_chunk_par_min_bits (OPT-TRANS-05).
+        version: 5,
         derive: 1,
         after: &["base", "mul", "batch", "div", "div_small", "series", "consts"],
-        doc: "exp: its bit-burst chunks (the first's width, when the dynamic ones run in \
-              parallel) and the squares that shorten the series.",
+        doc: "exp: small-output node-free Taylor cutoff, bit-burst chunks (serial/parallel first \
+              chunk width, when the dynamic ones run in parallel), and the squares that shorten \
+              the series.",
         knobs: &[
+            Knob::usize("small_taylor_max", "", 4).int_range(0, 16).kind(Kind::Sweep)
+                .doc("Output limbs up to which exp_reduced evaluates e^u - 1 via a node-free \
+                      fixed-point Taylor loop (0 disables the fast path; max 16)."),
             Knob::usize("dyn_chunk_par_work", "DYN_EXP_CHUNK_PAR_WORK", 1280).threads(Threads::Pool).kind(Kind::Sweep)
                 .doc("exp_dyn_entry sums its chunks in parallel from chunks * working limbs this large."),
             Knob::u64("dyn_chunk_min_bits", "DYN_EXP_CHUNK_MIN_BITS", 16).kind(Kind::Sweep)
-                .doc("exp_dyn_entry's first chunk is at least this many bits wide."),
+                .doc("exp_dyn_entry's serial first chunk is at least this many bits wide."),
+            Knob::u64("dyn_chunk_par_min_bits", "", 16).int_range(1, 256).threads(Threads::Pool).kind(Kind::Sweep)
+                .doc("exp_dyn_entry's parallel first chunk is at least this many bits wide when \
+                      running on a pool of two or more threads past dyn_chunk_par_work."),
             Knob::u64("static_chunk_min_bits", "STATIC_EXP_CHUNK_MIN_BITS", 16).kind(Kind::Sweep)
                 .doc("exp_static_entry's counterpart of dyn_chunk_min_bits."),
             Knob::u64("dyn_sqr_bits", "DYN_EXP_SQR_BITS", 24).kind(Kind::Sweep).int_range(0, 256).doc(
@@ -1037,9 +1056,8 @@ pub const SCHEMA: &[Section] = &[
     },
     Section {
         name: "ln",
-        // 8: replaced dyn_agm_limbs and dyn_agm_par_until with section `ln_pick` (`ln_pick.net`);
-        // dyn_agm_par_terms is now selected whenever `theta_dyn` runs parallel on a pool.
-        version: 8,
+        // 9: added dyn_agm_first_batch (OPT-TRANS-11) and stronger ln argument reduction (OPT-TRANS-09).
+        version: 9,
         derive: 1,
         after: &["base", "mul", "batch", "div", "div_small", "sqrt", "series", "consts", "theta", "agm"],
         doc: "ln: the square roots before the series, its chunk parallel gate, theta's AGM term \
@@ -1071,6 +1089,10 @@ pub const SCHEMA: &[Section] = &[
             Knob::usize("static_agm_terms", "STATIC_LN_AGM_TERMS", 6).int_range(0, 9).doc(
                 "Theta's term count T in ln_static's AGM: 0..=9, the T whose least-work plan fits \
                  THETA_STATIC_SLOTS.",
+            ),
+            Knob::usize("dyn_agm_first_batch", "", 224).kind(Kind::Sweep).doc(
+                "Frame limbs from which agm_first_dyn routes (th2 + th3)^2 and th2 * th3 through \
+                 batch_mul_dyn instead of separate hi_sqr/hi_mul calls.",
             ),
         ],
     },
