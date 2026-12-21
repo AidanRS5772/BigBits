@@ -2208,6 +2208,9 @@ pub trait SeriesNode: Node + Send {
             len,
             b - a,
         )?;
+        if alg == SeriesAlg::BinSplit {
+            return Some((SeriesAlg::BinSplit, None));
+        }
         if (alg == SeriesAlg::Rect && !Self::RECT)
             || !Self::eligible(ctx, a, b, len, zeros).allows(alg)
         {
@@ -4233,8 +4236,13 @@ macro_rules! impl_shift_series_common {
     };
     (@static $family:expr) => {
         fn eligible(_: &Shift, a: u64, b: u64, len: usize, _: usize) -> Eligible {
-            let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-            let horner = horner_acc_len(len, narrow) <= N;
+            let horner = if N >= horner_acc_len(len, false) {
+                true
+            } else if N < horner_acc_len(len, true) {
+                false
+            } else {
+                fits_u64(a, b, |n| S::p(n) | S::q(n))
+            };
             Eligible {
                 horner,
                 rect: false,
@@ -4254,8 +4262,7 @@ impl<S: WideBBPSeries> SeriesNode for DynNodeBBP<S> {
     impl_shift_series_common!(@dyn Family::BBP, 0);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let n = horner_room(out.len(), narrow, usize::MAX);
+        let n = horner_acc_len(out.len(), false);
         let mut scratch = DynScratch::acquire_for(2 * n);
         let [acc, t] = scratch.get_splits_init([n, n]);
         acc.fill(0);
@@ -4267,8 +4274,11 @@ impl<const N: usize, S: WideBBPSeries> SeriesNode for StaticNodeBBP<N, S> {
     impl_shift_series_common!(@static Family::BBP);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let n = horner_room(out.len(), narrow, N);
+        debug_assert!(
+            horner_acc_len(out.len(), fits_u64(a, b, |n| S::p(n) | S::q(n))) <= N,
+            "horner needs a larger static capacity N"
+        );
+        let n = horner_acc_len(out.len(), false).min(N);
         let mut scratch = StaticScratch::<N, 2>::new();
         let [acc, t] = scratch.get_splits_uninit([n, n]);
         bbp_horner::<S>(ctx.0, a, b, zeros, out, init_zero(acc), init_zero(t))
@@ -4280,8 +4290,7 @@ impl<S: WideEngelSeries> SeriesNode for DynNodeEngel<S> {
     impl_shift_series_common!(@dyn Family::Engel, 1);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
-        let n = horner_room(out.len(), narrow, usize::MAX);
+        let n = horner_acc_len(out.len(), false);
         let mut scratch = DynScratch::acquire_for(n);
         let acc = scratch.get_init(n);
         acc.fill(0);
@@ -4293,9 +4302,12 @@ impl<const N: usize, S: WideEngelSeries> SeriesNode for StaticNodeEngel<N, S> {
     impl_shift_series_common!(@static Family::Engel);
 
     fn horner(ctx: &Shift, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n));
+        debug_assert!(
+            horner_acc_len(out.len(), fits_u64(a, b, |n| S::p(n) | S::q(n))) <= N,
+            "horner needs a larger static capacity N"
+        );
         let mut scratch = StaticScratch::<N>::new();
-        let acc = scratch.get_uninit(horner_room(out.len(), narrow, N));
+        let acc = scratch.get_uninit(horner_acc_len(out.len(), false).min(N));
         engel_horner::<S>(ctx.0, a, b, zeros, out, init_zero(acc))
     }
 }
@@ -4352,8 +4364,7 @@ impl<S: WideHyperSeries> SeriesNode for DynNodeHyper<S> {
     }
 
     fn horner(ctx: &DynHyperCtx, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
-        let (n, x) = (horner_room(out.len(), narrow, usize::MAX), ctx.x.as_deref());
+        let (n, x) = (horner_acc_len(out.len(), false), ctx.x.as_deref());
         let xl = x.map_or(0, <[u64]>::len);
         let tmp_len = if x.is_some() { n } else { 0 };
         let mut scratch = DynScratch::acquire_for(n + tmp_len + xl);
@@ -4383,6 +4394,12 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
     const RECT: bool = true;
 
     fn eligible(ctx: &StaticHyperCtx<N>, a: u64, b: u64, len: usize, _: usize) -> Eligible {
+        if horner_acc_len(len, true) > N {
+            return Eligible {
+                horner: false,
+                rect: false,
+            };
+        }
         let mut ok = hyper_eligible::<S>(a, b, ctx.shift, ctx.x_bits);
         ok.horner &= horner_acc_len(len, ok.rect) <= N;
         ok.rect &= ok.horner && ctx.x.as_ref().is_some_and(|&(_, l)| l >= 2);
@@ -4412,8 +4429,11 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
     }
 
     fn horner(ctx: &StaticHyperCtx<N>, a: u64, b: u64, zeros: usize, out: &mut [u64]) -> bool {
-        let narrow = fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n));
-        let n = horner_room(out.len(), narrow, N);
+        debug_assert!(
+            horner_acc_len(out.len(), fits_u64(a, b, |n| S::p(n) | S::q(n) | S::r(n))) <= N,
+            "horner needs a larger static capacity N"
+        );
+        let n = horner_acc_len(out.len(), false).min(N);
         let x = ctx.x.as_ref().map(|(x, l)| &x[..*l]);
         let xl = x.map_or(0, <[u64]>::len);
         let tmp_len = if x.is_some() { n } else { 0 };

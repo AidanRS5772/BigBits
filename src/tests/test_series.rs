@@ -2258,6 +2258,86 @@ fn test_series_scratch_paths_small_miri() {
     );
 }
 
+#[test]
+fn test_opt_series_01_eligible_fast_paths_avoid_scans() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountWide;
+    impl WideBBPSeries for CountWide {
+        no_tail!(0);
+        fn p(_: u128) -> u128 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+        fn q(n: u128) -> u128 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            (1u128 << 70) + n
+        }
+    }
+    impl WideEngelSeries for CountWide {
+        no_tail!(0);
+        fn p(n: u128) -> u128 {
+            <Self as WideBBPSeries>::p(n)
+        }
+        fn q(n: u128) -> u128 {
+            <Self as WideBBPSeries>::q(n)
+        }
+    }
+    impl WideHyperSeries for CountWide {
+        no_tail!(0);
+        fn p(n: u128) -> u128 {
+            <Self as WideBBPSeries>::p(n)
+        }
+        fn q(n: u128) -> u128 {
+            <Self as WideBBPSeries>::q(n)
+        }
+        fn r(_: u128) -> u128 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+    }
+
+    let ctx = Shift(4);
+    let hctx = StaticHyperCtx::<8>::new(&[1], 4);
+
+    // N >= len + 4: StaticNode{BBP,Engel}::eligible returns horner=true with zero scans.
+    CALLS.store(0, Ordering::Relaxed);
+    assert_eq!(
+        StaticNodeBBP::<8, CountWide>::eligible(&ctx, 0, 500, 4, 0),
+        elig(true, false)
+    );
+    assert_eq!(
+        StaticNodeEngel::<8, CountWide>::eligible(&ctx, 0, 500, 4, 0),
+        elig(true, false)
+    );
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+    // N < len + 3: all three StaticNode*::eligible return horner=false with zero scans.
+    CALLS.store(0, Ordering::Relaxed);
+    assert_eq!(
+        StaticNodeBBP::<8, CountWide>::eligible(&ctx, 0, 500, 6, 0),
+        elig(false, false)
+    );
+    assert_eq!(
+        StaticNodeEngel::<8, CountWide>::eligible(&ctx, 0, 500, 6, 0),
+        elig(false, false)
+    );
+    assert_eq!(
+        StaticNodeHyper::<8, CountWide>::eligible(&hctx, 0, 500, 6, 0),
+        elig(false, false)
+    );
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+
+    // N == len + 3: must scan and reject wide coefficients.
+    CALLS.store(0, Ordering::Relaxed);
+    assert_eq!(
+        StaticNodeBBP::<8, CountWide>::eligible(&ctx, 0, 500, 5, 0),
+        elig(false, false)
+    );
+    assert!(CALLS.load(Ordering::Relaxed) > 0);
+}
+
 // The series section's random-knob check (test_tuning.rs): series_eval_range's own pick under the
 // live cost model and Horner cutoffs, and every forced algorithm, against the exact sum, for BBP,
 // Engel and Hyper ranges (x of 1 to 256 bits), dynamic and static.
