@@ -2359,6 +2359,64 @@ fn test_sliding_reciprocal_seed_matches_power_numerator() {
 }
 
 #[test]
+fn test_knuth_rcp_ring_buffer_sweep_1_to_300() {
+    // Sweep R across 1..=300 (wrapping the ring cursor multiple full cycles) with both normalized
+    // and unnormalized divisors, plus structured add-back / q==MAX / q==0 triggering divisors.
+    for r in (1usize..=65)
+        .chain((70..=300).step_by(11))
+        .chain([299, 300])
+    {
+        for &d_len in &[2usize, 3, 4, 7, 16, r.min(64).max(2), r + 1] {
+            for pat in 0..4u64 {
+                let mut d =
+                    rand_nonzero_vec(d_len, 94_000 + (r as u64) * 37 + (d_len as u64) * 7 + pat);
+                match pat {
+                    0 => d[d_len - 1] |= 1 << 63,
+                    1 => d[d_len - 1] = 1, // large normalization shift (sh = 63)
+                    2 => {
+                        // Triggers rare q == u64::MAX and b1 add-back paths in ring buffer.
+                        d.fill(u64::MAX);
+                        d[d_len - 1] = 1 << 63;
+                        if d_len >= 2 {
+                            d[d_len - 2] = 0;
+                        }
+                    }
+                    _ => {
+                        // Sparse alternating limbs (triggers q == 0 and borrow across ring wrap).
+                        for (i, limb) in d.iter_mut().enumerate() {
+                            *limb = if i % 3 == 0 { u64::MAX } else { 0 };
+                        }
+                        d[d_len - 1] = (1 << 63) | 1;
+                    }
+                }
+                let exact = exact_rcp_reference(&d, r);
+                let mut got_dyn = vec![0xDEAD_BEEFu64; r];
+                let mut got_sta = vec![0xDEAD_BEEFu64; r];
+                rcp_prepared_dyn(&d, &mut got_dyn, RcpAlg::Knuth);
+                rcp_prepared_static::<320>(&d, &mut got_sta, RcpAlg::Knuth);
+                let what = format!("knuth rcp r={r} d_len={d_len} pat={pat}");
+                assert_eq!(got_dyn, got_sta, "{what}: dyn vs static");
+                assert_rcp_precision(&what, &got_dyn, &exact);
+
+                // Bit-exact check of ring-buffer `knuth_rcp_normalized` against `div_buf_of`
+                // on normalized divisors.
+                if d[d_len - 1] >> 63 == 1 && r <= 128 && d_len <= 64 {
+                    let mut power = vec![0u64; d_len + r];
+                    *power.last_mut().unwrap() = 1;
+                    let mut want = vec![0u64; r + 1];
+                    assert_eq!(div_buf_of(&mut power, &mut 0, &d, &mut want), 0);
+                    assert_eq!(want.pop(), Some(0));
+                    let mut ring = vec![0xDEAD_BEEFu64; r];
+                    let mut win = vec![0xDEAD_BEEFu64; d_len];
+                    knuth_rcp_normalized(&d, &mut ring, &mut win, 1);
+                    assert_eq!(ring, want, "{what}: ring-buffer exact parity");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_static_division_capacity_uses_factored_operands() {
     // Physical inputs exceed N; removing the exact B^64 divisor factor leaves
     // a 32-limb numerator and a 16-limb divisor, including supported NR shapes.

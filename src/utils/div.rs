@@ -6,8 +6,8 @@ use crate::tuning::k;
 #[cfg(feature = "std")]
 use crate::utils::DynScratch;
 use crate::utils::{
-    assume_init_mut, init_copy, init_zero, mul::*, rows_dispatch, split_uninit_off, utils::*, Rows,
-    StaticScratch,
+    assume_init_mut, init_copy, init_fill, init_zero, mul::*, rows_dispatch, split_uninit_off,
+    utils::*, Rows, StaticScratch,
 };
 
 // Reinterprets an initialized `&mut [u64]` as `&mut [MaybeUninit<u64>]`.
@@ -2205,12 +2205,12 @@ fn nr_err_band(
     }
     Some((val == u64::MAX, e_idx))
 }
-// Knuth long division of seed B^k by a bit-normalized d, through a sliding d.len()-limb window.
+// Knuth long division of seed B^k by a bit-normalized d, through a rotating d.len()-limb ring.
 pub fn knuth_rcp_normalized(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u64) {
     debug_assert!(d.len() >= 2);
     debug_assert_eq!(win.len(), d.len());
 
-    win.fill(0);
+    win.fill(u64::MAX);
     let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
     knuth_rcp_loop(d, rcp, win, seed, v);
 }
@@ -2224,7 +2224,7 @@ fn knuth_rcp_normalized_uninit(
     debug_assert!(d.len() >= 2);
     debug_assert_eq!(win.len(), d.len());
 
-    let win = init_zero(win);
+    let win = init_fill(win, u64::MAX);
     let v = reciprocal_3_2(d[d.len() - 1], d[d.len() - 2]);
     knuth_rcp_loop(d, rcp, win, seed, v);
 }
@@ -2233,20 +2233,84 @@ rows_dispatch!(
     = knuth_rcp_rows
 );
 
-// On the complemented window, as knuth_loop: the zero limbs shifted in are !0.
+// Complemented ring-buffer Knuth reciprocal loop (`win` starts filled with `!0 = u64::MAX`):
+// logical limb `j` lives at `(head + j) % n`, so each limb shift is an O(1) cursor step instead
+// of an O(n) `copy_within`, and multiply-add chains across at most two physical slices via `K::add_c`.
 #[inline(always)]
 fn knuth_rcp_rows<K: Rows>(d: &[u64], rcp: &mut [u64], win: &mut [u64], seed: u64, v: u64) {
+    let n = d.len();
+    debug_assert!(n >= 2);
+    debug_assert_eq!(win.len(), n);
+    let d1 = d[n - 1];
+    let d0 = d[n - 2];
+    let m = n - 2;
     let mut of = !seed;
-    let d1 = d[d.len() - 1];
-    let d0 = d[d.len() - 2];
-    win.iter_mut().for_each(|x| *x = !*x);
-    for q in rcp.iter_mut().rev() {
-        *q = knuth_step::<K, true>(win, &mut of, d, d1, d0, v);
-        of = win[win.len() - 1];
-        win.copy_within(0..win.len() - 1, 1);
-        win[0] = u64::MAX;
+    let mut head = 0usize;
+    for q_slot in rcp.iter_mut().rev() {
+        let top1 = if head == 0 { n - 1 } else { head - 1 };
+        let top0 = if top1 == 0 { n - 1 } else { top1 - 1 };
+        let (n2, n1, n0) = (!of, !win[top1], !win[top0]);
+        debug_assert!(n2 < d1 || (n2 == d1 && n1 <= d0));
+        if n2 == d1 && n1 == d0 {
+            let first = n - head;
+            let cy1 = unsafe { K::add_c(u64::MAX, &d[..first], &mut win[head..], 0) };
+            let borrow = if head != 0 {
+                unsafe { K::add_c(u64::MAX, &d[first..], &mut win[..head], cy1) }
+            } else {
+                cy1
+            };
+            debug_assert_eq!(borrow, n2);
+            *q_slot = u64::MAX;
+            of = win[top1];
+            win[top1] = u64::MAX;
+            head = top1;
+            continue;
+        }
+
+        let (mut q, r1, r0) = div_3_2_limb(n2, n1, n0, d1, d0, v);
+        let first_len = (n - head).min(m);
+        let second_len = m - first_len;
+        let cy = if q != 0 && m != 0 {
+            let cy1 = unsafe { K::add_c(q, &d[..first_len], &mut win[head..head + first_len], 0) };
+            if second_len != 0 {
+                unsafe { K::add_c(q, &d[first_len..m], &mut win[..second_len], cy1) }
+            } else {
+                cy1
+            }
+        } else {
+            0
+        };
+        let (mut r0, b0) = r0.overflowing_sub(cy);
+        let (mut r1, b1) = r1.overflowing_sub(b0 as u64);
+        if b1 {
+            // Add d back: on !x the low limbs take !x - d = !(x + d), whose borrow is x + d's carry.
+            q -= 1;
+            let c = if m != 0 {
+                let b_lo = sub_buf(&mut win[head..head + first_len], &d[..first_len]);
+                if second_len != 0 {
+                    let b_mid = if b_lo {
+                        dec_buf(&mut win[..second_len])
+                    } else {
+                        false
+                    };
+                    b_mid | sub_buf(&mut win[..second_len], &d[first_len..m])
+                } else {
+                    b_lo
+                }
+            } else {
+                false
+            };
+            let (t, c1) = r0.overflowing_add(d0);
+            let (t, c2) = t.overflowing_add(c as u64);
+            r0 = t;
+            r1 = r1.wrapping_add(d1).wrapping_add((c1 | c2) as u64);
+        }
+        *q_slot = q;
+        win[top0] = !r0;
+        win[top1] = u64::MAX;
+        of = !r1;
+        head = top1;
     }
-    win.iter_mut().for_each(|x| *x = !*x);
 }
 #[inline(always)]
 fn end_ref(buf: &[u64], idx: usize) -> &[u64] {
