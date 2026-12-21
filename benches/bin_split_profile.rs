@@ -1096,6 +1096,84 @@ fn run_horner_bbp(seconds: f64) {
     });
 }
 
+fn run_short_x_rect(seconds: f64) {
+    // Targets OPT-SERIES-07p2: short-x gate in rect_powers_dyn (`x1.len() < p / 3` on frames
+    // up to 1,000 output limbs) plus wide-x (`x1.len() >= p / 3`) and large-frame (`len = 1200`)
+    // controls.
+    let short_cases: &[(usize, usize, usize)] = &[
+        // len = 64 (p = 67, p/3 = 22, p/6 = 11): under batch floor (sanity)
+        (64, 1, 8),
+        (64, 4, 16),
+        (64, 11, 8),
+        // len = 128 (p = 131, p/3 = 43, p/6 = 21): crosses sparse_to floor mid-chain
+        (128, 4, 32),
+        (128, 16, 16),
+        (128, 21, 16),
+        // len = 256 (p = 259, p/3 = 86, p/6 = 43)
+        (256, 4, 64),
+        (256, 16, 16),
+        (256, 16, 32),
+        (256, 43, 16),
+        (256, 43, 32),
+        (256, 64, 16),
+        // len = 512 (p = 515, p/3 = 171, p/6 = 85)
+        (512, 4, 64),
+        (512, 16, 32),
+        (512, 85, 16),
+        (512, 85, 32),
+        (512, 128, 16),
+        // len = 900 (p = 903, p/3 = 301, p/6 = 150)
+        (900, 1, 64),
+        (900, 16, 32),
+        (900, 16, 64),
+        (900, 150, 16),
+        (900, 150, 32),
+        (900, 225, 16),
+    ];
+    let control_cases: &[(&str, usize, usize, usize)] = &[
+        // Wide-x controls (`x1.len() >= p / 3`) on gated frames: must stay on rect_round.
+        ("wide_x", 256, 86, 16),
+        ("wide_x", 256, 128, 16),
+        ("wide_x", 512, 171, 16),
+        ("wide_x", 512, 256, 32),
+        ("wide_x", 900, 301, 16),
+        ("wide_x", 900, 450, 16),
+        // Large-frame controls (`len = 1200`, `p = 1203 > 1003`): must stay on rect_round.
+        ("large_short_x", 1200, 16, 32),
+        ("large_short_x", 1200, 200, 16),
+        ("large_wide_x", 1200, 600, 16),
+    ];
+
+    for &(len, x_limbs, m) in short_cases {
+        let x = make_x(x_limbs, 0x7200 + len as u64 * 31 + x_limbs as u64);
+        let ctx = DynHyperCtx::new(&x, 64 * x.len() as u64 + 8);
+        let mut out = vec![0u64; len];
+        let t = m as u64;
+        bench_case(
+            &format!("short_x len={len} x={x_limbs}L m={m}"),
+            seconds,
+            || {
+                black_box(rect_dyn_m::<ExpLike>(&ctx, 1, 1 + t, 0, &mut out, m));
+                black_box(&out);
+            },
+        );
+    }
+    for &(tag, len, x_limbs, m) in control_cases {
+        let x = make_x(x_limbs, 0x7300 + len as u64 * 31 + x_limbs as u64);
+        let ctx = DynHyperCtx::new(&x, 64 * x.len() as u64 + 8);
+        let mut out = vec![0u64; len];
+        let t = m as u64;
+        bench_case(
+            &format!("ctrl_{tag} len={len} x={x_limbs}L m={m}"),
+            seconds,
+            || {
+                black_box(rect_dyn_m::<ExpLike>(&ctx, 1, 1 + t, 0, &mut out, m));
+                black_box(&out);
+            },
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut mode: Option<String> = None;
@@ -1148,6 +1226,7 @@ fn main() {
         Some("rect-powers") => run_rect_powers(seconds),
         Some("rect-static") => run_rect_static(seconds),
         Some("horner-bbp") => run_horner_bbp(seconds),
+        Some("short-x-rect") => run_short_x_rect(seconds),
         Some("all") => {
             run_scratch(seconds);
             run_short_horner(seconds);
@@ -1159,12 +1238,13 @@ fn main() {
             run_rect_powers(seconds);
             run_rect_static(seconds);
             run_horner_bbp(seconds);
+            run_short_x_rect(seconds);
         }
         Some(other) => {
             eprintln!(
                 "unknown --mode {other:?}; expected one of: bin-split, scratch, short-horner, \
                  shape, horner-hyper, rect-hyper, static-bin-split, dyn-floored, rect-powers, \
-                 rect-static, horner-bbp, all"
+                 rect-static, horner-bbp, short-x-rect, all"
             );
             std::process::exit(1);
         }

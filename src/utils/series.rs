@@ -3376,19 +3376,16 @@ fn rect_step(
     }
 }
 
-// The powers as a chain, each from the last by x': the static kernel's, and the dynamic one's
-// under the batch dispatcher's floor.
-pub(crate) fn rect_powers(
-    xn: &[u64],
+// Computes `pw[1..]` from `pw[0]` (whose `z0` low limbs are zero) by repeated `rect_step`
+// products by `x1 = &pw[0][z0..]`.
+fn rect_powers_chain(
     pw: &mut [&mut [u64]],
     zs: &mut [u64],
+    z0: usize,
     tmp: &mut [u64],
     hi_mul: HiMul,
 ) {
     let (first, rest) = pw.split_first_mut().expect("rect needs a power");
-    rect_first(xn, first);
-    let z0 = low_zeros_from(first, first.len() - xn.len().min(first.len()));
-    zs[0] = z0 as u64;
     let x1 = &first[z0..];
     let mut prev: &[u64] = first;
     let mut prev_z = z0;
@@ -3397,6 +3394,22 @@ pub(crate) fn rect_powers(
         *z = prev_z as u64;
         prev = x;
     }
+}
+
+// The powers as a chain, each from the last by x': the static kernel's, and the dynamic one's
+// under the batch dispatcher's floor or the short-x gate.
+pub(crate) fn rect_powers(
+    xn: &[u64],
+    pw: &mut [&mut [u64]],
+    zs: &mut [u64],
+    tmp: &mut [u64],
+    hi_mul: HiMul,
+) {
+    let first = pw.first_mut().expect("rect needs a power");
+    rect_first(xn, first);
+    let z0 = low_zeros_from(first, first.len() - xn.len().min(first.len()));
+    zs[0] = z0 as u64;
+    rect_powers_chain(pw, zs, z0, tmp, hi_mul);
 }
 
 fn rect_powers_static<const N: usize>(
@@ -3412,16 +3425,29 @@ fn rect_powers_static<const N: usize>(
 #[cfg(feature = "std")]
 const RECT_ROUND: usize = 16;
 
+// Maximum accumulator frame `p = len + HORNER_GUARD + 2` for the short-x chain gate
+// (`len <= 1000` limbs, docs/tuning_implementation.md item 18): when `x1.len() < p / 3` on frames
+// up to 1,000 output limbs, `rect_step`'s chain beats `rect_round`'s batch products (which multiply
+// by `x'^1..x'^n` instead of `x'`).
+#[cfg(feature = "std")]
+const RECT_SHORT_X_MAX_FRAME: usize = 1000 + HORNER_GUARD + 2;
+
 // The dynamic powers, in rounds: from x'^1..x'^j the next n <= min(j, RECT_ROUND) are x'^j by each
 // of x'^1..x'^n, n products with x'^j in common, which is one batch (the user's say, 2026-11-20:
 // "skip zeros and fully use the batch multiplier"). Uses doubling stages up to O in {2, 3, 4, 8, 16}.
-// A round under the batch dispatcher's floor, by x'^j's limbs, and a round of one, is a step of
-// the chain.
+// Short-x frames (`p <= RECT_SHORT_X_MAX_FRAME && x1.len() < p / 3`) stay on `rect_step`'s chain;
+// elsewhere a round under the batch dispatcher's floor, by x'^j's limbs, and a round of one, is a
+// step of the chain.
 #[cfg(feature = "std")]
 pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64], tmp: &mut [u64]) {
     let (p, m) = (pw[0].len(), pw.len());
     rect_first(xn, pw[0]);
-    zs[0] = low_zeros_from(pw[0], p - xn.len().min(p)) as u64;
+    let z0 = low_zeros_from(pw[0], p - xn.len().min(p));
+    zs[0] = z0 as u64;
+    if p <= RECT_SHORT_X_MAX_FRAME && p - z0 < p / 3 {
+        rect_powers_chain(pw, zs, z0, tmp, hi_mul_dyn);
+        return;
+    }
     let mut j = 1;
     while j < m {
         let avail = j.min(RECT_ROUND).min(m - j);
@@ -3433,7 +3459,7 @@ pub(crate) fn rect_powers_dyn(xn: &[u64], pw: &mut [&mut [u64]], zs: &mut [u64],
         };
         if n == 1 || batch_floored(p - zs[j - 1] as usize, n, 2 * n + 1) {
             let (made, rest) = pw.split_at_mut(j);
-            let x1 = &made[0][zs[0] as usize..];
+            let x1 = &made[0][z0..];
             zs[j] = rect_step(
                 made[j - 1],
                 zs[j - 1] as usize,

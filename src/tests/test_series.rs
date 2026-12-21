@@ -2578,6 +2578,154 @@ fn test_opt_series_07p1_rect_round_8_and_16() {
 }
 
 #[test]
+fn test_opt_series_07p2_short_x_rect_gate() {
+    use super::rand_vec;
+    use crate::utils::mul::hi_mul_dyn;
+    use crate::utils::series::{rect_powers, rect_powers_dyn};
+
+    let mut seed = 0x5072_0000u64;
+    for p in [64usize, 128, 256, 512, 1000, 1024] {
+        let x1_lens = [1usize, 2, 8, p / 4, p / 3 - 1, p / 3, p / 2];
+        for &xl in &x1_lens {
+            seed += 1;
+            let mut xn = rand_vec(xl, seed);
+            xn[0] |= 1;
+            xn[xl - 1] |= 1 << 63;
+
+            let gated = p <= 1003 && xl < p / 3;
+            // Compute the reference chain once at max m = 64: `rect_powers` is prefix-independent of m.
+            let mut chain_rows = vec![vec![0xAAu64; p]; 64];
+            let mut chain_zs = vec![0u64; 64];
+            let mut chain_tmp = vec![0xAAu64; p];
+            {
+                let mut pw: Vec<&mut [u64]> = chain_rows.iter_mut().map(|r| &mut r[..]).collect();
+                rect_powers(&xn, &mut pw, &mut chain_zs, &mut chain_tmp, hi_mul_dyn);
+            }
+            for k in 0..64 {
+                assert_eq!(
+                    chain_zs[k] as usize,
+                    chain_rows[k].iter().position(|&l| l != 0).unwrap_or(0),
+                    "chain zs mismatch p={p} xl={xl} k={k}"
+                );
+            }
+
+            for m in [4usize, 8, 16, 32, 64] {
+                let mut rows = vec![vec![0x55u64; p]; m];
+                let mut zs = vec![0u64; m];
+                let mut tmp = vec![0x55u64; p];
+                {
+                    let mut pw: Vec<&mut [u64]> = rows.iter_mut().map(|r| &mut r[..]).collect();
+                    rect_powers_dyn(&xn, &mut pw, &mut zs, &mut tmp);
+                }
+                for k in 0..m {
+                    assert_eq!(
+                        zs[k] as usize,
+                        rows[k].iter().position(|&l| l != 0).unwrap_or(0),
+                        "dyn zs mismatch p={p} xl={xl} m={m} k={k}"
+                    );
+                    if gated {
+                        assert_eq!(
+                            rows[k], chain_rows[k],
+                            "short-x gate must match rect_step bit-for-bit: p={p} xl={xl} m={m} k={k}"
+                        );
+                        assert_eq!(zs[k], chain_zs[k]);
+                    } else if xl * (k + 1) <= p {
+                        assert_eq!(
+                            rows[k], chain_rows[k],
+                            "exact power mismatch: p={p} xl={xl} m={m} k={k}"
+                        );
+                    } else {
+                        // Guard limbs keep round powers within (k + 1) ULPs of chain at limb 0.
+                        assert_within(
+                            &rows[k],
+                            &chain_rows[k],
+                            (k + 2) as u64,
+                            &format!("rect_powers_dyn vs chain p={p} xl={xl} m={m} k={k}"),
+                        );
+                    }
+                }
+            }
+
+            // Also verify zero-padded xn (`xn.len() >= p / 3` while `x1.len() = xl < p / 3`)
+            // triggers the short-x gate based on `x1.len()`, not `xn.len()`.
+            if gated {
+                let pad = p / 2 - xl;
+                let mut padded = vec![0u64; pad];
+                padded.extend_from_slice(&xn);
+                let m = 16usize;
+                let mut rows = vec![vec![0x33u64; p]; m];
+                let mut zs = vec![0u64; m];
+                let mut tmp = vec![0x33u64; p];
+                {
+                    let mut pw: Vec<&mut [u64]> = rows.iter_mut().map(|r| &mut r[..]).collect();
+                    rect_powers_dyn(&padded, &mut pw, &mut zs, &mut tmp);
+                }
+                for k in 0..m {
+                    assert_eq!(
+                        rows[k], chain_rows[k],
+                        "zero-padded short-x must still use chain: p={p} xl={xl} k={k}"
+                    );
+                    assert_eq!(zs[k], chain_zs[k]);
+                }
+            }
+
+            // End-to-end `rect_dyn_m` against reference series evaluation at `len = p - 3`.
+            let len = p - 3;
+            let ctx = DynHyperCtx::new(&xn, 64 * xl as u64 + 8);
+            let t = 64u64;
+            let mut ref_out = vec![0u64; len];
+            let (ref_neg, tol) = if p <= 256 || xl <= 8 {
+                let w = want_hyper::<Exp>(&ctx, 1, 1 + t, 0, len);
+                ref_out = w.0;
+                (w.1, 1u64)
+            } else {
+                let neg = series_eval_at::<DynNodeHyper<Exp>>(
+                    &ctx,
+                    1,
+                    1 + t,
+                    0,
+                    &mut ref_out,
+                    SeriesAlg::Horner,
+                );
+                (neg, 2u64)
+            };
+            for m in [4usize, 8, 16, 32, 64] {
+                let mut out = vec![0u64; len];
+                let neg = rect_dyn_m::<Exp>(&ctx, 1, 1 + t, 0, &mut out, m);
+                assert_eq!(neg, ref_neg, "sign mismatch p={p} xl={xl} m={m}");
+                assert_within(
+                    &out,
+                    &ref_out,
+                    tol,
+                    &format!("rect_dyn_m Exp p={p} xl={xl} m={m}"),
+                );
+            }
+        }
+    }
+
+    // Explicit `len = 1000` (`p = 1003`) boundary check: short x stays bit-identical to chain.
+    let p = 1003usize;
+    let xl = 62usize;
+    let mut xn = rand_vec(xl, 0x5072_1003);
+    xn[0] |= 1;
+    xn[xl - 1] |= 1 << 63;
+    let (mut dyn_rows, mut dyn_zs, mut dyn_tmp) =
+        (vec![vec![0u64; p]; 16], vec![0u64; 16], vec![0u64; p]);
+    let (mut ch_rows, mut ch_zs, mut ch_tmp) =
+        (vec![vec![0u64; p]; 16], vec![0u64; 16], vec![0u64; p]);
+    {
+        let mut pw: Vec<&mut [u64]> = dyn_rows.iter_mut().map(|r| &mut r[..]).collect();
+        rect_powers_dyn(&xn, &mut pw, &mut dyn_zs, &mut dyn_tmp);
+    }
+    {
+        let mut pw: Vec<&mut [u64]> = ch_rows.iter_mut().map(|r| &mut r[..]).collect();
+        rect_powers(&xn, &mut pw, &mut ch_zs, &mut ch_tmp, hi_mul_dyn);
+    }
+    assert_eq!(dyn_rows, ch_rows);
+    assert_eq!(dyn_zs, ch_zs);
+}
+
+#[test]
 fn test_opt_series_09_horner_bbp_single_eval_per_term() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static P_CNT: AtomicUsize = AtomicUsize::new(0);
