@@ -7662,3 +7662,51 @@ fn test_sound_scratch_small_mul_sqr_hi_mid_powi_miri() {
         assert_eq!(mod_d, mod_ntt);
     }
 }
+
+#[test]
+fn test_mid_mul_buf_four_rows_bit_identical() {
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(0x4D1D_4004_F00D);
+    let sizes: Vec<usize> = (4..=36).chain([48, 64, 96]).collect();
+    for n in sizes {
+        let cases = [
+            (vec![0u64; 2 * n - 1], vec![0u64; n]),
+            (vec![u64::MAX; 2 * n - 1], vec![u64::MAX; n]),
+            (
+                (0..2 * n - 1)
+                    .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                    .collect(),
+                (0..n)
+                    .map(|i| if i % 2 == 0 { u64::MAX } else { 0 })
+                    .collect(),
+            ),
+            (
+                super::structured_vec(2 * n - 1, &mut rng),
+                super::structured_vec(n, &mut rng),
+            ),
+            (
+                rand_nonzero_vec(2 * n - 1, n as u64 * 17 + 3),
+                rand_nonzero_vec(n, n as u64 * 31 + 5),
+            ),
+        ];
+        for (long, short) in cases {
+            let mut out_cols = vec![0xDEAD_BEEF; n];
+            let mut out_rows = vec![0xCAFE_BABE; n];
+            let mut out_4row = vec![0x5CA7_C4ED; n];
+            let top_cols = mid_mul_buf_cols(&long, &short, &mut out_cols);
+            let top_rows = mid_mul_buf_by_rows(&long, &short, &mut out_rows);
+            let top_4row = mid_mul_buf_by_four_rows(&long, &short, &mut out_4row);
+            assert_eq!(
+                (out_4row.as_slice(), top_4row),
+                (out_cols.as_slice(), top_cols),
+                "mid_mul_buf_by_four_rows vs cols mismatch at n = {n}"
+            );
+            assert_eq!(
+                (out_4row.as_slice(), top_4row),
+                (out_rows.as_slice(), top_rows),
+                "mid_mul_buf_by_four_rows vs rows mismatch at n = {n}"
+            );
+        }
+    }
+}

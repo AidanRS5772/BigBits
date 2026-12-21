@@ -6552,6 +6552,97 @@ rows_dispatch!(
     = mid_mul_buf_rows
 );
 
+// Bit-identical four-row formulation of `mid_mul_buf`: runs row 0 and `(n - 1) % 4` single rows,
+// then 4-row groups via `Rows::add4` over `long[base..base + n - 3]` with 6-MAC lower/upper
+// triangles folded into `add4`'s 4-limb initial carry and `out[n - 3..n]` / `upper`.
+#[inline(always)]
+fn mid_mul_buf_four_rows<K: Rows>(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
+    assert_mid_mul_shape(long, short, out);
+    let n = short.len();
+    debug_assert!(n >= 4);
+    let (lo, hi) = middle_correction(long, short);
+    let mut upper = unsafe { K::set_c(short[0], &long[n - 1..2 * n - 1], out, lo) } as u128;
+    if hi != 0 && add_prim(&mut out[1..], hi) {
+        upper += 1;
+    }
+    let rem = 1 + (n - 1) % 4;
+    for j in 1..rem {
+        let start = n - 1 - j;
+        upper += unsafe { K::add(short[j], &long[start..start + n], out) } as u128;
+    }
+    let m = n - 3;
+    let mut j = rem;
+    while j < n {
+        let base = n - 1 - j;
+        let s0 = short[j] as u128;
+        let s1 = short[j + 1] as u128;
+        let s2 = short[j + 2] as u128;
+        let s3 = short[j + 3] as u128;
+        let l1 = long[base - 1] as u128;
+        let l2 = long[base - 2] as u128;
+        let l3 = long[base - 3] as u128;
+
+        // 6-MAC lower triangle (`t < r`), bounded by B^4 - 4B + 3 < B^4, so exact in [u64; 4].
+        let (p0a, p0b, p0c) = (l1 * s1, l2 * s2, l3 * s3);
+        let (sum0, c0a) = (p0a as u64).overflowing_add(p0b as u64);
+        let (w0, c0b) = sum0.overflowing_add(p0c as u64);
+        let carry0 = (p0a >> 64) + (p0b >> 64) + (p0c >> 64) + c0a as u128 + c0b as u128;
+        let (p1a, p1b) = (l1 * s2, l2 * s3);
+        let (sum1, c1a) = (carry0 as u64).overflowing_add(p1a as u64);
+        let (w1, c1b) = sum1.overflowing_add(p1b as u64);
+        let carry1 = (carry0 >> 64) + (p1a >> 64) + (p1b >> 64) + c1a as u128 + c1b as u128;
+        let p2 = l1 * s3;
+        let (w2, c2) = (carry1 as u64).overflowing_add(p2 as u64);
+        let carry2 = (carry1 >> 64) + (p2 >> 64) + c2 as u128;
+        debug_assert_eq!(carry2 >> 64, 0);
+        let lo_corner = [w0, w1, w2, carry2 as u64];
+
+        let w = unsafe {
+            K::add4(
+                &long[base..base + m],
+                [short[j], short[j + 1], short[j + 2], short[j + 3]],
+                &mut out[..m],
+                lo_corner,
+            )
+        };
+
+        // 6-MAC upper triangle (`u >= n - 3`, `t < n`) + `w[0..4]` into `out[n - 3..n]` and `upper`.
+        let hi_base = base + m;
+        let h0 = long[hi_base] as u128;
+        let h1 = long[hi_base + 1] as u128;
+        let h2 = long[hi_base + 2] as u128;
+
+        let t0 = out[m] as u128 + w[0] as u128 + h0 * s0;
+        out[m] = t0 as u64;
+        let u0 = t0 >> 64;
+
+        let (q1a, q1b) = (h0 * s1, h1 * s0);
+        let t1 =
+            out[m + 1] as u128 + w[1] as u128 + u0 + (q1a as u64) as u128 + (q1b as u64) as u128;
+        out[m + 1] = t1 as u64;
+        let u1 = (t1 >> 64) + (q1a >> 64) + (q1b >> 64);
+
+        let (q2a, q2b, q2c) = (h0 * s2, h1 * s1, h2 * s0);
+        let t2 = out[m + 2] as u128
+            + w[2] as u128
+            + (u1 as u64) as u128
+            + (q2a as u64) as u128
+            + (q2b as u64) as u128
+            + (q2c as u64) as u128;
+        out[m + 2] = t2 as u64;
+        let u2 = (u1 >> 64) + (t2 >> 64) + (q2a >> 64) + (q2b >> 64) + (q2c >> 64);
+        upper += w[3] as u128 + u2;
+
+        j += 4;
+    }
+    (upper as u64, (upper >> 64) as u64)
+}
+
+rows_dispatch!(
+    pub(crate) fn mid_mul_buf_by_four_rows(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64)
+    = mid_mul_buf_four_rows
+);
+
 #[inline(always)]
 fn mid_mul_buf_cols_inner<const ADX: bool>(
     long: &[u64],
@@ -6590,7 +6681,11 @@ pub fn mid_mul_buf(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64) {
         mid_avx2_strips,
         (long, short, out)
     );
-    if n >= k::base::mid_row_min() {
+    let row_min = k::base::mid_row_min();
+    if n >= row_min {
+        if n >= 5 && n <= k::base::four_row_max() {
+            return mid_mul_buf_by_four_rows(long, short, out);
+        }
         return mid_mul_buf_by_rows(long, short, out);
     }
     mid_mul_buf_cols(long, short, out)
