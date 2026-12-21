@@ -4887,6 +4887,8 @@ impl<const N: usize, S: WideHyperSeries> SeriesNode for StaticNodeHyper<N, S> {
 }
 
 // The static evaluator shares its explicit block implementation with tuning and tests.
+// Dispatches `m <= 4`, `m <= 8`, `m <= 16` to separate `#[inline(never)]` frames so smaller
+// block lengths reserve 4*N or 8*N power limbs instead of 16*N on the caller's stack.
 #[doc(hidden)]
 #[inline(never)]
 pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
@@ -4901,22 +4903,36 @@ pub fn rect_static_m<const N: usize, S: WideHyperSeries>(
         m >= 1 && m <= RECT_MAX_M && m as u64 <= b - a,
         "invalid rectangular block length"
     );
+    match m {
+        ..=4 => rect_static_k::<N, 4, S>(ctx, a, b, zeros, out, m),
+        ..=8 => rect_static_k::<N, 8, S>(ctx, a, b, zeros, out, m),
+        _ => rect_static_k::<N, RECT_MAX_M, S>(ctx, a, b, zeros, out, m),
+    }
+}
+
+#[inline(never)]
+fn rect_static_k<const N: usize, const K: usize, S: WideHyperSeries>(
+    ctx: &StaticHyperCtx<N>,
+    a: u64,
+    b: u64,
+    zeros: usize,
+    out: &mut [u64],
+    m: usize,
+) -> bool {
+    debug_assert!(m >= 1 && m <= K);
     let x = ctx.x_slice().expect("rect needs x != 1");
     let n = horner_acc_len(out.len(), true);
-    let (mut scratch, mut store) = (
-        StaticScratch::<N, 3>::new(),
-        StaticScratch::<N, RECT_MAX_M>::new(),
-    );
+    let (mut scratch, mut store) = (StaticScratch::<N, 3>::new(), StaticScratch::<N, K>::new());
     let [acc, tmp, xs] = scratch.get_splits_uninit([n, n, x.len()]);
     let mut pw_rest = store.get_uninit(m * n);
-    let mut pw: [&mut [u64]; RECT_MAX_M] = core::array::from_fn(|i| {
+    let mut pw: [&mut [u64]; K] = core::array::from_fn(|i| {
         if i < m {
             init_zero(split_uninit_off(&mut pw_rest, n))
         } else {
             &mut [][..]
         }
     });
-    let mut zs = [0; RECT_MAX_M];
+    let mut zs = [0; K];
     let xn = normalize(x, xs);
     let p = (&mut pw[..m], &mut zs[..m]);
     hyper_rect::<S>(
