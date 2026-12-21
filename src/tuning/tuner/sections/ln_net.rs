@@ -8,7 +8,6 @@ use crate::tuning::tuner::design::{scatter, UNSEEN};
 use crate::tuning::tuner::measure::{pad, Level, PadBuf, Probe};
 use crate::tuning::tuner::out::Tuned;
 use crate::utils::consts::{ln2_dyn, pi_dyn};
-use crate::utils::net::plog2;
 use crate::utils::trans::{
     dyn_ln_pick_at, ln_agm_dyn_terms, ln_agm_uses_par_terms, ln_dyn_at, ln_net_inputs, ln_net_pool,
     ln_norm_lead_cancels, ln_ways, LnAlg, LnPickKnobs, LN_NET_GROUPS, LN_NET_INPUTS, LN_WAYS,
@@ -226,14 +225,6 @@ impl Stack for LnStack {
 
     fn own(t: f64, _: f64) -> f64 {
         t
-    }
-
-    fn threads_input(c: &Cand<Shape>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 
     fn adjust_inputs(c: &Cand<Shape>, x: &mut [f32], threads: usize) {

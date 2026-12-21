@@ -17,7 +17,6 @@ use crate::utils::mul::{
     MulDynDispatch, MulPickKnobs, MulStaticPickKnobs, StaticDispatch, MUL_NET_GROUPS,
     MUL_NET_INPUTS, MUL_STATIC_NET_GROUPS, MUL_STATIC_NET_INPUTS, MUL_STATIC_WAYS, MUL_WAYS,
 };
-use crate::utils::net::plog2;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
@@ -355,14 +354,6 @@ impl<const STATIC: bool> Stack for MulStack<STATIC> {
 
     fn own(t: f64, _: f64) -> f64 {
         t
-    }
-
-    fn threads_input(c: &Cand<Shape>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 
     fn adjust_inputs(c: &Cand<Shape>, x: &mut [f32], threads: usize) {

@@ -2772,6 +2772,272 @@ fn test_opt_series_09_horner_bbp_single_eval_per_term() {
     }
 }
 
+#[test]
+fn test_bug_tuning_04_series_and_rect_calm_pool_gating() {
+    use std::cell::Cell;
+
+    // Builds an MLP whose logit `out_hi` exceeds `out_lo` iff the last input (`threads`) > 0.1.
+    let threads_probe = |(i, h, o): (u16, u16, u16), out_lo: usize, out_hi: usize| {
+        let (i, h, o) = (i as usize, h as usize, o as usize);
+        let mut w = vec![0f32; crate::tuning::schema_types::net_len(i as u16, h as u16, o as u16)];
+        w[(i - 1) * h] = 1.0; // w1[threads][0] = 1.0 -> hidden[0] = ReLU(threads_in)
+        w[i * h + h + out_hi] = 10.0; // w2[0][out_hi] = 10.0
+        w[i * h + h + h * o + out_lo] = 1.0; // b2[out_lo] = 1.0
+        w
+    };
+    let biased = |(i, h, o): (u16, u16, u16), k: usize| {
+        let len = crate::tuning::schema_types::net_len(i, h, o);
+        let mut w = vec![0f32; len];
+        w[len - o as usize + k] = 1.0;
+        w
+    };
+
+    let series_probe = threads_probe(crate::tuning::schema::SERIES_NET, 0, 2); // 1t -> Horner, 8t -> BinSplit
+    let pick_rect = biased(crate::tuning::schema::SERIES_NET, 1); // always picks Rect
+    let len_probe = threads_probe(crate::tuning::schema::RECT_LEN_NET, 0, 3); // 1t -> rung 0 (m=1), 8t -> rung 3 (m=4)
+
+    // Regime 1: `len < 128 && p < 128` (including exact boundary `len = 127`).
+    // Neither `series.pick_net` nor `rect_len.net` may query `pool_width()`, and both clamp
+    // `threads` to `1` (`plog2(1) = 0.0`).
+    let x2 = [0x9e37_79b9_7f4a_7c15u64, 0x8000_0000_0000_0001u64];
+    let ctx_small = DynHyperCtx::new(&x2, 132);
+    for len in [16usize, 64, 127] {
+        let (a, b) = (1, 9); // 8 terms -> tree p ~ 18 < 128
+        let ok = DynNodeHyper::<Exp>::eligible(&ctx_small, a, b, len, 0);
+        assert!(ok.horner && ok.rect);
+        let s = DynNodeHyper::<Exp>::shape(&ctx_small, a, b, len, 0);
+        assert!(
+            !s.series_net_pool() && !s.rect_net_pool(),
+            "len={len} p={} should be off-pool",
+            s.dials()[12]
+        );
+        let got = s.decide_with(ok, &series_probe, &len_probe, || {
+            panic!("small series (len={len}) must not query pool_width")
+        });
+        assert_eq!(got, (SeriesAlg::Horner, None));
+        assert_eq!(
+            s.decide_at(ok, &series_probe, &len_probe, 8),
+            (SeriesAlg::Horner, None),
+            "small series must clamp threads to 1"
+        );
+        let m_rect = s.rect_len_with(&len_probe, || {
+            panic!("small rect (len={len}) must not query pool_width")
+        });
+        assert_eq!(m_rect, RECT_LADDER[0]);
+        assert_eq!(s.rect_len_at(&len_probe, 8), RECT_LADDER[0]);
+        assert_eq!(
+            s.decide_at(ok, &pick_rect, &len_probe, 8),
+            (SeriesAlg::Rect, Some(RECT_LADDER[0]))
+        );
+    }
+
+    // Regime 2: `len < 128 && p >= 128` (including exact boundary `len = 127, p >= 128`).
+    // `series.pick_net` queries `threads` (tree can use pool), while `rect_len.net` does NOT
+    // query `threads` and clamps its `threads` input to `0.0` (both standalone and via `decide_with`).
+    let x40 = super::rand_vec(40, 0x5074);
+    let mut x40 = x40;
+    x40[39] |= 1 << 63;
+    let ctx_wide_tree = DynHyperCtx::new(&x40, 64 * 40 + 4);
+    for len in [50usize, 127] {
+        let (a, b) = (1, 17); // 16 terms * 40 limbs -> tree p >= 640 >= 128
+        let ok = DynNodeHyper::<Exp>::eligible(&ctx_wide_tree, a, b, len, 0);
+        assert!(ok.horner && ok.rect);
+        let s = DynNodeHyper::<Exp>::shape(&ctx_wide_tree, a, b, len, 0);
+        assert!(
+            s.series_net_pool() && !s.rect_net_pool(),
+            "len={len} p={} must be series-pool / rect-calm",
+            s.dials()[12]
+        );
+        let calls = Cell::new(0usize);
+        let got8 = s.decide_with(ok, &series_probe, &len_probe, || {
+            calls.set(calls.get() + 1);
+            8
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(got8, (SeriesAlg::BinSplit, None));
+        assert_eq!(
+            s.decide_at(ok, &series_probe, &len_probe, 1),
+            (SeriesAlg::Horner, None)
+        );
+        let m_calm = s.rect_len_with(&len_probe, || {
+            panic!("len < 128 rect must not query pool_width even when tree >= 128")
+        });
+        assert_eq!(m_calm, RECT_LADDER[0]);
+        assert_eq!(s.rect_len_at(&len_probe, 8), RECT_LADDER[0]);
+        // Even when `decide_with` queried `threads = 8` for `series.pick_net`, `rect_len.net`
+        // must still receive `0.0` because `len < 128`!
+        assert_eq!(
+            s.decide_at(ok, &pick_rect, &len_probe, 8),
+            (SeriesAlg::Rect, Some(RECT_LADDER[0]))
+        );
+    }
+
+    // Regime 3: `len >= 128` (exact boundary `len = 128`, plus `len = 256`).
+    // Both `series.pick_net` and `rect_len.net` query `threads` and observe `plog2(threads)`.
+    for len in [128usize, 256] {
+        let (a, b) = (1, 9);
+        let ok = DynNodeHyper::<Exp>::eligible(&ctx_small, a, b, len, 0);
+        let s = DynNodeHyper::<Exp>::shape(&ctx_small, a, b, len, 0);
+        assert!(s.series_net_pool() && s.rect_net_pool(), "len={len}");
+
+        let calls = Cell::new(0usize);
+        let got8 = s.decide_with(ok, &series_probe, &len_probe, || {
+            calls.set(calls.get() + 1);
+            8
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(got8, (SeriesAlg::BinSplit, None));
+        assert_eq!(
+            s.decide_at(ok, &series_probe, &len_probe, 1),
+            (SeriesAlg::Horner, None)
+        );
+
+        let rcalls = Cell::new(0usize);
+        let m8 = s.rect_len_with(&len_probe, || {
+            rcalls.set(rcalls.get() + 1);
+            8
+        });
+        assert_eq!(rcalls.get(), 1);
+        assert_eq!(m8, RECT_LADDER[3]);
+        assert_eq!(s.rect_len_at(&len_probe, 1), RECT_LADDER[0]);
+        assert_eq!(
+            s.decide_at(ok, &pick_rect, &len_probe, 8),
+            (SeriesAlg::Rect, Some(RECT_LADDER[3]))
+        );
+    }
+
+    // Exact tree boundary (`len = 16`, `p = 127` vs `p = 128`) on BBP (`shift = 64`, `q = 1`).
+    struct UnitQ;
+    impl BBPSeries for UnitQ {
+        no_tail!(1);
+        fn p(_: u64) -> u64 {
+            1
+        }
+        fn q(_: u64) -> u64 {
+            1
+        }
+    }
+    let s127 = DynNodeBBP::<UnitQ>::shape(&Shift(64), 1, 1 + 125, 16, 0);
+    let s128 = DynNodeBBP::<UnitQ>::shape(&Shift(64), 1, 1 + 126, 16, 0);
+    assert_eq!(s127.dials()[12] as usize, 127);
+    assert_eq!(s128.dials()[12] as usize, 128);
+    assert!(!s127.series_net_pool() && !s127.rect_net_pool());
+    assert!(s128.series_net_pool() && !s128.rect_net_pool());
+}
+
+#[cfg(feature = "tune")]
+#[test]
+fn test_cln_tuning_03_council_threads_input_and_series_alignment() {
+    use crate::tuning::tuner::council::Stack;
+    use crate::tuning::tuner::measure::Level;
+    use crate::tuning::tuner::sections::{
+        batch_net::BatchStack, bnm1_net::Bnm1Stack, bz_top_net::BzTopStack, div_net::DivStack,
+        ln_net::LnStack, mid_net::MidStack, mul_net::MulStack, rect_len::RectStack,
+        series_net::SeriesStack,
+    };
+    use crate::utils::net::plog2;
+
+    fn check_stack<S: Stack>(stack: &S) {
+        let cands = stack.candidates(Level::Quick, false);
+        assert!(!cands.is_empty(), "{}: no candidates", S::TAG);
+        match S::THREADS {
+            None => {
+                // Static stacks have no thread input; `adjust_inputs` must leave `x` unchanged.
+                let c = &cands[0];
+                let mut x = c.x.clone();
+                S::adjust_inputs(c, &mut x, 8);
+                assert_eq!(x, c.x, "{}: static adjust_inputs mutated x", S::TAG);
+            }
+            Some(at) => {
+                if let Some(calm) = cands.iter().find(|c| !c.pool) {
+                    assert_eq!(
+                        S::threads_input(calm, 8),
+                        0.0,
+                        "{}: calm candidate must report 0.0 threads_input",
+                        S::TAG
+                    );
+                    let mut x = calm.x.clone();
+                    S::adjust_inputs(calm, &mut x, 8);
+                    assert_eq!(
+                        x[at],
+                        0.0,
+                        "{}: calm candidate adjust_inputs(8) must zero threads slot",
+                        S::TAG
+                    );
+                }
+                if let Some(pooled) = cands.iter().find(|c| c.pool) {
+                    assert_eq!(
+                        S::threads_input(pooled, 8),
+                        plog2(8),
+                        "{}: pooled candidate must report plog2(8)",
+                        S::TAG
+                    );
+                    assert_eq!(
+                        S::threads_input(pooled, 1),
+                        0.0,
+                        "{}: pooled candidate on 1 thread must report 0.0",
+                        S::TAG
+                    );
+                    let mut x8 = pooled.x.clone();
+                    S::adjust_inputs(pooled, &mut x8, 8);
+                    assert_eq!(x8[at], plog2(8), "{}: pooled adjust_inputs(8)", S::TAG);
+                    let mut x1 = pooled.x.clone();
+                    S::adjust_inputs(pooled, &mut x1, 1);
+                    assert_eq!(x1[at], 0.0, "{}: pooled adjust_inputs(1)", S::TAG);
+                }
+            }
+        }
+    }
+
+    check_stack(&BatchStack::<false>);
+    check_stack(&BatchStack::<true>);
+    check_stack(&Bnm1Stack);
+    check_stack(&BzTopStack);
+    check_stack(&DivStack);
+    check_stack(&LnStack);
+    check_stack(&MidStack::<false>);
+    check_stack(&MidStack::<true>);
+    check_stack(&MulStack::<false>);
+    check_stack(&MulStack::<true>);
+    check_stack(&RectStack);
+    check_stack(&SeriesStack);
+
+    // Explicitly verify `SeriesStack` and `RectStack` contain both calm (`!pool`) and pooled
+    // (`pool`) candidates, and that `SeriesStack::pool` matches `len.max(tree) >= 128` while
+    // `RectStack::pool` matches `len >= 128`.
+    let series_cands = SeriesStack.candidates(Level::Quick, false);
+    assert!(
+        series_cands.iter().any(|c| !c.pool) && series_cands.iter().any(|c| c.pool),
+        "SeriesStack must span both sides of SERIES_NET_POOL_FROM"
+    );
+    let len_idx = Shape::INPUTS.iter().position(|&n| n == "len").unwrap();
+    let p_idx = Shape::INPUTS.iter().position(|&n| n == "p_limbs").unwrap();
+    let t_idx = SeriesStack::THREADS.unwrap();
+    let th = plog2(SERIES_NET_POOL_FROM as u64 + 1);
+    for c in &series_cands {
+        let want_pool = c.x[len_idx] >= th || c.x[p_idx] >= th;
+        assert_eq!(c.pool, want_pool, "SeriesStack pool mismatch on {}", c.name);
+        let mut x = c.x.clone();
+        SeriesStack::adjust_inputs(c, &mut x, 8);
+        assert_eq!(x[t_idx], if want_pool { plog2(8) } else { 0.0 });
+    }
+
+    let rect_cands = RectStack.candidates(Level::Quick, false);
+    assert!(
+        rect_cands.iter().any(|c| !c.pool) && rect_cands.iter().any(|c| c.pool),
+        "RectStack must span both sides of SERIES_NET_POOL_FROM"
+    );
+    let r_len_idx = Shape::RECT_INPUTS.iter().position(|&n| n == "len").unwrap();
+    let r_t_idx = RectStack::THREADS.unwrap();
+    for c in &rect_cands {
+        let want_pool = c.x[r_len_idx] >= th;
+        assert_eq!(c.pool, want_pool, "RectStack pool mismatch on {}", c.name);
+        let mut x = c.x.clone();
+        RectStack::adjust_inputs(c, &mut x, 8);
+        assert_eq!(x[r_t_idx], if want_pool { plog2(8) } else { 0.0 });
+    }
+}
+
 // The series section's random-knob check (test_tuning.rs): series_eval_range's own pick under the
 // live cost model and Horner cutoffs, and every forced algorithm, against the exact sum, for BBP,
 // Engel and Hyper ranges (x of 1 to 256 bits), dynamic and static.

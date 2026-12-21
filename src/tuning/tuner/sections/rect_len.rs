@@ -22,9 +22,6 @@ use std::rc::Rc;
 const R: usize = RECT_LADDER.len();
 // The thorough range's frames (the series' network's).
 const TOP: f64 = 4096.0;
-// A frame of this many limbs may run its products on the pool: the shape is timed on one thread
-// too. Under every pool gate that reads a frame's limbs.
-const POOL_FROM: usize = 128;
 /// A rung past this many times its shape's fastest is read once, and two in a row end a walk.
 /// Every rung the walk does not reach is charged the last it read that way: a lower bound.
 const BAND: f64 = 1.3;
@@ -57,7 +54,7 @@ impl Visit for Cands {
             can: (0..R).map(|i| i < n).collect(),
             size: w as f64,
             inside: w as f64 <= self.reach.0 && w as u64 * (b - a) <= self.reach.1,
-            pool: len >= POOL_FROM,
+            pool: shape.rect_net_pool(),
         });
     }
 }
@@ -71,10 +68,7 @@ impl Visit for Look {
         let shape = <C::Dyn as SeriesNode>::shape(&ctx.dyn_ctx(), a, b, len, zeros);
         *self = Look(
             b - a,
-            shape.rect_rung_at(
-                crate::tuning::k::rect_len::net(),
-                crate::utils::pool_width(),
-            ),
+            shape.rect_rung_with(crate::tuning::k::rect_len::net(), crate::utils::pool_width),
         );
     }
 }

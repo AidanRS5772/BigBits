@@ -13,7 +13,6 @@ use crate::utils::mul::{
     ntt_batch_mul_static, BatchFacts, BatchKnobs, BatchStaticFacts, BatchStaticKnobs, Form,
     BATCH_NET_GROUPS, BATCH_NET_INPUTS, BATCH_STATIC_NET_GROUPS, BATCH_STATIC_NET_INPUTS,
 };
-use crate::utils::net::plog2;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
@@ -362,15 +361,6 @@ impl<const STATIC: bool> Stack for BatchStack<STATIC> {
 
     fn own(t: f64, _: f64) -> f64 {
         t
-    }
-
-    // The dispatcher reads the pool's size only where the pool can matter (batch_net_pool).
-    fn threads_input(c: &Cand<BatchId>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 }
 

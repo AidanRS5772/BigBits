@@ -3928,6 +3928,14 @@ pub fn small_pick(
     SMALL_PICKS.get(pick).copied().flatten()
 }
 
+/// Frame / tree-width threshold in limbs from which a dynamic series can use the pool
+/// (`series_net.rs` and `rect_len.rs` share this threshold). Below it, dispatchers pass
+/// `threads = 1` (`plog2(1) = 0.0`) without querying `pool_width()`, keeping small series off
+/// rayon's global pool and matching council training inputs (`Cand::pool`).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub const SERIES_NET_POOL_FROM: usize = 128;
+
 // The pick network's widths (`series.pick_net`): its inputs are `Shape::inputs`.
 #[cfg(feature = "std")]
 const NET_IN: usize = crate::tuning::dims::series::PICK_NET_IN;
@@ -4635,10 +4643,52 @@ impl Shape {
         ]
     }
 
+    /// Whether `series.pick_net` can use the thread pool (`len.max(tree) >= 128`), matching
+    /// `series_net.rs`'s `Cand::pool`.
+    pub fn series_net_pool(&self) -> bool {
+        (self.core.len as u64).max(self.core.p) >= SERIES_NET_POOL_FROM as u64
+    }
+
+    /// Whether `rect_len.net` can use the thread pool (`len >= 128`), matching
+    /// `rect_len.rs`'s `Cand::pool`.
+    pub fn rect_net_pool(&self) -> bool {
+        self.core.len >= SERIES_NET_POOL_FROM
+    }
+
     // A dynamic node's algorithm and rect's block length: by its networks (`series.pick_net`,
-    // `rect_len.net`) on the pool the call is on.
+    // `rect_len.net`), querying `pool_width()` only when `series_net_pool()` holds.
     fn decide_net(&self, ok: Eligible) -> (SeriesAlg, Option<usize>) {
-        self.decide_at(ok, k::series::pick_net(), k::rect_len::net(), pool_width())
+        self.decide_with(ok, k::series::pick_net(), k::rect_len::net(), pool_width)
+    }
+
+    /// Like `decide_at`, querying `threads` lazily only when `series_net_pool()` holds.
+    /// When `rect_len.net` is evaluated for `SeriesAlg::Rect`, its `threads` feature is gated by
+    /// `rect_net_pool()` (`len >= 128`) so it matches `rect_len_at` and `RectStack`'s training.
+    #[doc(hidden)]
+    pub fn decide_with(
+        &self,
+        ok: Eligible,
+        net: &[f32],
+        len_net: &[f32],
+        threads: impl FnOnce() -> usize,
+    ) -> (SeriesAlg, Option<usize>) {
+        let t = if self.series_net_pool() { threads() } else { 1 };
+        let mut x = self.inputs(t);
+        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(
+            net,
+            &x,
+            [ok.horner, ok.rect, true],
+        );
+        let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
+        (
+            alg,
+            (alg == SeriesAlg::Rect).then(|| {
+                if !self.rect_net_pool() {
+                    x[NET_IN - 1] = 0.0;
+                }
+                rect_rung_len(self.rung_of(len_net, &x), self.core.t)
+            }),
+        )
     }
 
     /// A dynamic node's decision at explicit networks and thread count (invariant 6): the
@@ -4652,29 +4702,32 @@ impl Shape {
         len_net: &[f32],
         threads: usize,
     ) -> (SeriesAlg, Option<usize>) {
-        let x = self.inputs(threads);
-        let pick = crate::utils::net::pick::<NET_IN, NET_HIDDEN, NET_OUT, 3>(
-            net,
-            &x,
-            [ok.horner, ok.rect, true],
-        );
-        let alg = [SeriesAlg::Horner, SeriesAlg::Rect, SeriesAlg::BinSplit][pick];
-        (
-            alg,
-            (alg == SeriesAlg::Rect).then(|| rect_rung_len(self.rung_of(len_net, &x), self.core.t)),
-        )
+        self.decide_with(ok, net, len_net, || threads)
+    }
+
+    /// Like `rect_len_at`, querying `threads` lazily only when `rect_net_pool()` holds.
+    #[doc(hidden)]
+    pub fn rect_len_with(&self, net: &[f32], threads: impl FnOnce() -> usize) -> usize {
+        rect_rung_len(self.rect_rung_with(net, threads), self.core.t)
     }
 
     /// A dynamic node's rect block length at an explicit network and thread count (invariant
     /// 6): the rung of `RECT_LADDER` of the greatest logit among those the range allows
     /// (`rect_rungs`), whatever the weights are, so within 1 and the range's terms.
     pub fn rect_len_at(&self, net: &[f32], threads: usize) -> usize {
-        rect_rung_len(self.rect_rung_at(net, threads), self.core.t)
+        self.rect_len_with(net, || threads)
+    }
+
+    /// Like `rect_rung_at`, querying `threads` lazily only when `rect_net_pool()` holds.
+    #[doc(hidden)]
+    pub fn rect_rung_with(&self, net: &[f32], threads: impl FnOnce() -> usize) -> usize {
+        let t = if self.rect_net_pool() { threads() } else { 1 };
+        self.rung_of(net, &self.inputs(t))
     }
 
     /// The rung `rect_len_at` takes.
     pub fn rect_rung_at(&self, net: &[f32], threads: usize) -> usize {
-        self.rung_of(net, &self.inputs(threads))
+        self.rect_rung_with(net, || threads)
     }
 
     fn rung_of(&self, net: &[f32], x: &[f32; NET_IN]) -> usize {
@@ -4687,9 +4740,10 @@ impl Shape {
         )
     }
 
-    // Rect's block length for a dynamic run: its network's, on the pool the call is on.
+    // Rect's block length for a dynamic run: its network's, querying `pool_width()` only when
+    // `rect_net_pool()` holds.
     fn rect_net_len(&self) -> usize {
-        self.rect_len_at(k::rect_len::net(), pool_width())
+        self.rect_len_with(k::rect_len::net(), pool_width)
     }
 }
 

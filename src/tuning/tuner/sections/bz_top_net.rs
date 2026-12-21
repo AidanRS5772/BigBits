@@ -11,7 +11,6 @@ use crate::utils::div::{
     bz_top_net_inputs, bz_top_net_pool, bz_top_pick_at, div_prepared_dyn, division_preflight,
     BzTopKnobs, DivAlg, BZ_TOP_FORCE, BZ_TOP_NET_GROUPS, BZ_TOP_NET_INPUTS,
 };
-use crate::utils::net::plog2;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
@@ -134,14 +133,6 @@ impl Stack for BzTopStack {
 
     fn own(t: f64, _: f64) -> f64 {
         t
-    }
-
-    fn threads_input(c: &Cand<(usize, usize)>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 }
 

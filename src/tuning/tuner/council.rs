@@ -107,9 +107,14 @@ pub trait Stack: Sync {
     fn reference(&self) -> f64;
     /// A way's own ns from its timing and the entry's.
     fn own(t: f64, entry: f64) -> f64;
-    /// A candidate's thread-count input on `threads`.
-    fn threads_input(_: &Cand<Self::Id>, threads: usize) -> f32 {
-        plog2(threads as u64)
+    /// A candidate's thread-count input on `threads`: `0.0` when `c.pool` is false (so training
+    /// matches runtime dispatchers that gate `pool_width()` on `c.pool`).
+    fn threads_input(c: &Cand<Self::Id>, threads: usize) -> f32 {
+        if c.pool {
+            plog2(threads as u64)
+        } else {
+            0.0
+        }
     }
     /// Updates a candidate's input vector for `threads` (called for both pool and 1-thread rows).
     /// Stacks with additional thread-dependent flags (such as `gpu_can`) override this so training

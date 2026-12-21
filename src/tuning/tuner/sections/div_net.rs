@@ -16,7 +16,6 @@ use crate::utils::div::{
     dyn_div_has_choice, dyn_div_live, dyn_div_ways, DivAlg, DivKnobs, DIV_NET_GROUPS,
     DIV_NET_INPUTS, DIV_WAYS,
 };
-use crate::utils::net::plog2;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
@@ -175,15 +174,6 @@ impl Stack for DivStack {
     // A remainder's forced times hold the numerator's copy: taken off.
     fn own(t: f64, copy: f64) -> f64 {
         less_harness(t, copy)
-    }
-
-    // The dispatcher reads the pool's size only where internal products can reach it (div_net_pool).
-    fn threads_input(c: &Cand<Shape>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 }
 

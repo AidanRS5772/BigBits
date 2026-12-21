@@ -12,7 +12,6 @@ use crate::utils::mul::{
     ntt_mid_mul_dyn, ntt_mid_mul_static, MidPick, MidPickKnobs, MidStaticPickKnobs, MID_NET_GROUPS,
     MID_NET_INPUTS, MID_STATIC_NET_GROUPS, MID_STATIC_NET_INPUTS, MID_WAYS,
 };
-use crate::utils::net::plog2;
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::path::Path;
@@ -307,14 +306,6 @@ impl<const STATIC: bool> Stack for MidStack<STATIC> {
 
     fn own(t: f64, _: f64) -> f64 {
         t
-    }
-
-    fn threads_input(c: &Cand<(usize, usize)>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 
     fn adjust_inputs(c: &Cand<(usize, usize)>, x: &mut [f32], threads: usize) {

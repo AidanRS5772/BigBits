@@ -32,9 +32,6 @@ const THREADS: usize = dims::series::PICK_NET_IN - 1;
 const TOP: (f64, u64) = (4096.0, 1 << 21);
 // Candidates a unit of a set's weight: about 14,000 in all.
 pub(super) const PER_UNIT: usize = 90;
-// A frame or a tree of this many limbs may run on the pool: the shape is timed on one thread too.
-// Under every pool gate that reads a frame's limbs.
-const POOL_FROM: usize = 128;
 
 /// A level's range: frames to this many limbs and a probe's work to this much (the user's
 /// decision: the range and the stop follow the level, nothing else; the stop is the council's).
@@ -441,7 +438,6 @@ impl Visit for Cands {
         let node = ctx.dyn_ctx();
         let ok = <C::Dyn as SeriesNode>::eligible(&node, a, b, len, zeros);
         let shape = <C::Dyn as SeriesNode>::shape(&node, a, b, len, zeros);
-        let tree = shape.dials()[12] as usize;
         self.list.push(Cand {
             id,
             name,
@@ -449,7 +445,7 @@ impl Visit for Cands {
             can: vec![ok.horner, ok.rect && <C::Dyn as SeriesNode>::RECT, true],
             size: w as f64,
             inside: w as f64 <= self.reach.0 && w as u64 * (b - a) <= self.reach.1,
-            pool: len.max(tree) >= POOL_FROM,
+            pool: shape.series_net_pool(),
         });
     }
 }

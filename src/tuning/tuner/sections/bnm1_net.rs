@@ -11,7 +11,6 @@ use crate::utils::mul::{
     ntt_sqr_mod_bnm1_dyn, sqr_dyn, Bnm1Pick, Bnm1PickKnobs, BNM1_NET_GROUPS, BNM1_NET_INPUTS,
     BNM1_WAYS,
 };
-use crate::utils::net::plog2;
 use crate::utils::utils::fold_mod_bnm1;
 use std::collections::HashSet;
 use std::hint::black_box;
@@ -153,14 +152,6 @@ impl Stack for Bnm1Stack {
 
     fn own(t: f64, _: f64) -> f64 {
         t
-    }
-
-    fn threads_input(c: &Cand<(usize, usize)>, threads: usize) -> f32 {
-        if c.pool {
-            plog2(threads as u64)
-        } else {
-            0.0
-        }
     }
 
     fn adjust_inputs(c: &Cand<(usize, usize)>, x: &mut [f32], threads: usize) {
