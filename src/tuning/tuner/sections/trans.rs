@@ -127,6 +127,19 @@ pub fn tune_exp(level: Level) -> Vec<Tuned> {
             &|n, c, p| with_knob("exp.dyn_chunk_par_work", c, run(dynamic, n, p)),
         ),
     );
+    // Small-o node-free Taylor loop cutoff (shared by dyn and static).
+    let taylor_cands = ints(&[0, 1, 2, 3, 4, 6, 8, 12, 16]);
+    keep(
+        "exp",
+        &mut out,
+        param_sweep(
+            level,
+            "exp.small_taylor_max",
+            &[1, 2, 3, 4, 6, 8, 12, 16],
+            &taylor_cands,
+            &|n, c, p| with_knob("exp.small_taylor_max", c, run(dynamic, n, p)),
+        ),
+    );
     crate::tuning::restore(&saved);
     out
 }

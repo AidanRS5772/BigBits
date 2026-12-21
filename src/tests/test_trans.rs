@@ -2410,3 +2410,113 @@ fn test_delta_extract_win_bit_identical() {
         }
     }
 }
+
+// Exhaustive oracle and parity tests for `OPT-TRANS-02` (`exp.small_taylor_max` node-free
+// small-`o` Taylor loop) across `o ∈ 1..=16`, `j == 0` (`sqr_bits = 0` with both `lead >= 4` and
+// `lead < 4`), `sqr_bits ∈ {0, 1, 8, 24, 60, 61, 130, 256}`, negative/zero/positive `m`, tiny,
+// near-ln2-multiple, and large `X`, comparing Taylor (`small_taylor_max = 16`) vs `exp_entry`
+// (`small_taylor_max = 0`) and `exp_full_oracle` on both `exp_dyn` and `exp_static`.
+#[test]
+fn test_exp_small_taylor_oracle_and_parity() {
+    use crate::utils::trans::{exp_dyn_taylor_for_test, exp_static_taylor_for_test};
+
+    let mut seed = 0x02_7401u64;
+    for o in 1usize..=16 {
+        let sqrs: &[u64] = if o <= 4 || o == 8 || o == 16 {
+            &[0, 1, 8, 24, 60, 61, 130, 256]
+        } else {
+            &[0, 24, 61]
+        };
+        for &sqr_bits in sqrs {
+            let dyn_on: ExpFn = &|x, m, out| exp_dyn_taylor_for_test(x, m, out, sqr_bits, 16);
+            let dyn_off: ExpFn = &|x, m, out| exp_dyn_taylor_for_test(x, m, out, sqr_bits, 0);
+            let st_on: ExpFn =
+                &|x, m, out| exp_static_taylor_for_test::<64>(x, m, out, sqr_bits, 16);
+            let st_off: ExpFn =
+                &|x, m, out| exp_static_taylor_for_test::<64>(x, m, out, sqr_bits, 0);
+
+            for m in [-3i64, -2, -1, 0, 1] {
+                seed += 1;
+                let mut x = rand_vec(o + 1, seed);
+                if m == 1 {
+                    x[o] = x[o] % 21 + 1;
+                }
+                if m == -1 && sqr_bits == 0 {
+                    // Exercise both `lead >= 4` (Taylor runs with j == 0) and `lead < 4` (fallback).
+                    let mut x_small = x.clone();
+                    x_small[o] = (x_small[o] >> 6) | (1u64 << 57);
+                    check_full(&x_small, -1, o, dyn_on);
+                    check_full(&x_small, -1, o, st_on);
+                    let (mut a, mut b) = (vec![0u64; o], vec![0u64; o]);
+                    assert_eq!(
+                        dyn_on(&x_small, -1, &mut a).unwrap(),
+                        dyn_off(&x_small, -1, &mut b).unwrap()
+                    );
+                    assert_within_ulp(&a, &b, &format!("j=0 small o={o}"));
+                }
+                check_full(&x, m, o, dyn_on);
+                check_full(&x, m, o, st_on);
+                let (mut gd_on, mut gd_off, mut gs_on, mut gs_off) =
+                    (vec![0u64; o], vec![0u64; o], vec![0u64; o], vec![0u64; o]);
+                let kd_on = dyn_on(&x, m, &mut gd_on).unwrap();
+                let kd_off = dyn_off(&x, m, &mut gd_off).unwrap();
+                let ks_on = st_on(&x, m, &mut gs_on).unwrap();
+                let ks_off = st_off(&x, m, &mut gs_off).unwrap();
+                assert_eq!(
+                    kd_on, ks_on,
+                    "dyn vs static Taylor k o={o} m={m} sqr={sqr_bits}"
+                );
+                assert_within_ulp(
+                    &gd_on,
+                    &gs_on,
+                    &format!("dyn vs static Taylor o={o} m={m} sqr={sqr_bits}"),
+                );
+                if kd_on == kd_off {
+                    assert_within_ulp(
+                        &gd_on,
+                        &gd_off,
+                        &format!("dyn Taylor vs entry o={o} m={m} sqr={sqr_bits}"),
+                    );
+                }
+                if ks_on == ks_off {
+                    assert_within_ulp(
+                        &gs_on,
+                        &gs_off,
+                        &format!("static Taylor vs entry o={o} m={m} sqr={sqr_bits}"),
+                    );
+                }
+            }
+
+            // Near ln 2 multiples (r close to 0 or ln 2) and tiny X (below precision / deep lead).
+            for c in [1u64, 64, 65] {
+                let mut x = vec![0u64; o + 4];
+                ln2_dyn(&mut x[..o + 3]);
+                let top = mul_prim(&mut x[..o + 3], c);
+                x[o + 3] = top;
+                check_full(&x, 0, o, dyn_on);
+                check_full(&x, 0, o, st_on);
+            }
+            for t in [4u64, 24, 63, 64, 65, 128] {
+                let mut x = rand_vec(o + 1, seed + t);
+                x[o] = (x[o] >> (t % 64)) | (1u64 << (63 - t % 64));
+                let m = -1 - (t / 64) as i64;
+                check_full(&x, m, o, dyn_on);
+                check_full(&x, m, o, st_on);
+            }
+        }
+    }
+
+    // Tight static capacity (`N == o + 3`) forces `j = 0`; Taylor still handles `lead >= 4` cleanly.
+    let x_lead = [0x1234_5678_9abc_def1u64, 0x00ff_1234_5678_9abc];
+    check_full(&x_lead, -1, 1, &|x, m, out| {
+        exp_static_taylor_for_test::<4>(x, m, out, 24, 16)
+    });
+    check_full(&x_lead, -1, 2, &|x, m, out| {
+        exp_static_taylor_for_test::<5>(x, m, out, 24, 16)
+    });
+    // Oversized `small_taylor_max` (clamped defensively to 16) works safely at `o = 17`.
+    let x17 = rand_vec(18, 0x02_0017);
+    check_full(&x17, -1, 17, &|x, m, out| {
+        exp_dyn_taylor_for_test(x, m, out, 24, 100)
+    });
+}

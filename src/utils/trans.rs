@@ -5,13 +5,15 @@ use crate::utils::consts::{ln2_dyn, pi_dyn};
 use crate::utils::consts::{ln2_static_unguarded, pi_static, LN2_LIMBS};
 #[cfg(feature = "std")]
 use crate::utils::div::{div_dyn, div_rem_dyn};
-use crate::utils::div::{div_rem_static, div_static};
+use crate::utils::div::{div_prim, div_rem_static, div_static};
 #[cfg(feature = "std")]
 use crate::utils::mul::{
     batch_floored, batch_mul_dyn, batch_out_lens, hi_mul_dyn, hi_sqr_dyn, sqr_dyn, Coef, Form,
     HI_MUL_GUARD_LIMBS,
 };
-use crate::utils::mul::{hi_mul_static, hi_sqr_static, mul_prim2, sqr_static};
+use crate::utils::mul::{
+    hi_mul_buf, hi_mul_static, hi_sqr_buf, hi_sqr_static, mul_prim2, sqr_static,
+};
 #[cfg(feature = "std")]
 use crate::utils::series::{ratio_to_fraction_dyn, series_eval_dyn};
 use crate::utils::series::{
@@ -591,16 +593,86 @@ fn exp_sqr(o: usize, j: u64) -> usize {
     o + (j > 0) as usize * (j + 4).div_ceil(64) as usize
 }
 
+// Maximum output limbs for the node-free small-`o` Taylor fast path (`exp.small_taylor_max`
+// schema max) and maximum working frame limbs (`fs + 1 <= 16 + 5 + 1 = 22` for `sqr_bits <= 256`).
+const EXP_TAYLOR_MAX_O: usize = 16;
+const EXP_TAYLOR_MAX_W: usize = 24;
+
+// Node-free fixed-point Taylor evaluation of `e^y - 1 = sum_{k=1..} y^k / k!` for
+// `y = y_limbs * B^-s_y < 2^-4` (`y` trimmed, nonzero), writing `fs` fraction limbs into
+// `out[..fs]` with one full guard limb (`w = fs + 1 <= EXP_TAYLOR_MAX_W`). Pure `core`, fixed
+// stack arrays only, zero `DynScratch`/`StaticScratch`/`series_eval`.
+fn exp_taylor_small(y: &[u64], s_y: usize, fs: usize, out: &mut [u64]) {
+    let w = fs + 1;
+    let yl = y.len();
+    debug_assert!(w <= EXP_TAYLOR_MAX_W && s_y <= w && yl > 0 && yl <= s_y);
+    let mut sum = [0u64; EXP_TAYLOR_MAX_W];
+    let mut buf_a = [0u64; EXP_TAYLOR_MAX_W];
+    let mut buf_b = [0u64; EXP_TAYLOR_MAX_W];
+    let shift = w - s_y;
+    sum[shift..shift + yl].copy_from_slice(y);
+    buf_a[shift..shift + yl].copy_from_slice(y);
+    let (mut term, mut next) = (&mut buf_a[..w], &mut buf_b[..w]);
+    let mut tl = shift + yl;
+    let mut k = 2u64;
+    loop {
+        let out_len = (tl + yl).saturating_sub(s_y);
+        if out_len == 0 {
+            break;
+        }
+        if out_len == 1 {
+            // Limb `s_y = tl + yl - 1` of `term * y` with carry from column `s_y - 1`.
+            let mut lo_hi: u128 = 0;
+            if tl >= 2 {
+                lo_hi += (term[tl - 2] as u128 * y[yl - 1] as u128) >> 64;
+            }
+            if yl >= 2 {
+                lo_hi += (term[tl - 1] as u128 * y[yl - 2] as u128) >> 64;
+            }
+            next[0] = ((term[tl - 1] as u128 * y[yl - 1] as u128 + lo_hi) >> 64) as u64;
+        } else if k == 2 && shift == 0 {
+            next[out_len - 1] = hi_sqr_buf(y, &mut next[..out_len - 1]);
+        } else {
+            next[out_len - 1] = hi_mul_buf(&term[..tl], y, &mut next[..out_len - 1]);
+        }
+        let nl = buf_len(&next[..out_len]);
+        if nl == 0 {
+            break;
+        }
+        if nl == 1 {
+            next[0] /= k;
+        } else if k.is_power_of_two() {
+            shr_buf(&mut next[..nl], k.trailing_zeros() as u8);
+        } else {
+            div_prim(&mut next[..nl], k);
+        }
+        tl = buf_len(&next[..nl]);
+        if tl == 0 {
+            break;
+        }
+        if add_buf(&mut sum[..w], &next[..tl]) {
+            sum[..w].fill(u64::MAX);
+            break;
+        }
+        core::mem::swap(&mut term, &mut next);
+        k += 1;
+    }
+    out[..fs].copy_from_slice(&sum[1..=fs]);
+}
+
 // X = n ln 2 + r by one division, then e^r = (1 + u)^(2^j) with u = e^(r 2^-j) - 1 from the
-// entry. xr holds o + 3 limbs, l2 and t at least o + 2 and o + 1. The squares run only when l2
-// also holds fs + 1 and t fs + 3, and the entry would sum r's chunks in turn: `par` says whether
-// it would go side by side for r, under rz zero limbs, at o limbs (never, for a static entry).
+// entry (or `exp_taylor_small` when `o <= small_taylor_max` and `r 2^-j < 2^-4`). xr holds o + 3
+// limbs, l2 and t at least o + 2 and o + 1. The squares run only when l2 also holds fs + 1 and t
+// fs + 3, and the entry would sum r's chunks in turn: `par` says whether it would go side by side
+// for r, under rz zero limbs, at o limbs (never, for a static entry).
+#[allow(clippy::too_many_arguments)]
 fn exp_reduced(
     x: &[u64],
     m: i64,
     out: &mut [u64],
     [xr, l2, t]: [&mut [u64]; 3],
     sqr_bits: u64,
+    small_taylor_max: usize,
     ln2: fn(&mut [u64]),
     div_rem: fn(&mut [u64], &[u64], &mut [u64]) -> u64,
     exp_entry: fn(&[u64], u64, &mut [u64]) -> u64,
@@ -662,7 +734,15 @@ fn exp_reduced(
         let lead = 64 * rz as u64 + xr[rl - 1].leading_zeros() as u64;
         let mut j = sqr_bits.saturating_sub(lead);
         let mut fs = exp_sqr(o, j);
-        if j > 0 && (fs + 1 > l2.len() || fs + 3 > t.len() || par(&xr[..rl], rz as u64, o)) {
+        let taylor_cap = small_taylor_max.min(EXP_TAYLOR_MAX_O);
+        let use_taylor = |j: u64, fs: usize| {
+            o > 0 && o <= taylor_cap && lead + j >= 4 && fs + 1 <= EXP_TAYLOR_MAX_W
+        };
+        if j > 0
+            && (fs + 1 > l2.len()
+                || fs + 3 > t.len()
+                || (!use_taylor(j, fs) && par(&xr[..rl], rz as u64, o)))
+        {
             (j, fs) = (0, o);
         }
         // r 2^-j exactly: r moves up 64 - jb bits into xr[f], under jl more zero limbs.
@@ -673,10 +753,14 @@ fn exp_reduced(
         let xl = buf_len(&xr[..top]);
         let z = ((lead + j).saturating_sub(1) / 64) as usize;
         if let Some(p) = fs.checked_sub(z).filter(|&p| p != 0) {
-            let off = exp_entry(&xr[..xl], (top - xl + jl) as u64, &mut t[..p]) as usize - z;
-            debug_assert!(off <= 1);
-            t.copy_within(off..p, 0);
-            t[p - off..fs].fill(0);
+            if use_taylor(j, fs) {
+                exp_taylor_small(&xr[..xl], top + jl, fs, &mut t[..fs]);
+            } else {
+                let off = exp_entry(&xr[..xl], (top - xl + jl) as u64, &mut t[..p]) as usize - z;
+                debug_assert!(off <= 1);
+                t.copy_within(off..p, 0);
+                t[p - off..fs].fill(0);
+            }
             let (u, c) = (&mut t[..fs], &mut l2[..fs + 1]);
             for _ in 0..j {
                 // u <- 2u + u^2, u^2's limbs from fs up in c[1..=sl]. Only rounding carries
@@ -714,11 +798,35 @@ pub fn exp_dyn(x: &[u64], m: i64, out: &mut [u64]) -> Result<u64, ExpError> {
 }
 
 #[cfg(feature = "std")]
-#[doc(hidden)]
-pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u64, ExpError> {
+fn exp_dyn_core(
+    x: &[u64],
+    m: i64,
+    out: &mut [u64],
+    sqr_bits: u64,
+    small_taylor_max: usize,
+) -> Result<u64, ExpError> {
     let o = out.len();
     let fs = exp_sqr(o, sqr_bits);
     let sizes = [o + 3, (o + 2).max(fs + 1), (o + 1).max(fs + 3)];
+    if o > 0 && o <= small_taylor_max.min(EXP_TAYLOR_MAX_O) && fs + 1 <= EXP_TAYLOR_MAX_W {
+        let mut xr = [0u64; EXP_TAYLOR_MAX_O + 3];
+        let mut l2 = [0u64; EXP_TAYLOR_MAX_W];
+        let mut t = [0u64; EXP_TAYLOR_MAX_W + 2];
+        let bufs = [&mut xr[..sizes[0]], &mut l2[..sizes[1]], &mut t[..sizes[2]]];
+        return exp_reduced(
+            x,
+            m,
+            out,
+            bufs,
+            sqr_bits,
+            small_taylor_max,
+            ln2_dyn,
+            div_rem_dyn,
+            exp_dyn_entry,
+            exp_dyn_par,
+            hi_sqr_dyn,
+        );
+    }
     let mut scratch = DynScratch::acquire_for(sizes.into_iter().sum());
     let bufs = scratch.get_splits_init(sizes);
     exp_reduced(
@@ -727,12 +835,30 @@ pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u
         out,
         bufs,
         sqr_bits,
+        small_taylor_max,
         ln2_dyn,
         div_rem_dyn,
         exp_dyn_entry,
         exp_dyn_par,
         hi_sqr_dyn,
     )
+}
+
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub fn exp_dyn_at(x: &[u64], m: i64, out: &mut [u64], sqr_bits: u64) -> Result<u64, ExpError> {
+    exp_dyn_core(x, m, out, sqr_bits, k::exp::small_taylor_max())
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn exp_dyn_taylor_for_test(
+    x: &[u64],
+    m: i64,
+    out: &mut [u64],
+    sqr_bits: u64,
+    small_taylor_max: usize,
+) -> Result<u64, ExpError> {
+    exp_dyn_core(x, m, out, sqr_bits, small_taylor_max)
 }
 
 // Whether exp_dyn_entry sums the chunks of r, under rz zero limbs, side by side at o limbs.
@@ -784,12 +910,12 @@ pub fn exp_static<const N: usize>(x: &[u64], m: i64, out: &mut [u64]) -> Result<
     exp_static_at::<N>(x, m, out, k::exp::static_sqr_bits())
 }
 
-#[doc(hidden)]
-pub fn exp_static_at<const N: usize>(
+fn exp_static_core<const N: usize>(
     x: &[u64],
     m: i64,
     out: &mut [u64],
     sqr_bits: u64,
+    small_taylor_max: usize,
 ) -> Result<u64, ExpError> {
     let o = out.len();
     capacity::<N>(o + 3 + (o + 2 > LN2_LIMBS) as usize)?;
@@ -808,12 +934,34 @@ pub fn exp_static_at<const N: usize>(
         out,
         bufs,
         sqr_bits,
+        small_taylor_max,
         |l2| ln2_static_unguarded::<N>(l2).expect("exp_static checks N"),
         div_rem_static::<N>,
         |x, m, t| exp_static_entry::<N>(x, m, t).expect("exp_static checks N"),
         |_, _, _| false,
         hi_sqr_static::<N>,
     )
+}
+
+#[doc(hidden)]
+pub fn exp_static_at<const N: usize>(
+    x: &[u64],
+    m: i64,
+    out: &mut [u64],
+    sqr_bits: u64,
+) -> Result<u64, ExpError> {
+    exp_static_core::<N>(x, m, out, sqr_bits, k::exp::small_taylor_max())
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn exp_static_taylor_for_test<const N: usize>(
+    x: &[u64],
+    m: i64,
+    out: &mut [u64],
+    sqr_bits: u64,
+    small_taylor_max: usize,
+) -> Result<u64, ExpError> {
+    exp_static_core::<N>(x, m, out, sqr_bits, small_taylor_max)
 }
 
 // out <- floor(b 2^-sh) < B^out.len(), exact slice shift for a == [1]. Returns its length.
@@ -3969,7 +4117,8 @@ pub(crate) const AGM_FIRST: [Form<2>; 2] = [
 // and θ2² + θ3², whose half is a1 with no θ2 + θ3 to form and nothing to take off. Each is
 // within a unit under its value. Under the floor, the two products.
 #[cfg(feature = "std")]
-pub(crate) fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
+#[doc(hidden)]
+pub fn agm_first_dyn(th2: &[u64], th3: &mut [u64], b1: &mut [u64], s: &mut [u64]) {
     let g = b1.len();
     if th2.is_empty() || batch_floored(th3.len(), 3, 4) {
         return agm_first_by::<Dyn>(th2, th3, b1, s);

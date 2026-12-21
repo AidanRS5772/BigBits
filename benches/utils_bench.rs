@@ -2018,6 +2018,224 @@ fn bench_trans_opt_theta(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_trans_w4a(c: &mut Criterion) {
+    use big_bits::utils::trans::{
+        agm_first_dyn, exp_dyn, exp_static, ln_agm_dyn_at, ln_dyn, ln_dyn_at, ln_static, theta_dyn,
+    };
+
+    let mut group = c.benchmark_group(format!("trans_w4a/{ARCH}"));
+    set_up_micro_group(&mut group);
+    let mut rng = StdRng::seed_from_u64(0x4A00_74A5);
+
+    // OPT-TRANS-02: small-o exp (dyn and static::<64>, 0 < X < 1 and X >= 1).
+    for o in [1usize, 2, 4, 8] {
+        let mut x_lt1: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_lt1[o] = (x_lt1[o] & 0x7fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000;
+        let mut x_ge1: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x_ge1[o] = (x_ge1[o] % 1000) + 7;
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+
+        group.bench_with_input(BenchmarkId::new("exp_small_dyn/lt1", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn(black_box(&x_lt1), black_box(-1), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("exp_small_dyn/ge1", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn(black_box(&x_ge1), black_box(0), black_box(&mut out)).unwrap())
+            });
+        });
+        group.bench_with_input(
+            BenchmarkId::new("exp_small_static/lt1", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        exp_static::<64>(black_box(&x_lt1), black_box(-1), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("exp_small_static/ge1", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        exp_static::<64>(black_box(&x_ge1), black_box(0), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+    }
+
+    // OPT-TRANS-05: pooled exp_dyn at parallel-chunk sizes (o = 300, 500).
+    for o in [300usize, 500] {
+        let mut x: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x[o] = (x[o] & 0x7fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000;
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+        group.bench_with_input(BenchmarkId::new("exp_par_chunk", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(exp_dyn(black_box(&x), black_box(-1), black_box(&mut out)).unwrap())
+            });
+        });
+    }
+
+    // OPT-TRANS-09: ln argument reduction for generic X ≈ 1.5 (lead < 20).
+    for o in [16usize, 64, 256, 512] {
+        let mut x: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x[o] = 1;
+        x[o - 1] = (x[o - 1] & 0x1fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+        group.bench_with_input(BenchmarkId::new("ln_red_dyn", o), &o, |bench, _| {
+            bench.iter(|| {
+                black_box(ln_dyn(black_box(&x), black_box(0), black_box(&mut out)).unwrap())
+            });
+        });
+        if o == 512 {
+            // Also force series path at o = 512 in case ln_pick.net selects AGM at 512.
+            group.bench_with_input(BenchmarkId::new("ln_red_series_dyn", o), &o, |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        ln_dyn_at(
+                            black_box(&x),
+                            black_box(0),
+                            black_box(&mut out),
+                            black_box(big_bits::tuning::k::ln::dyn_sqrt_a()),
+                        )
+                        .unwrap(),
+                    )
+                });
+            });
+        }
+        if o <= 256 {
+            group.bench_with_input(BenchmarkId::new("ln_red_static", o), &o, |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        ln_static::<512>(black_box(&x), black_box(0), black_box(&mut out)).unwrap(),
+                    )
+                });
+            });
+        }
+    }
+
+    // OPT-TRANS-11: agm_first_dyn directly and ln_agm_dyn_at::<5> end-to-end.
+    for g in [128usize, 160, 200, 300] {
+        let mut th2: Vec<u64> = (0..g).map(|_| rng.gen()).collect();
+        th2[g - 1] >>= 1;
+        let mut th3_src: Vec<u64> = (0..g + 1).map(|_| rng.gen()).collect();
+        th3_src[g] = 1;
+        th3_src[g - 1] >>= 7;
+        let mut th3 = th3_src.clone();
+        let mut b1 = vec![0u64; g];
+        let mut s = vec![0u64; g + 1];
+        group.throughput(Throughput::Elements(g as u64));
+        group.bench_with_input(BenchmarkId::new("agm_first", g), &g, |bench, _| {
+            bench.iter(|| {
+                th3.copy_from_slice(&th3_src);
+                agm_first_dyn(
+                    black_box(&th2),
+                    black_box(&mut th3),
+                    black_box(&mut b1),
+                    black_box(&mut s),
+                );
+                black_box((b1[0], s[0]))
+            });
+        });
+    }
+    for o in [128usize, 200] {
+        let mut x: Vec<u64> = (0..o + 1).map(|_| rng.gen()).collect();
+        x[o] = (x[o] % 1000) + 17;
+        let mut out = vec![0u64; o];
+        group.throughput(Throughput::Elements(o as u64));
+        group.bench_with_input(
+            BenchmarkId::new("agm_first_ln_agm_t5", o),
+            &o,
+            |bench, _| {
+                bench.iter(|| {
+                    black_box(
+                        ln_agm_dyn_at::<5>(black_box(&x), black_box(0), black_box(&mut out))
+                            .unwrap(),
+                    )
+                });
+            },
+        );
+    }
+
+    // OPT-TRANS-14: theta_dyn::<6> and theta_dyn::<10> at 160, 300, 512 limbs (default pool + 1-thread).
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    for w in [160usize, 300, 512] {
+        let mut x: Vec<u64> = (0..w).map(|_| rng.gen()).collect();
+        x[w - 1] |= 1u64 << 63;
+        let lead6 = (64 * w as u64 / (4 * 7 * 7)).max(2);
+        let shift6 = 64 * x.len() as u64 + lead6;
+        let lead10 = (64 * w as u64 / (4 * 11 * 11)).max(2);
+        let shift10 = 64 * x.len() as u64 + lead10;
+        let mut th2 = vec![0u64; w];
+        let mut th3 = vec![0u64; w + 1];
+        group.throughput(Throughput::Elements(w as u64));
+
+        group.bench_with_input(BenchmarkId::new("theta_levels/t6", w), &w, |bench, _| {
+            bench.iter(|| {
+                black_box(theta_dyn::<6>(
+                    black_box(&x),
+                    black_box(shift6),
+                    black_box(&mut th2),
+                    black_box(&mut th3),
+                ))
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("theta_levels/t10", w), &w, |bench, _| {
+            bench.iter(|| {
+                black_box(theta_dyn::<10>(
+                    black_box(&x),
+                    black_box(shift10),
+                    black_box(&mut th2),
+                    black_box(&mut th3),
+                ))
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("theta_levels_1t/t6", w), &w, |bench, _| {
+            pool1.install(|| {
+                bench.iter(|| {
+                    black_box(theta_dyn::<6>(
+                        black_box(&x),
+                        black_box(shift6),
+                        black_box(&mut th2),
+                        black_box(&mut th3),
+                    ))
+                });
+            });
+        });
+        group.bench_with_input(
+            BenchmarkId::new("theta_levels_1t/t10", w),
+            &w,
+            |bench, _| {
+                pool1.install(|| {
+                    bench.iter(|| {
+                        black_box(theta_dyn::<10>(
+                            black_box(&x),
+                            black_box(shift10),
+                            black_box(&mut th2),
+                            black_box(&mut th3),
+                        ))
+                    });
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 #[path = "probes/division_flow.rs"]
 mod division_flow;
 
@@ -2043,7 +2261,8 @@ criterion_group!(
     bench_trans_opt_exp,
     bench_trans_opt_ln,
     bench_trans_opt_agm,
-    bench_trans_opt_theta
+    bench_trans_opt_theta,
+    bench_trans_w4a
 );
 
 criterion_main!(benches);
