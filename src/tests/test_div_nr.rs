@@ -509,8 +509,11 @@ fn chain_shape(d: &[u64], t: usize) -> ([usize; 64], usize, Vec<u64>) {
 // The reciprocal a chain from the one-limb seed gives at precision t.
 fn chain_rcp(d: &[u64], t: usize) -> Vec<u64> {
     let (sizes, steps, d_work) = chain_shape(d, t);
-    let mut x = vec![0; t + 1];
-    let (mut err, mut cor) = (vec![0; d_work.len() + 1], vec![0; d_work.len() + 1]);
+    let mut x = vec![MaybeUninit::uninit(); t + 1];
+    let (mut err, mut cor) = (
+        vec![0x5CA7_C4ED_5CA7_C4EDu64; d_work.len() + 1],
+        vec![0x5CA7_C4ED_5CA7_C4EDu64; d_work.len() + 1],
+    );
     let mut seed_n = [MaybeUninit::uninit(); 4];
     let backend = DynBackend::new(None);
     assert!(nr_rcp_chain(
@@ -522,7 +525,8 @@ fn chain_rcp(d: &[u64], t: usize) -> Vec<u64> {
         &mut seed_n,
         &sizes[..steps],
     ));
-    x
+    // SAFETY: `nr_rcp_chain` returning `true` initialized every limb of `x`.
+    unsafe { assume_init_mut(&mut x) }.to_vec()
 }
 
 // nr_rcp_resume from `seed`, with the result in x, which starts zeroed as the driver's does.
@@ -887,6 +891,104 @@ fn test_knuth_loop_comp_and_non_comp_parity() {
                     }
                 }
             }
+        }
+    }
+}
+
+// OPT-DIV-08: closed-form `bz_depth` is bit-identical to the ceiling-halving `while` loop across
+// all `(n, leaf)` pairs including boundaries and `usize::MAX`.
+#[test]
+fn test_bz_depth_closed_form_matches_loop() {
+    fn loop_depth(mut n: usize, bz_leaf: usize) -> u32 {
+        let leaf = bz_leaf.max(2);
+        let mut depth = 0u32;
+        while n > leaf {
+            n = n.div_ceil(2);
+            depth += 1;
+        }
+        depth
+    }
+    for leaf in [0usize, 1, 2, 3, 4, 5, 7, 16, 64, 140, 255] {
+        for n in (0usize..=2048).chain([
+            10_000,
+            65_536,
+            (1usize << 31) - 1,
+            1usize << 31,
+            (1usize << 31) + 1,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ]) {
+            assert_eq!(bz_depth(n, leaf), loop_depth(n, leaf), "n={n} leaf={leaf}");
+        }
+    }
+}
+
+// OPT-DIV-08: `nr_refine_rcp_zero_lo` matches `nr_refine_rcp` bit-for-bit on uninitialized
+// `rcp_lo` storage across both `neg` / `!neg`, `trunc` / `!trunc`, and all-zero `c_lo` cases
+// (also exercised directly under Miri to prove zero uninitialized reads).
+#[test]
+fn test_nr_rcp_zero_lo_miri_and_parity() {
+    for t in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32] {
+        for pat in 0..3u64 {
+            let mut d = rand_nonzero_vec((2 * t + 4).max(6), 98_000 + (t as u64) * 19 + pat);
+            match pat {
+                0 => {
+                    *d.last_mut().unwrap() |= 1 << 63;
+                }
+                1 => {
+                    d.fill(0);
+                    *d.last_mut().unwrap() = 1 << 63;
+                }
+                _ => {
+                    d.fill(u64::MAX);
+                }
+            }
+            let (sizes, steps, d_work) = chain_shape(&d, t);
+            let mut x_uninit = vec![MaybeUninit::uninit(); t + 1];
+            let mut err = vec![0x5CA7_C4ED_5CA7_C4EDu64; d_work.len() + 1];
+            let mut cor = vec![0x5CA7_C4ED_5CA7_C4EDu64; d_work.len() + 1];
+            let mut seed_n = [MaybeUninit::uninit(); 4];
+            let backend = StaticBackend::<64>;
+            assert!(nr_rcp_chain(
+                &backend,
+                &d_work,
+                &mut x_uninit,
+                &mut err,
+                &mut cor,
+                &mut seed_n,
+                &sizes[..steps],
+            ));
+            let got = unsafe { assume_init_mut(&mut x_uninit) };
+            // Verify against reference chain using public `nr_refine_rcp` with zeroed `x`.
+            let mut want = vec![0u64; t + 1];
+            let seed_r = want.len().min(2);
+            let mut sn = vec![0u64; seed_r + 2];
+            let mut seed_of = 1u64;
+            let sstart = want.len() - seed_r;
+            div_buf_of(
+                &mut sn,
+                &mut seed_of,
+                end_ref(&d_work, 3),
+                &mut want[sstart..],
+            );
+            inc_buf(&mut want[sstart..]);
+            let mut p = 1usize;
+            for &q in sizes[..steps].iter().rev() {
+                let wstart = want.len() - (q + 1);
+                assert!(nr_refine_rcp(
+                    end_ref(&d_work, 2 * p + 1),
+                    &mut want[wstart..],
+                    &mut err,
+                    &mut cor,
+                    p,
+                    q & 1 == 1,
+                    &mut |a, b, o| mid_mul_static::<64>(a, b, o),
+                    &mut |a, b, o| hi_mul_static::<64>(a, b, o),
+                ));
+                p = q;
+            }
+            assert_eq!(got, &want[..], "t={t} pat={pat}");
         }
     }
 }

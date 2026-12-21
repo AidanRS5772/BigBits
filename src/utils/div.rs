@@ -181,14 +181,13 @@ const _: () = assert!(BZ_TOP_NET_INPUTS.len() == BZ_TOP_NET_IN);
 
 #[cfg(feature = "std")]
 #[inline]
-fn bz_depth(mut n: usize, bz_leaf: usize) -> u32 {
+fn bz_depth(n: usize, bz_leaf: usize) -> u32 {
     let leaf = bz_leaf.max(2);
-    let mut depth = 0u32;
-    while n > leaf {
-        n = n.div_ceil(2);
-        depth += 1;
+    if n <= leaf {
+        0
+    } else {
+        usize::BITS - ((n - 1) / leaf).leading_zeros()
     }
-    depth
 }
 
 /// Everything dynamic BZ's top-block dispatcher reads, once per call (invariant 6).
@@ -487,7 +486,10 @@ pub fn div_net_inputs(
 #[doc(hidden)]
 #[inline]
 pub fn dyn_div_ways(q: usize, d: usize, bz_leaf: usize) -> [bool; 3] {
-    DIV_WAYS.map(|alg| dyn_div_can(alg, q, d, bz_leaf))
+    if q <= 1 {
+        return [true, false, false];
+    }
+    [true, d > bz_leaf, nr_split(d + q - 1, q).is_some()]
 }
 
 #[cfg(feature = "std")]
@@ -544,12 +546,17 @@ const _: () = {
 #[doc(hidden)]
 #[inline]
 pub fn dyn_div_live(q: usize, d: usize, rem: bool) -> DivAlg {
-    // Compute algorithm eligibility once and reuse across the fast guard, small table, and net.
-    let leaf = k::div::bz();
-    let can = dyn_div_ways(q, d, leaf);
-    if !(can[1] || can[2]) {
+    if q <= 1 {
         return DivAlg::Knuth;
     }
+    // Compute algorithm eligibility once and reuse across the fast guard, small table, and net.
+    let leaf = k::div::bz();
+    let can_bz = d > leaf;
+    let can_nr = nr_split(d + q - 1, q).is_some();
+    if !(can_bz || can_nr) {
+        return DivAlg::Knuth;
+    }
+    let can = [true, can_bz, can_nr];
     let table = if rem {
         k::div_small::dyn_rem_small()
     } else {
@@ -876,7 +883,7 @@ trait DivBackend {
     fn resume_rcp(
         &self,
         _d_work: &[u64],
-        _x: &mut [u64],
+        _x: &mut [MaybeUninit<u64>],
         _rcp_err: &mut [u64],
         _rcp_cor: &mut [u64],
         _sizes: &[usize],
@@ -884,26 +891,35 @@ trait DivBackend {
         false
     }
 
-    fn nr_rcp_fallback(&self, _d_work: &[u64], _x: &mut [u64], _rcp_err: &mut [u64]) -> bool {
+    fn nr_rcp_fallback(
+        &self,
+        _d_work: &[u64],
+        _x: &mut [MaybeUninit<u64>],
+        _rcp_err: &mut [u64],
+    ) -> bool {
         false
     }
 
     fn keep_rcp(&mut self, _x_norm: &[u64], _good: bool) {}
 
     // Paired NR refinement hooks (overridable on DynBackend for spectrum reuse across mid/hi).
+    // On `true`, every limb of `rcp_lo` has been initialized.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn nr_refine_rcp(
         &self,
         d: &[u64],
-        rcp: &mut [u64],
+        rcp_lo: &mut [MaybeUninit<u64>],
+        rcp_hi: &mut [u64],
         err: &mut [u64],
         cor: &mut [u64],
         p: usize,
         trunc: bool,
     ) -> bool {
-        nr_refine_rcp(
+        nr_refine_rcp_zero_lo(
             d,
-            rcp,
+            rcp_lo,
+            rcp_hi,
             err,
             cor,
             p,
@@ -1158,18 +1174,24 @@ impl DivBackend for DynBackend<'_, '_> {
     fn resume_rcp(
         &self,
         d_work: &[u64],
-        x: &mut [u64],
+        x: &mut [MaybeUninit<u64>],
         rcp_err: &mut [u64],
         rcp_cor: &mut [u64],
         sizes: &[usize],
     ) -> bool {
         self.carry
             .as_deref()
-            .is_some_and(|c| nr_rcp_resume(self, c, d_work, x, rcp_err, rcp_cor, sizes))
+            .is_some_and(|c| nr_rcp_resume_uninit(self, c, d_work, x, rcp_err, rcp_cor, sizes))
     }
 
-    fn nr_rcp_fallback(&self, d_work: &[u64], x: &mut [u64], rcp_err: &mut [u64]) -> bool {
+    fn nr_rcp_fallback(
+        &self,
+        d_work: &[u64],
+        x: &mut [MaybeUninit<u64>],
+        rcp_err: &mut [u64],
+    ) -> bool {
         // Exact normalized quotient plus Newton division's upward bias.
+        let x = init_zero(x);
         knuth_rcp_normalized(d_work, x, &mut rcp_err[..d_work.len()], 1);
         inc_buf(x);
         true
@@ -2398,10 +2420,74 @@ fn end_ref(buf: &[u64], idx: usize) -> &[u64] {
     &buf[buf.len().saturating_sub(idx)..]
 }
 
-#[inline(always)]
-fn end_mut(buf: &mut [u64], idx: usize) -> &mut [u64] {
-    let len = buf.len();
-    &mut buf[len.saturating_sub(idx)..]
+// Applies `rcp +=/-= c[skip..]` where `rcp_lo` is logically zero (uninitialized storage) and
+// `rcp_hi` holds the current precision-`p` reciprocal. Initializes every limb of `rcp_lo` without
+// reading it, avoiding upfront `x.fill(0)` on both static and dynamic NR paths.
+#[inline]
+fn apply_rcp_correction_zero_lo(
+    rcp_lo: &mut [MaybeUninit<u64>],
+    rcp_hi: &mut [u64],
+    c: &mut [u64],
+    extra: usize,
+    skip: usize,
+    neg: bool,
+) {
+    let new_lo = rcp_lo.len();
+    if neg {
+        sub_buf(&mut c[extra..], rcp_hi);
+        twos_comp(c);
+        let (c_lo, c_hi) = c[skip..].split_at(new_lo);
+        init_copy(rcp_lo, c_lo);
+        add_buf(rcp_hi, c_hi);
+    } else {
+        let (c_lo, c_hi) = c[skip..].split_at(new_lo);
+        let borrow = if let Some(k) = c_lo.iter().position(|&v| v != 0) {
+            init_zero(&mut rcp_lo[..k]);
+            rcp_lo[k].write(c_lo[k].wrapping_neg());
+            for (dst, &src) in rcp_lo[k + 1..].iter_mut().zip(&c_lo[k + 1..]) {
+                dst.write(!src);
+            }
+            true
+        } else {
+            init_zero(rcp_lo);
+            false
+        };
+        sub_buf(rcp_hi, c_hi);
+        if borrow {
+            dec_buf(rcp_hi);
+        }
+    }
+}
+
+// Internal `ZERO_LO = true` counterpart of `nr_refine_rcp`: `rcp_lo` holds uninitialized low limbs
+// (logically zero) and `rcp_hi` holds the current precision-`p` reciprocal. Initializes all limbs
+// of `rcp_lo` when returning `true`.
+#[allow(clippy::too_many_arguments)]
+fn nr_refine_rcp_zero_lo(
+    d: &[u64],
+    rcp_lo: &mut [MaybeUninit<u64>],
+    rcp_hi: &mut [u64],
+    err: &mut [u64],
+    cor: &mut [u64],
+    p: usize,
+    trunc: bool,
+    mid: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> (u64, u64),
+    short: &mut dyn FnMut(&[u64], &[u64], &mut [u64]) -> u64,
+) -> bool {
+    let skip = trunc as usize;
+    debug_assert_eq!(rcp_hi.len(), p + 1);
+    debug_assert_eq!(rcp_lo.len() + rcp_hi.len() + skip, 2 * p + 1);
+
+    let cap = (2 * p + 1).min(err.len() - 1);
+    let Some((neg, e_len)) = nr_err_band(d, rcp_hi, &[], err, p, cap, mid) else {
+        return false;
+    };
+
+    let extra = e_len - p - 1;
+    let c = &mut cor[..e_len];
+    c[e_len - 1] = short(rcp_hi, &err[..e_len], &mut c[..e_len - 1]);
+    apply_rcp_correction_zero_lo(rcp_lo, rcp_hi, c, extra, skip, neg);
+    true
 }
 
 // Refines rcp from precision p to 2p, or 2p - 1 when trunc drops the correction's low limb.
@@ -2437,12 +2523,12 @@ pub fn nr_refine_rcp(
 
     true
 }
-// Knuth seed, then the ceiling-halving refine chain over a normalized divisor window. False when
-// a band bails (rcp then only partly refined).
+// Knuth seed, then the ceiling-halving refine chain over a normalized divisor window.
+// When returning `true`, every limb of `rcp` has been initialized; `false` when a band bails.
 fn nr_rcp_chain<B: DivBackend>(
     backend: &B,
     d_work: &[u64],
-    rcp: &mut [u64],
+    rcp: &mut [MaybeUninit<u64>],
     err: &mut [u64],
     cor: &mut [u64],
     seed_n: &mut [MaybeUninit<u64>],
@@ -2452,29 +2538,42 @@ fn nr_rcp_chain<B: DivBackend>(
     let seed_r = rcp.len().min(2);
     let seed_n = init_zero(&mut seed_n[..seed_r + 2]);
     let mut seed_of = 1;
+    let mut seed_q = [0u64; 2];
     div_buf_of(
         seed_n,
         &mut seed_of,
         end_ref(d_work, 3),
-        end_mut(rcp, seed_r),
+        &mut seed_q[..seed_r],
     );
-    inc_buf(end_mut(rcp, seed_r));
-    nr_rcp_steps(backend, d_work, rcp, err, cor, 1, sizes)
+    inc_buf(&mut seed_q[..seed_r]);
+    let seed_start = rcp.len() - seed_r;
+    init_copy(&mut rcp[seed_start..], &seed_q[..seed_r]);
+    // SAFETY: `rcp[rcp.len() - seed_r..]` was just initialized (`seed_r == 2 == p + 1` whenever
+    // `sizes` is nonempty, and `seed_r == rcp.len()` when `sizes` is empty).
+    unsafe { nr_rcp_steps(backend, d_work, rcp, err, cor, 1, sizes) }
 }
-// The chain from a precision-p reciprocal at rcp's top.
-fn nr_rcp_steps<B: DivBackend>(
+// The chain from an initialized precision-p reciprocal at `rcp[rcp.len() - (p + 1)..]`.
+// SAFETY: `rcp[rcp.len() - (p + 1)..]` must be initialized on entry; on `true`, every limb of
+// `rcp` is initialized (since `sizes` ends at `rcp.len() - 1`).
+unsafe fn nr_rcp_steps<B: DivBackend>(
     backend: &B,
     d_work: &[u64],
-    rcp: &mut [u64],
+    rcp: &mut [MaybeUninit<u64>],
     err: &mut [u64],
     cor: &mut [u64],
     mut p: usize,
     sizes: &[usize],
 ) -> bool {
+    let total = rcp.len();
     for &q in sizes.iter().rev() {
+        let win = &mut rcp[total - (q + 1)..];
+        let (rcp_lo, rcp_hi_uninit) = win.split_at_mut(q - p);
+        // SAFETY: by loop invariant, the top `p + 1` limbs of `rcp` are initialized.
+        let rcp_hi = unsafe { assume_init_mut(rcp_hi_uninit) };
         if !backend.nr_refine_rcp(
             end_ref(d_work, 2 * p + 1),
-            end_mut(rcp, q + 1),
+            rcp_lo,
+            rcp_hi,
             err,
             cor,
             p,
@@ -2548,7 +2647,42 @@ fn nr_split(n_len: usize, q_len: usize) -> Option<(usize, usize)> {
 // band is p + 1 limbs, so anything wider rejects it and the caller starts the chain over. A zero
 // reciprocal is the one bad seed its band can't see (d 0 has no error limbs); the quotient's band
 // rejects that, and the driver retries through BZ.
+// When returning `true`, every limb of `x` has been initialized.
 #[cfg(feature = "std")]
+fn nr_rcp_resume_uninit<B: DivBackend>(
+    backend: &B,
+    c: &RcpCarry,
+    d_work: &[u64],
+    x: &mut [MaybeUninit<u64>],
+    err: &mut [u64],
+    cor: &mut [u64],
+    sizes: &[usize],
+) -> bool {
+    let Some(i) = sizes.iter().position(|&p| p <= c.p) else {
+        return false;
+    };
+    let p = sizes[i];
+    let total = x.len();
+    init_copy(&mut x[total - (p + 1)..], end_ref(&c.x[..=c.p], p + 1));
+    i == 0 || {
+        let first = sizes[i - 1];
+        let win = &mut x[total - (first + 1)..];
+        let (rcp_lo, rcp_hi_uninit) = win.split_at_mut(first - p);
+        // SAFETY: `x[total - (p + 1)..]` was just initialized by `init_copy`.
+        let rcp_hi = unsafe { assume_init_mut(rcp_hi_uninit) };
+        backend.nr_refine_rcp(
+            end_ref(d_work, 2 * p + 1),
+            rcp_lo,
+            rcp_hi,
+            &mut err[..p + 2],
+            cor,
+            p,
+            first & 1 == 1,
+        ) && unsafe { nr_rcp_steps(backend, d_work, x, err, cor, first, &sizes[..i - 1]) }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
 fn nr_rcp_resume<B: DivBackend>(
     backend: &B,
     c: &RcpCarry,
@@ -2558,22 +2692,16 @@ fn nr_rcp_resume<B: DivBackend>(
     cor: &mut [u64],
     sizes: &[usize],
 ) -> bool {
-    let Some(i) = sizes.iter().position(|&p| p <= c.p) else {
-        return false;
-    };
-    let p = sizes[i];
-    end_mut(x, p + 1).copy_from_slice(end_ref(&c.x[..=c.p], p + 1));
-    let done = i == 0 || {
-        let first = sizes[i - 1];
-        backend.nr_refine_rcp(
-            end_ref(d_work, 2 * p + 1),
-            end_mut(x, first + 1),
-            &mut err[..p + 2],
-            cor,
-            p,
-            first & 1 == 1,
-        ) && nr_rcp_steps(backend, d_work, x, err, cor, first, &sizes[..i - 1])
-    };
+    // SAFETY: `x` is initialized `&mut [u64]` and `nr_rcp_resume_uninit` never writes uninit.
+    let done = nr_rcp_resume_uninit(
+        backend,
+        c,
+        d_work,
+        unsafe { as_uninit_mut(x) },
+        err,
+        cor,
+        sizes,
+    );
     if !done {
         x.fill(0);
     }
@@ -2610,20 +2738,20 @@ fn nr_quo_est<B: DivBackend>(backend: &mut B, n: &[u64], d: &[u64], q: &mut [u64
         uninit_sizes,
         init_sizes,
         |[x, x_shifted_buf, seed_n, d_top_buf, n_top_buf], [hq, err, corr, rcp_err, rcp_cor]| {
-            let x = init_zero(x);
             let d_top: &[u64] = if d_top_alloc == 0 {
                 &d[d.len() - top_len..]
             } else {
                 init_shl_top_copy(d, d_top_buf, sh)
             };
             let d_work = &d_top[top_len - d_len..];
-            let resumed = backend.resume_rcp(d_work, x, rcp_err, rcp_cor, plan.sizes());
-            if !resumed
-                && !nr_rcp_chain(backend, d_work, x, rcp_err, rcp_cor, seed_n, plan.sizes())
-                && !backend.nr_rcp_fallback(d_work, x, rcp_err)
-            {
+            let ok = backend.resume_rcp(d_work, x, rcp_err, rcp_cor, plan.sizes())
+                || nr_rcp_chain(backend, d_work, x, rcp_err, rcp_cor, seed_n, plan.sizes())
+                || backend.nr_rcp_fallback(d_work, x, rcp_err);
+            if !ok {
                 return NrEstimate::Failed;
             }
+            // SAFETY: whichever branch succeeded initialized every limb of `x`.
+            let x = unsafe { assume_init_mut(x) };
             let n_top: &[u64] = if n_top_alloc == 0 {
                 &n[n.len() - top_len..]
             } else {
@@ -2749,7 +2877,6 @@ fn nr_rcp_attempt<B: DivBackend>(backend: &B, d: &[u64], rcp: &mut [u64]) -> boo
         uninit_sizes,
         init_sizes,
         |[work, seed_n, d_work_buf], [err, cor]| {
-            let work = init_zero(work);
             let d_work: &[u64] = if d_work_alloc == 0 {
                 &d[d.len() - plan.d_len..]
             } else {
@@ -2758,6 +2885,8 @@ fn nr_rcp_attempt<B: DivBackend>(backend: &B, d: &[u64], rcp: &mut [u64]) -> boo
             if !nr_rcp_chain(backend, d_work, work, err, cor, seed_n, plan.sizes()) {
                 return false;
             }
+            // SAFETY: `nr_rcp_chain` returning `true` initialized every limb of `work`.
+            let work = unsafe { assume_init_mut(work) };
             if sh == 0 {
                 rcp.copy_from_slice(&work[NR_RCP_GUARD_LIMBS..]);
             } else {
