@@ -488,19 +488,39 @@ fn exp_combine<B: TransBackend>(a: &mut [u64], b: &[u64], z: usize, c: &mut [u64
 }
 
 #[cfg(feature = "std")]
-pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
+fn exp_dyn_entry_core(
+    x: &[u64],
+    m: u64,
+    out: &mut [u64],
+    ser_min: u64,
+    par_min: u64,
+    par_work: usize,
+    threads: impl FnOnce() -> usize,
+) -> u64 {
     let (e, s, f, end) = exp_frame(x, m, out.len());
     let (z, v, w) = (f.z, f.v, f.w);
     let slot = |width: u64| width.div_ceil(64) as usize + 1;
-    let min = k::exp::dyn_chunk_min_bits();
-    let chunks = || exp_chunks(s + 1, end, min);
-    let (mut count, mut rs_len, mut r_max) = (0usize, 0usize, 0usize);
-    for (_, wd) in chunks() {
-        let sl = slot(wd);
-        count += 1;
-        rs_len += sl;
-        r_max = r_max.max(sl);
+    let count_chunks = |min: u64| {
+        let (mut count, mut rs_len, mut r_max) = (0usize, 0usize, 0usize);
+        for (_, wd) in exp_chunks(s + 1, end, min) {
+            let sl = slot(wd);
+            count += 1;
+            rs_len += sl;
+            r_max = r_max.max(sl);
+        }
+        (count, rs_len, r_max)
+    };
+    // Calm-pool gate: exp_chunks emits < 64 chunks for any u64 bit offset, so `v * 64 < par_work`
+    // can never parallelize and must not query `pool_width()` / wake rayon.
+    let want_par = v.saturating_mul(64) >= par_work && threads() > 1;
+    let mut min = if want_par { par_min.max(1) } else { ser_min };
+    let (mut count, mut rs_len, mut r_max) = count_chunks(min);
+    let run_par = want_par && count >= 2 && count.saturating_mul(v) >= par_work;
+    if want_par && !run_par && ser_min != min {
+        min = ser_min;
+        (count, rs_len, r_max) = count_chunks(min);
     }
+    let chunks = || exp_chunks(s + 1, end, min);
     if count == 0 {
         let mut scratch = DynScratch::acquire_for(v);
         let a = scratch.get_init(v);
@@ -508,8 +528,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         a[top..].fill(0);
         return f.out(a, false, out);
     }
-    let par_work = k::exp::dyn_chunk_par_work();
-    if chunks_par(count, v, par_work) {
+    if run_par {
         let mut scratch = DynScratch::acquire_for(v + (v + 1) + rs_len);
         let [a, c, mut rs] = scratch.get_splits_init([v, v + 1, rs_len]);
         const INLINE_PARTS: usize = 64;
@@ -542,7 +561,7 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
             a[top..].fill(0);
             return f.out(a, false, out);
         }
-        if chunks_par(parts.len(), v, par_work) {
+        if parts.len() >= 2 && parts.len().saturating_mul(v) >= par_work {
             let bs_total: usize = parts.iter().map(|&(r, k)| w - exp_zeros(r, k)).sum();
             let mut results = DynScratch::acquire_for(bs_total);
             let bs = results.get_split_vec_init(parts.iter().map(|&(r, k)| w - exp_zeros(r, k)));
@@ -585,6 +604,32 @@ pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
         }
     }
     f.out(a, false, out)
+}
+
+#[cfg(feature = "std")]
+pub fn exp_dyn_entry(x: &[u64], m: u64, out: &mut [u64]) -> u64 {
+    exp_dyn_entry_core(
+        x,
+        m,
+        out,
+        k::exp::dyn_chunk_min_bits(),
+        k::exp::dyn_chunk_par_min_bits(),
+        k::exp::dyn_chunk_par_work(),
+        pool_width,
+    )
+}
+
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn exp_dyn_entry_knobs_for_test(
+    x: &[u64],
+    m: u64,
+    out: &mut [u64],
+    ser_min: u64,
+    par_min: u64,
+    par_work: usize,
+    threads: impl FnOnce() -> usize,
+) -> u64 {
+    exp_dyn_entry_core(x, m, out, ser_min, par_min, par_work, threads)
 }
 
 // Fraction limbs for j squares: each at most doubles the error below it and adds about a unit,
@@ -865,8 +910,12 @@ pub(crate) fn exp_dyn_taylor_for_test(
 #[cfg(feature = "std")]
 fn exp_dyn_par(r: &[u64], rz: u64, o: usize) -> bool {
     let (_, s, f, end) = exp_frame(r, rz, o);
-    let chunks = exp_chunks(s + 1, end, k::exp::dyn_chunk_min_bits()).count();
-    chunks_par(chunks, f.v, k::exp::dyn_chunk_par_work())
+    let par_work = k::exp::dyn_chunk_par_work();
+    if f.v.saturating_mul(64) < par_work || pool_width() <= 1 {
+        return false;
+    }
+    let chunks = exp_chunks(s + 1, end, k::exp::dyn_chunk_par_min_bits().max(1)).count();
+    chunks >= 2 && chunks.saturating_mul(f.v) >= par_work
 }
 
 #[inline(never)]

@@ -435,7 +435,11 @@ fn test_exp_dyn_entry_parallel_matches_serial() {
         let zs = pool.install(|| exp_dyn_entry(x, m, &mut ser));
         let what = format!("x.len()={} m={m} l={l}", x.len());
         assert_eq!(zp, zs, "{what}: z");
-        assert_eq!(par, ser, "{what}: out");
+        if k::exp::dyn_chunk_min_bits() == k::exp::dyn_chunk_par_min_bits() {
+            assert_eq!(par, ser, "{what}: out");
+        } else {
+            assert_within_ulp(&par, &ser, &what);
+        }
     };
     let mut seed = 2000;
     for l in (1..=64).chain([150, 300, 1000]) {
@@ -2519,4 +2523,87 @@ fn test_exp_small_taylor_oracle_and_parity() {
     check_full(&x17, -1, 17, &|x, m, out| {
         exp_dyn_taylor_for_test(x, m, out, 24, 100)
     });
+}
+
+// Tests for `OPT-TRANS-05` (`exp.dyn_chunk_par_min_bits` serial/parallel split + calm-pool gate):
+// verifies bit-exactness when `ser_min == par_min`, oracle agreement across `par_min ∈ 1..=256`,
+// pool-width invariance across 2 and 4 threads, and calm-pool guarantee (`v * 64 < par_work` never
+// queries `threads()`).
+#[test]
+fn test_exp_dyn_chunk_par_min_bits_and_calm() {
+    use crate::utils::trans::exp_dyn_entry_knobs_for_test;
+
+    // 1. Calm-pool invariant: when `v * 64 < par_work`, `threads` closure is NEVER queried.
+    for o in [1usize, 4, 8, 18] {
+        let mut x = rand_vec(o + 1, 0x05_c000 + o as u64);
+        x[o] >>= 1;
+        let mut out = vec![0u64; o];
+        let queried = Cell::new(false);
+        let v_upper = o + 2;
+        let par_work = v_upper * 64 + 1;
+        let _ = exp_dyn_entry_knobs_for_test(&x, 0, &mut out, 16, 4, par_work, || {
+            queried.set(true);
+            4
+        });
+        assert!(
+            !queried.get(),
+            "o={o} par_work={par_work}: calm exp_dyn_entry must not query pool_width"
+        );
+    }
+
+    // 2. When `ser_min == par_min`, serial (`threads = 1`) and parallel (`threads = 4`) agree
+    // bit-for-bit across every `par_min` value and match `exp_oracle`.
+    for o in [20usize, 150] {
+        let mut x = rand_vec(o, 0x05_0100 + o as u64);
+        x[o - 1] >>= 1;
+        for &min in &[1u64, 2, 4, 8, 16, 32, 64, 128, 256] {
+            let (mut ser, mut par) = (vec![0u64; o], vec![0u64; o]);
+            let zs = exp_dyn_entry_knobs_for_test(&x, 0, &mut ser, min, min, 64, || 1);
+            let zp = exp_dyn_entry_knobs_for_test(&x, 0, &mut par, min, min, 64, || 4);
+            assert_eq!(zs, zp, "o={o} min={min}: z");
+            assert_eq!(ser, par, "o={o} min={min}: bit-exact serial vs parallel");
+            if o <= 20 {
+                check(&x, 0, o, |x, m, out| {
+                    exp_dyn_entry_knobs_for_test(x, m, out, 16, min, 64, || 4)
+                });
+            }
+        }
+    }
+
+    // 3. When `ser_min != par_min`: parallel path uses `par_min` consistently across 2-thread and
+    // 4-thread pools (bit-identical) and agrees with serial within 1 ULP; when `count * v < par_work`
+    // despite `v * 64 >= par_work`, falls back cleanly to `ser_min` (bit-identical to serial).
+    let pool2 = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let pool4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let o = 150usize;
+    let mut x = rand_vec(o, 0x05_0200);
+    x[o - 1] >>= 1;
+    let mut ser_ref = vec![0u64; o];
+    let z_ref = exp_dyn_entry_knobs_for_test(&x, 0, &mut ser_ref, 16, 16, 1280, || 1);
+    for &par_min in &[1u64, 4, 8, 32, 64, 256] {
+        let (mut p2, mut p4) = (vec![0u64; o], vec![0u64; o]);
+        let z2 =
+            pool2.install(|| exp_dyn_entry_knobs_for_test(&x, 0, &mut p2, 16, par_min, 512, || 2));
+        let z4 =
+            pool4.install(|| exp_dyn_entry_knobs_for_test(&x, 0, &mut p4, 16, par_min, 512, || 4));
+        assert_eq!((z2, &p2), (z4, &p4), "par_min={par_min}: 2t vs 4t");
+        assert_eq!(z2, z_ref, "par_min={par_min}: z vs serial");
+        assert_within_ulp(&p2, &ser_ref, &format!("par_min={par_min} vs serial"));
+
+        // `v * 64 >= par_work` (151 * 64 = 9664 >= 5000) but `count * v < 5000` -> falls back
+        // to `ser_min = 16`, matching `ser_ref` bit-for-bit!
+        let mut fb = vec![0u64; o];
+        let z_fb = exp_dyn_entry_knobs_for_test(&x, 0, &mut fb, 16, par_min, 5000, || 4);
+        assert_eq!(
+            (z_fb, &fb),
+            (z_ref, &ser_ref),
+            "par_min={par_min}: fallback to ser_min must match serial bit-for-bit"
+        );
+    }
 }

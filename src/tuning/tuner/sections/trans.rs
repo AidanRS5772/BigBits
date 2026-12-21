@@ -59,18 +59,45 @@ pub fn tune_exp(level: Level) -> Vec<Tuned> {
         black_box(exp_static::<N>(x, m, o).expect("N holds the frame"));
     };
     let widths = ints(&[4, 8, 16, 32, 64]);
-    for (path, f, hi) in [
-        ("exp.dyn_chunk_min_bits", dynamic, 4096),
-        ("exp.static_chunk_min_bits", stat, 1024),
-    ] {
-        keep(
-            "exp",
-            &mut out,
-            param_sweep(level, path, &sizes(hi), &widths, &|n, c, p| {
-                with_knob(path, c, run(f, n, p))
-            }),
-        );
-    }
+    // Serial dynamic first-chunk width, measured on one thread.
+    keep(
+        "exp",
+        &mut out,
+        param_sweep(
+            level,
+            "exp.dyn_chunk_min_bits",
+            &sizes(4096),
+            &widths,
+            &|n, c, p| {
+                let ((x0, x1), mut o) = (exp_pair(n, p), pad(n, 3, p));
+                with_knob(
+                    "exp.dyn_chunk_min_bits",
+                    c,
+                    Probe::new("exp_ser", move || {
+                        on_one_thread(|| {
+                            black_box(
+                                exp_dyn(black_box(&x0), EXP_FRACTION, &mut o).expect("X < 1"),
+                            );
+                            black_box(
+                                exp_dyn(black_box(&x1), EXP_FRACTION, &mut o).expect("X < 1"),
+                            );
+                        })
+                    }),
+                )
+            },
+        ),
+    );
+    keep(
+        "exp",
+        &mut out,
+        param_sweep(
+            level,
+            "exp.static_chunk_min_bits",
+            &sizes(1024),
+            &widths,
+            &|n, c, p| with_knob("exp.static_chunk_min_bits", c, run(stat, n, p)),
+        ),
+    );
     let squares = ints(&[0, 12, 24, 36, 48]);
     keep(
         "exp",
@@ -125,6 +152,20 @@ pub fn tune_exp(level: Level) -> Vec<Tuned> {
             &around,
             &work,
             &|n, c, p| with_knob("exp.dyn_chunk_par_work", c, run(dynamic, n, p)),
+        ),
+    );
+    // Parallel first-chunk width, swept on the pool at sizes where parallel chunks open.
+    let par_widths = ints(&[1, 2, 4, 8, 16, 32, 64]);
+    let par_sizes: Vec<usize> = vec![128, 256, 384, 512, 1024, 2048, 4096];
+    keep(
+        "exp",
+        &mut out,
+        param_sweep(
+            level,
+            "exp.dyn_chunk_par_min_bits",
+            &par_sizes,
+            &par_widths,
+            &|n, c, p| with_knob("exp.dyn_chunk_par_min_bits", c, run(dynamic, n, p)),
         ),
     );
     // Small-o node-free Taylor loop cutoff (shared by dyn and static).
