@@ -2313,3 +2313,44 @@ fn test_chunk_quotient_boundaries() {
         }
     }
 }
+
+// Explicit tests for `OPT-TRANS-10`: `ln2_combine` fast paths for `c == 0`, `c == +1`, `c == -1`.
+#[test]
+fn test_ln2_combine_c_zero_and_unit() {
+    // `ln_dyn` / `ln_static` with `e == +1` (X in [2, 4)) directly invokes `ln2_combine(1, true, ...)`.
+    for o in [1usize, 2, 4, 16] {
+        for top in [2u64, 3] {
+            let mut x = rand_vec(o + 1, 0x10_c100 + o as u64 + top);
+            x[o] = top;
+            check_ln_full(&x, 0, o, &ln_dyn);
+            check_ln_full(&x, 0, o, &ln_static::<64>);
+            check_ln_full(&x, 0, o, &|x, m, out| ln_dyn_at(x, m, out, 0.0));
+        }
+        // Exact X = 2 (e == 1, L == None)
+        check_ln_full(&[2], 0, o, &ln_dyn);
+        check_ln_full(&[2], 0, o, &ln_static::<64>);
+    }
+
+    // `ln_agm_dyn_at::<T>` / `ln_agm_static_at::<N, T>` with `cl = nx.e + 1 + l` hitting
+    // exact `cl == 0`, `cl == +1`, and `cl == -1` (verified against `ln_full_oracle`).
+    for o in [1usize, 2, 4, 16] {
+        let f = o + 1;
+        // T = 3 => (T + 1)^2 * 4 = 64
+        let l = (64u64 * (f as u64 + 1) + 3).div_ceil(64).max(2);
+        for cl in [-1i128, 0, 1] {
+            let target_e = cl - 1 - l as i128;
+            let me = target_e.div_euclid(64) as i64;
+            let bit = target_e.rem_euclid(64) as u32;
+            let mut x = rand_vec(o + 1, 0x10_c000 + o as u64 * 10 + (cl + 2) as u64);
+            x[o] = (x[o] >> (63 - bit)) | (1u64 << bit);
+            check_ln_full(&x, me, o, &|x, m, out| ln_agm_dyn_at::<3>(x, m, out));
+            check_ln_full(&x, me, o, &|x, m, out| ln_agm_static_at::<64, 3>(x, m, out));
+            // Also exact power of two at e = -1 (via m = -1, top bit 63) / e = +1 / e = -2
+            let pow2 = [1u64 << bit];
+            check_ln_full(&pow2, me, o, &|x, m, out| ln_agm_dyn_at::<3>(x, m, out));
+            check_ln_full(&pow2, me, o, &|x, m, out| {
+                ln_agm_static_at::<64, 3>(x, m, out)
+            });
+        }
+    }
+}

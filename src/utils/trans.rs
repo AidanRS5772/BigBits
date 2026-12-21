@@ -1527,12 +1527,22 @@ fn ln2_combine(
     out: &mut [u64],
 ) -> (i64, bool) {
     let f = t.len() - 2;
+    if c == 0 {
+        let (top, o) = (buf_len(t), out.len());
+        out.copy_from_slice(&t[top - o..top]);
+        return (top as i64 - 1 - f as i64, !add);
+    }
     let r = &mut r[..f + 3];
     ln2(&mut r[..f + 1]);
-    let carry = mul_prim2(&mut r[..f + 1], c.unsigned_abs());
-    (r[f + 1], r[f + 2]) = (carry as u64, (carry >> 64) as u64);
+    let ca = c.unsigned_abs();
+    if ca == 1 {
+        (r[f + 1], r[f + 2]) = (0, 0);
+    } else {
+        let carry = mul_prim2(&mut r[..f + 1], ca);
+        (r[f + 1], r[f + 2]) = (carry as u64, (carry >> 64) as u64);
+    }
     let rr = &mut r[1..];
-    let (res, neg): (&[u64], bool) = if c == 0 || (c > 0) == add {
+    let (res, neg): (&[u64], bool) = if (c > 0) == add {
         add_buf(rr, t);
         (rr, !add)
     } else if cmp_buf(rr, t) != Ordering::Less {
