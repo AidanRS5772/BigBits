@@ -22,8 +22,8 @@ use crate::utils::series::{
 use crate::utils::sqrt::sqrt_approx_dyn;
 use crate::utils::sqrt::sqrt_approx_static;
 use crate::utils::utils::{
-    add_buf, add_prim, bit_len, bits, buf_len, cmp_buf, fmath, inc_buf, shifted, shl_buf, shr_buf,
-    split_sh, sub_buf, twos_comp,
+    add_buf, add_prim, add_shl1_buf, avg_asm, bit_len, bits, buf_len, cmp_buf, fmath, inc_buf,
+    shifted, shl_buf, shr_buf, split_sh, sub_buf, twos_comp,
 };
 use crate::utils::{init_copy, init_zero, CapacityError, StaticScratch, THETA_STATIC_SLOTS};
 #[cfg(feature = "std")]
@@ -683,12 +683,13 @@ fn exp_reduced(
                 // the last square past 1.
                 let ul = buf_len(u);
                 let sl = (2 * ul).saturating_sub(fs);
-                if sl != 0 {
+                let carry = if sl != 0 {
                     c[sl] = hi_sqr(&u[..ul], &mut c[..sl]);
-                }
-                let carry = shl_buf(u, 1);
-                debug_assert_eq!(carry, 0);
-                if sl != 0 && add_buf(u, &c[1..=sl]) {
+                    add_shl1_buf(u, &c[1..=sl])
+                } else {
+                    shl_buf(u, 1)
+                };
+                if carry != 0 {
                     u.fill(u64::MAX);
                 }
             }
@@ -3639,6 +3640,18 @@ fn agm_tail_horner<'a, B: TransBackend>(
     cl
 }
 
+// In-place `a = (a + b) >> 1` with exact carry shifted into the top bit, via fused `avg_asm`.
+#[inline(always)]
+fn avg_in_place(a: &mut [u64], b: &[u64]) {
+    debug_assert_eq!(a.len(), b.len());
+    if !a.is_empty() {
+        let ap = a.as_mut_ptr();
+        // SAFETY: `a` and `b` are disjoint slices of equal length >= 1; deriving both `out` and
+        // `a` from `ap` keeps a single `SharedReadWrite` provenance for alias-safe `avg_asm`.
+        unsafe { avg_asm(ap, ap, b.as_ptr(), a.len()) };
+    }
+}
+
 // The limit of a and b's AGM at out's scale (zero-extended), within a few units: means until the
 // closed-form tail needs at most cap terms (or ε would pass ratio_max limbs), then the tail. Each
 // mean is within a unit, but a unit in b_k < a_k costs about a_k / b_k units of the result. After
@@ -3734,11 +3747,7 @@ fn agm_core<B: TransBackend>(
                 twos_comp(&mut g[..w]);
             }
             shr_buf(&mut g[..w], 1);
-            let carry = add_buf(&mut h[..w], &e[..w]);
-            shr_buf(&mut h[..w], 1);
-            if carry {
-                h[w - 1] |= 1 << 63;
-            }
+            avg_in_place(&mut h[..w], &e[..w]);
             let mh = buf_len(&h[..w]);
             sqr_shr::<B>(&h[..mh], sh_bits, &mut prod[..h0]);
             let dl = buf_len(&g[..w]);
@@ -3758,19 +3767,11 @@ fn agm_core<B: TransBackend>(
             while !agm_tail_ready(&h[1..w], &g[1..w], cap, ratio_max) {
                 debug_assert!(roots < most, "the AGM takes O(log P) steps");
                 roots += 1;
-                let carry = add_buf(&mut h[..w], &g[..w]);
-                shr_buf(&mut h[..w], 1);
-                if carry {
-                    h[w - 1] |= 1 << 63;
-                }
+                avg_in_place(&mut h[..w], &g[..w]);
                 let mh = buf_len(&h[..w]);
                 sqr_shr::<B>(&h[..mh], sh_bits, &mut prod[..h0]);
                 // avg = (A_k + B_k) / 2 in u[..h0]
-                let c = add_buf(&mut u[..h0], &e[..h0]);
-                shr_buf(&mut u[..h0], 1);
-                if c {
-                    u[h0 - 1] |= 1 << 63;
-                }
+                avg_in_place(&mut u[..h0], &e[..h0]);
                 // A_{k+1} = M_k in e[..h0], B_{k+1} = 2 M_k - avg in prod[..h0] and u[..h0]
                 e[..h0].copy_from_slice(&prod[..h0]);
                 let m_carry = shl_buf(&mut prod[..h0], 1);
@@ -3802,11 +3803,7 @@ fn agm_core<B: TransBackend>(
         prod[h0 - 1] = B::hi_mul(x, y, &mut prod[..h0 - 1]);
         let hl = buf_len(&prod[..h0]);
         let t = t0 - h0 + hl;
-        let carry = add_buf(a_s, g_s);
-        shr_buf(a_s, 1);
-        if carry {
-            a_s[cur_l - 1] |= 1 << 63;
-        }
+        avg_in_place(a_s, g_s);
         // x B^(2 sl - hl): the dropped limbs, and for an odd t one more, whose 2^32 the shift
         // removes exactly, as ⌊⌊√(p B)⌋ / 2^32⌋ = ⌊√p⌋.
         let sl = t.div_ceil(2);
