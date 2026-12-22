@@ -501,7 +501,8 @@ boundary finders for algorithm transitions.
   (`_equals_toom_3_mul`). They fail if vinf's top limb is not doubled into c3 or not taken from
   c2, or if c2's borrow is not taken from v1's top limb (each checked by breaking it).
 - *`sqr_mod_bnm1_dyn`* against the folded schoolbook square at every length up to m, and against the
-  folded NTT square at and past its limit.
+  folded NTT square at and past the cyclic FFT's limit, each way that may run there (`bnm1_ways`)
+  called directly as well: the network's own pick follows the pool's width.
 - *The NTT entries* (`ntt_entry_*`, `ntt_sqr_entry_*`, `ntt_mid_mul_*`; the transforms are the
   `bigbits-ntt` crate's, so these are tests of the glue and of the crate through it). Random
   products and squares from one limb to a few thousand, unbalanced ones, outputs exactly sized

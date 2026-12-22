@@ -5448,7 +5448,9 @@ fn test_sqr_mod_bnm1_non_fft_modulus_and_zero() {
 
 // Large moduli against the full NTT square (exact modular arithmetic) folded, at and just past
 // the cyclic FFT's dispatch limit (in modulus limbs): all-ones operands of m limbs make every
-// cyclic coefficient maximal, and m - 1 is the Zimmermann stages' shape.
+// cyclic coefficient maximal, and m - 1 is the Zimmermann stages' shape. Which way the network
+// picks there follows the pool's width and the tune, so the test holds what does not: which ways
+// may run on each side of the limit, and that each of them is exact.
 #[test]
 fn test_sqr_mod_bnm1_large_against_full_square() {
     let bound = FFT_BNM1_16BIT_CUTOFF;
@@ -5457,14 +5459,21 @@ fn test_sqr_mod_bnm1_large_against_full_square() {
         bound,
         "the bound must be a cyclic FFT size"
     );
-    assert_eq!(bnm1_pick(bound, bound), Bnm1Pick::CyclicFft);
-    assert_eq!(bnm1_pick(bound, bnm1_size(bound + 1)), Bnm1Pick::CyclicNtt);
+    let past = bnm1_size(bound + 1);
+    assert!(bnm1_ways(bound)[1], "the cyclic FFT reaches its bound");
+    assert_eq!(
+        bnm1_ways(past),
+        [true, false, true],
+        "past it the FFT may not run and the NTT may"
+    );
+    assert_ne!(bnm1_pick(bound, past), Bnm1Pick::CyclicFft);
     for (len, m) in [
         (4096usize, bnm1_size(4097)),
         (bound - 1, bound),
         (bound, bound),
-        (bound, bnm1_size(bound + 1)),
+        (bound, past),
     ] {
+        let [_, fft_can, ntt_can] = bnm1_ways(m);
         for (kind, a) in [
             ("ones", vec![u64::MAX; len]),
             ("random", rand_nonzero_vec(len, 0xb_a000 + len as u64)),
@@ -5474,10 +5483,20 @@ fn test_sqr_mod_bnm1_large_against_full_square() {
             full[2 * len - 1] = of;
             let mut expected = vec![0; m];
             crate::utils::utils::fold_mod_bnm1(&full, &mut expected);
-            let mut out = vec![0xdead_beef; m];
-            sqr_mod_bnm1_dyn(&a, &mut out);
-            let first_bad = out.iter().zip(&expected).position(|(a, b)| a != b);
-            assert_eq!(first_bad, None, "{kind} len={len} m={m}");
+            let ways: [(&str, bool, fn(&[u64], &mut [u64])); 3] = [
+                ("dispatched", true, sqr_mod_bnm1_dyn),
+                ("fft", fft_can, fft_sqr_mod_bnm1_dyn),
+                ("ntt", ntt_can, ntt_sqr_mod_bnm1_dyn),
+            ];
+            for (way, can, square) in ways {
+                if !can {
+                    continue;
+                }
+                let mut out = vec![0xdead_beef; m];
+                square(&a, &mut out);
+                let first_bad = out.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(first_bad, None, "{way} {kind} len={len} m={m}");
+            }
         }
     }
 }

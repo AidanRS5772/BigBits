@@ -4128,11 +4128,30 @@ fn test_fft_and_ntt_calm_floors() {
         par_chunk_from: 6144,
         par_linear_from: 32768,
     };
-    assert!(
-        untuned_fft.calm_points() >= 8192,
-        "untuned fft calm_points {} too small (must not quarter non-linear floors)",
-        untuned_fft.calm_points()
+    // The crate's preset differs by target (Apple's floors are higher), so its own values are the
+    // reference: the least of them, with par_linear_from alone quartered.
+    let preset = bigbits_fft::Tuning::preset(2);
+    let expect = [
+        preset.par_pair_from(),
+        preset.par_fft_from(),
+        preset.par_chunk_from(),
+        preset.par_linear_from().map(|v| v / 4),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap();
+    assert_eq!(
+        untuned_fft.calm_points(),
+        expect,
+        "untuned fft calm_points must not quarter non-linear floors"
     );
+    // The same rule on tuned knobs, at fixed values: 6144 whole, under 32768 / 4 = 8192.
+    let tuned_fft = FftKnobs {
+        enabled: true,
+        ..untuned_fft
+    };
+    assert_eq!(tuned_fft.calm_points(), 6144);
 
     // NttKnobs::calm() incorporates pool_from64 when wide enables the 60-bit tier below calm32.
     let base_ntt = NttKnobs {
