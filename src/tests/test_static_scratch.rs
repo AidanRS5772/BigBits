@@ -2293,6 +2293,15 @@ mod sound_scratch_and_net {
             out
         }
 
+        // The sum of every term's magnitude, which a sum's rounding error is relative to.
+        fn magnitude<const I: usize, const H: usize, const O: usize>(
+            w: &[f32],
+            x: &[f32; I],
+        ) -> [f32; O] {
+            let w: Vec<f32> = w.iter().map(|v| v.abs()).collect();
+            scalar_logits::<I, H, O>(&w, &x.map(f32::abs))
+        }
+
         fn argmax_k<const O: usize>(z: &[f32; O], k: usize) -> usize {
             let mut best = 0;
             for j in 1..k {
@@ -2329,8 +2338,10 @@ mod sound_scratch_and_net {
                 });
                 let want = scalar_logits::<I, H, O>(w, &x);
                 let got = net::logits::<I, H, O>(w, &x);
+                let mag = magnitude::<I, H, O>(w, &x);
                 for o in 0..O {
-                    let tol = 1e-4 * (1.0 + want[o].abs());
+                    // Each of the I + H + 2 sums and products rounds once on either side.
+                    let tol = (I + H + 2) as f32 * f32::EPSILON * mag[o];
                     assert!(
                         (got[o] - want[o]).abs() <= tol,
                         "{name} sample {s} logit[{o}]: got {} want {} (tol {tol})",

@@ -413,6 +413,9 @@ boundary finders for algorithm transitions.
   build without `FFT_RESIDUE_CHECK`).
 - *Dispatch limits:* each dynamic entry runs a worst-case and a random operand at each limit and
   one past it.
+- *Large static sizes* (`test_static_dispatch_takes_a_transform_at_large_sizes`): networks made to
+  prefer each classical engine still name a transform from `STATIC_TRANSFORMS_FROM` up, for products,
+  squares and middle products, and schoolbook below it and where N holds no transform.
 - *The square's diagonal pass* (`test_rows_diag_carries_tails_and_guards`): `Rows::diag` for Base
   and (where the CPU has it) Adx, against plain `u128` arithmetic.
   - **Lengths:** 1 to 41 limbs, and 63 to 68 and 129, so every remainder of the four-limb block.

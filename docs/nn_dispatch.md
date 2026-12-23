@@ -1783,3 +1783,38 @@ trainer/runtime alignment across all 12 dispatch networks:
     (`0.36% / 1.53%` vs `1% / 1%`), and `ln_pick.net` (`0.54% / 1.20%` vs `1% / 1%`, after
     `OPT-TRANS-09`'s `u' * exp(z)` reduction brought `ln_series` and `ln_agm` into close contention
     across `o = 17..4096`; cool `3m 51s` rerun verified stability).
+
+## Past the timed sizes: open (the user, 2026-12-22)
+
+A network asked past the sizes it was timed at extrapolates, and may name any engine it is allowed.
+The user's word: this "has been the main sticking point" with the networks, and wants more thought.
+**Nothing here is decided but the stopgap:** from `mul::STATIC_TRANSFORMS_FROM` (2048 limbs) up the
+static products and middle products choose among the transforms alone. It says nothing of FFT
+against NTT (`docs/tuning_implementation.md`, "The x86 preset", for the faults behind it).
+
+**The idea on the table:** past some size one algorithm is always best (its "zenith"); find that size
+from the timed rows and allow nothing else after it. Read from the i7's rows of 2026-12-22 (Exact, no
+GPU; "last won" is by over 5%):
+
+| Stack | At the top | Measured by | A lower one last won |
+|---|---|---|---|
+| `mul_pick` / `mul_static_pick` | FFT or NTT | short side | never past the tables / 301 |
+| `mid_pick` / `mid_static_pick` | FFT or NTT | n | 114 / 130 |
+| `div_pick` | NR | min(q, d) | 603 |
+| `bz_top_pick` | padded | top block | 64 |
+| `ln_pick` | AGM on the pool, series on one thread | output | about 500, and an x near 1 keeps the series |
+| `batch_pick` / `batch_static_pick` | shared FFT or NTT | shortest input | 19,221 / 1,302, and the terms matter |
+| `bnm1_pick` | FFT or NTT | the operand's fill, not a size | none |
+| `series.pick_net`, `rect_len` | none | terms and x's limbs | none |
+
+**Why it is not a simple rule:**
+- The size that counts is the smaller dimension: a tiny quotient by a huge divisor stays Knuth's.
+- The top is often the pair FFT and NTT, and where they cross follows the verification tier. Under
+  `Exact` the FFT stops at 15,810 limbs balanced and the NTT is alone after it. Under any
+  `fft-verify-*` tier `fft_product_allowed` takes it to 262,143, over a range where the NTT starts to
+  win. The FFT crate's M1 timings (`docs/fft-vs-ntt-threading.md` there, mostly `Bits120`) put that
+  crossing for balanced products at 12,000 to 24,000 limbs on 8 threads, at 49,152 on 4, and nowhere
+  on one; lopsided products cross elsewhere, and the GPU moves it again.
+- Both presets were tuned under `Exact`. A build with another tier warns and takes them anyway
+  (`resolve::layer_features_ok`), so its networks are asked about an FFT past 15,810 limbs that no
+  row ever timed. What they pick there has not been measured.

@@ -106,13 +106,17 @@ x86-64 SSE2 4-wide evaluation; `nn_dispatch.md`).
 `mul.kara` / `mul.sqr_small` → `mul_static_pick.net` (8-32-5: School / Kara / Toom3 / FFT / NTT),
 masking `Toom3` by `mul.toom3_leaf` / `mul.toom3_sqr_leaf` and `StaticScratch::<N, 2>::LEN`, and
 masking `Fft` by `fft_product_allowed` and `FftScratch<N>` capacity. Identical in `std` and `no_std`
-(zero threads, zero `cfg(feature = "std")`).
+(zero threads, zero `cfg(feature = "std")`). From a short side of `STATIC_TRANSFORMS_FROM` (2048)
+limbs up only the transforms are left to the network: it is timed to 8192 limbs, and past that a
+tuned one named Toom-3 where the FFT is out of reach (2026-12-22; 4 times the NTT's time at 20,000
+limbs). The same constant masks School in the static middle products, timed to 4096.
 
 **Middle products** (`mid_mul_dyn`, `mid_mul_static<N>`):
 - Dynamic: `mid_mul_buf` below `mul.mid_floor`, then `mid_pick.net` (8-24-3: School / FFT / NTT),
   masking FFT by `s <= FFT_MID_16BIT_CUTOFF` (10,642).
 - Static: `mid_mul_buf` below `mul.mid_static_floor`, then `mid_static_pick.net` (4-24-3: School /
-  FFT / NTT), masking FFT by `FFT_MID_16BIT_CUTOFF` + `FftMidScratch<N>` and NTT by `static_mid_ntt_lens`.
+  FFT / NTT), masking FFT by `FFT_MID_16BIT_CUTOFF` + `FftMidScratch<N>`, NTT by `static_mid_ntt_lens`,
+  and School from `STATIC_TRANSFORMS_FROM` up wherever N holds a transform.
 
 **Cyclic squares mod B^m − 1** (`sqr_mod_bnm1_dyn`):
 `SqrFold` below `mul_floors.bnm1_floor`, then `bnm1_pick.net` (7-24-3: SqrFold / CyclicFft / CyclicNtt),

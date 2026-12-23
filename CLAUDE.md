@@ -486,6 +486,9 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
     the older defaults while the 12 `*_net.in` defaults carry the 2026-12-21 M1 `cpu,exact`
     weights; x86-64 still needs its own `presets/x86_64.toml` tune and native benchmarking of 11
     queued x86-64 assembly/SIMD optimizations (`docs/x86_native_handoff.md`).
+  - A network asked past the sizes it was timed at may name any engine it is allowed. The static
+    products' and middle products' may name a transform alone from `mul::STATIC_TRANSFORMS_FROM`
+    (2048 limbs) up (the user, 2026-12-22); the dynamic ones are timed past the FFT's reach.
   - No fitted-equation sections remain (`MulEq`, `DivEq`, `fit.rs`, and `series`/`batch` equations
     are all purged and replaced by measured tables and the 12 NN dispatchers).
 - Wave 4A (2026-12-21) resolved the batch-caller regressions previously listed in

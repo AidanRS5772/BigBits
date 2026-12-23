@@ -4614,11 +4614,20 @@ impl MulStaticPickKnobs<'static> {
     }
 }
 
+/// From this short side up the static networks choose among the transforms alone. They are timed to
+/// 8192 limbs (products) and 4096 (middle products), and past that may name any engine left to
+/// them; schoolbook, Karatsuba and Toom-3 lose to a transform long before this size.
+#[doc(hidden)]
+pub const STATIC_TRANSFORMS_FROM: usize = 2048;
+
 /// Eligible engines in `MUL_STATIC_WAYS` order for static `l x s` (`l >= s`, or `l == s` when `is_sqr`).
 #[doc(hidden)]
 #[inline]
 pub fn mul_static_ways(l: usize, s: usize, is_sqr: bool, kn: &MulStaticPickKnobs) -> [bool; 5] {
-    mul_ways_core(l, s, is_sqr, kn.toom3_leaf, kn.toom3_sqr_leaf)
+    let [school, kara, toom, fft, ntt] =
+        mul_ways_core(l, s, is_sqr, kn.toom3_leaf, kn.toom3_sqr_leaf);
+    let small = s < STATIC_TRANSFORMS_FROM;
+    [school && small, kara && small, toom && small, fft, ntt]
 }
 
 /// Input feature vector for `mul_static_pick.net` (`MUL_STATIC_NET_INPUTS`, pure `core`).
@@ -8161,11 +8170,9 @@ impl MidStaticPickKnobs<'static> {
 #[doc(hidden)]
 #[inline]
 pub fn mid_static_ways<const N: usize>(s: usize) -> [bool; 3] {
-    [
-        true,
-        static_mid_fft_lens::<N>(s).is_some(),
-        static_mid_ntt_lens::<N>(s).is_some(),
-    ]
+    let fft = static_mid_fft_lens::<N>(s).is_some();
+    let ntt = static_mid_ntt_lens::<N>(s).is_some();
+    [s < STATIC_TRANSFORMS_FROM || !(fft || ntt), fft, ntt]
 }
 
 #[doc(hidden)]

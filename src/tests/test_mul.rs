@@ -4524,6 +4524,53 @@ fn test_dispatch_cost_helpers() {
 // `mid_static_pick`, `bnm1_pick`): verify pre-NN floors, input features, calm pool avoidance,
 // forced biases across all ways (including Toom-3, FFT, NTT, and GPU preference), and bootstrap
 // defaults.
+// Networks that name schoolbook, Karatsuba or Toom-3 whatever the size, as a tuned one may past the
+// sizes it was timed at: from STATIC_TRANSFORMS_FROM up the static dispatchers take a transform.
+#[test]
+fn test_static_dispatch_takes_a_transform_at_large_sizes() {
+    use crate::utils::net::len;
+    let from = STATIC_TRANSFORMS_FROM;
+    let always = |(i, h, o): (u16, u16, u16), way: usize| -> Vec<f32> {
+        let (i, h, o) = (i as usize, h as usize, o as usize);
+        let mut w = vec![0.0f32; len(i, h, o)];
+        w[i * h + h + h * o + way] = 1.0;
+        w
+    };
+    let transform = |d| matches!(d, StaticDispatch::FFT | StaticDispatch::NTT);
+    for way in 0..3 {
+        let net = always(crate::tuning::schema::MUL_STATIC_NET, way);
+        let kn = MulStaticPickKnobs {
+            net: &net,
+            ..MulStaticPickKnobs::read()
+        };
+        assert!(!transform(static_mul_pick_at(
+            from - 1,
+            from - 1,
+            false,
+            &kn
+        )));
+        for s in [from, 5000, 15_810, 20_000, 1 << 20] {
+            for l in [s, s + 1, 3 * s, 40 * s] {
+                let d = static_mul_pick_at(l, s, false, &kn);
+                assert!(transform(d), "way {way}: {l}x{s} took {d:?}");
+            }
+            let d = static_mul_pick_at(s, s, true, &kn);
+            assert!(transform(d), "way {way}: square of {s} took {d:?}");
+        }
+    }
+    let net = always(crate::tuning::schema::MID_STATIC_NET, 0);
+    let kn = MidStaticPickKnobs {
+        floor: 64,
+        net: &net,
+    };
+    assert_eq!(mid_static_pick_at::<65536>(from - 1, &kn), MidPick::School);
+    for s in [from, 4096, 5000, FFT_MID_16BIT_CUTOFF + 1, 20_000] {
+        assert_ne!(mid_static_pick_at::<65536>(s, &kn), MidPick::School, "{s}");
+    }
+    // Schoolbook still takes what an N too small for either transform leaves.
+    assert_eq!(mid_static_pick_at::<64>(from, &kn), MidPick::School);
+}
+
 #[test]
 fn test_mul_stack_pick_networks() {
     use crate::utils::net::{len, octave, plog2};
