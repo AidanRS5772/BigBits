@@ -379,7 +379,7 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
 
 ## Testing
 
-- Verify with the debug suite. `cargo test --release` fails 7 `should_panic` tests by design
+- Verify with the debug suite. `cargo test --release` fails 4 `should_panic` tests by design
   (they expect `debug_assert!` messages).
 - `test_ntt_sqr_entry_dyn_parallel_branch` was a known flake in full-suite runs on the first
   NTT; not seen since the move to the crate's plans (2026-12-03, few runs): rerun it alone

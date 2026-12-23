@@ -25,7 +25,7 @@ scripts/no_std.sh [--release]                      # the build without std and t
 cargo no-std                                       # tests/no_std.rs against the build without std alone
 ```
 
-- **Verify in debug, never `--release`**: 7 `should_panic` tests in `test_mul` expect
+- **Verify in debug, never `--release`**: 4 `should_panic` tests in `test_mul` expect
   `debug_assert!` messages that release compiles out, so a release run looks like a regression.
 - `test_ntt_sqr_entry_dyn_parallel_branch` was a known flake under full-suite parallelism on the
   first NTT, its cause never found. It runs on the NTT crate's plans since 2026-12-03 and has not

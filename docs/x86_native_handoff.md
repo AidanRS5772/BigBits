@@ -405,7 +405,7 @@ After verifying the 14 landed commits above, three deferred x86-64 items remain 
 ### 3.1 Full Native x86-64 Correctness & Feature Matrix
 
 > [!IMPORTANT]
-> Verify correctness with **debug** builds (`cargo test --lib`), never `--release` alone: 7 `should_panic`
+> Verify correctness with **debug** builds (`cargo test --lib`), never `--release` alone: 4 `should_panic`
 > tests expect `debug_assert!` messages by design.
 
 ```bash

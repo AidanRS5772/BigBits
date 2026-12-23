@@ -10,8 +10,8 @@
 
 use big_bits::utils::div::div_buf_body;
 use big_bits::utils::mul::{
-    hi_mul_buf, hi_mul_dyn, hi_sqr_buf, hi_sqr_dyn, mid_mul_buf, mid_mul_dyn, mul_add_prim,
-    mul_buf, mul_dyn, mul_elem, mul_prim2, sqr_buf, sqr_dyn,
+    dyn_mid_dispatch, hi_mul_buf, hi_mul_dyn, hi_sqr_buf, hi_sqr_dyn, mid_mul_buf, mid_mul_dyn,
+    mul_add_prim, mul_buf, mul_dyn, mul_elem, mul_prim2, sqr_buf, sqr_dyn, MidPick,
 };
 use big_bits::utils::utils::{
     add_buf, add_mul, add_mul_limb, add_shl1_buf, avg_buf, cmp_buf, eq_buf, fmath, fold_mod_bnm1,
@@ -957,15 +957,24 @@ fn check_case(c: &Case) -> u64 {
                 }
             }
             let (true_mid, u) = oracle_sub(&full[n - 1..], &upper);
+            // The transforms land off schoolbook's band by up to 2^34 units (FFT) or n of limb 1
+            // (NTT): docs/mul.md, "Middle products".
+            let slack = if matches!(c.alg, Alg::MidDyn) && dyn_mid_dispatch(n) != MidPick::School {
+                [1 << 34, n as u64]
+            } else {
+                [0, 0]
+            };
+            let most = oracle_add(&true_mid, &slack);
             assert!(
-                !u && oracle_cmp(&got, &band) != Ordering::Less
-                    && oracle_cmp(&got, &true_mid) != Ordering::Greater,
+                !u && oracle_cmp(&oracle_add(&got, &slack), &band) != Ordering::Less
+                    && oracle_cmp(&got, &most) != Ordering::Greater,
                 "{}",
                 c.name
             );
-            let (gap, u) = oracle_sub(&true_mid, &got);
+            let (gap, u) = oracle_sub(&most, &got);
+            let widest = oracle_add(&[u64::MAX, (n as u64) + 2], &oracle_add(&slack, &slack));
             assert!(
-                !u && oracle_cmp(&gap, &[u64::MAX, (n as u64) + 2]) != Ordering::Greater,
+                !u && oracle_cmp(&gap, &widest) != Ordering::Greater,
                 "{}: gap {gap:?}",
                 c.name
             );
