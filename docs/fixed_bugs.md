@@ -177,12 +177,21 @@ overflow-free midpoint arithmetic in `bin_split_tree_at` for indices `>= 2^63`. 
 `test_bug_series_01_static_engel_merge_zero_r_large_ep` through
 `test_bug_series_05_bin_split_midpoint_overflow`, `test_adversarial_ln_dyn_at_near_one`.
 
-**Constant caches concurrency, unwind safety, and bounds (`BUG-CONSTS-01..06`).** Fixed Rayon pool
-deadlock and panic state corruption in `cached` via single-flight `Mutex`/`Condvar` coordination
-with bounded `rayon::yield_now()` (`MAX_ON_POOL_YIELD_DEPTH = 4`) and unwind-safe
-`BuildGuard`/`ConsistentGuard`; added `bin_split_extend` precondition assertions, `shifted`
-negative/overflow checks, `Pi::p`/`pi_end` `u128` overflow bounds, and reused nonzero buffer /
-zero-len / shrink guards; kept serial `pi_dyn` off rayon. Tests:
+**Constant cache deadlock on the pool (`BUG-CONSTS-07`, 2026-12-22).** The single-flight gate of
+`BUG-CONSTS-01` let a rayon worker wait for a build in progress. A worker building ln 2 or pi waits
+at a `join` and steals other tasks; when it stole another request past the 1024-limb table for the
+same constant, that request waited for the build suspended under it on the same stack, for ever.
+Parallel `ln2_dyn`, `pi_dyn`, `exp_dyn` and `ln_dyn` past 1024 limbs hung in 17 of 60 stress runs on
+the i7. A pool worker no longer waits: it builds a private copy, and a build that starts under
+another on one stack runs on a pool of one thread (`run_build`). Plain threads still share one
+build. Test: `test_cached_request_stolen_by_its_own_builder_no_deadlock`, which hangs on the old
+gate.
+
+**Constant caches concurrency, unwind safety, and bounds (`BUG-CONSTS-01..06`).** Fixed duplicate
+builds and panic state corruption in `cached` via a `Mutex`/`Condvar` build gate (its rayon side
+replaced by `BUG-CONSTS-07` above) and the unwind-safe `BuildGuard`; added `bin_split_extend`
+precondition assertions, `shifted` negative/overflow checks, `Pi::p`/`pi_end` `u128` overflow bounds,
+and reused nonzero buffer / zero-len / shrink guards; kept serial `pi_dyn` off rayon. Tests:
 `test_cached_rayon_workers_and_external_thread_no_deadlock`,
 `test_cached_unwind_preserves_unmodified_nodes`, `test_pi_end_overflow_panics`,
 `tests/pi_serial_no_pool.rs`.

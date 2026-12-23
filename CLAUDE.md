@@ -231,9 +231,9 @@ harnesses still run in a worktree at `faa9971`.
   in turn, run `SERIAL` theta, and take `ln_agm_serial`.
 - **`consts/`** (`src/utils/consts/mod.rs`, `consts` v3) — ln 2 (3-Hyper Machin-like
   `18 atanh(1/26) - 2 atanh(1/4801) + 8 atanh(1/8749)` with exact $n=0$ `29_100_567 / 42_003_949`)
-  and π (Chudnovsky Hyper): compile-time tables to 1024 limbs, Rayon-safe single-flight growable
-  caches (`1.25×` geometric growth capped at `PI_MAX_CACHE_LEN`) past them, and zero-copy static
-  out-slices (`ln2_static_sum`, `pi_static_sum`).
+  and π (Chudnovsky Hyper): compile-time tables to 1024 limbs, growable
+  caches past them (`1.25×` geometric growth capped at `PI_MAX_CACHE_LEN`; one build at a time, for
+  which a pool worker never waits), and zero-copy static out-slices (`ln2_static_sum`, `pi_static_sum`).
 - **`utils.rs`** — `trim_lz`, `add_buf`, `sub_buf`, `cmp_buf`, shifts, fused `add_shl1_buf`,
   `avg_buf`/`avg_asm`, residues mod B^m − 1: the helpers more than one module uses, plus inline
   `#[doc(hidden)] pub mod fmath` (the float functions `core` lacks — `ln`, `log2`, `powf`, `sqrt`

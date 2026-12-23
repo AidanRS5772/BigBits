@@ -293,11 +293,13 @@ after reading X but before touching `out`. Theta terms (2026-12-21 M1 thorough t
 
 `ln2_dyn` and `pi_dyn` copy requests of up to 1024 limbs from compile-time tables (`ln2.bin`,
 `pi.bin`: the same as the static caches', no lock). Past that they share one growable cache each, a
-`DynCache<T>` (the series nodes plus the constant with one guard limb) behind an `RwLock` +
-single-flight `Mutex`/`Condvar` build gate (`BUG-CONSTS-01`: Rayon workers waiting on an external
-builder yield with `rayon::yield_now()`, while waiters on a pool builder cap recursive yield depth
-at `MAX_ON_POOL_YIELD_DEPTH = 4` before blocking, preventing pool deadlock and stack overflow;
-unwind-safe `BuildGuard`/`ConsistentGuard` preserve prior valid nodes on panic). On a cache miss,
+`DynCache<T>` (the series nodes plus the constant with one guard limb) behind an `RwLock` and a
+`Mutex`/`Condvar` build gate (`BUG-CONSTS-01`, `BUG-CONSTS-07`). One thread extends the cache at a
+time. A plain thread that misses meanwhile waits for it. A pool worker never waits: the build could
+be suspended lower on its own stack, at a `join` that stole this request, or need this worker for
+its tasks. It builds a private copy instead. A build that starts on a worker already inside one
+runs on a pool of one thread (`run_build`), which has nothing to steal, so builds never pile up on
+a stack. The unwind-safe `BuildGuard` preserves prior valid nodes on panic. On a cache miss,
 `cached` grows the cached precision geometrically by **`1.25×`** (capped at `PI_MAX_CACHE_LEN` =
 `7_102_912` for π, `OPT-CONSTS-02`), eliminating `O(N^2)` rebuilds under monotonic precision
 growth.

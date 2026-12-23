@@ -1,9 +1,5 @@
 #[cfg(feature = "std")]
-use core::{
-    cell::Cell,
-    mem,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use core::{cell::Cell, mem};
 #[cfg(feature = "std")]
 use std::sync::{Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -61,14 +57,14 @@ fn from_table(table: &[u64], out: &mut [u64]) -> bool {
 }
 
 #[cfg(feature = "std")]
-trait CacheNodes: Default {
+trait CacheNodes: Default + Send {
     type Range: Eq;
     fn is_consistent(&self) -> bool;
     fn consistent_range(&self) -> Option<Self::Range>;
 }
 
 #[cfg(feature = "std")]
-impl<N: Node> CacheNodes for Option<N> {
+impl<N: Node + Send> CacheNodes for Option<N> {
     type Range = (u64, u64);
 
     fn is_consistent(&self) -> bool {
@@ -117,35 +113,34 @@ impl CacheNodes for Ln2Nodes {
 }
 
 #[cfg(feature = "std")]
-const BUILD_IDLE: u8 = 0;
-#[cfg(feature = "std")]
-const BUILD_ON_POOL: u8 = 1;
-#[cfg(feature = "std")]
-const BUILD_EXTERNAL: u8 = 2;
-
-// Cap recursive `rayon::yield_now()` nesting on a worker while another Rayon worker builds, so
-// high-fan-out `rayon::scope` workloads never overflow the worker stack while still letting
-// shallow waiters steal and help execute the builder's parallel subtasks.
-#[cfg(feature = "std")]
-const MAX_ON_POOL_YIELD_DEPTH: usize = 4;
-
-#[cfg(feature = "std")]
 thread_local! {
-    static CACHED_YIELD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static BUILDING: Cell<bool> = const { Cell::new(false) };
 }
 
+// Runs a cache build. While one waits at a `join` its worker may steal another request, whose own
+// build would sit on the same stack, and so on: a build under another runs instead on a pool of one
+// thread, which has nothing to steal, while this thread blocks.
 #[cfg(feature = "std")]
-fn yield_on_pool_tracked() -> Option<rayon::Yield> {
-    struct DepthGuard(usize);
-    impl Drop for DepthGuard {
+fn run_build(build: impl FnOnce() + Send) {
+    struct Leave;
+    impl Drop for Leave {
         fn drop(&mut self) {
-            CACHED_YIELD_DEPTH.set(self.0);
+            BUILDING.set(false);
         }
     }
-    let prev = CACHED_YIELD_DEPTH.get();
-    let _g = DepthGuard(prev);
-    CACHED_YIELD_DEPTH.set(prev + 1);
-    rayon::yield_now()
+    if !BUILDING.replace(true) {
+        let _leave = Leave;
+        return build();
+    }
+    let alone = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("a thread for a nested constant build");
+    // Entered from a plain thread: a worker of another pool would steal while it waited.
+    let done = std::thread::scope(|s| s.spawn(|| alone.install(build)).join());
+    if let Err(panic) = done {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[cfg(feature = "std")]
@@ -157,8 +152,7 @@ struct DynCacheState<T> {
 #[cfg(feature = "std")]
 struct DynCache<T> {
     state: RwLock<DynCacheState<T>>,
-    building: Mutex<u8>,
-    owner_flag: AtomicU8,
+    building: Mutex<bool>,
     built: Condvar,
 }
 
@@ -170,8 +164,7 @@ impl<T> DynCache<T> {
                 nodes,
                 buf: Vec::new(),
             }),
-            building: Mutex::new(BUILD_IDLE),
-            owner_flag: AtomicU8::new(BUILD_IDLE),
+            building: Mutex::new(false),
             built: Condvar::new(),
         }
     }
@@ -227,7 +220,7 @@ fn cached<T: CacheNodes>(
     table: &[u64],
     cache: &DynCache<T>,
     out: &mut [u64],
-    build: impl FnOnce(&mut T, &mut Vec<u64>, usize),
+    build: impl FnOnce(&mut T, &mut Vec<u64>, usize) + Send,
 ) {
     cached_capped(table, cache, out, usize::MAX, build);
 }
@@ -238,7 +231,7 @@ fn cached_capped<T: CacheNodes>(
     cache: &DynCache<T>,
     out: &mut [u64],
     max_len: usize,
-    build: impl FnOnce(&mut T, &mut Vec<u64>, usize),
+    build: impl FnOnce(&mut T, &mut Vec<u64>, usize) + Send,
 ) {
     struct BuildGuard<'a, T: CacheNodes> {
         cache: &'a DynCache<T>,
@@ -266,8 +259,7 @@ fn cached_capped<T: CacheNodes>(
                 .building
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            *owner = BUILD_IDLE;
-            self.cache.owner_flag.store(BUILD_IDLE, Ordering::Release);
+            *owner = false;
             self.cache.built.notify_all();
         }
     }
@@ -279,37 +271,16 @@ fn cached_capped<T: CacheNodes>(
         return;
     }
 
-    // Serialize cache-miss extensions without deadlocking rayon's pool or overflowing worker stacks:
-    // - Non-rayon threads block on `built` (`Condvar`).
-    // - If a non-rayon thread owns the build (`BUILD_EXTERNAL`), waiting rayon workers must keep
-    //   driving pool work via `rayon::yield_now()` so the external builder's `join2`/scope tasks
-    //   cannot starve.
-    // - If a rayon worker owns the build (`BUILD_ON_POOL`), it drives its own parallel subtasks
-    //   even if other workers sleep; waiting workers yield up to `MAX_ON_POOL_YIELD_DEPTH` to
-    //   help steal subtasks and then sleep on `built` (waking whenever owner leaves `BUILD_ON_POOL`)
-    //   so high-fan-out `rayon::scope` workloads never blow worker stacks.
+    // One thread extends the cache at a time. A plain thread waits for it; a pool worker never does
+    // and builds a private copy, since the build it waited for could be suspended lower on its own
+    // stack, at a `join` that stole this request, or need this worker for its own tasks.
     let on_pool = rayon::current_thread_index().is_some();
     let (mut guard, prev_len) = loop {
-        if on_pool {
-            let owner = cache.owner_flag.load(Ordering::Acquire);
-            if owner == BUILD_EXTERNAL
-                || (owner == BUILD_ON_POOL && CACHED_YIELD_DEPTH.get() < MAX_ON_POOL_YIELD_DEPTH)
-            {
-                if !matches!(yield_on_pool_tracked(), Some(rayon::Yield::Executed)) {
-                    std::thread::yield_now();
-                }
-                if cache.owner_flag.load(Ordering::Acquire) == BUILD_IDLE && read_hit(out) {
-                    return;
-                }
-                continue;
-            }
-        }
-
         let mut owner = cache
             .building
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if *owner == BUILD_IDLE {
+        if !*owner {
             let (prev_nodes, prev_len) = {
                 let mut c = write_cache(cache);
                 if get(&c, out) {
@@ -318,13 +289,7 @@ fn cached_capped<T: CacheNodes>(
                 (mem::take(&mut c.nodes), c.buf.len())
             };
             let prev_range = prev_nodes.consistent_range();
-            let tag = if on_pool {
-                BUILD_ON_POOL
-            } else {
-                BUILD_EXTERNAL
-            };
-            *owner = tag;
-            cache.owner_flag.store(tag, Ordering::Release);
+            *owner = true;
             break (
                 BuildGuard {
                     cache,
@@ -337,24 +302,17 @@ fn cached_capped<T: CacheNodes>(
             );
         }
 
-        if on_pool
-            && !(*owner == BUILD_ON_POOL && CACHED_YIELD_DEPTH.get() >= MAX_ON_POOL_YIELD_DEPTH)
-        {
+        if on_pool {
             drop(owner);
-            if !matches!(yield_on_pool_tracked(), Some(rayon::Yield::Executed)) {
-                std::thread::yield_now();
-            }
-            continue;
+            let (mut nodes, mut buf, len) = (T::default(), Vec::new(), out.len() + 1);
+            run_build(|| build(&mut nodes, &mut buf, len));
+            out.copy_from_slice(&buf[1..]);
+            return;
         }
-        let pred = if on_pool {
-            |o: &mut u8| *o == BUILD_ON_POOL
-        } else {
-            |o: &mut u8| *o != BUILD_IDLE
-        };
         drop(
             cache
                 .built
-                .wait_while(owner, pred)
+                .wait_while(owner, |busy| *busy)
                 .unwrap_or_else(PoisonError::into_inner),
         );
         if read_hit(out) {
@@ -363,7 +321,10 @@ fn cached_capped<T: CacheNodes>(
     };
 
     let target = cached_target_len(out.len(), prev_len, max_len);
-    build(&mut guard.nodes, &mut guard.buf, target);
+    {
+        let (nodes, buf) = (&mut guard.nodes, &mut guard.buf);
+        run_build(|| build(nodes, buf, target));
+    }
     assert_eq!(
         guard.buf.len(),
         target,
@@ -1025,6 +986,19 @@ mod tests {
         }
     }
 
+    // The builds on one thread's stack at once, and the most any thread has held.
+    struct Depth(AtomicUsize);
+    impl Depth {
+        fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+            thread_local!(static HELD: Cell<usize> = const { Cell::new(0) });
+            HELD.set(HELD.get() + 1);
+            self.0.fetch_max(HELD.get(), Ordering::SeqCst);
+            let r = f();
+            HELD.set(HELD.get() - 1);
+            r
+        }
+    }
+
     fn synth_buf(len: usize) -> Vec<u64> {
         (0..len as u64)
             .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa)
@@ -1104,7 +1078,7 @@ mod tests {
 
     // Regression test: an external (non-rayon) thread holding the build slot while submitting
     // work to rayon's global pool MUST NOT deadlock when all rayon workers simultaneously hit
-    // cache misses on the same `DynCache`.
+    // cache misses on the same `DynCache`. The workers build copies of their own.
     #[cfg(not(miri))]
     #[test]
     fn test_cached_rayon_workers_and_external_thread_no_deadlock() {
@@ -1131,7 +1105,7 @@ mod tests {
                     thread::yield_now();
                 }
                 // Submit work to the global pool from this non-rayon thread: would deadlock
-                // if rayon workers were blocked on an OS Mutex instead of yielding.
+                // if rayon workers were blocked waiting for this build.
                 let (a, b) = rayon::join(|| 21usize, || 21usize);
                 assert_eq!(a + b, 42);
                 nodes.end = Some(len as u64);
@@ -1162,7 +1136,81 @@ mod tests {
         for r in results {
             assert_eq!(r, &expected[1..]);
         }
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!((1..=n_tasks + 1).contains(&builds.load(Ordering::SeqCst)));
+    }
+
+    // Regression test: a worker waiting at a `join` inside its own build steals another request for
+    // the same constant. That request must not wait for the build suspended under it.
+    #[cfg(not(miri))]
+    #[test]
+    fn test_cached_request_stolen_by_its_own_builder_no_deadlock() {
+        use std::sync::atomic::AtomicBool;
+
+        const REQUESTS: usize = 8;
+        fn body() -> (Vec<Vec<u64>>, usize, bool) {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let cache = DynCache::<MockNodes>::new(MockNodes::default());
+            let depth = Depth(AtomicUsize::new(0));
+            let (long_started, stolen) = (AtomicBool::new(false), AtomicBool::new(false));
+            let mut outs = vec![vec![0u64; 16]; REQUESTS + 1];
+            let (first, rest) = outs.split_first_mut().unwrap();
+            let build = |nodes: &mut MockNodes, buf: &mut Vec<u64>, len: usize| {
+                depth.hold(|| {
+                    rayon::join(thread::yield_now, thread::yield_now);
+                    nodes.end = Some(len as u64);
+                    *buf = synth_buf(len);
+                })
+            };
+            pool.scope(|s| {
+                let builder = thread::current().id();
+                cached(&[], &cache, first, |nodes, buf, len| {
+                    depth.hold(|| {
+                        rayon::join(
+                            // The other worker holds the long half before this one waits on it.
+                            || {
+                                while !long_started.load(Ordering::SeqCst) {
+                                    thread::yield_now();
+                                }
+                            },
+                            || {
+                                long_started.store(true, Ordering::SeqCst);
+                                for out in rest {
+                                    let (cache, stolen, build) = (&cache, &stolen, &build);
+                                    s.spawn(move |_| {
+                                        if thread::current().id() == builder {
+                                            stolen.store(true, Ordering::SeqCst);
+                                        }
+                                        cached(&[], cache, out, build);
+                                    });
+                                }
+                                // Only the builder is free to take one.
+                                while !stolen.load(Ordering::SeqCst) {
+                                    thread::yield_now();
+                                }
+                            },
+                        );
+                        nodes.end = Some(len as u64);
+                        *buf = synth_buf(len);
+                    })
+                });
+            });
+            let most = depth.0.load(Ordering::SeqCst);
+            (outs, most, stolen.load(Ordering::SeqCst))
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(body()));
+        let (outs, most, stolen) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("a request waited for the build under it");
+        assert!(stolen);
+        assert_eq!(most, 1, "builds piled up on one stack");
+        for out in outs {
+            assert_eq!(out, &synth_buf(17)[1..]);
+        }
     }
 
     #[test]
@@ -1565,23 +1613,20 @@ mod tests {
             .unwrap();
         let cache = Arc::new(DynCache::<MockNodes>::new(MockNodes::default()));
         let builds = Arc::new(AtomicUsize::new(0));
-        let waiters = Arc::new(AtomicUsize::new(0));
+        let depth = Arc::new(Depth(AtomicUsize::new(0)));
 
         #[inline(never)]
-        fn task(
-            cache: &DynCache<MockNodes>,
-            builds: &AtomicUsize,
-            waiters: &AtomicUsize,
-        ) -> Vec<u64> {
+        fn task(cache: &DynCache<MockNodes>, builds: &AtomicUsize, depth: &Depth) -> Vec<u64> {
             let mut stack_buf = [0u64; 1024]; // 8 KiB on worker stack
             let buf = core::hint::black_box(&mut stack_buf[..16]);
-            waiters.fetch_add(1, Ordering::SeqCst);
             cached(&[], cache, buf, |nodes, out, len| {
                 builds.fetch_add(1, Ordering::SeqCst);
                 // Give the other worker time to pick up queued scope tasks while building.
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                let (a, b) = rayon::join(|| 20usize, || 22usize);
-                assert_eq!(a + b, 42);
+                depth.hold(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let (a, b) = rayon::join(|| 20usize, || 22usize);
+                    assert_eq!(a + b, 42);
+                });
                 nodes.end = Some(len as u64);
                 *out = synth_buf(len);
             });
@@ -1594,9 +1639,9 @@ mod tests {
                 for slot in &mut slots {
                     let cache = Arc::clone(&cache);
                     let builds = Arc::clone(&builds);
-                    let waiters = Arc::clone(&waiters);
+                    let depth = Arc::clone(&depth);
                     s.spawn(move |_| {
-                        *slot = Some(task(&cache, &builds, &waiters));
+                        *slot = Some(task(&cache, &builds, &depth));
                     });
                 }
             });
@@ -1607,7 +1652,8 @@ mod tests {
         for r in results {
             assert_eq!(r.unwrap(), &expected[1..]);
         }
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!((1..=160).contains(&builds.load(Ordering::SeqCst)));
+        assert_eq!(depth.0.load(Ordering::SeqCst), 1);
     }
 
     // ─── OPT-CONSTS-02: geometric 1.25x cache growth & cap safety ────────────
