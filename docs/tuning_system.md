@@ -258,7 +258,8 @@ text of each upstream section's resolved values.
 ### Presets
 
 `presets/aarch64.toml` is the M1's thorough tune and serves every aarch64 target for now (unmeasured
-on other aarch64 hardware). There is no x86 preset yet. `cargo tune tune` writes the machine's own
+on other aarch64 hardware). `presets/x86_64.toml` is the i7-8750H's (2026-12-22) and serves every
+x86-64 target, tuned on that CPU alone. `cargo tune tune` writes the machine's own
 `presets/local.toml`, which the next build layers over the preset. A tune of some sections into a
 file that exists starts from what a build resolves with that file on top (`layers_below`: the
 preset under the machine's file), so a section the file lacks keeps the preset's values while
@@ -681,10 +682,10 @@ step, rect's power rounds, theta level groups) alongside the synthetic family.
    hashes against a baseline build. `<exe> --hash [--section S] | --compare A B [--procs 6]`.
    Sections: `mul div sqrt series consts trans divgrid`. To compare with an older tree, copy the
    bench and `check_items.rs` into a worktree of it.
-3. **Defaults.** On this Mac every test resolves the M1 preset, which hides a test that depends on
-   tuned values. `cargo test --target x86_64-apple-darwin --lib` (and with `--features tune`) runs
-   under the schema's defaults through Rosetta; it also compiles the x86-only code. Timings there
-   mean nothing.
+3. **Defaults.** Every test resolves its target's preset, which hides a test that depends on tuned
+   values. Run the suite (and with `--features tune`) in a worktree with `presets/*.toml` taken out
+   (`tests.md`, "Running"). `cargo test --target x86_64-apple-darwin --lib` on a Mac runs the x86-only
+   code through Rosetta, under the x86 preset since 2026-12-22. Timings there mean nothing.
 
 ## Fixed constants
 
@@ -710,8 +711,8 @@ Never knobs (invariant 3). A tuning file can't reach them.
    via `tuner/council.rs`), plus a measured table (`Kind::Table`) registered in
    `sections::SECTIONS` and `dispatch::TABLES` where the decision costs more than 5% of small calls.
 4. **Bump** the section's version (invariant 10).
-5. **Test**: `cargo test --lib`, `cargo test --lib --features tune`, and the Rosetta run under
-   defaults. Add the knob's shapes to the section's `random_knob_check`.
+5. **Test**: `cargo test --lib`, `cargo test --lib --features tune`, and the run under the
+   defaults (`tests.md`). Add the knob's shapes to the section's `random_knob_check`.
 6. **Retune** the section and everything downstream of it, on the user's word, and compare end to
    end with the tree before (`tuning_bias --compare`).
 7. **Update every reference**: CLAUDE.md, these docs, comments.
@@ -810,8 +811,6 @@ cargo build --release              # big_bits rebuilds with the tuned values
 
 - **How finely presets are keyed.** `build.rs` sees the architecture and OS, not the CPU model.
   Decide once a third machine has measured.
-- **The x86 preset** (`presets/x86_64.toml`) and native verification of the 11 queued x86-64
-  optimizations ([x86_native_handoff.md](x86_native_handoff.md)).
 
 ## Precedents
 

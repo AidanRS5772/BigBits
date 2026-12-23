@@ -5,6 +5,10 @@
 > `audit-impl` from Apple M1 (AArch64) to native x86-64 silicon (e.g. Intel Core i7-8750H or newer
 > BMI2 + ADX + AVX2 + FMA hardware, plus SSE2 / non-ADX baseline checks).
 >
+> **Done on the i7-8750H, 2026-12-22.** Of the 14 commits below 12 are kept whole and 2 in part
+> (Section 1.1), the preset is `presets/x86_64.toml`, and `docs/tuning_implementation.md`, "The x86
+> preset", is the record. The rest of this file is kept as the runbook for a next x86 machine.
+>
 > **Status at handoff (2026-12-21)**:
 > - **Base (`master`)**: `2f859fa`
 > - **Wave 4C (`audit-impl`)**: `893a8af` *(Wave 4D documentation commits follow immediately on `audit-impl`; run `git rev-parse --short HEAD` to note the final branch tip).*
@@ -40,6 +44,27 @@ Listed in chronological order on `audit-impl` (every SHA and parent SHA verified
 | 12 | `OPT-DIV-06` | `e7427e5` | `e547a2e` | `src/utils/div.rs`, `src/utils/mod.rs`, `src/utils/utils.rs` (`Rows::PREFER_COMP`, `knuth_step_regs`, `knuth_loop_rows`) | Gates Knuth complementation on `Rows::PREFER_COMP` (`Adx = true`, `Base = false`) and `q_len > 2`, keeps top `(r1, r0)` in registers across steps, skips remainder restore when `div` discards rem. Already won **+0.7%..+11.1%** on M1. |
 | 13 | `OPT-DIV-09` + `OPT-DIV-10` | `1bd0ce9` | `f6302b8` | `src/utils/div.rs` (`div_3_2_limb_bmi2`, `div_prim_asm_bmi2`, `div_prim2_asm_bmi2`, `div_bmi2_available`) | x86-64 BMI2 `mulx` 1- and 2-limb division kernels (runtime `div_bmi2_available()` + static `+bmi2`), cached `cur` register in `div_prim2_asm`, and unshifted `s == 0` fast loops. Rosetta `ROSETTA_ADVERTISE_AVX=1` 100/100 live BMI2 PASS; `--emit=asm` verified zero XMM spills in `div_prim2_asm_bmi2` `s == 0`. **Partly undone 2026-12-22 after native timing on the i7: the 2-limb kernel is the one from before the commit; the 1-limb kernel and `div_3_2_limb_bmi2` are kept.** |
 | 14 | `OPT-TRANS-17` *(trans wiring)* | `011e6f3` | `6e333de` | `src/utils/trans.rs` (`exp_reduced`, `agm_core`) | Wires Wave 3A fused `add_shl1_buf` into `exp_reduced` squaring and in-place `avg_asm` into `agm_core` means. Exercises x86-64 `add_shl1_buf`/`avg_buf` end-to-end. |
+
+### 1.1 Verdicts on the i7-8750H (2026-12-22)
+
+Each commit against its parent; a time, so lower is better.
+
+| # | Commit | What | Measured | Verdict |
+|---:|---|---|---|---|
+| 1 | `aa8178a` | add/sub short paths | kernel 0.06–0.84 | keep |
+| 2 | `d35d63f` | hardware `sqrtsd` | kernel 0.11 | keep |
+| 3 | `8e80575` | rows without ADX | kernel 0.99, long subtractions 0.94–0.97 | keep |
+| 4 | `c7d90c9` | 4-limb subtract tail | kernel 0.97 | keep |
+| 5 | `b237fe6` | `avg`, `add_shl1` | kernels 0.48–0.66 | keep |
+| 6 | `1722f69` | SIMD networks | kernel 0.48 (SSE2 0.47) | keep |
+| 7 | `da2d236` | `rows_dispatch!` | 0.95 in native builds, neutral by default | keep |
+| 8 | `1fd478d` | `Rows::set4` | kernel 0.95 (four-row pass on SSE2) | keep |
+| 9 | `5712022` | strips for long operands | 0.88–0.92 from 256 limbs | keep (needs the preset) |
+| 10 | `f9ad3b6` | four-row middle products | 0.95–0.97 at 10–28 limbs | keep (needs the preset) |
+| 11 | `1e4a42b` | strip loop; column loop, thresholds, 4x4 | 0.955; undoing the rest 0.69–0.95 | keep the first, the rest undone |
+| 12 | `e7427e5` | Knuth's complemented rows | kernel 0.95, small divisions 0.91 | keep |
+| 13 | `1bd0ce9` | `mulx` division kernels | 1-limb 0.96–1.01; 2-limb 1.06–1.09 | keep the first, the second undone |
+| 14 | `011e6f3` | #5 in `exp` and the AGM | neutral overall, `agm_dyn` 64 0.93 | keep |
 
 ---
 
@@ -654,15 +679,19 @@ RAYON_NUM_THREADS=1 /tmp/bigbits-x86-ab/tuning_bias_audit_impl \
 
 ### 4.4 Final Documentation-Update Checklist
 
+Done 2026-12-22 but for one item: the FFT crate's suite, its verification tiers, and products of
+operands to 20,000 limbs against Python's integers pass on the i7, and no worst-case sweep was run
+there, so `CLAUDE.md` still lists AVX2 as unswept.
+
 Once native x86-64 benchmarking, AVX2 FFT soundness verification, and `presets/x86_64.toml` are complete and committed:
 
-- [ ] **`presets/x86_64.toml`**: Committed (renamed from `presets/x86_64-<os>.toml`), verified with `cargo tune status --file presets/x86_64.toml` (0 warnings) and `cargo tune check --file presets/x86_64.toml`.
-- [ ] **`CLAUDE.md`**:
+- [x] **`presets/x86_64.toml`**: Committed (renamed from `presets/x86_64-<os>.toml`), verified with `cargo tune status --file presets/x86_64.toml` (0 warnings) and `cargo tune check --file presets/x86_64.toml`.
+- [x] **`CLAUDE.md`**:
   - Replace the `"No x86 preset yet"` note in `Known issues` and update `Layout` (`presets/`) to list `x86_64.toml` alongside `aarch64.toml`.
   - Retire the `"AVX2 is unmeasured for FFT soundness on a real CPU"` caveat once Section 3.2 passes, and remove any lingering reference to the retired `_fft_cutoffs` feature.
-- [ ] **`docs/tuning_implementation.md`**:
+- [x] **`docs/tuning_implementation.md`**:
   - Update `## Status` and `## The x86 handoff` with the dated native x86-64 thorough tune record (CPU model, OS, thread count, wall time, `cargo tune check` ratio, NN acceptance/Rule 4 outcomes, key `[base]` v5 & Wave 4 values, and Grand End-to-End `tuning_bias --compare` ratios vs `2f859fa`).
 - [ ] **`docs/fft_precision.md`**:
   - Record real-hardware x86-64 AVX2+FMA FFT soundness verification results (CPU model, `bigbits-fft` suite, `Exact` + `fft-verify-{40..200}`, `fft_sizes` upper-limit cross-checks, 0 wrong / 0 misses) and mark the historical `"AVX2 is unmeasured on a real CPU"` caveat resolved.
-- [ ] **`docs/x86_native_handoff.md`**:
+- [x] **`docs/x86_native_handoff.md`**:
   - Record each of the 14 commits' native x86-64 before/after numbers and KEEP/REVERT verdicts (plus any `OPT-TRANS-18` probe result) and mark the handoff complete.

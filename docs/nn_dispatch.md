@@ -1784,6 +1784,13 @@ trainer/runtime alignment across all 12 dispatch networks:
     `OPT-TRANS-09`'s `u' * exp(z)` reduction brought `ln_series` and `ln_agm` into close contention
     across `o = 17..4096`; cool `3m 51s` rerun verified stability).
 
+## The i7's networks (2026-12-22)
+
+All 12 were trained in `presets/x86_64.toml`'s tune; each one's loss is in
+`docs/tuning_implementation.md`, "The x86 preset". 11 were accepted. `rect_len` was rejected at
+1.78% / 1.45% against `1.5% / 1%` and kept on the user's word (Rule 4): over half of the loss is on
+series of 4 to 31 terms, and the M1's network loses 2.23% / 1.61% on the same rows.
+
 ## Past the timed sizes: open (the user, 2026-12-22)
 
 A network asked past the sizes it was timed at extrapolates, and may name any engine it is allowed.

@@ -12,9 +12,9 @@ git history at `fee4f90`.
 | 0 | Phase 0: dependencies, the empty `main`, `bz_2_1_cost`'s hidden constants | landed 2026-11-08 |
 | 1 | Phase 1 infrastructure: schema types, the shared resolver, `build.rs` codegen, the `tune` feature, tests, the bias harness | landed 2026-11-08 |
 | 2–7 | Phase 1 migrations: sqrt; series and bin_split; base and mul; div; consts; theta, agm, exp, ln | landed 2026-11-08/09, outputs identical to `faa9971`, bias within noise |
-| P2 | Phase 2: the tuner, measured tables, 12 NN dispatchers, `cargo-bigbits`, the M1 preset | done on the M1; full thorough `cpu,exact` retune 2026-12-21 |
+| P2 | Phase 2: the tuner, measured tables, 12 NN dispatchers, `cargo-bigbits`, the presets | done on the M1 (full thorough `cpu,exact` retune 2026-12-21) and on the i7 (2026-12-22: "The x86 preset", below) |
 
-The preset, `presets/aarch64.toml` (named `aarch64-macos.toml` until 2026-11-13), is now the
+The M1's preset, `presets/aarch64.toml` (named `aarch64-macos.toml` until 2026-11-13), is now the
 2026-12-21 full thorough `cpu,exact` tune on the M1 following the Waves 1–4 audit implementation
 (2h 06m 07s + 3m 51s cool `ln_pick` rerun; 0/26 sections dropped, 0 rejected/noisy fits, 0 edges,
 0.085% unsettled sweep samples, 0 `status` warnings; `cargo tune check`: **`0.8613 [0.8581,
@@ -29,8 +29,9 @@ None of it blocking. The user went through every item on 2026-12-01 (their words
 user's decisions, in their words"); an item they did not take up is marked *unaddressed*. Items
 resolved by Waves 1–4 (`2026-12-21`) are marked below.
 
-1. **x86**, the user's, on the i7: [The x86 handoff](#the-x86-handoff) and
-   [docs/x86_native_handoff.md](x86_native_handoff.md). After the system is done on aarch64.
+1. ~~**x86**~~ — **Done 2026-12-22** on the i7: the preset, the native timings and what they undid
+   are in "The x86 preset (2026-12-22)" below and
+   [docs/x86_native_handoff.md](x86_native_handoff.md). Left from it: item 21.
 2. **A lower bound from binary splitting's own equation** (its finalize and its root's products)
    would spare the decision the tree's walk where it can't win: 0.3% of the time on unseen series
    past 100 µs. A shortcut computed from the equations, so proposed and not built. *Unaddressed.*
@@ -852,15 +853,24 @@ resolved by Waves 1–4 (`2026-12-21`) are marked below.
       `-C target-feature=+sse2` there, by the kernels' `compile_error!`.
     - *Static stack*: `scratch.md`'s table is this machine's, release, fat LTO. Not measured
       on AArch64.
+21. **Long-by-short products never ask for the FFT** (found 2026-12-23 on the i7; *unaddressed*, the
+    user's). `mul.kara` is measured between schoolbook and Karatsuba alone, and where it says
+    schoolbook `mul_fast_dispatch` never reads the network, so the FFT is never weighed. With the
+    strips, schoolbook beats Karatsuba up to a short side of 114 limbs at any length on the i7 and
+    92 on the M1 (`presets/aarch64.toml`; not timed there). On the i7, one thread, long sides of 128
+    to 4000 by short sides of 40 to 112: 78 of 120 shapes lose over 5% to the FFT, 1.33 on average
+    and 2.1 at 4000x112. `2f859fa` under its defaults asked its model there and is faster (400x100:
+    1.44). `mul_static` reads the same table. *Proposed:* rule 2 as it stands, that a table answers
+    only where the decision would cost over 5% of the call: past a swept size (l + s, or l s) the
+    network is asked, schoolbook among its ways, and is timed there. It changes the dispatcher and
+    `mul`, `mul_pick` and `mul_static_pick` have to be tuned again on each machine; Karatsuba's own
+    recursion goes on reading the table.
 
 ## The x86 handoff
 
-> **Full native x86-64 verification & tuning runbook:** see
-> **[docs/x86_native_handoff.md](x86_native_handoff.md)**, which tracks the 11 Rosetta- and
-> `--emit=asm`-verified x86-64 assembly/SIMD optimizations queued for native benchmarking (`OPT-UTILS-06`,
-> `OPT-UTILS-12`, `OPT-SQRT-08`, `OPT-TRANS-17`, `OPT-MOD-07`, `OPT-MOD-08`, `OPT-MUL-02`,
-> `OPT-MUL-03`, `OPT-MUL-09`, `OPT-DIV-06`, `OPT-DIV-09`/`10`) alongside the full `presets/x86_64.toml`
-> tune checklist.
+> **Done on the i7-8750H, 2026-12-22** ("The x86 preset", below). What follows is as it was written
+> on the M1 before that, kept for a next x86 machine. The runbook and each optimization's verdict:
+> **[docs/x86_native_handoff.md](x86_native_handoff.md)**.
 
 Checked on this machine under Rosetta (`x86_64-apple-darwin`, which resolves the schema's defaults
 as an x86 machine with no preset does): the tune build compiles with no warnings (including under
@@ -2315,6 +2325,77 @@ to 1.03 in a first pass and 0.993 to 1.011 in seven alternating rounds, inside t
 noise: `sub_twice_x86` is 0.7% of `toom/9600x9600` (samply, 12,000 samples, 0.69% before and
 0.72% after), so the change moves a product by under 0.1%.
 
+### The x86 preset (2026-12-22)
+
+The branch taken to the i7-8750H (6 cores, 12 threads, Turbo Boost off, Linux): every suite, the 14
+x86 optimizations timed one by one, two of them partly undone, and `presets/x86_64.toml` tuned.
+
+**Undone, on native timings** (`5652c21`). `OPT-MUL-09` had two accumulators in `mul_col`, ADX from
+8 limbs and a plain 4x4 product; `OPT-DIV-09/10` had a `mulx` 2-limb division kernel. Rosetta and
+`--emit=asm` had found nothing against them. Back to the code before: high products to 24 limbs
+0.80 to 0.87 of the time, high squares to 80 limbs 0.84 to 0.95, middle products of 8 to 12 limbs
+0.69 to 0.73, 2-limb division 0.92 to 0.93; 300 workloads 0.989. The strip loop of the first and
+the 1-limb kernel of the second stay.
+
+**The first tune was thrown away.** It ran the night before with 58% of its sweep samples unsettled
+(the rule is 5%). A desktop process, `cosmic-workspaces`, was stuck busy and held the compositor at
+a whole core. Stopping it (the session restarts it, idle) was the cure; the CPU, its clock and its
+temperature were never at fault. A trial tune of `base` read 2.7% before the real one was started.
+
+**The tune:** thorough, `cpu,exact`, 158 minutes (its `tuned` lines say the 23rd: they are in UTC);
+0 of 26 sections dropped, 154 of 22,140 sweep samples unsettled (0.7%), 2 of 45 sweeps disagreed
+with themselves (`bin_split.dyn_hyper_leaf_terms` and `agm.dyn_tail_terms`, both kept at their
+previous values), 2 at an edge (`base.four_row_max` 96 and `base.sqr_doubled_max`, always on).
+`cargo tune check`: `0.8499 [0.8463, 0.8535]` vs the defaults. Networks:
+
+| Network | Lost on the unseen: mean / by time | |
+|---|---|---|
+| `mul_pick`, `mul_static_pick`, `mid_pick`, `mid_static_pick` | 0.00 to 0.09% / 0.00 to 0.03% | accepted |
+| `bnm1_pick` | 0.27% / 0.55% | accepted |
+| `batch_pick` | 0.81% / 0.60% | accepted (1.01% in the noisy tune) |
+| `batch_static_pick`, `bz_top_pick`, `div_pick` | 0.04 to 0.10% / 0.00 to 0.11% | accepted |
+| `rect_len` | **1.78% / 1.45%** | rejected (1.5% / 1%); kept on the user's word |
+| `series.pick_net` | 0.29% / 0.47% | accepted |
+| `ln_pick` | 0.30% / 0.12% | accepted |
+
+`rect_len`'s loss sits on short series: 4 to 31 terms carry 56% of it, 128 of the 1,628 unseen
+rows 77%, the worst of them one length away from the best; the pool and one thread lose the same.
+The M1's network loses 2.23% here, and the 300 workloads read 1.004 (one thread) and 1.000 (pool)
+between the two.
+
+**End to end**, 300 workloads against `2f859fa` in the project's own profile: **0.814 on one thread,
+0.801 on the pool**. Without a preset the branch read 0.958 on both. The noisy tune's preset, on the
+same code, read 0.811 and 0.802: on this machine the networks and the sweeps gave the same speed
+from bad samples as from good ones, which nothing had promised.
+
+**Found by it: a network asked past the sizes it was timed at.** The static networks are timed to
+8192 limbs (products) and 4096 (middle products). Past the FFT's reach (15,810 limbs balanced) the
+new `mul_static_pick.net` named Toom-3, not the NTT: 15.9 ms against 3.9 at 20,000 limbs. The static
+middle product's named schoolbook in bands (4,096 to 5,086 limbs and three more): 24.0 ms against
+0.54 at 5,000, and through it `div_static` 20000/10000 at 8.8 times the time. The M1's preset of
+2026-12-21 has the second fault too, at 2,995 to 3,195, 4,096 to 5,357 and 8,210 to 8,640 limbs
+(bands read at N = 200,000; N is one of its inputs); `2f859fa`'s has neither. `tests/no_std.rs`
+caught the first; the tuner's own gate cannot, since nothing it times is that long. The user's
+choice (2026-12-22) was a rule over a wider tune: from `mul::STATIC_TRANSFORMS_FROM` (2048 limbs,
+short side) up the static networks choose among the transforms alone. No classical engine won a
+timed static product past 362 limbs on the i7. Held by
+`test_static_dispatch_takes_a_transform_at_large_sizes`, on networks made to prefer each one. The
+dynamic product network was asked at the same sizes and named a transform at every one. What a
+network should do past its timed sizes in general is open: `docs/nn_dispatch.md`, "Past the timed
+sizes".
+
+**Toom-3 at 64 to 400 limbs** (`23f894d`, `7bc459b`: slower there before the preset, left alone on
+the user's word until it was in). Under the preset, 46 products and squares of 48 to 400 limbs
+against the same tree with either commit undone: `mul_dyn` 1.004, `mul_static` 1.001 and 0.999,
+`sqr_dyn` 1.001 and 1.000, the worst single one 1.05 (`mul_dyn` 150x150). Both stay.
+
+**Still slower than `2f859fa` by over 5%**, one thread: `sqr_static` 3000 and 4000 (1.11, 1.12),
+`ln_dyn` 2 (1.11), `hi_sqr_dyn` 20 (1.10), `sqr_mod_bnm1_dyn` 1536 (1.09), `batch_mul_static` triple
+600 (1.08), `mul_static` 1000x1000 (1.08), `mid_mul_static` 700 (1.07), `div_dyn` 8/4 (1.06),
+`batch_mul_dyn` merge of six 6000 (1.06). On the pool also `ln_dyn` 500 (1.14) and 300 (1.07),
+`fft_entry_dyn` 4000x4000 (1.11), and three more by 1.06 to 1.07. Long-by-short products, which the
+300 workloads hardly hold, are item 21 of "What is left".
+
 ## Lessons
 
 Each is from something that went wrong.
@@ -2350,7 +2431,8 @@ Each is from something that went wrong.
   level may be the split: look at whether both halves of the design span the sizes.
 - **Take the entry's common work off forced timings** (the term count's bisection, the eligibility
   pass: 100–200 ns of a 350 ns call), as division's numerator copy is taken off.
-- **Run the suite under the schema's defaults** (Rosetta) before a handoff. The M1 preset hid a test
+- **Run the suite under the schema's defaults** (a worktree without the presets: `tests.md`,
+  "Running") before a handoff. The M1 preset hid a test
   that depended on the parallel gates.
 - **Exact-match edits for multi-file changes.** Scripted edits that sliced by markers clobbered code
   twice; an unquoted heredoc ate backticks once.

@@ -14,7 +14,7 @@ cargo test --lib --features fft-verify-120 test_fft # probabilistic FFT verifica
 cargo test --lib --features gpu test_ntt_gpu       # opt-in GPU NTT paths & silent CPU fallback
 cargo test test_mul                                # one module
 cargo test test_utils::test_trim_lz_empty          # one test
-cargo test --target x86_64-apple-darwin --lib      # under the schema's defaults (Rosetta)
+cargo test --target x86_64-apple-darwin --lib      # the x86 build and its preset, on a Mac (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2
 cargo test --test threads --test one_thread        # set_threads: tests/, a process for each mode
 cargo test --test static_no_pool                   # no static entry starts the pool
@@ -33,9 +33,16 @@ cargo no-std                                       # tests/no_std.rs against the
   before suspecting a diff.
 - Tests read accessors, never literal knob values: a preset moves every boundary. Find a boundary
   with the dispatcher's own predicate (`is_school`, `dyn_div_alg`).
-- The M1 preset is in force for every native run, so a test that depends on tuned values passes
-  here and fails on a machine with no preset. Run the Rosetta line after adding a test that reads
-  live knobs, and before a handoff.
+- A preset is in force for every native run, the M1's or the i7's, so a test that depends on tuned
+  values passes here and fails on a machine with no preset. After adding a test that reads live
+  knobs, and before a handoff, run the suite under the schema's defaults, in a worktree with the
+  presets taken out (Rosetta did this until x86-64 had a preset, 2026-12-22):
+
+  ```bash
+  git worktree add --detach ../bigbits-defaults && cd ../bigbits-defaults
+  rm presets/*.toml && cargo test --lib && cargo test --lib --features tune
+  cd - && git worktree remove --force ../bigbits-defaults
+  ```
 - Rosetta hides AVX unless `ROSETTA_ADVERTISE_AVX=1` is set; with it, `is_x86_feature_detected!`
   reports avx, avx2, fma and bmi2 (never adx), so the second Rosetta line runs the `*_x86` AVX2
   kernels and rustfft's AVX path, which the first never reaches. To know a path ran, break it and

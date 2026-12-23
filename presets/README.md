@@ -15,3 +15,8 @@ target until another is measured (it was `aarch64-macos.toml` before). Its value
 anywhere and tuned only there: on other aarch64 hardware `cargo tune check --file
 presets/aarch64.toml` says whether they beat the defaults, and `cargo tune tune` gives the
 machine its own file. A preset for one OS (`aarch64-linux.toml`) takes that target over whole.
+
+`x86_64.toml` was measured on one machine, a Coffee Lake i7-8750H (6 cores, 12 threads, Turbo Boost
+off) under Linux, as its `[meta] target = "x86_64-linux"` records, and since 2026-12-22 it stands for
+every x86-64 target. A CPU without ADX, AVX2 or FMA takes the same values and its own kernels: right
+anywhere (the unit suite was run with their detection off) and tuned only there.

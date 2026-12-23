@@ -15,7 +15,7 @@ cargo test --manifest-path ../bigbits-fft/Cargo.toml   # the FFT crate's own tes
 cargo test --manifest-path ../bigbits-ntt/Cargo.toml   # the NTT crate's own tests, on its checkout
 cargo test --lib --features fft-verify-120 test_fft    # probabilistic FFT verification tier (40..200)
 cargo test --lib --features gpu test_ntt_gpu           # opt-in GPU NTT paths (with silent CPU fallback)
-cargo test --target x86_64-apple-darwin --lib # under the schema's defaults (Rosetta)
+cargo test --target x86_64-apple-darwin --lib # the x86 build under its preset, on a Mac (Rosetta)
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin --lib   # the same, with AVX2 on
 cargo test --test threads --test one_thread   # set_threads, a process for each mode
 cargo test --test static_no_pool              # no static entry starts rayon's pool
@@ -53,7 +53,8 @@ src/utils/       raw limb-buffer arithmetic: mul, div, sqrt, series, trans, cons
 src/tuning/      performance knobs: schema, resolver, file format; tuner/ (tune builds only)
 src/bin/         `cargo-bigbits`: pure-std user-facing tuning driver for downstream projects (Phase 3)
 build.rs         generates knob accessors from the schema, the target's preset and the machine's file
-presets/         aarch64.toml (the M1's tune, for every aarch64 target); local.toml (gitignored)
+presets/         aarch64.toml (the M1's tune, for every aarch64 target); x86_64.toml (the i7-8750H's,
+                 for every x86-64 target); local.toml (gitignored)
 src/bit_nums/    number types over utils
 src/tests/       the suite (cfg(all(test, feature = "std")))
 tests/           one test a file where a process is the unit (set_threads fixes the pool;
@@ -87,7 +88,7 @@ scripts/net_batch.sh   a pick network's unattended timing steps (mul, mul-static
 | `docs/ln_agm.md` | the theta–AGM logarithm's mathematics |
 | `docs/tuning_system.md` | knobs, accessors, `build.rs`, `[meta] features`, the tuner, invariants, validation; `fft` and `ntt` (CPU+GPU) crate tuning sections |
 | `docs/tuning_implementation.md` | status, what is left, the x86 handoff, everything already tried |
-| `docs/x86_native_handoff.md` | native x86-64 verification, benchmark queue (11 Rosetta/asm-verified optimizations), and `presets/x86_64.toml` tuning runbook |
+| `docs/x86_native_handoff.md` | the native x86-64 pass, done 2026-12-22: each x86 optimization's verdict on the i7, and the runbook for benchmarking and tuning a next x86 machine |
 | `docs/scratch.md` | `DynScratch` (`get_uninit` / high-water `get_init`) and `StaticScratch` (`MaybeUninit<u64>`): contracts, guard sizes (`Fft*Scratch`, 13-row `NttScratch`), zero-reliant code, debug poison, Miri checks, static stack depth |
 | `docs/parallel.md` | the pool (rayon): `set_threads`, `pool_width`, `THREAD_FLAGS`, `join` and its one-thread rule, `in_section`, `FftKnobs`/`NttKnobs`, aligned `*_net_pool`, **"Without std"** (`core` static family, portable/`not(miri)` fallbacks, `bigbits-fft` + `bigbits-ntt`, static NNs) |
 | `docs/tests.md` | what each test file covers and its oracle |
@@ -403,7 +404,7 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   sparse divisors, worst-case digit patterns).
 - After any change to a dispatcher or a knob, run `cargo test --lib --features tune`.
 - After adding a test that reads live knobs, and before handing the tree to another machine, run
-  the suite under the schema's defaults (the Rosetta line above). A count-style test pins what it
+  the suite under the schema's defaults (a worktree without the presets: `docs/tests.md`). A count-style test pins what it
   depends on.
 
 ## Known issues
@@ -450,8 +451,8 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   Rosetta's AVX2: `docs/fft_precision.md`).
 - **Karatsuba cuts an unbalanced product by its own recursion since 2026-12-04** (the user's
   rewrite of `karatsuba_core`: a split at ⌊l/2⌋, a Karatsuba level from s = half + 2, the long
-  side alone cut under it; `chunking_karatsuba` is gone). Retuned on AArch64 in `presets/aarch64.toml`;
-  x86-64 still runs on defaults until its tune (`docs/x86_native_handoff.md`). An
+  side alone cut under it; `chunking_karatsuba` is gone). Retuned on AArch64 in `presets/aarch64.toml`
+  and `presets/x86_64.toml`. An
   unbalanced product's scratch is about s·log2(l/s) + 2s (chunking's about 4s).
   **`karatsuba_mul` has no scratch-short fallback since 2026-12-07**, and since 2026-12-08 its
   sizing bounds the need under every valid `mul.kara` (it reads no table: every product of
@@ -482,13 +483,15 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   - `batch_mul_dyn` still spends ~0.13 µs under its floors (`batch.terms_to`, `batch.sparse_to`)
     and 0.3–0.5 µs past them (`cargo tune dispatch` does not check it), and `batch_pick.net` is
     only trained on the callers' form sets.
-  - Non-net scalar/table schema defaults in `src/tuning/schema.rs` (used on untuned x86-64) remain
-    the older defaults while the 12 `*_net.in` defaults carry the 2026-12-21 M1 `cpu,exact`
-    weights; x86-64 still needs its own `presets/x86_64.toml` tune and native benchmarking of 11
-    queued x86-64 assembly/SIMD optimizations (`docs/x86_native_handoff.md`).
+  - Non-net scalar/table schema defaults in `src/tuning/schema.rs` (used where a target has no
+    preset) remain the older defaults while the 12 `*_net.in` defaults carry the 2026-12-21 M1
+    `cpu,exact` weights.
   - A network asked past the sizes it was timed at may name any engine it is allowed. The static
     products' and middle products' may name a transform alone from `mul::STATIC_TRANSFORMS_FROM`
     (2048 limbs) up (the user, 2026-12-22); the dynamic ones are timed past the FFT's reach.
+  - Where `mul.kara` says schoolbook the product network is not asked, so a long-by-short product
+    never weighs the FFT: on the i7 short sides of 48 to 114 limbs lose up to 2.1 times
+    (`docs/tuning_implementation.md`, "What is left", item 21; the fix proposed there waits on the user).
   - No fitted-equation sections remain (`MulEq`, `DivEq`, `fit.rs`, and `series`/`batch` equations
     are all purged and replaced by measured tables and the 12 NN dispatchers).
 - Wave 4A (2026-12-21) resolved the batch-caller regressions previously listed in
@@ -507,8 +510,12 @@ as follows** (the user's word, 2026-12-01; `docs/nn_dispatch.md`, "Rules 1 to 4 
   its parallel plan (`threads > 1` and `agm_g + 1 >= theta.dyn_par_limbs`) and `ln.dyn_agm_terms`
   otherwise (`docs/ln_agm.md`, `docs/nn_dispatch.md`). `ln_static` keeps its single-thread
   `ln_agm_serial` (`ln.static_agm_limbs`) rule.
-- No x86 preset yet: x86 builds run on the schema's defaults (including the 12 M1 `*_net.in`
-  weights) until the i7 is verified and tuned (`docs/x86_native_handoff.md`).
+- **`presets/x86_64.toml` is the i7-8750H's thorough tune of 2026-12-22** (`cpu,exact`, 2h 38m, Turbo
+  Boost off; 0/26 dropped, 0.7% unsettled sweep samples, 11/12 networks accepted, `rect_len`
+  1.78%/1.45% user-approved under Rule 4; `cargo tune check`: `0.8499 [0.8463, 0.8535]` vs defaults). The branch
+  against `2f859fa` on the i7, 300 workloads: **`0.801` pooled / `0.814` 1-thread**. Before a tune or
+  a timing there, see that the desktop is idle: a stuck `cosmic-workspaces` spoiled the first tune
+  (58% unsettled). `docs/tuning_implementation.md`, "The x86 preset".
 
 ## Features and build
 

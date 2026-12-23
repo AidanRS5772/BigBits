@@ -1959,6 +1959,11 @@ End-to-end `tuning_bias --compare` (`--procs 4`) against untouched `167224d`:
   `docs/tuning_implementation.md` ("The x86 handoff").
 
 ### Native x86-64 Pass (Coffee Lake i7-8750H, BMI2 + ADX + AVX2 + FMA)
+The 2026-12-22 tune on this machine (`presets/x86_64.toml`) turned on the FMA strips (products from
+29 limbs, squares from 81, middle products from 23, high products from 13), the four-row pass (to
+96) and the doubled squares (always). `OPT-MUL-09`'s changes to `mul_col` were undone the same day
+(`docs/tuning_implementation.md`, "The x86 preset").
+
 Executed natively on Linux x86-64 (Intel Core i7-8750H, 6C/12T; AVX-512 / IFMA / AVX-IFMA not
 present on host and remain deferred):
 
