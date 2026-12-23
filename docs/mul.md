@@ -149,9 +149,10 @@ row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set_c_in_place`, `set
   single-pass, backing `mul_prim2` and `mul_buf` `s = 2`), four-row write-only `set4` and
   accumulating `add4` (`adx_row4_impl!`), and 8-limb `diag` (using `dec rcx; adox {b}, {b}; jnz`
   to restore `OF` without `jrcxz` in the hot loop). `mul_col` uses an 8-limb dual-chain
-  `mulx`/`adcx`/`adox` dot product (`mul_col_adx`, lowered to `len >= 8` under `OPT-MUL-09`) while
-  non-ADX x86 uses a dual-accumulator 4-limb `mul_col` and short-window column loops keep a leaf
-  `mul`/`add`/`adc` fast path. Runtime detection in `utils/mod.rs` uses `#![no_std]`
+  `mulx`/`adcx`/`adox` dot product (`mul_col_adx`) from 24 limbs and a 4-limb `mul`/`add`/`adc`
+  loop on one accumulator under that; short-window column loops keep a leaf fast path. (`OPT-MUL-09`
+  tried two accumulators and ADX from 8 limbs: on the i7 that slowed high products to 24 limbs, high
+  squares to 80 and middle products of 8 to 12, and was undone 2026-12-22.) Runtime detection in `utils/mod.rs` uses `#![no_std]`
   `CPUID` + `XGETBV(0)` cached in an `AtomicU32` (covering ADX/BMI2, AVX2, and AVX2+FMA);
   `rows_dispatch!` keeps `Base` out-of-line on x86-64 and calls `Adx` directly under static
   `+bmi2,+adx` (`OPT-MOD-08`).
@@ -167,8 +168,8 @@ row kernel behind `Rows` (`add`, `add_c`, `set`, `set_c`, `set_c_in_place`, `set
 
 Above the scalar rows, `mul_buf`, `sqr_buf`, `mid_mul_buf`, `hi_mul_buf`, and `hi_sqr_buf` implement
 the [schoolbook optimization plan](schoolbook_optimization_plan.md) behind section `base` v5 knobs:
-- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` (unified pure-Rust
-  `mul_fixed_4_buf` under `OPT-MUL-09`; `3×3` and ADX `4×4` split out of line so `mul_buf` keeps a
+- Fixed unrolled tiny paths: `mul_fixed_eq::<2/3/4>` in `mul_buf` (`4×4` compiled with and without
+  `bmi2,adx`; `3×3` and `4×4` split out of line so `mul_buf` keeps a
   lean prologue; `bl == 1, 2` route directly to `mul_set1_buf` / `mul_set2_buf`) and
   `sqr_fixed_2`/`sqr_fixed_3` in `sqr_buf`.
 - Four-row products (`mul_buf_four_rows` via `Rows::set4`/`add4`, gated by `bl >= 4 && al <=

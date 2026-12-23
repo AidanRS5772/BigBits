@@ -1248,8 +1248,8 @@ fn test_nr_shared_spectrum_leading_zeros_guard_adversarial() {
 
 // OPT-DIV-09/10 x86-64 BMI2 (`mulx`) runtime verification: whenever CPUID reports BMI2 (bit 8 of
 // leaf 7.0 EBX — e.g. native Haswell+ OR Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1`, even without
-// ADX!), directly executes `div_3_2_limb_bmi2`, `div_prim_asm_bmi2` (`s == 0` and `s != 0`), and
-// `div_prim2_asm_bmi2` (`s == 0` and `s != 0`) and checks bit-exact parity against portable refs.
+// ADX!), directly executes `div_3_2_limb_bmi2` and `div_prim_asm_bmi2` (`s == 0` and `s != 0`),
+// with the two-limb `div_prim2_asm` beside them, and checks bit-exact parity against portable refs.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[test]
 fn test_x86_bmi2_div_kernels_parity() {
@@ -1272,18 +1272,6 @@ fn test_x86_bmi2_div_kernels_parity() {
     #[target_feature(enable = "bmi2")]
     unsafe fn run_div_prim(buf: &mut [u64], d: u64, v: u64, s: u32, r: u64) -> u64 {
         div_prim_asm_bmi2(buf, d, v, s, r)
-    }
-    #[target_feature(enable = "bmi2")]
-    unsafe fn run_div_prim2(
-        buf: &mut [u64],
-        d1: u64,
-        d0: u64,
-        v: u64,
-        s: u32,
-        r1: u64,
-        r0: u64,
-    ) -> u128 {
-        div_prim2_asm_bmi2(buf, d1, d0, v, s, r1, r0)
     }
 
     let mut rng = StdRng::seed_from_u64(0xB12_D109);
@@ -1347,7 +1335,7 @@ fn test_x86_bmi2_div_kernels_parity() {
         }
     }
 
-    // 3. div_prim2_asm_bmi2: s = 0..64, len = 1..65 (including full 128-bit r1 != 0 and dn - 1).
+    // 3. div_prim2_asm: s = 0..64, len = 1..65 (including full 128-bit r1 != 0 and dn - 1).
     for s in 0..64u32 {
         let d_raw = (1u128 << (127 - s)) | (rng.gen::<u128>() & ((1u128 << (127 - s)) - 1));
         let dn = d_raw << s;
@@ -1375,12 +1363,12 @@ fn test_x86_bmi2_div_kernels_parity() {
                     _ => rng.gen::<u128>() % dn,
                 };
                 let (r1, r0) = ((r_init >> 64) as u64, r_init as u64);
-                let got_r = unsafe { run_div_prim2(&mut a, d1, d0, v, s, r1, r0) };
+                let got_r = unsafe { div_prim2_asm(&mut a, d1, d0, v, s, r1, r0) };
                 let want_r = div_prim2_asm_portable(&mut b, d1, d0, v, s, r1, r0);
                 assert_eq!(
                     (got_r, &a),
                     (want_r, &b),
-                    "div_prim2_asm_bmi2 s={s} len={len} pat={pat}"
+                    "div_prim2_asm s={s} len={len} pat={pat}"
                 );
             }
         }

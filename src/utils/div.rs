@@ -3585,8 +3585,8 @@ unsafe fn div_prim_asm_bmi2(buf: &mut [u64], d: u64, v: u64, s: u32, mut r: u64)
     r
 }
 
-// Pure-`core` cached BMI2 feature probe for `div_prim_asm` and `div_prim2_asm` (`mulx` needs
-// BMI2 alone, not ADX, so Haswell and Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` both use it).
+// Pure-`core` cached BMI2 feature probe for `div_prim_asm` (`mulx` needs BMI2 alone, not ADX, so
+// Haswell and Rosetta 2 with `ROSETTA_ADVERTISE_AVX=1` both use it).
 #[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "bmi2")))]
 #[inline(always)]
 fn div_bmi2_available() -> bool {
@@ -3787,9 +3787,9 @@ pub fn div_prim(buf: &mut [u64], prim: u64) -> u64 {
 // chain), which needs a fourteenth register: v and d0 wait in xmm registers. aarch64 splits q into
 // h + r1 + c (h = hi(v r1), c the carry into it), so r1 d and c d come off the chain while v r1
 // multiplies and only h d waits on h: 12.2 cycles a limb on M1 against 13.2 for q d after q.
-#[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "bmi2")))]
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(always)]
-unsafe fn div_prim2_asm_base(
+pub(crate) unsafe fn div_prim2_asm(
     buf: &mut [u64],
     d1: u64,
     d0: u64,
@@ -3799,86 +3799,16 @@ unsafe fn div_prim2_asm_base(
     mut r0: u64,
 ) -> u128 {
     let len = buf.len();
-    if s == 0 {
-        asm!(
-            "2:",
-            "mov {u0}, [{p}]",
-            // q q0 = v r1 + (r1 r0), in rdx rax.
-            "movq rax, {v}",
-            "mul {r1}",
-            "add rax, {r0}",
-            "adc rdx, {r1}",
-            // C = (r0 - q d1) u0 - q d0 in r1 c0; A = C - d in r0 u0.
-            "mov {r1}, {r0}",
-            "mov {c0}, {u0}",
-            "sub {u0}, {d0}",
-            "sbb {r0}, {d1}",
-            "mov {q}, rdx",
-            "mov {t}, rax",
-            "mov rax, {d0}",
-            "mul rdx",
-            "mov {x}, {d1}",
-            "imul {x}, {q}",
-            "sub {r0}, {x}",
-            "sub {r1}, {x}",
-            "sub {u0}, rax",
-            "sbb {r0}, rdx",
-            "sub {c0}, rax",
-            "sbb {r1}, rdx",
-            // A and q + 1 (q + CF) when A's top limb is below q0, else C and q.
-            "cmp {r0}, {t}",
-            "cmovb {r1}, {r0}",
-            "cmovae {u0}, {c0}",
-            "adc {q}, 0",
-            "mov {r0}, {u0}",
-            // r1 r0 >= d, which needs r1 >= d1: q += 1, r1 r0 -= d
-            "cmp {r1}, {d1}",
-            "jae 7f",
-            "4:",
-            "mov [{p}], {q}",
-            "lea {p}, [{p} - 8]",
-            "sub {n}, 1",
-            "jnc 2b",
-            "jmp 6f",
-            "7:",
-            "ja 5f",
-            "cmp {r0}, {d0}",
-            "jb 4b",
-            "5:",
-            "sub {r0}, {d0}",
-            "sbb {r1}, {d1}",
-            "add {q}, 1",
-            "jmp 4b",
-            "6:",
-            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
-            n = inout(reg) len - 1 => _,
-            r1 = inout(reg) r1,
-            r0 = inout(reg) r0,
-            v = in(xmm_reg) v,
-            d0 = in(reg) d0,
-            d1 = in(reg) d1,
-            u0 = out(reg) _,
-            t = out(reg) _,
-            q = out(reg) _,
-            c0 = out(reg) _,
-            x = out(reg) _,
-            out("rax") _,
-            out("rdx") _,
-            options(nostack),
-        );
-        return ((r1 as u128) << 64) | r0 as u128;
-    }
     asm!(
         "2:",
-        // u0 = (cur << s) | (nxt >> (64 - s)), caching `cur` in an xmm register to stay at 13 GPRs.
+        // u0 = ([p] << s) | ([p - 8] >> (64 - s)), with 0 below buf[0]. shld leaves [p] at s = 0.
         "xor {t:e}, {t:e}",
         "test {n}, {n}",
         "jz 3f",
         "mov {t}, [{p} - 8]",
         "3:",
-        "movq {u0}, {cur}",
+        "mov {u0}, [{p}]",
         "shld {u0}, {t}, cl",
-        "movq {cur}, {t}",
         // q q0 = v r1 + (r1 r0), in rdx rax.
         "movq rax, {v}",
         "mul {r1}",
@@ -3932,7 +3862,6 @@ unsafe fn div_prim2_asm_base(
         in("rcx") s as u64,
         p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
         n = inout(reg) len - 1 => _,
-        cur = inout(xmm_reg) buf[len - 1] => _,
         r1 = inout(reg) r1,
         r0 = inout(reg) r0,
         v = in(xmm_reg) v,
@@ -3948,201 +3877,6 @@ unsafe fn div_prim2_asm_base(
         options(nostack),
     );
     ((r1 as u128) << 64) | r0 as u128
-}
-
-// BMI2 (`mulx`) counterpart of `div_prim2_asm_base`: eliminates fixed-`rax` pressure so `s == 0`
-// keeps both `v` and `d0` in GPRs (zero XMMs) and `s != 0` caches `cur` directly in a GPR.
-// SAFETY: caller must ensure the CPU supports BMI2 (`mulx`).
-#[cfg(all(not(miri), target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn div_prim2_asm_bmi2(
-    buf: &mut [u64],
-    d1: u64,
-    d0: u64,
-    v: u64,
-    s: u32,
-    mut r1: u64,
-    mut r0: u64,
-) -> u128 {
-    let len = buf.len();
-    if s == 0 {
-        asm!(
-            "2:",
-            "mov {u0}, [{p}]",
-            // q:t = v * r1 + (r1, r0)
-            "mov rdx, {r1}",
-            "mulx {q}, {t}, {v}",
-            "add {t}, {r0}",
-            "adc {q}, {r1}",
-            // C = (r0 - q*d1):u0 - q*d0 in r1:c0; A = C - d in r0:u0.
-            "mov {r1}, {r0}",
-            "mov {c0}, {u0}",
-            "mov rdx, {q}",
-            "mulx {x}, rdx, {d0}",
-            "sub {u0}, {d0}",
-            "sbb {r0}, {d1}",
-            "sub {u0}, rdx",
-            "sbb {r0}, {x}",
-            "sub {c0}, rdx",
-            "sbb {r1}, {x}",
-            "mov {x}, {d1}",
-            "imul {x}, {q}",
-            "sub {r0}, {x}",
-            "sub {r1}, {x}",
-            // A and q + 1 if A_hi < q0, else C and q.
-            "cmp {r0}, {t}",
-            "cmovb {r1}, {r0}",
-            "cmovae {u0}, {c0}",
-            "adc {q}, 0",
-            "mov {r0}, {u0}",
-            // Rare: r1:r0 >= d -> q += 1, r1:r0 -= d.
-            "cmp {r1}, {d1}",
-            "jae 7f",
-            "4:",
-            "mov [{p}], {q}",
-            "lea {p}, [{p} - 8]",
-            "sub {n}, 1",
-            "jnc 2b",
-            "jmp 6f",
-            "7:",
-            "ja 5f",
-            "cmp {r0}, {d0}",
-            "jb 4b",
-            "5:",
-            "sub {r0}, {d0}",
-            "sbb {r1}, {d1}",
-            "add {q}, 1",
-            "jmp 4b",
-            "6:",
-            p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
-            n = inout(reg) len - 1 => _,
-            r1 = inout(reg) r1,
-            r0 = inout(reg) r0,
-            v = in(reg) v,
-            d0 = in(reg) d0,
-            d1 = in(reg) d1,
-            u0 = out(reg) _,
-            t = out(reg) _,
-            q = out(reg) _,
-            c0 = out(reg) _,
-            x = out(reg) _,
-            out("rdx") _,
-            options(nostack),
-        );
-        return ((r1 as u128) << 64) | r0 as u128;
-    }
-    asm!(
-        "2:",
-        "xor {t:e}, {t:e}",
-        "test {n}, {n}",
-        "jz 3f",
-        "mov {t}, [{p} - 8]",
-        "3:",
-        "mov {u0}, {cur}",
-        "shld {u0}, {t}, cl",
-        "mov {cur}, {t}",
-        // q:t = v * r1 + (r1, r0)
-        "mov rdx, {r1}",
-        "movq {x}, {v}",
-        "mulx {q}, {t}, {x}",
-        "add {t}, {r0}",
-        "adc {q}, {r1}",
-        // C = (r0 - q*d1):u0 - q*d0 in r1:c0; A = C - d in r0:u0.
-        "mov {r1}, {r0}",
-        "mov {c0}, {u0}",
-        "movq {x}, {d0}",
-        "sub {u0}, {x}",
-        "sbb {r0}, {d1}",
-        "mov rdx, {q}",
-        "mulx {x}, rdx, {x}",
-        "sub {u0}, rdx",
-        "sbb {r0}, {x}",
-        "sub {c0}, rdx",
-        "sbb {r1}, {x}",
-        "mov {x}, {d1}",
-        "imul {x}, {q}",
-        "sub {r0}, {x}",
-        "sub {r1}, {x}",
-        // A and q + 1 if A_hi < q0, else C and q.
-        "cmp {r0}, {t}",
-        "cmovb {r1}, {r0}",
-        "cmovae {u0}, {c0}",
-        "adc {q}, 0",
-        "mov {r0}, {u0}",
-        // Rare: r1:r0 >= d -> q += 1, r1:r0 -= d.
-        "cmp {r1}, {d1}",
-        "jae 7f",
-        "4:",
-        "mov [{p}], {q}",
-        "lea {p}, [{p} - 8]",
-        "sub {n}, 1",
-        "jnc 2b",
-        "jmp 6f",
-        "7:",
-        "movq {x}, {d0}",
-        "ja 5f",
-        "cmp {r0}, {x}",
-        "jb 4b",
-        "5:",
-        "sub {r0}, {x}",
-        "sbb {r1}, {d1}",
-        "add {q}, 1",
-        "jmp 4b",
-        "6:",
-        in("rcx") s as u64,
-        p = inout(reg) buf.as_mut_ptr().add(len - 1) => _,
-        n = inout(reg) len - 1 => _,
-        cur = inout(reg) buf[len - 1] => _,
-        r1 = inout(reg) r1,
-        r0 = inout(reg) r0,
-        v = in(xmm_reg) v,
-        d0 = in(xmm_reg) d0,
-        d1 = in(reg) d1,
-        u0 = out(reg) _,
-        t = out(reg) _,
-        q = out(reg) _,
-        c0 = out(reg) _,
-        x = out(reg) _,
-        out("rdx") _,
-        options(nostack),
-    );
-    ((r1 as u128) << 64) | r0 as u128
-}
-
-#[cfg(all(not(miri), target_arch = "x86_64"))]
-#[inline(always)]
-pub(crate) unsafe fn div_prim2_asm(
-    buf: &mut [u64],
-    d1: u64,
-    d0: u64,
-    v: u64,
-    s: u32,
-    r1: u64,
-    r0: u64,
-) -> u128 {
-    #[cfg(target_feature = "bmi2")]
-    {
-        div_prim2_asm_bmi2(buf, d1, d0, v, s, r1, r0)
-    }
-    #[cfg(not(target_feature = "bmi2"))]
-    {
-        #[target_feature(enable = "bmi2")]
-        unsafe fn bmi2(
-            buf: &mut [u64],
-            d1: u64,
-            d0: u64,
-            v: u64,
-            s: u32,
-            r1: u64,
-            r0: u64,
-        ) -> u128 {
-            div_prim2_asm_bmi2(buf, d1, d0, v, s, r1, r0)
-        }
-        if div_bmi2_available() {
-            return bmi2(buf, d1, d0, v, s, r1, r0);
-        }
-        div_prim2_asm_base(buf, d1, d0, v, s, r1, r0)
-    }
 }
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[inline(always)]

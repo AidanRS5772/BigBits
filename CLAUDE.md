@@ -201,7 +201,7 @@ harnesses still run in a worktree at `faa9971`.
   BigBits tunes it through section `ntt` v2 (`utils::NttKnobs`). `../bigbits-ntt` is read-only.
 - **`div.rs`** — quotient, quotient with remainder, high quotient and reciprocal over Knuth
   (including `div_prim2_into`, ring-buffer `knuth_rcp_rows`, `Rows::PREFER_COMP`, and x86-64 BMI2
-  `mulx` 1/2-limb kernels), Burnikel–Ziegler (`div_2_1` `q_hi == 0` short-circuit) and
+  `mulx` 1-limb kernels), Burnikel–Ziegler (`div_2_1` `q_hi == 0` short-circuit) and
   Newton–Raphson (`lo_mul`/`mul_mod_bnm1` in `nr_rem_finish`, shared-spectrum `nr_{rcp,quo}_shared_dyn`).
   A call is preflight, dispatch (aligned `div_net_pool`/`bz_top_net_pool`), then a prepared driver
   over `DivBackend`; NR falls back to BZ and the reciprocal to Knuth for correctness. `RcpCarry`

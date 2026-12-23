@@ -45,9 +45,10 @@ Building blocks: `div_prim`/`div_prim2_into`/`div_buf_of` (normalized Knuth), `d
 (BZ recursion), and NR's `nr_err_band`/`nr_refine_rcp`/`nr_rcp_chain`/`nr_refine_quo`.
 
 - **Knuth** returns its initial top estimate directly. Two-limb divisors take `div_prim2_into`
-  directly in prepared division (`OPT-DIV-02`, 2.01×–2.10× faster). On x86-64 with BMI2, 1- and
-  2-limb division kernels (`div_prim_asm_bmi2`, `div_prim2_asm_bmi2`) use `mulx`, cache `cur`, and
-  provide unshifted `s == 0` fast loops (`OPT-DIV-09`/`OPT-DIV-10`). `div_buf_of` gates
+  directly in prepared division (`OPT-DIV-02`, 2.01×–2.10× faster). On x86-64 with BMI2, the
+  1-limb kernel (`div_prim_asm_bmi2`) and the 3/2 step (`div_3_2_limb_bmi2`) use `mulx`, and the
+  1-limb one has an unshifted `s == 0` loop (`OPT-DIV-09`/`OPT-DIV-10`; the `mulx` 2-limb kernel was
+  6 to 9% slower on the i7 and was removed 2026-12-22). `div_buf_of` gates
   complementation on `Rows::PREFER_COMP` (`Adx` only), keeps top `(r1, r0)` in registers, and skips
   remainder restoration when `div` discards the remainder (`OPT-DIV-06`, +11.1% on `small_16`).
   `knuth_rcp_rows` uses a ring-buffer rotating cursor instead of `O(d)` memmoves per digit

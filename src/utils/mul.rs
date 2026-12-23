@@ -243,7 +243,7 @@ unsafe fn mul_col<const ADX: bool>(
 ) {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
-        if ADX && len >= 8 && adx_available() {
+        if ADX && len >= 24 && adx_available() {
             let mut acc = [*acc0, *acc1, *acc2];
             mul_col_adx(a, b, len, &mut acc);
             (*acc0, *acc1, *acc2) = (acc[0], acc[1], acc[2]);
@@ -252,9 +252,6 @@ unsafe fn mul_col<const ADX: bool>(
         asm!(
             "test {n4}, {n4}",
             "jz 3f",
-            "xor {o0:e}, {o0:e}",
-            "xor {o1:e}, {o1:e}",
-            "xor {o2:e}, {o2:e}",
             "2:",
             "mov rax, [{a}]",
             "mul qword ptr [{b}]",
@@ -263,9 +260,9 @@ unsafe fn mul_col<const ADX: bool>(
             "adc {acc2}, 0",
             "mov rax, [{a} + 8]",
             "mul qword ptr [{b} - 8]",
-            "add {o0}, rax",
-            "adc {o1}, rdx",
-            "adc {o2}, 0",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
             "mov rax, [{a} + 16]",
             "mul qword ptr [{b} - 16]",
             "add {acc0}, rax",
@@ -273,16 +270,13 @@ unsafe fn mul_col<const ADX: bool>(
             "adc {acc2}, 0",
             "mov rax, [{a} + 24]",
             "mul qword ptr [{b} - 24]",
-            "add {o0}, rax",
-            "adc {o1}, rdx",
-            "adc {o2}, 0",
+            "add {acc0}, rax",
+            "adc {acc1}, rdx",
+            "adc {acc2}, 0",
             "add {a}, 32",
             "sub {b}, 32",
             "dec {n4}",
             "jnz 2b",
-            "add {acc0}, {o0}",
-            "adc {acc1}, {o1}",
-            "adc {acc2}, {o2}",
             "3:",
             "test {rem}, {rem}",
             "jz 5f",
@@ -313,9 +307,6 @@ unsafe fn mul_col<const ADX: bool>(
             acc0 = inout(reg) *acc0,
             acc1 = inout(reg) *acc1,
             acc2 = inout(reg) *acc2,
-            o0 = out(reg) _,
-            o1 = out(reg) _,
-            o2 = out(reg) _,
             out("rax") _,
             out("rdx") _,
             options(nostack, readonly),
@@ -487,10 +478,27 @@ fn mul_fixed_3_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     absorb_top(out, 5, top)
 }
 
+#[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(never)]
-fn mul_fixed_4_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+#[target_feature(enable = "bmi2,adx")]
+unsafe fn mul_fixed_4_adx(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
     let top = mul_fixed_eq::<4>(a, b, out);
     absorb_top(out, 7, top)
+}
+
+#[inline(never)]
+fn mul_fixed_4_base(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    let top = mul_fixed_eq::<4>(a, b, out);
+    absorb_top(out, 7, top)
+}
+
+#[inline(always)]
+fn mul_fixed_4_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    if adx_available() {
+        return unsafe { mul_fixed_4_adx(a, b, out) };
+    }
+    mul_fixed_4_base(a, b, out)
 }
 
 // Four-row schoolbook pass: `b.len() % 4` single rows (or write-only `K::set4` when `rem == 0`),
@@ -6954,7 +6962,7 @@ fn hi_mul_buf_cols_inner<const ADX: bool>(a: &[u64], b: &[u64], out: &mut [u64])
 cols_dispatch!(
     pub fn hi_mul_buf_cols(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 = hi_mul_buf_cols_inner,
     long = hi_mul_buf_cols_long,
-    if out.len() >= 8
+    if out.len() >= 22
 );
 
 pub fn hi_mul_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> u64 {
@@ -7207,7 +7215,7 @@ fn hi_sqr_buf_cols_inner<const ADX: bool>(buf: &[u64], out: &mut [u64]) -> u64 {
 cols_dispatch!(
     pub fn hi_sqr_buf_cols(buf: &[u64], out: &mut [u64]) -> u64 = hi_sqr_buf_cols_inner,
     long = hi_sqr_buf_cols_long,
-    if out.len() >= 16
+    if out.len() >= 44
 );
 
 pub fn hi_sqr_buf(buf: &[u64], out: &mut [u64]) -> u64 {
@@ -7527,7 +7535,7 @@ cols_dispatch!(
     pub(crate) fn mid_mul_buf_cols(long: &[u64], short: &[u64], out: &mut [u64]) -> (u64, u64)
         = mid_mul_buf_cols_inner,
     long = mid_mul_buf_cols_long,
-    if short.len() >= 8;
+    if short.len() >= 24;
     pre = assert_mid_mul_shape(long, short, out)
 );
 
