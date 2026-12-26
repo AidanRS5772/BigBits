@@ -1799,6 +1799,8 @@ The user's word: this "has been the main sticking point" with the networks, and 
 static products and middle products choose among the transforms alone. It says nothing of FFT
 against NTT (`docs/tuning_implementation.md`, "The x86 preset", for the faults behind it).
 
+A proposal from 2026-12-23, out for review and not decided: `docs/nn_outside_range.md`.
+
 **The idea on the table:** past some size one algorithm is always best (its "zenith"); find that size
 from the timed rows and allow nothing else after it. Read from the i7's rows of 2026-12-22 (Exact, no
 GPU; "last won" is by over 5%):
